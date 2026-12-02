@@ -333,7 +333,7 @@ export interface SharedSyncSessionMessage {
   readonly kind: "sharedSyncSession";
   readonly origin: string;
   readonly profile: string;
-  readonly operation: "read" | "write" | "remove";
+  readonly operation: "read" | "renew" | "write" | "remove";
   readonly revision?: string | null;
   readonly session?: string;
 }

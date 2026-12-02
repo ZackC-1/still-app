@@ -45,12 +45,13 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
         const saved = await call("write", { revision: null, session: old });
         if (saved?.status === "conflict") return read();
         snapshot(saved);
-        // Read back the saved credential (which may need renewal) before removing its old copy.
+        // Read back the saved credential (which the SDK can then renew) before removing its old copy.
         latest = snapshot(await call("read"));
         await legacy.removeItem(key);
         return latest;
       }
     }
+    if (current.revision !== null && await legacy.getItem(key) !== null) await legacy.removeItem(key);
     latest = current;
     return current;
   }
@@ -87,13 +88,18 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
   const wrappedFetch: typeof fetch = async (input, init) => {
     const endpoint = new URL(input instanceof Request ? input.url : String(input), origin);
     if (endpoint.origin === origin && endpoint.pathname === "/auth/v1/token" && endpoint.searchParams.get("grant_type") === "refresh_token") {
-      const before = latest;
-      const current = await read();
-      if (current) {
-        if (!current.session || !before || !sameLogin(current.session, before.session))
-          throw new TypeError("Shared sign-in is unavailable");
-        return new Response(current.session, {status: 200, headers: {"Content-Type": "application/json"}});
-      }
+      const before = latest ?? await read();
+      if (!before) return fetcher(input, init);
+      // The SDK can enqueue a refresh before a different login becomes current.
+      const payload = init?.body ?? (input instanceof Request ? await input.clone().text() : null);
+      if (!before.session || typeof payload !== "string" ||
+          JSON.parse(payload).refresh_token !== JSON.parse(before.session).refresh_token)
+        throw new TypeError("Sign-in changed during renewal");
+      const current = snapshot(await call("renew", { revision: before.revision }));
+      latest = current;
+      if (!current.session || !sameLogin(current.session, before.session))
+        throw new TypeError("Shared sign-in is unavailable");
+      return new Response(current.session, {status: 200, headers: {"Content-Type": "application/json"}});
     }
     return fetcher(input, init);
   };

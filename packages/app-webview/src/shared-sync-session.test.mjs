@@ -17,7 +17,7 @@ function host() {
   let session = null;
   return async message => {
     assert.equal(message.origin,origin);
-    if (message.operation !== "read") {
+    if (message.operation !== "read" && message.operation !== "renew") {
       if (message.revision !== (revision ? String(revision) : null)) return {status:"conflict"};
       revision++;
       session = message.operation === "remove" ? null : message.session;
@@ -38,6 +38,7 @@ test("migrates the old session once, preserves auxiliary keys, and leaves a sign
   await app.storage.removeItem(key);
   old.setItem(key,login);
   assert.equal(await make().storage.getItem(key),null);
+  assert.equal(old.getItem(key),null);
 });
 test("a suspended host cannot rewind a peer's rotation or remove a replacement login", async () => {
   const legacy=backing(), native=host();
@@ -46,7 +47,8 @@ test("a suspended host cannot rewind a peer's rotation or remove a replacement l
   await app.storage.getItem(key);
   await native({origin,operation:"write",revision:"1",session:token("first","new")});
   await app.storage.setItem(key,token("first","old"));
-  const renewed=await app.fetch(origin+"/auth/v1/token?grant_type=refresh_token",{method:"POST"});
+  await assert.rejects(app.fetch(origin+"/auth/v1/token?grant_type=refresh_token",{method:"POST",body:JSON.stringify({refresh_token:"old"})}),/changed/);
+  const renewed=await app.fetch(origin+"/auth/v1/token?grant_type=refresh_token",{method:"POST",body:JSON.stringify({refresh_token:"new"})});
   assert.equal((await renewed.json()).refresh_token,"new");
   await native({origin,operation:"write",revision:"2",session:token("second","next")});
   await assert.rejects(app.storage.removeItem(key),/changed/);

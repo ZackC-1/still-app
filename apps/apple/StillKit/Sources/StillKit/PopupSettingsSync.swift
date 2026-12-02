@@ -41,7 +41,12 @@ public final class PopupSettingsSync {
     let verifier = NativeAccessSessionVerifier(baseURL: url, publicKey: key)
     let client = PopupSyncHTTP(url: url, key: key, profile: profile)
     let origin = url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let backing = KeychainAuthSessionBacking(project: origin + "/" + profile.rawValue, accessGroup: group)
+    let installation = Result {
+      guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: StillAppGroup.identifier)
+      else { throw SharedAuthSession.Failure.unavailable }
+      return try KeychainAuthSessionBacking.installationID(in: directory)
+    }
+    let backing = KeychainAuthSessionBacking(project: origin + "/" + profile.rawValue, accessGroup: group, installation: installation)
     let vault = SharedAuthSession(backing: backing, issuer: origin + "/auth/v1", now: Date.init, renew: client.renew)
     return PopupSettingsSync(vault: vault, store: .appGroup(), origin: origin, profile: profile.rawValue,
       verify: verifier.verify, send: client.settings, acknowledged: { scope in
@@ -58,7 +63,10 @@ public final class PopupSettingsSync {
     do {
       let entry: AuthSessionEntry?
       switch operation {
-      case "read": entry = try await vault.current()
+      case "read": entry = try vault.backing.read()
+      case "renew":
+        guard let revision = message["revision"] as? String, let id = UUID(uuidString: revision) else { return ["status": "unavailable"] }
+        entry = try await vault.current(renewRevision: id)
       case "write", "remove":
         let expected: UUID?
         if message["revision"] is NSNull { expected = nil }

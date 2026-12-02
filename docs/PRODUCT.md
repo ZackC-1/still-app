@@ -70,6 +70,8 @@ One settings document belongs to each Supabase account UUID; there is no separat
 profile. Entitlements are separate from settings and never accepted from client-writable preferences.
 Migration `0012_profiles_write_free_sync.sql` allows authenticated users to sync without an entitlement.
 
+In builds with popup-driven Safari sync, open the updated Still app once to make an existing sign-in available to Safari. After that, opening the popup fetches account settings and changing a switch sends the edit even with the app closed. Offline edits stay saved locally and retry on the next popup or app use.
+
 Initial account reconciliation is deliberately more precise than “latest device clock wins”:
 
 | Situation | Result |

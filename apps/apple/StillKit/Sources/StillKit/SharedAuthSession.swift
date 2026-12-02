@@ -18,6 +18,28 @@ struct AuthSessionEntry: Codable {
 struct KeychainAuthSessionBacking: AuthSessionBacking {
   let project: String
   let accessGroup: String
+  let installation: Result<UUID, Error>
+
+  // The Keychain can survive an uninstall. Pair its item with a local App Group marker
+  // so a fresh installation cannot inherit the previous user's sign-in.
+  static func installationID(in directory: URL) throws -> UUID {
+    try AtomicSettingsBacking(directory: directory, name: "still-sync-installation").transaction { data in
+      if let data {
+        guard let text = String(data: data, encoding: .utf8), let id = UUID(uuidString: text) else {
+          throw SharedAuthSession.Failure.unavailable
+        }
+        return id
+      }
+      let id = UUID()
+      data = Data(id.uuidString.utf8)
+      return id
+    }
+  }
+
+  private struct Stored: Codable {
+    let installation: UUID
+    let entry: AuthSessionEntry
+  }
 
   private var selector: [String: Any] {
     [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.chartash.still.sync-session",
@@ -30,19 +52,27 @@ struct KeychainAuthSessionBacking: AuthSessionBacking {
     q[kSecReturnData as String] = true
     q[kSecReturnAttributes as String] = true
     var result: CFTypeRef?
-    let status = SecItemCopyMatching(q as CFDictionary, &result)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let item = result as? [String: Any],
-          let data = item[kSecValueData as String] as? Data,
-          let entry = try? JSONDecoder().decode(AuthSessionEntry.self, from: data),
-          item[kSecAttrGeneric as String] as? Data == Data(entry.revision.uuidString.utf8)
-    else { throw SharedAuthSession.Failure.unavailable }
-    return entry
+    let installation = try installation.get()
+    for _ in 0..<3 {
+      let status = SecItemCopyMatching(q as CFDictionary, &result)
+      if status == errSecItemNotFound { return nil }
+      guard status == errSecSuccess, let item = result as? [String: Any],
+            let data = item[kSecValueData as String] as? Data,
+            let stored = try? JSONDecoder().decode(Stored.self, from: data),
+            let revision = item[kSecAttrGeneric as String] as? Data,
+            revision == Data(stored.entry.revision.uuidString.utf8) else { throw SharedAuthSession.Failure.unavailable }
+      if stored.installation == installation { return stored.entry }
+      var orphan = selector
+      orphan[kSecAttrGeneric as String] = revision
+      let removed = SecItemDelete(orphan as CFDictionary)
+      guard removed == errSecSuccess || removed == errSecItemNotFound else { throw SharedAuthSession.Failure.unavailable }
+    }
+    throw SharedAuthSession.Failure.unavailable
   }
 
   func replace(_ previous: UUID?, with entry: AuthSessionEntry) throws -> Bool {
     var q = selector
-    let update: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(entry),
+    let update: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(Stored(installation: installation.get(), entry: entry)),
                                  kSecAttrGeneric as String: Data(entry.revision.uuidString.utf8)]
     let status: OSStatus
     if let previous {
@@ -103,22 +133,26 @@ struct SharedAuthSession {
       guard prior?.retiredLogin != incoming.login else { throw Failure.invalidSession }
       // Only native rotates an existing login. An SDK metadata save must not restore
       // a consumed refresh token. A fresh sign-in has a different session_id.
-      if previous?.login == incoming.login && previous?.user == incoming.user { return true }
+      if let previous, previous.login == incoming.login, previous.user == incoming.user {
+        guard previous.access == incoming.access, previous.refresh == incoming.refresh,
+              previous.raw != incoming.raw, prior?.renewalDeadline == nil else { return true }
+        return try backing.replace(expected, with: AuthSessionEntry(session: raw, retiredLogin: prior?.retiredLogin))
+      }
     }
     return try backing.replace(expected, with: AuthSessionEntry(session: raw, retiredLogin: previous?.login ?? prior?.retiredLogin))
   }
 
-  func current() async throws -> AuthSessionEntry? {
+  func current(renewRevision: UUID? = nil) async throws -> AuthSessionEntry? {
     for _ in 0..<25 {
       let stored = try backing.read()
       guard let entry = stored, let raw = entry.session else { return stored }
       let credential = try Credential(raw, issuer: issuer)
       let time = now()
-      if credential.expires.timeIntervalSince(time) > 90 { return entry }
       if let deadline = entry.renewalDeadline, deadline > time {
         try await Task.sleep(nanoseconds: 100_000_000)
         continue
       }
+      if entry.revision != renewRevision && credential.expires.timeIntervalSince(time) > 90 { return entry }
       let claim = AuthSessionEntry(session: raw, renewalDeadline: time.addingTimeInterval(25), retiredLogin: entry.retiredLogin)
       guard try backing.replace(entry.revision, with: claim) else { continue }
       let result = await renew(credential)
@@ -134,7 +168,7 @@ struct SharedAuthSession {
       case .retry: next = AuthSessionEntry(session: raw, retiredLogin: entry.retiredLogin)
       }
       guard try backing.replace(claim.revision, with: next) else { continue }
-      if case .retry = result, credential.expires <= now() { throw Failure.expired }
+      if case .retry = result, renewRevision != nil || credential.expires <= now() { throw Failure.unavailable }
       return next
     }
     throw Failure.unavailable

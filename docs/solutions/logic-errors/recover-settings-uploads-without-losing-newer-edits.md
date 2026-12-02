@@ -6,7 +6,7 @@ problem_type: logic_error
 module: packages/core
 applies_when: A failed upload stays local until restart or a newer edit disappears during recovery
 date: 2026-09-09
-last_updated: 2026-10-20
+last_updated: 2026-12-02
 status: active
 tags: [sync, retry, realtime, account-isolation]
 ---
@@ -85,3 +85,9 @@ app-originated changes arrive without projection events; the compiled native
 `atomic-settings.test.ts` preserves reverse-reply and account-generation correctness. These are
 controlled integration proofs; real network latency and physical OS lifecycle behavior still need
 device testing.
+
+### Safari with the containing app closed
+
+On a deliberate popup open or edit, the extension worker can send the committed App Group operations through the same endpoint. Re-read the current native scope and Keychain login after each network wait. A response from a previous login cannot update settings or their “last synced” time. A retry uses the persisted write ID and receipt. Native and app tests cover a sign-out during renewal, a replacement login during a settings read and recovery after a failed upload.
+
+To verify both directions, start with a signed-in dedicated test account on a desktop extension and a physical iPhone. Terminate the iPhone host, change a setting in Safari, confirm the desktop receives the change, then restore the original value on desktop. Open the Safari popup again with the host still terminated and confirm it receives the restoration. This also distinguishes a server round trip from two views reading the same local file.
