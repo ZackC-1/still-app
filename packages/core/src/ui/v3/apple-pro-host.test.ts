@@ -102,6 +102,27 @@ describe("real Apple Pro host composition", () => {
     h.host.stop();
   });
 
+  it("prepares analytics during the fresh offering check and dispatches only once both settle", async () => {
+    let finishOffer!: (value: NativeLifetimeOffering) => void;
+    let finishPreparation!: (value: null) => void;
+    const begin = vi.fn(() => new Promise<null>(resolve => { finishPreparation = resolve; }));
+    const h = await harness({ purchaseAnalytics: { begin } });
+    vi.mocked(h.deps.bridge.proOffering).mockImplementationOnce(
+      () => new Promise(resolve => { finishOffer = resolve; }),
+    );
+    h.host.props([]).native.onBuy?.();
+    await h.settle();
+    try {
+      expect(begin).toHaveBeenCalledOnce();
+      expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+      finishPreparation(null);
+      await h.settle();
+      expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+      finishOffer(offer);
+      await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce());
+    } finally { h.host.stop(); }
+  });
+
   it("rechecks account and stopped scope after optional analytics preparation before charging", async () => {
     for (const change of ["account", "stop"] as const) {
       let finish!: (value: null) => void;

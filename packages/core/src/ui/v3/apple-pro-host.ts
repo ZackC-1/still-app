@@ -516,6 +516,20 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       verifyingHeld = false;
     }
   }
+  async function preparePurchaseAnalytics(analytics: Pick<ApplePurchaseAnalytics, "begin">) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        analytics.begin(),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function transact(kind: "buy" | "restore", fromSignIn = false) {
     if (!busy && signInToRestore()) {
       openRestoreSignIn();
@@ -577,6 +591,9 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         return;
       }
       const acquisition = accessEpoch;
+      // Both checks follow the person's Buy action and the ownership read. The callback only
+      // observes a native result if the fresh offering and the account still agree at dispatch.
+      const preparation = kind === "buy" && deps.purchaseAnalytics ? preparePurchaseAnalytics(deps.purchaseAnalytics) : null;
       const fresh = kind === "buy" ? await deps.bridge.proOffering() : null;
       if (stopped || generation !== epoch) return;
       if (
@@ -595,15 +612,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         purchase = { state: "failed", notCharged: true };
         return;
       }
-      // Optional preparation has an absolute UI bound and cannot prevent a purchase.
-      let purchaseObserved: Awaited<ReturnType<ApplePurchaseAnalytics["begin"]>> = null;
-      if (kind === "buy" && deps.purchaseAnalytics) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try { purchaseObserved = await Promise.race([deps.purchaseAnalytics.begin(),
-          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); })]); }
-        catch { /* Analytics unavailable; purchasing continues. */ }
-        finally { clearTimeout(timer); }
-      }
+      const purchaseObserved = preparation ? await preparation : null;
       // Analytics preparation is another asynchronous pre-charge boundary.
       if (stopped || generation !== epoch) return;
       if (kind === "buy" && (acquisition !== accessEpoch || owner() !== "none")) {
