@@ -25,7 +25,31 @@ public final class AtomicSettingsBacking: SettingsBacking {
   /// callers must pause unsafe writes rather than infer a fresh installation from a failure.
   public func transaction<T>(_ body: (inout Data?) throws -> T) throws -> T {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let lock = open(directory.appendingPathComponent(name + ".lock").path, O_CREAT | O_RDWR, 0o600)
+    #if os(iOS)
+    return try coordinatedTransaction(body)
+    #else
+    return try lockedTransaction(at: lockURL, body)
+    #endif
+  }
+
+  private var lockURL: URL { directory.appendingPathComponent(name + ".lock") }
+
+  // The iOS coordinator grants background execution for the synchronous accessor. Waiting for
+  // its grant owns no flock; cancellation before the grant never touches the record.
+  func coordinatedTransaction<T>(_ body: (inout Data?) throws -> T) throws -> T {
+    var error: NSError?
+    var result: Result<T, Error>?
+    NSFileCoordinator().coordinate(writingItemAt: lockURL, options: [], error: &error) { url in
+      result = Result { try self.lockedTransaction(at: url, body) }
+    }
+    if let result { return try result.get() }
+    if let error { throw error }
+    throw Failure.lock
+  }
+
+  private func lockedTransaction<T>(at url: URL,
+                                    _ body: (inout Data?) throws -> T) throws -> T {
+    let lock = open(url.path, O_CREAT | O_RDWR, 0o600)
     guard lock >= 0 else { throw Failure.lock }
     defer { close(lock) }
     var locked: Int32
