@@ -56,6 +56,9 @@ public final class AnalyticsIdentityStore {
   /// decision 50), so the Safari extension on this device reports under the same one. Local only.
   static let subjectKey = "still.analytics.subject"
   static let lastVersionKey = "still.analytics.last-version"
+  /// When the app's web layer stamped `installed` (ms since 1970). The Safari extension raises its
+  /// day-only setup stamps to it, so a same-day setup never comes before the install. Local only.
+  static let installedAtKey = "still.analytics.installed-at"
   /// Set once the app has read the install record. The Safari extension can create the record
   /// first (it runs on page loads); the app's first read still has to report the install or update
   /// and share the anchor through iCloud.
@@ -242,6 +245,10 @@ public final class AnalyticsIdentityStore {
     guard let permission = Self.readAnalyticsPermission(value),
           let data = try? JSONSerialization.data(withJSONObject: permission, options: [.sortedKeys]),
           let raw = String(data: data, encoding: .utf8) else { return ["ok": false] }
+    if permission["state"] as? String != "granted" ||
+        (permission["provider"] as? [String: String])?["deviceId"] != sharingDeviceId {
+      group.set(nil, forKey: Self.installedAtKey)
+    }
     group.set(raw, forKey: Self.consentKey)
     guard let stored = analyticsPermission,
           NSDictionary(dictionary: stored).isEqual(to: permission) else { return ["ok": false] }
@@ -279,6 +286,29 @@ public final class AnalyticsIdentityStore {
 
   public func acknowledgeNotice() {
     group.set(true, forKey: Self.noticeKey)
+  }
+
+  // MARK: Install stamp (the app writes it; the extension reads it)
+
+  private var sharingDeviceId: String? {
+    guard let permission = analyticsPermission, permission["state"] as? String == "granted",
+          let provider = permission["provider"] as? [String: Any] else { return nil }
+    return provider["deviceId"] as? String
+  }
+
+  public func installedAt(for deviceId: String?) -> Int64? {
+    guard let deviceId, sharingDeviceId == deviceId,
+          let record = group.object(forKey: Self.installedAtKey) as? [String: Any],
+          record["deviceId"] as? String == deviceId else { return nil }
+    return Self.integer(record["at"])
+  }
+
+  public func recordInstalledAt(_ value: Any?, deviceId: String?) -> [String: Any] {
+    guard let deviceId, deviceId == sharingDeviceId, let at = Self.integer(value), at > 0 else { return ["ok": false] }
+    if installedAt(for: deviceId) == nil {
+      group.set(["deviceId": deviceId, "at": NSNumber(value: at)], forKey: Self.installedAtKey)
+    }
+    return ["ok": installedAt(for: deviceId) != nil]
   }
 
   // MARK: Per-device identity (the app writes it; the extension reads it)
@@ -320,9 +350,11 @@ public final class AnalyticsIdentityStore {
 
   /// The Safari extension's read-only lanes. Unknown kinds return nil.
   ///
-  ///   * `{kind:"analyticsContext"}` → `{analytics:{installId, anchorId, consent, platform, device}}`.
+  ///   * `{kind:"analyticsContext"}` →
+  ///     `{analytics:{installId, anchorId, consent, platform, device, installedAt}}`.
   ///     `platform` ("ios"/"macos") and `device` ("phone"/"tablet"/"desktop") come from the native
   ///     handler, which knows them for certain; the browser's own platform report can mistake an iPad.
+  ///     `installedAt` is the app's `installed` stamp in milliseconds, or null before the app has one.
   ///   * `{kind:"analyticsPermission"}` → `{analyticsPermission: <record> | false | null}`: the app's
   ///     usage-sharing permission as stored, so a V3 extension reports only under the app's choice.
   ///     It never creates ids, grants, stops or writes anything.
@@ -344,6 +376,7 @@ public final class AnalyticsIdentityStore {
       "consent": consent,
       "platform": platform,
       "device": device,
+      "installedAt": installedAt(for: body["deviceId"] as? String).map { NSNumber(value: $0) } ?? NSNull(),
     ]]
   }
 
