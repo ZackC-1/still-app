@@ -7,7 +7,7 @@ module: packages/core/src/analytics
 applies_when: Analytics validators accept purchase events but real purchase UI never emits them
 date: 2026-10-21
 status: active
-last_updated: 2026-10-21
+last_updated: 2026-12-02
 tags:
   - analytics
   - purchases
@@ -108,3 +108,18 @@ and the actual native bridge/host tests cover new-versus-owned provenance and pr
 The Apple verifier's generated-certificate tests distinguish explicit full refunds from partial,
 family and ambiguous revocations. See [ADR 0004](../../adr/0004-first-party-usage-analytics.md) for
 the approved server-authority/client-transport distinction.
+
+
+## Individual settings controls
+
+The same gap affected `switch_toggled`. The V3 command binding forwarded commit receipts for
+global and site changes but dropped the individual feature ID. All four hosts now use the same
+reporter for successful direct edits. It derives the site from the feature registry and calls
+the existing consent-aware analytics port. An unavailable write, incoming sync update or view
+render produces no feature event. The packaged popup test checks both the persisted switch
+and the exact message received by the background after reopening.
+
+When verifying consent in a new browser profile, compare the **first displayed switch** with the
+worker’s permission answer. Startup account confirmation can invalidate an in-flight capability
+read. A later screen can show the correct state while the first screen still shows off. Repeat
+the capability check after an interrupted account generation before answering the settings page.

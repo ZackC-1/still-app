@@ -1,10 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { App } from "@still/core/ui";
-  import { createExtensionUiController } from "@still/core/ui";
+  import { committedToggleReporter, createExtensionUiController } from "@still/core/ui";
   import type {
     CommittedPopupBinding,
-    CommittedPopupToggle,
   } from "@still/core/ui";
   import { PAID_TIER_ENABLED, SERVICE_IDS, type ServiceId } from "@still/shared-types";
   import {
@@ -82,19 +81,7 @@
   let features = $derived(settingsFeatures(Boolean(import.meta.env.FIREFOX), platformAnswer));
   let phone = $derived(settingsPhone(Boolean(import.meta.env.FIREFOX), platformAnswer));
   const onRestore = purchase ? restoreHandler(controller) : undefined;
-  const onCommittedPopupToggle = ({
-    service,
-    enabled,
-  }: CommittedPopupToggle) => {
-    if (service === undefined)
-      analytics.track("global_toggled", { enabled, where: "options" });
-    else
-      analytics.track("service_toggled", {
-        service,
-        enabled,
-        where: "options",
-      });
-  };
+  const onCommittedPopupToggle = committedToggleReporter(analytics, "options");
   // V3 builds load the settings page through a wrapper that adds the site access warning
   // (ISS-0037): InformationalProSettings in paid-tier builds, otherwise RestoreSettings with its
   // free-period "Restore purchase" link (owner decisions 62 and 73; bound only where the build has

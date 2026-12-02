@@ -1,6 +1,6 @@
 import { ChromeStorageAdapter, SettingsCache, type StoredSettingsRecord } from "@still/core/storage";
 import { ChromeEntitlementAdapter, EntitlementCache, packagedAccessContext, type AccessPlatform } from "@still/core/entitlement";
-import { UiController, type CommittedPopupBinding, type CommittedPopupToggle } from "@still/core/ui";
+import { committedToggleReporter, UiController, type CommittedPopupBinding, type CommittedPopupToggle } from "@still/core/ui";
 import { watchAccountStatus } from "@still/core/ui/account-status";
 import { createDesktopPopupBinding } from "@still/core/ui/v3/desktop-popup-binding";
 import { readAccountStatus } from "./account-status.js";
@@ -139,10 +139,7 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
   return {
     controller,
     binding,
-    report({ service, enabled }) {
-      if (service === undefined) analytics.track("global_toggled", { enabled, where });
-      else analytics.track("service_toggled", { service, enabled, where });
-    },
+    report: committedToggleReporter(analytics, where),
     opened() {
       requestSync();
       analytics.track("opened", { where });

@@ -135,6 +135,32 @@ describe("root cause: the 2.x wrapper supplies no permission or policy, so nothi
 });
 
 describe("V3 Chrome: on by default, with the switch as the one control", () => {
+  it.each([true, false])("shows the current sharing choice (%s) when the first account answer interrupts the settings read", async (enabled) => {
+    const local = memory(enabled ? {} : { [CONSENT_KEY]: false });
+    const read = local.get.bind(local);
+    let entered!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    local.get = async (key) => {
+      if (key === CONSENT_KEY) {
+        entered();
+        await gate;
+      }
+      return read(key);
+    };
+    const t = setup(createDefaultOnBackgroundAnalytics, { local });
+    let signedOut!: (account: null) => void;
+    t.bg.onStart(new Promise<null>((resolve) => { signedOut = resolve; }));
+    const firstScreen = t.send({ action: "sharing" });
+    await reading;
+    signedOut(null);
+    await t.settle();
+    release();
+    expect(await firstScreen).toEqual({ enabled, noticeNeeded: false });
+    expect(t.fetch).not.toHaveBeenCalled();
+  });
+
   it("delivers offer and purchase actions through the actual V3 wrapper, then stops after withdrawal", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics);
     await install(t);
