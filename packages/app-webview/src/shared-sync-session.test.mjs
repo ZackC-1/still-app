@@ -83,3 +83,60 @@ test("unmigratable legacy data remains available to the SDK for normal recovery"
   assert.equal(await sharedSyncSession(origin,"production",old,native,fetch).storage.getItem(key), repaired);
   assert.equal(old.getItem(key), null);
 });
+
+function sdkSession(version, lifetime, login = "22222222-2222-4222-8222-222222222222") {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const exp = Math.floor(Date.now() / 1000) + lifetime;
+  const part = object => Buffer.from(JSON.stringify(object)).toString("base64url");
+  const access = part({alg:"HS256", typ:"JWT"}) + "." +
+    part({iss:origin + "/auth/v1", sub:id, session_id:login, iat:exp - 3600, exp}) + ".fixture";
+  return JSON.stringify({access_token:access, refresh_token:"fixture-" + version, token_type:"bearer",
+    expires_in:3600, expires_at:exp, user:{id, aud:"authenticated", app_metadata:{}, user_metadata:{}}});
+}
+
+test("the Supabase SDK accepts its own native refresh and discards one superseded by a different login", async () => {
+  const { createClient } = await import("@supabase/supabase-js");
+  const native = host(), old = backing();
+  old.setItem(key, sdkSession(0, -120));
+  let calls = 0, replaceAfterRenew = false, replacementDue = false, logouts = 0;
+  const replacement = sdkSession(9, 3600, "99999999-9999-4999-8999-999999999999");
+  const port = async message => {
+    if (message.operation === "renew") {
+      replacementDue = replaceAfterRenew;
+      return native({...message, operation:"write", session:sdkSession(++calls, 3600)});
+    }
+    if (message.operation === "read" && replacementDue) {
+      replacementDue = false;
+      const snapshot = await native(message);
+      return native({...message, operation:"write", revision:snapshot.revision, session:replacement});
+    }
+    return native(message);
+  };
+  const shared = sharedSyncSession(origin, "production", old, port, async input => {
+    assert.equal(new URL(String(input)).pathname, "/auth/v1/logout");
+    logouts++;
+    return new Response(null, {status:204});
+  });
+  const client = createClient(origin, "public-fixture", {
+    auth:{storage:shared.storage, persistSession:true, autoRefreshToken:false, detectSessionInUrl:false},
+    global:{fetch:shared.fetch},
+  });
+  try {
+    const migrated = await client.auth.getSession();
+    assert.ifError(migrated.error);
+    assert.equal(migrated.data.session.refresh_token, "fixture-1");
+    assert.equal(old.getItem(key), null);
+    const refreshed = await client.auth.refreshSession();
+    assert.ifError(refreshed.error);
+    assert.equal(refreshed.data.session.refresh_token, "fixture-2");
+    replaceAfterRenew = true;
+    const changed = await client.auth.refreshSession();
+    assert.equal(changed.error?.status, 409);
+    assert.equal((await client.auth.getSession()).data.session.refresh_token, "fixture-9");
+    assert.equal((await client.auth.signOut({scope:"local"})).error, null);
+    assert.equal(logouts, 1);
+    assert.equal((await client.auth.getSession()).data.session, null);
+  } finally {
+    await client.auth.stopAutoRefresh();
+  }
+});

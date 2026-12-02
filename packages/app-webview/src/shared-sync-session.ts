@@ -26,6 +26,9 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
   const key = `sb-${new URL(url).hostname.split(".")[0]}-auth-token`;
   let supported: boolean | undefined;
   let latest: Snapshot | undefined;
+  // Supabase compares storage immediately before and after its refresh HTTP call, then
+  // writes the returned session. Native has already persisted that rotation for crash safety.
+  let sdkRenewal: { previous: string; committed: Snapshot } | undefined;
   const call = (operation: SharedSyncSessionMessage["operation"], fields: { revision?: string | null; session?: string } = {}) =>
     port({ kind: "sharedSyncSession", origin, profile, operation, ...fields });
   const snapshot = (reply: Record<string, unknown> | null): Snapshot => {
@@ -62,6 +65,7 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
     return current;
   }
   async function change(session: string | null) {
+    sdkRenewal = undefined;
     const before = latest ?? await read();
     if (!before) {
       if (session === null) await legacy.removeItem(key);
@@ -86,6 +90,10 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
     getItem: async name => {
       if (name !== key) return legacy.getItem(name);
       const current = await read();
+      const renewal = sdkRenewal;
+      sdkRenewal = undefined;
+      if (renewal && current && current.revision === renewal.committed.revision && current.session === renewal.committed.session)
+        return renewal.previous;
       return current ? current.session : legacy.getItem(name);
     },
     setItem: (name, value) => name === key ? change(value) : legacy.setItem(name, value),
@@ -105,6 +113,7 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
       latest = current;
       if (!current.session || !sameLogin(current.session, before.session))
         throw new TypeError("Shared sign-in is unavailable");
+      sdkRenewal = { previous: before.session, committed: current };
       return new Response(current.session, {status: 200, headers: {"Content-Type": "application/json"}});
     }
     return fetcher(input, init);
