@@ -89,6 +89,8 @@ settings, adopt a newer account, or start a new account from defaults when the d
 another person's state. Subsequent reconciliation compares the complete anchored server-row state;
 it is not unbounded device-clock LWW. See [the decision table](PRODUCT.md#settings-sync-and-account-safety).
 
+In builds with modern Apple sync, the containing app migrates its account session to the shared device Keychain. Opening the Safari popup or its settings and saving an edit ask the extension worker to exchange settings through the existing authenticated endpoint. The worker finishes its request after the popup closes. A failed upload retains its original write ID for the next attempt. See [Safari popup settings sync](adr/0006-safari-popup-settings-sync.md).
+
 Realtime updates and local storage notifications propagate accepted settings. A signed-in modern
 session also reads the account at launch or sign-in, when the Apple app returns to the foreground
 or comes back online, and on realtime rejoin. Otherwise an idle session makes at most one

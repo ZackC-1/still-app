@@ -15,6 +15,14 @@ public enum AtomicSettingsRecord {
       let root = try JSONDecoder().decode(SettingsJSONValue.self, from: data).object else { throw Failure.unreadable }
     return root
   }
+  /// Uploads may select operations only from the same bounded and validated state the
+  /// writer accepts. No opaque settings, unknown fields, URLs or display metadata are sent.
+  static func popupSyncState(_ data: Data) throws -> [String: Any]? {
+    guard let state = try decode(data)["atomic"]?.object else { return nil }
+    guard validState(state) else { throw Failure.unreadable }
+    return try JSONSerialization.jsonObject(with: encoder.encode(state)) as? [String: Any]
+  }
+
   private static func exceedsDepth(_ data: Data) -> Bool {
     var depth = 0; var quoted = false; var escaped = false
     for byte in data {

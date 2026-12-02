@@ -1,3 +1,4 @@
+import { sharedSyncSession } from "./shared-sync-session.js";
 import { mount } from "svelte";
 import { readAppleBackendProfile, createAppleFulfillmentTransport } from "./backend-profile.js";
 import { PAID_TIER_ENABLED } from "@still/shared-types";
@@ -145,10 +146,14 @@ let launchLocalVerification: Promise<unknown> | undefined;
 
 if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
   const sessionStorage = safeStorage();
+  const authFetch = preserveAuthErrorCodes();
+  const shared = appleSettingsMode === "atomic-cloud" && bridge.available
+    ? sharedSyncSession(supabaseUrl, backendRouteProfile, sessionStorage, message => bridge.sharedSyncSession(message), authFetch)
+    : null;
   const supabase: SupabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
-    auth: { persistSession: true, autoRefreshToken: true, storage: sessionStorage },
+    auth: { persistSession: true, autoRefreshToken: true, storage: shared?.storage ?? sessionStorage },
     // file:// WKWebView: Auth is read cross-origin, so keep its error codes readable (ISS-0060).
-    global: { fetch: preserveAuthErrorCodes() },
+    global: { fetch: shared?.fetch ?? authFetch },
   });
   identifyOnServer = async () => {
     const { error } = await supabase.functions.invoke("analytics-identify", { body: {} });

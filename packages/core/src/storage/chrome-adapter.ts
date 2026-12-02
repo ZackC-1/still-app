@@ -18,6 +18,8 @@ export interface ChromeSettingsAuthorityOptions {
   readonly nativeMirror?: boolean;
   /** Safari directly calls its native authority so an asleep background never gates free edits. */
   readonly nativeIntent?: (intent: SettingsIntent) => Promise<StoredSettingsRecord>;
+  /** A Safari popup can hand a durably saved intent to its worker before repainting. */
+  readonly onNativeCommit?: () => void;
   readonly onProjectionFailure?: () => void;
 }
 export class ChromeStorageAdapter implements StorageAdapter {
@@ -114,6 +116,7 @@ export class ChromeStorageAdapter implements StorageAdapter {
     if (this.options.nativeIntent) {
       const record = await this.bounded(this.options.nativeIntent(intent));
       if (!parseStoredSettingsRecord(record)) throw new SettingsStorageRecovery("invalid-commit");
+      if (record.intentCommitted !== false) this.options.onNativeCommit?.();
       await this.publishNative(record);
       return record;
     }
@@ -125,6 +128,7 @@ export class ChromeStorageAdapter implements StorageAdapter {
         : await this.sendNative({ kind: "settingsIntent", ...intent });
       const record = reply && typeof reply === "object" ? parseSettingsIntentReply((reply as { settings?: unknown }).settings) : null;
       if (!record) throw new SettingsStorageRecovery("native-authority-unavailable");
+      if (record.intentCommitted !== false) this.options.onNativeCommit?.();
       await this.publishNative(record);
       return record;
     }

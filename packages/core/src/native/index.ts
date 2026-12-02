@@ -17,6 +17,7 @@ export type {
   NativeAppRoute,
   NativeAppRouteName,
   NativeMessage,
+  SharedSyncSessionMessage,
   NativeOpenDestination,
   OpenNativeDestinationOptions,
   AnalyticsContextReply,

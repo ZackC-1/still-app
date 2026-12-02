@@ -1,3 +1,4 @@
+import { popupSyncListener } from "../lib/popup-sync.js";
 import { ChromeStorageAdapter, createSettingsIntentRouter, parseStoredSettingsRecord, type StoredSettingsRecord } from "@still/core/storage";
 import { ChromeEntitlementAdapter, createEntitlementMessageRouter, packagedAccessContext, parseBenefitAccessSnapshot, type AccessPlatform } from "@still/core/entitlement";
 import { createRuleSetRefresher } from "@still/core/rules";
@@ -166,6 +167,13 @@ export default defineBackground(() => {
     // id on after a reinstall (lib/reinstall-reconcile).
     generations: reinstallAware ? new SeedingInstallGenerationStore() : new BrowserInstallGenerationStore(),
   });
+
+  if (import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true" && import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY) {
+    browser.runtime.onMessage.addListener(popupSyncListener(browser.runtime.id,
+      [browser.runtime.getURL("/popup.html"), browser.runtime.getURL("/options.html")],
+      () => browser.runtime.sendNativeMessage(NATIVE_APP, { kind: "settingsPopupSync" }),
+      () => reconciler.reconcile()));
+  }
 
   // Reconcile on a content-script nudge (fired at document_start when a page loads).
   browser.runtime.onMessage.addListener((message: unknown) => {

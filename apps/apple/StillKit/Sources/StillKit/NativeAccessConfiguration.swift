@@ -61,6 +61,11 @@ public enum NativeAccessConfiguration {
   }
 
   public static func sessionVerifier(info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> NativeAccessSessionVerifier? {
+    guard let (url, key) = backendClient(info: info) else { return nil }
+    return NativeAccessSessionVerifier(baseURL: url, publicKey: key)
+  }
+
+  static func backendClient(info: [String: Any]) -> (URL, String)? {
     guard let text = info["StillAccessSupabaseURL"] as? String,
       let url = URL(string: text), url.scheme == "https", url.host != nil,
       url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
@@ -68,7 +73,7 @@ public enum NativeAccessConfiguration {
       let key = info["StillAccessSupabasePublishableKey"] as? String,
       publicClientKey(key)
     else { return nil }
-    return NativeAccessSessionVerifier(baseURL: url, publicKey: key)
+    return (url, key)
   }
 
   private static func publicClientKey(_ value: String) -> Bool {
@@ -167,7 +172,7 @@ private final class RefuseAccessRedirects: NSObject, URLSessionTaskDelegate {
   }
 }
 
-private func accessJWTPayload(_ token: String) -> [String: Any]? {
+func accessJWTPayload(_ token: String) -> [String: Any]? {
   guard token.utf8.count <= 16_384,
     token.range(of: "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$", options: .regularExpression) != nil
   else { return nil }
