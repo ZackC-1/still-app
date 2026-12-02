@@ -44,6 +44,12 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
       if (old) {
         const saved = await call("write", { revision: null, session: old });
         if (saved?.status === "conflict") return read();
+        if (saved?.status === "invalid") {
+          // Let the original SDK repair or discard legacy data it can no longer use.
+          // A later launch can migrate the repaired session.
+          supported = false;
+          return undefined;
+        }
         snapshot(saved);
         // Read back the saved credential (which the SDK can then renew) before removing its old copy.
         latest = snapshot(await call("read"));

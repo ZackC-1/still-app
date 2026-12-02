@@ -68,3 +68,18 @@ test("builds without matching native configuration retain their existing SDK sto
   assert.equal(await app.storage.getItem(key),login);
   assert.equal(await (await app.fetch(origin+"/auth/v1/token?grant_type=refresh_token")).text(),"ordinary refresh");
 });
+
+test("unmigratable legacy data remains available to the SDK for normal recovery", async () => {
+  const old = backing();
+  old.setItem(key, "interrupted legacy value");
+  const native = host();
+  const app = sharedSyncSession(origin, "production", old,
+    m => m.operation === "write" ? Promise.resolve({status:"invalid"}) : native(m), fetch);
+  assert.equal(await app.storage.getItem(key), "interrupted legacy value");
+  await app.storage.removeItem(key);
+  assert.equal(old.getItem(key), null);
+  const repaired = token("new","fresh");
+  await app.storage.setItem(key, repaired);
+  assert.equal(await sharedSyncSession(origin,"production",old,native,fetch).storage.getItem(key), repaired);
+  assert.equal(old.getItem(key), null);
+});

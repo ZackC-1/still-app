@@ -81,6 +81,8 @@ public final class PopupSettingsSync {
       }
       return ["status": "ready", "revision": entry?.revision.uuidString as Any? ?? NSNull(),
               "session": entry?.session as Any? ?? NSNull()]
+    } catch SharedAuthSession.Failure.invalidSession {
+      return ["status": "invalid"]
     } catch { return ["status": "unavailable"] }
   }
 

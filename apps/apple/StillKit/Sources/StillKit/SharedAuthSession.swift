@@ -103,7 +103,7 @@ struct SharedAuthSession {
     let expires: Date
 
     init(_ raw: String, issuer: String) throws {
-      guard raw.utf8.count <= 65_536, let object = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+      guard raw.utf8.count <= 65_536, let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any],
             let access = object["access_token"] as? String, let refresh = object["refresh_token"] as? String,
             !refresh.isEmpty, refresh.utf8.count <= 4096, access.utf8.count <= 32_768,
             let userObject = object["user"] as? [String: Any], let userId = userObject["id"] as? String,
