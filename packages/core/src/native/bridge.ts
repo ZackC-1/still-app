@@ -329,7 +329,17 @@ function tappedNativePort(options: OpenNativeDestinationOptions): StillMessagePo
   return win.webkit?.messageHandlers?.still ?? null;
 }
 
+export interface SharedSyncSessionMessage {
+  readonly kind: "sharedSyncSession";
+  readonly origin: string;
+  readonly profile: string;
+  readonly operation: "read" | "write" | "remove";
+  readonly revision?: string | null;
+  readonly session?: string;
+}
+
 export type NativeMessage =
+  | SharedSyncSessionMessage
   | { readonly kind: "safariSetupState" }
   | { readonly kind: "presentSafariSetup" }
   | { readonly kind: "openDestination"; readonly destination: NativeOpenDestination }
@@ -867,6 +877,10 @@ export class NativeBridge {
   async setAccountSyncStatus(status: AccountSyncStatus | null): Promise<void> {
     const reply = asObject(await this.post({ kind: "setAccountSyncStatus", status }));
     if (this.available && reply?.ok !== true) throw new Error("Account status could not be saved");
+  }
+
+  async sharedSyncSession(message: SharedSyncSessionMessage): Promise<Record<string, unknown> | null> {
+    return asObject(await this.post(message));
   }
 
   /** The analytics launch context, or null outside the app or on a malformed reply. */

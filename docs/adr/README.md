@@ -15,3 +15,5 @@ Add a numbered, descriptive Markdown file for a new accepted decision. Include d
 context, decision, consequences and links to relevant evidence. When superseding a decision,
 link both records and preserve the earlier rationale. Entitlement decisions describe retained
 infrastructure; [current strategy](../../STRATEGY.md) keeps this release free.
+
+[0006. Safari popup settings sync](0006-safari-popup-settings-sync.md) records the native account boundary for popup-driven sync.

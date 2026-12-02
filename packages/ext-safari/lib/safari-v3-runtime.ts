@@ -98,7 +98,11 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
   // Same nudge as the legacy page: the background pulls the app's record and access into storage.
   void browser.runtime.sendMessage({ kind: "reconcile" }).catch(() => {});
   const analytics = createSafariPageAnalytics();
-  const cache = new SettingsCache(new ChromeStorageAdapter());
+  const requestSync = () => {
+    if (import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true" && import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY)
+      void browser.runtime.sendMessage({ kind: "popupSettingsSync" }).catch(() => {});
+  };
+  const cache = new SettingsCache(new ChromeStorageAdapter({ onNativeCommit: requestSync }));
   // A failed first read is a held state the screen shows and can retry; never unhandled.
   const settled = cache.hydrate().then(
     () => {},
@@ -140,6 +144,7 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
       else analytics.track("service_toggled", { service, enabled, where });
     },
     opened() {
+      requestSync();
       analytics.track("opened", { where });
     },
     settled,

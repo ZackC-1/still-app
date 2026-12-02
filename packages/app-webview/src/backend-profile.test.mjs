@@ -1,3 +1,4 @@
+import { sharedSyncSession } from "./shared-sync-session.ts";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -54,7 +55,7 @@ function launch(env = {}, responseError = null) {
     price = async () => null;
   }
   const context = {
-    ...profileBindings,
+    ...profileBindings, sharedSyncSession,
     compiledEnv: { VITE_SUPABASE_URL: "https://example.invalid", VITE_SUPABASE_ANON_KEY: "public-synthetic", VITE_MODERN_SETTINGS_SYNC_ENABLED: "true", ...env },
     mount() {}, App: {}, PAID_TIER_ENABLED: true,
     selectAppleSettingsMode: ({ modernSyncFlag }) => modernSyncFlag === "true" ? "atomic-cloud" : "legacy",
@@ -86,10 +87,10 @@ function launch(env = {}, responseError = null) {
   return { usageOrder, listeners, analyticsFactory, analyticsDeps, subjectIssuerClient: () => subjectIssuerClient, subjectIssuerKey: () => subjectIssuerKey, calls, clientCount, clientOptions: () => clientOptions, backendOptions, authority, sessionDeps, events, authEvent: event => authEvent(event), invalidations: () => invalidations, accountRefreshes: () => accountRefreshes };
 }
 
-test("the WebView Supabase client keeps Auth error codes readable cross-origin (ISS-0060)", () => {
+test("the WebView Supabase client keeps Auth error codes readable cross-origin (ISS-0060)", async () => {
   const { clientOptions, clientCount } = launch();
   assert.equal(clientCount, 1);
-  assert.equal(clientOptions().global.fetch, preservingFetch);
+  await assert.rejects(clientOptions().global.fetch("https://example.invalid/auth/v1/user"), /synthetic fetch/);
 });
 
 test("usage analytics is on by default exactly where the V3 screens are", () => {

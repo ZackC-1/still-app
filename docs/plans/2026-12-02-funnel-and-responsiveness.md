@@ -11,3 +11,9 @@ Base revision 57535f0d. Deliver in independently verifiable changes. Keep persis
 Merge validated changes through the protected main branch. Store publication and follow-up counts for released versions are separate milestones.
 
 The owner selected main plus live reports, and popup-driven Safari sync. The October Firefox layout passed the real toolbar panel tests at 16 and 24 px browser fonts and the two Chromium popup-layout tests. The Apple overlap regression failed on the original host and passed with concurrent preparation and offering lookup. The two purchase-host suites passed 272 tests.
+
+## Verification on December 2
+
+The two production dashboards were read back after saving their reports. In the separate QA project, three isolated two-step funnels confirmed the timestamp boundary. A setup one millisecond after its install converted, a setup one millisecond earlier did not, and a 1.5-second positive control converted. Apple native permission and install-order tests passed. PR 603 passed its protected fixture, Firefox and build checks and merged to main.
+
+A separately installed development app on the paired iPhone wrote a synthetic Keychain item. XCTest terminated the app, opened its real Safari popup, verified the shared item and read the dedicated QA account and settings endpoints over HTTPS. Both returned HTTP 200. Signed Mac app and extension identities also shared the synthetic item. A stale conditional Keychain replacement failed after the winning replacement. These checks established the device capabilities. The integrated upload, account-race and persistence checks are tracked with the implementation.

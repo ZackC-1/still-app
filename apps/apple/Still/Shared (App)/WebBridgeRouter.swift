@@ -316,6 +316,14 @@ final class WebBridgeRouter {
       }
       settings.submit(request) { json in reply(json, nil) }
 
+    case "sharedSyncSession":
+      guard frame.isTrusted else { reply(nil, "still: untrusted session request"); return }
+      guard let sync = PopupSettingsSync.configured() else {
+        reply(Self.json(["status": "unsupported"]), nil)
+        return
+      }
+      Task { reply(Self.json(await sync.hostSession(dict)), nil) }
+
     case "safariSetupState":
       Task {
         let observation = await SafariExtensionBridge.observeSetup()
