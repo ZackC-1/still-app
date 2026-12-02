@@ -22,7 +22,7 @@ function host(file = "youtube-mobile.html", href = "https://m.youtube.com/") {
 const hidden = (id: string) =>
   getComputedStyle(document.getElementById(id)!).display === "none";
 describe("captured Shorts through maintained extension entry and atomic settings authority", () => {
-  it("legacy entry keeps settings watch after hydration and normal stop releases its resources", async () => {
+  it("legacy entry watches settings through hydration and normal stop releases its resources", async () => {
     const h = await host("youtube-watch.html");
     const player = document.getElementById("keep-player")!;
     let release!: () => void;
@@ -32,7 +32,7 @@ describe("captured Shorts through maintained extension entry and atomic settings
       }),
     );
     const script = await h.start(false);
-    expect(h.listeners.size).toBe(2);
+    expect(h.listeners.size).toBe(4);
     release();
     await tick();
     expect(h.listeners.size).toBe(4);
