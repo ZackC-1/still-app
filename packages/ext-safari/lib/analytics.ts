@@ -147,7 +147,6 @@ export function createSafariBackgroundAnalytics(
   let metadata: {
     surface: "safari-ios" | "safari-macos";
     device: AnalyticsDevice | undefined;
-    installedAt: number | null;
   } | null = null;
   let metadataFlight: Promise<boolean> | null = null;
   const proveMetadata = (): Promise<boolean> => {
@@ -171,7 +170,6 @@ export function createSafariBackgroundAnalytics(
       metadata = {
         surface: mac ? "safari-macos" : "safari-ios",
         device: native.device ?? (mac ? "desktop" : undefined),
-        installedAt: native.installedAt,
       };
       return true;
     })().catch(() => false);
@@ -215,7 +213,10 @@ export function createSafariBackgroundAnalytics(
         returning: false,
       };
     },
-    installedAt: async () => ((await proveMetadata()) ? (metadata?.installedAt ?? null) : null),
+    installedAt: async (deviceId) => {
+      const reply = await bounded(() => deps.sendNative({ kind: "analyticsContext", deviceId }));
+      return parseNativeAnalytics(reply)?.installedAt ?? null;
+    },
     noticeApplies: false,
     // V3 builds: signed-in use reports under the device's identity the app was issued (owner
     // decision 50; lib/default-on-analytics.ts). The inline build-time check folds this away in

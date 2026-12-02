@@ -739,11 +739,11 @@ final class WebBridgeRouter {
     case "recordAnalyticsInstall":
       // The Safari extension never stamps setup before this time. Only the trusted bundled frame
       // writes it; the extension's native lane only reads.
-      guard frame.isTrusted, Set(dict.keys) == ["kind", "at"] else {
+      guard frame.isTrusted, Set(dict.keys) == ["kind", "at", "deviceId"] else {
         reply(nil, "still: invalid analytics install time")
         return
       }
-      reply(Self.json(analytics.recordInstalledAt(dict["at"])), nil)
+      reply(Self.json(analytics.recordInstalledAt(dict["at"], deviceId: dict["deviceId"] as? String)), nil)
 
     case "setAnalyticsSubject":
       // The per-device identity the app's server issued, for the Safari extension to follow. Only

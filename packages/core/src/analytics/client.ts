@@ -511,13 +511,13 @@ export class AnalyticsClient {
   }
 
   /** Queue an event at most once per local calendar day for `marker`. */
-  trackDaily<E extends AnalyticsEventName>(
+  async trackDaily<E extends AnalyticsEventName>(
     marker: string,
     name: E,
     props: AnalyticsEventProps<E>,
     options: TrackOptions = {},
   ): Promise<void> {
-    return this.trackMarked(
+    await this.trackMarked(
       marker,
       localDay(this.deps.now()),
       name,
@@ -532,7 +532,7 @@ export class AnalyticsClient {
     name: E,
     props: AnalyticsEventProps<E>,
     options: TrackOptions = {},
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     return this.trackMarked(`once:${marker}`, "done", name, props, options);
   }
 
@@ -1112,7 +1112,7 @@ export class AnalyticsClient {
     name: E,
     props: AnalyticsEventProps<E>,
     options: TrackOptions,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -1132,16 +1132,8 @@ export class AnalyticsClient {
       if (!state || state.daily[marker] === value) return;
       // The event first, the marker only once it is safely queued: a marker must never stand for
       // an event that was lost, and a host clears its own record (a pending install) on the marker.
-      if (
-        !(await this.enqueue(
-          event.name,
-          event.props,
-          options,
-          requested,
-          permission,
-        ))
-      )
-        return;
+      const timestamp = await this.enqueue(event.name, event.props, options, requested, permission);
+      if (!timestamp) return;
       // Re-read rather than overwrite newer lifecycle or erasure state with the marker snapshot.
       const latest = await this.read();
       if (latest && this.isCurrent(requested) && (await this.allowed(permission)))
@@ -1149,6 +1141,7 @@ export class AnalyticsClient {
           ...latest,
           daily: { ...latest.daily, [marker]: value },
         });
+      return timestamp;
     });
   }
 
@@ -1590,7 +1583,7 @@ export class AnalyticsClient {
     if (!options.quiet) return new Date(at).toISOString();
     const day = localMidnightIso(at);
     const floor = options.notBefore;
-    return floor !== undefined && floor > Date.parse(day) && floor <= at ? new Date(floor).toISOString() : day;
+    return floor !== undefined && floor >= Date.parse(day) && floor <= at ? new Date(floor + 1).toISOString() : day;
   }
 
   /** The anonymous id this install reports under while signed out. */
@@ -1625,55 +1618,39 @@ export class AnalyticsClient {
     };
   }
 
-  /** Queue one product event. False when it could not be queued (nothing was recorded). */
+  /** Queue one product event. Return the timestamp of the admitted event. */
   private async enqueue(
     name: string,
     props: Record<string, boolean | string>,
     options: TrackOptions = {},
     requested = this.stamp(),
     permission = this.permission,
-  ): Promise<boolean> {
-    if (!permission || !this.isCurrent(requested) || !(await this.allowed(permission))) return false;
+  ): Promise<string | undefined> {
+    if (!permission || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const identity = await this.identity();
-    if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return false;
+    if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
     if (
       !state ||
       !this.isCurrent(requested) ||
       !(await this.allowed(permission))
     )
-      return false;
+      return;
     const { distinct_id: distinctId, ...common } = this.envelope(
       state,
       identity,
     );
-    if (!this.confirmed) {
-      // No person yet: the confirmation gives it one, in storage, before it can be sent (rule 2).
-      return this.push(
-        {
-          event: name,
-          uuid: this.deps.uuid(),
-          timestamp: this.timestamp(options),
-          attributeLater: true,
-          properties: { ...props, ...common },
-        },
-        options,
-      );
-    }
-    return this.push(
-      {
-        event: name,
-        uuid: this.deps.uuid(),
-        timestamp: this.timestamp(options),
-        properties: {
-          ...props,
-          distinct_id: distinctId,
-          ...common,
-          signed_in: state.userId !== null,
-        },
-      },
-      options,
-    );
+    const timestamp = this.timestamp(options);
+    const queued = await this.push({
+      event: name,
+      uuid: this.deps.uuid(),
+      timestamp,
+      ...(!this.confirmed ? { attributeLater: true as const } : {}),
+      properties: this.confirmed
+        ? { ...props, ...common, distinct_id: distinctId, signed_in: state.userId !== null }
+        : { ...props, ...common },
+    }, options);
+    return queued ? timestamp : undefined;
   }
 
   private scheduleFlush(): void {

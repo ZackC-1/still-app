@@ -107,7 +107,7 @@ export interface ExtensionAnalyticsHostDeps {
   readonly requestQuietFlush?: () => void;
   /** Safari: when the Apple app stamped `installed` (ms), from the App Group, or null. Quiet setup
    * milestones are never stamped before it, so a same-day setup does not precede its install. */
-  readonly installedAt?: () => Promise<number | null>;
+  readonly installedAt?: (deviceId: string) => Promise<number | null>;
   /** Optional canonical purchase reporting, triggered only by an ordinary trusted Still screen. */
   readonly reportPurchases?: () => void;
   readonly fetch?: typeof fetch;
@@ -890,10 +890,10 @@ export function createExtensionAnalyticsHost(
         const captured = await client.revive(await observation);
         if (!captured) return;
         // A running Safari extension is the only proof on iPhone that it was switched on.
-        if (isSafari) {
+        if (isSafari && (!(await client.hasTrackedOnce("setup_completed")) || !(await client.hasTrackedOnce("extension_enabled")))) {
           const setup: TrackOptions = {
             ...QUIET,
-            notBefore: (await deps.installedAt?.().catch(() => null)) ?? undefined,
+            notBefore: (await deps.installedAt?.(captured.permission.provider.deviceId).catch(() => null)) ?? undefined,
             observation: captured,
           };
           await client.trackOnce(

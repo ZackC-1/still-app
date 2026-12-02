@@ -194,6 +194,7 @@ describe("Safari extension analytics", () => {
   it.each([
     ["on the same day", 400_000, true],
     ["after now", 2_000_000, false],
+    ["from the previous day", -86_400_000, false],
     ["unreadable", "400000", false],
   ])("raises the day-only setup stamps to the app's install stamp when it is %s", async (_, installedAt, floored) => {
     const { bg, events } = setup({ installedAt });
@@ -209,7 +210,21 @@ describe("Safari extension analytics", () => {
     const midnight = at("active");
     expect(midnight).toBeLessThan(400_000);
     for (const name of ["setup_step", "setup_completed"])
-      expect(at(name)).toBe(floored ? 400_000 : midnight);
+      expect(at(name)).toBe(floored ? 400_001 : midnight);
+  });
+
+  it("reads a stamp written after background startup when setup is first observed", async () => {
+    const native = { installedAt: undefined as number | undefined };
+    const { bg, events, sendNative } = setup(native);
+    bg.onStart();
+    await vi.waitFor(() => expect(sendNative).toHaveBeenCalledWith({ kind: "analyticsContext" }));
+    native.installedAt = 400_000;
+    await vi.waitFor(() => {
+      bg.onActivity();
+      expect(events().map((entry) => entry.event)).toContain("setup_completed");
+    });
+    const setupEvent = events().find((entry) => entry.event === "setup_completed");
+    expect(setupEvent).toMatchObject({ timestamp: new Date(400_001).toISOString() });
   });
 
   it("the extension never reports the download itself: that is the app's", async () => {

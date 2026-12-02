@@ -113,7 +113,7 @@ describe("Apple app analytics", () => {
     await app.start();
     const installed = events().find((e) => e.event === "installed") as unknown as { timestamp: string };
     expect(bridge.recordAnalyticsInstall).toHaveBeenCalledTimes(1);
-    expect(bridge.recordAnalyticsInstall.mock.calls[0]![0]).toBeGreaterThanOrEqual(Date.parse(installed.timestamp));
+    expect(bridge.recordAnalyticsInstall.mock.calls[0]![0]).toBe(Date.parse(installed.timestamp));
   });
 
   it.each([

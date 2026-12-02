@@ -364,7 +364,7 @@ export type NativeMessage =
   | { readonly kind: "analyticsContext" }
   | { readonly kind: "setAnalyticsConsent"; readonly enabled: boolean }
   | { readonly kind: "acknowledgeAnalyticsNotice" }
-  | { readonly kind: "recordAnalyticsInstall"; readonly at: number };
+  | { readonly kind: "recordAnalyticsInstall"; readonly at: number; readonly deviceId: string };
 
 /** The app's analytics launch context (AnalyticsIdentity.swift / WebBridgeRouter). */
 export interface AnalyticsContextReply {
@@ -910,8 +910,8 @@ export class NativeBridge {
   }
 
   /** Save when the app stamped `installed`, so the Safari extension never stamps setup before it. */
-  async recordAnalyticsInstall(at: number): Promise<void> {
-    await this.post({ kind: "recordAnalyticsInstall", at });
+  async recordAnalyticsInstall(at: number, deviceId: string): Promise<void> {
+    await this.post({ kind: "recordAnalyticsInstall", at, deviceId });
   }
 
   private async post(message: NativeMessage): Promise<unknown> {

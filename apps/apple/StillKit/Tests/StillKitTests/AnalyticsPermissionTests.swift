@@ -9,6 +9,29 @@ final class AnalyticsPermissionTests: XCTestCase {
      "purposes": ["usage": true, "email": true, "ai": true]]
   }
 
+  func testInstallStampRequiresTheSameCurrentSharingDeviceInBothProcesses() {
+    let group = MemoryKeyValue()
+    let app = AnalyticsIdentityStore(group: group)
+    let peer = AnalyticsIdentityStore(group: group)
+    var granted = permission()
+    let device = (granted["provider"] as! [String: String])["deviceId"]!
+    let at: Int64 = 1_767_000_000_123
+    XCTAssertEqual(app.recordInstalledAt(at, deviceId: device)["ok"] as? Bool, false)
+    _ = app.commitAnalyticsPermission(granted)
+    XCTAssertEqual(app.recordInstalledAt(at, deviceId: device)["ok"] as? Bool, true)
+    let reply = peer.extensionReply(rawBody: ["kind": "analyticsContext", "deviceId": device], platform: "ios", device: "phone")
+    XCTAssertEqual((reply?["analytics"] as? [String: Any])?["installedAt"] as? Int64, at)
+    XCTAssertNil(peer.installedAt(for: UUID().uuidString))
+    granted["state"] = "stopped"
+    _ = app.commitAnalyticsPermission(granted)
+    XCTAssertNil(peer.installedAt(for: device))
+    XCTAssertEqual(app.recordInstalledAt(at, deviceId: device)["ok"] as? Bool, false)
+    granted["state"] = "granted"
+    granted["generation"] = 3
+    _ = app.commitAnalyticsPermission(granted)
+    XCTAssertNil(peer.installedAt(for: device))
+  }
+
   func testLegacyAnswersNeverGrantCombinedPermissionOrCreateIdentity() {
     for choice in [true, false] {
       let group = MemoryKeyValue()

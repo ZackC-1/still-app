@@ -29,7 +29,7 @@ export interface AppAnalyticsBridge {
   setAnalyticsConsent(enabled: boolean): Promise<boolean>;
   acknowledgeAnalyticsNotice(): Promise<void>;
   /** Save when `installed` was stamped (ms) in the App Group, for the Safari extension's setup floor. */
-  recordAnalyticsInstall?(at: number): Promise<void>;
+  recordAnalyticsInstall?(at: number, deviceId: string): Promise<void>;
 }
 
 export interface AppAnalyticsDeps {
@@ -418,7 +418,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
           options,
         );
       else if (context.created) {
-        await client.trackOnce(
+        const stamp = await client.trackOnce(
           "installed",
           "installed",
           {
@@ -426,9 +426,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
           },
           options,
         );
-        // Read after the event is queued, so it is never earlier than the `installed` stamp.
-        if (await client.hasTrackedOnce("installed"))
-          await deps.bridge.recordAnalyticsInstall?.((deps.now ?? Date.now)()).catch(() => {});
+        if (stamp)
+          await deps.bridge.recordAnalyticsInstall?.(Date.parse(stamp), r.observation.permission.provider.deviceId).catch(() => {});
       }
       await client.trackOnce(
         "app_opened",
