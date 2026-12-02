@@ -29,8 +29,9 @@ it("reports Safari settings that differ from the app as pending", async () => {
   await expect(readAccountStatus({ ...local, settings: { ...local.settings, globalOn: false } })).resolves.toMatchObject({ extensionMatchesApp: false, pendingUpload: true });
 });
 it("clears the old account on a native signed-out reply", async () => {
-  install(null);
+  const send = install(null);
   await expect(readAccountStatus(local)).resolves.toBeNull();
+  expect(send.mock.calls.map((call) => call[1].kind)).toEqual(["getAccountSyncStatus"]);
 });
 it("rejects corrupt or unavailable status instead of claiming signed-out or synced", async () => {
   install("broken");

@@ -286,10 +286,9 @@ export async function verifyApplePackage(app, target, config, clone) {
   const web = await readFile(join(clone, "packages/app-webview/dist/index.html"));
   // Compare every generated Safari resource, including worker/content scripts and manifest.
   const { inventory } = await import("../../../scripts/qa/v3-profile.mjs");
-  const expectedWeb = await inventory(join(clone, "packages/app-webview/dist"));
   const packagedWeb = await inventory(join(resources, "WebUI"));
-  const webFiles = files => files.filter(file => file.path !== ".env-state");
-  if (JSON.stringify(webFiles(expectedWeb.files)) !== JSON.stringify(webFiles(packagedWeb.files))) refusal("packaged webview differs from current candidate build");
+  if (packagedWeb.files.length !== 1 || packagedWeb.files[0].path !== "index.html" ||
+      packagedWeb.files[0].sha256 !== hash(web)) refusal("packaged webview differs from current candidate build");
   const safari = await inventory(join(clone, "packages/ext-safari/dist/safari-mv3"));
   const packagedSafari = await inventory(join(extension, mac ? "Contents/Resources" : ""));
   // Native entries observed in real Xcode products are outside the generated web resource set.

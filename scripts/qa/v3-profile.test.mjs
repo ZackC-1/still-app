@@ -709,7 +709,6 @@ test("actual packaged resource verification refuses a foreign webview or Safari 
       "packages/ext-safari/dist/safari-mv3/manifest.json": '{"name":"Still"}',
       "packages/ext-safari/dist/safari-mv3/background.js": "current-sandbox-worker",
       "Still.app/WebUI/index.html": "<html>current candidate</html>",
-      "Still.app/WebUI/assets/current.js": "current-webview-script",
       "Still.app/PlugIns/Still Extension.appex/manifest.json": '{"name":"Still"}',
       "Still.app/PlugIns/Still Extension.appex/background.js": "current-sandbox-worker",
       "Still.app/Info.plist": JSON.stringify({ ...paid.plistConfiguration(config), CFBundleIdentifier: "com.chartash.still", RevenueCatPublicAPIKey: config.revenueCatKey }),
@@ -718,9 +717,9 @@ test("actual packaged resource verification refuses a foreign webview or Safari 
     for (const [path, bytes] of Object.entries(files)) { await mkdir(join(root, path, ".."), { recursive: true }); await writeFile(join(root, path), bytes); }
     const verified = await paid.verifyApplePackage(app, "apple-ios-sim", config, root);
     assert.equal(verified.nativeInfoPlistsMatched, true); assert.equal(verified.codeSigned, false);
-    await writeFile(join(app, "WebUI/assets/current.js"), "foreign-webview-script");
+    await writeFile(join(app, "WebUI/index.html"), "foreign-webview-script");
     await assert.rejects(paid.verifyApplePackage(app, "apple-ios-sim", config, root), /webview differs/);
-    await writeFile(join(app, "WebUI/assets/current.js"), "current-webview-script");
+    await writeFile(join(app, "WebUI/index.html"), "<html>current candidate</html>");
     await writeFile(join(app, "WebUI/stale.js"), "stale-webview-script");
     await assert.rejects(paid.verifyApplePackage(app, "apple-ios-sim", config, root), /webview differs/);
     await rm(join(app, "WebUI/stale.js"));
