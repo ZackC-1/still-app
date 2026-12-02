@@ -49,10 +49,7 @@ export type { AccountStatusSnapshot } from "./account-status.js";
 export type CommittedPopupBinding = ReturnType<
   typeof import("./v3/desktop-popup-binding.js").createDesktopPopupBinding
 >;
-export type CommittedPopupToggle = {
-  readonly enabled: boolean;
-  readonly service?: import("@still/shared-types").ServiceId;
-};
+export { committedToggleReporter, type CommittedPopupToggle } from "./committed-toggle-analytics.js";
 export type { LegacyPopupAuthority } from "./v3/legacy-popup-view-binding.svelte.js";
 
 // Apple app D04 settings host (app-webview). AppleSettings itself is never exported here: only the

@@ -634,7 +634,11 @@ export function createExtensionAnalyticsHost(
 
   const sharing = async (): Promise<UsageSharingState | null> => {
     if (!client.enabled) return null;
-    const enabled = await client.canReport();
+    const generation = client.stamp().generation;
+    let enabled = await client.canReport();
+    // A startup account answer can invalidate the in-flight capability read while the device's
+    // sharing permission stays on. Read the new authority before painting the switch.
+    if (!enabled && client.stamp().generation !== generation) enabled = await client.canReport();
     const noticeNeeded =
       deps.noticeApplies &&
       (await deps.local.get(NOTICE_KEY).catch(() => true)) !== true;

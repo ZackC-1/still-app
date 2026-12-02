@@ -2053,6 +2053,10 @@ describe("account, restore, help and telemetry mapping", () => {
     const report = appleSettingsToggleReporter({ track });
     report({ enabled: false });
     report({ service: "tiktok", enabled: true });
+    report({ feature: "instagram.stories", enabled: true });
+    expect(track).toHaveBeenNthCalledWith(3, "switch_toggled", {
+      site: "instagram", switch: "instagram.stories", enabled: true, where: "app",
+    });
     expect(track).toHaveBeenNthCalledWith(1, "global_toggled", {
       enabled: false,
       where: "app",

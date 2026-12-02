@@ -14,7 +14,7 @@ import { PRIVACY_POLICY_URL, SETUP_GUIDE_URL } from "../config.js";
 import { createDesktopPopupBinding } from "./desktop-popup-binding.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { OperationStatus, RestoreStatusCardProps } from "./extension-settings-presentation.js";
-import type { CommittedPopupToggle } from "../index.js";
+import { committedToggleReporter } from "../committed-toggle-analytics.js";
 
 // Pure host rules for the Apple app's D04 settings screen. The app-webview entry and its host
 // component only plumb these values; every decision that could present a saved choice, an account
@@ -587,18 +587,5 @@ export function appleSettingsHelp(
 
 /** The existing toggle events for committed toggles, as the legacy Apple screen reports them. */
 export function appleSettingsToggleReporter(analytics: Pick<UiAnalytics, "track">) {
-  return (toggle: CommittedPopupToggle): void => {
-    try {
-      if (toggle.service === undefined)
-        analytics.track("global_toggled", { enabled: toggle.enabled, where: "app" });
-      else
-        analytics.track("service_toggled", {
-          service: toggle.service,
-          enabled: toggle.enabled,
-          where: "app",
-        });
-    } catch {
-      /* Telemetry never changes the saved outcome. */
-    }
-  };
+  return committedToggleReporter(analytics, "app");
 }

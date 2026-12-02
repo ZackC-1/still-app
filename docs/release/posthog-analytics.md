@@ -414,3 +414,27 @@ The protected analytics switch also refreshes checkout because it caches origina
 configuration. A failed checkout refresh after disabling reporting produces an explicit incomplete
 receipt; do not claim collection stopped until the same planned checkout bundle has been refreshed
 and read back successfully. See plan003 for prerequisites and recovery evidence.
+
+## Product analyst dashboards and publisher exports
+
+The [acquisition dashboard](https://us.posthog.com/project/624923/dashboard/2447687) compares publisher downloads with observed first runs. The [adoption dashboard](https://us.posthog.com/project/624923/dashboard/2127972) covers setup, active use, feature configuration, optional sign-in, version mix and weekly return. The [upgrade dashboard](https://us.posthog.com/project/624923/dashboard/2242729) follows offer exposure through checkout to a verified sale. Use payment-provider records for total sales and refunds.
+
+- **Usage and versions.** Daily and weekly active identities require the real-use `active` event. Use the device report for distinct reporting installations. The version report assigns each installation to its latest observed version within a store and period. Apple app and Safari version labels 3.0 and 3.0.0 describe the same release.
+- **Participation.** Use reporting installations for coverage and active installations for the feature engagement denominator. Enabling sharing explicitly is a separate action. Default-on devices can participate without taking that action. Inactive and opted-out devices cannot report their current preference, and identity rotation can split a device. Dividing participation by cumulative store downloads cannot give a consent rate.
+- **Features.** Direct successful changes are counted once per control. Global and site switches have historical data. Individual switches need builds containing the December 2 reporter. Defaults and content blocking can operate without a switch event.
+- **Acquisition.** Daily source counts cover Apple total downloads (first downloads and redownloads), Chrome installs (new and returning), and AMO-attributed downloads. Each row retains the publisher's calendar date. Missing rows stay blank. Store regions describe acquisition geography. The app does not derive usage location.
+
+### Refreshing aggregate reports
+
+Use the Still listing in each publisher dashboard. Export daily Apple **Total Downloads → By Device** from App Store Connect, **Installs** from Chrome Web Store, and **Downloaded by Date** from Firefox Add-ons. Keep original files and normalized archives outside Git. Use a new output filename each time. The previous normalized archive retains history outside the new export window.
+
+```sh
+python3 scripts/analytics/store-downloads.py \
+  --apple "$apple_csv" --chrome "$chrome_csv" --firefox "$firefox_csv" \
+  --previous "$previous_archive" --csv "$next_archive" --sql "$downloads_sql"
+python3 scripts/analytics/store-regions.py "$chrome_region_csv" > "$regions_sql"
+```
+
+Omit `--previous` on the first run. Each publisher is independently optional. For the separate Chrome geography snapshot export **Installs by region**, choosing the full period you want available in that report. Google can attribute fewer installs to a region than appear in its total installs report.
+
+In the production project's SQL editor, compare the generated queries' store totals and date ranges with the source files. Update the existing `still_publisher_downloads` and `still_chrome_store_regions` views in place. Reopen the saved charts and change the dashboard date range to confirm the date filter binds to the report timestamp. The publisher reports are snapshots. New days appear after another import. The product activity and conversion reports update from incoming events.

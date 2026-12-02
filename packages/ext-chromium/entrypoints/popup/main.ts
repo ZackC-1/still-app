@@ -5,7 +5,7 @@ import "@still/core/ui/tokens.css";
 import {
   createExtensionUiController,
   type CommittedPopupBinding,
-  type CommittedPopupToggle,
+  committedToggleReporter,
   type LegacyPopupAuthority,
 } from "@still/core/ui";
 import {
@@ -41,15 +41,7 @@ function init(): void {
   const analytics = createPageAnalytics(isFirefox);
   let committedPopupBinding: CommittedPopupBinding | undefined;
   let legacyPopupAuthority: LegacyPopupAuthority | undefined;
-  const onCommittedPopupToggle = ({
-    service,
-    enabled,
-  }: CommittedPopupToggle): void => {
-    if (service === undefined)
-      analytics.track("global_toggled", { enabled, where: "popup" });
-    else
-      analytics.track("service_toggled", { service, enabled, where: "popup" });
-  };
+  const onCommittedPopupToggle = committedToggleReporter(analytics, "popup");
   const controller = createExtensionUiController(purchase, {
     emailConsent,
     analytics,
