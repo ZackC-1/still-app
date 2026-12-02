@@ -91,7 +91,6 @@ export function sharedSyncSession(url: string, profile: string, legacy: Supporte
       if (name !== key) return legacy.getItem(name);
       const current = await read();
       const renewal = sdkRenewal;
-      sdkRenewal = undefined;
       if (renewal && current && current.revision === renewal.committed.revision && current.session === renewal.committed.session)
         return renewal.previous;
       return current ? current.session : legacy.getItem(name);

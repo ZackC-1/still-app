@@ -117,15 +117,27 @@ test("the Supabase SDK accepts its own native refresh and discards one supersede
     logouts++;
     return new Response(null, {status:204});
   });
+  let duringRefresh;
   const client = createClient(origin, "public-fixture", {
     auth:{storage:shared.storage, persistSession:true, autoRefreshToken:false, detectSessionInUrl:false},
-    global:{fetch:shared.fetch},
+    global:{fetch:async (...args) => {
+      const response = await shared.fetch(...args);
+      const reader = duringRefresh;
+      duringRefresh = undefined;
+      if (reader) await reader();
+      return response;
+    }},
   });
   try {
     const migrated = await client.auth.getSession();
     assert.ifError(migrated.error);
     assert.equal(migrated.data.session.refresh_token, "fixture-1");
     assert.equal(old.getItem(key), null);
+    duringRefresh = async () => {
+      const simultaneous = await client.auth.getSession();
+      assert.ifError(simultaneous.error);
+      assert.equal(simultaneous.data.session.refresh_token, "fixture-1");
+    };
     const refreshed = await client.auth.refreshSession();
     assert.ifError(refreshed.error);
     assert.equal(refreshed.data.session.refresh_token, "fixture-2");
