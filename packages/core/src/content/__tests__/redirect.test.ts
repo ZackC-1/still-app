@@ -83,7 +83,7 @@ function gatedCache(settings: StillSettings | null) {
     set: (s) => inner.set(s),
     subscribe: (l) => inner.subscribe(l),
   };
-  return { cache: new SettingsCache(adapter, { now: () => Date.now() }), release };
+  return { cache: new SettingsCache(adapter, { now: () => Date.now() }), release, inner };
 }
 
 beforeEach(() => {
@@ -337,8 +337,7 @@ describe("content script — redirect + SPA navigation (U7)", () => {
   });
 
   it("does not resume watching or applying when stopped during hydration", async () => {
-    const { cache, release } = gatedCache(null);
-    const watch = vi.spyOn(cache, "watch");
+    const { cache, release, inner } = gatedCache(null);
     const cs = createContentScript({
       win: makeWin("https://www.youtube.com/feed/subscriptions"),
       doc: document,
@@ -352,7 +351,8 @@ describe("content script — redirect + SPA navigation (U7)", () => {
     release();
     await pending;
 
-    expect(watch).not.toHaveBeenCalled();
+    inner.emitExternal({ ...DEFAULT_SETTINGS, globalOn: false, updatedAt: 1 });
+    expect(cache.current().globalOn).toBe(true);
     expect(document.documentElement.classList.contains(ROOT_ACTIVE_CLASS)).toBe(false);
   });
 

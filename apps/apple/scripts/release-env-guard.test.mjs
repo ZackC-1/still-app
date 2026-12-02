@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
@@ -294,10 +294,32 @@ describe("the web build stamp (a prebuilt app-webview/dist on the raw Xcode path
     noSecrets(`${r.stdout}${r.stderr}`);
   });
 
-  test("the Xcode web-UI copy phases leave the stamp out of the app bundle", () => {
-    const phases = readFileSync(PBXPROJ, "utf8").split("\n").filter((l) => l.includes("rsync -a --delete") && l.includes("app-webview/dist"));
+  test("both Xcode copy phases package only the self-contained app page", () => {
+    const phases = readFileSync(PBXPROJ, "utf8").split("\n")
+      .filter(line => line.includes("shellScript = ") && line.includes("app-webview/dist") && line.includes("/WebUI"));
     assert.equal(phases.length, 2);
-    for (const phase of phases) assert.ok(phase.includes("--exclude='.env-state'"));
+    for (const phase of phases) {
+      const script = JSON.parse(phase.trim().slice("shellScript = ".length, -1));
+      const root = temp("still-copy-webui-");
+      const srcRoot = join(root, "apps/apple/Still");
+      const dist = join(root, "packages/app-webview/dist");
+      const products = join(root, "products");
+      const dest = join(products, "resources/WebUI");
+      mkdirSync(srcRoot, { recursive: true });
+      mkdirSync(join(dist, "assets"), { recursive: true });
+      mkdirSync(join(dest, "assets"), { recursive: true });
+      writeFileSync(join(dist, "index.html"), "<script>0</script>");
+      writeFileSync(join(dist, ".env-state"), "build stamp");
+      writeFileSync(join(dist, "assets/current.js"), "0");
+      writeFileSync(join(dest, "assets/previous.js"), "previous build");
+      const copy = spawnSync("bash", ["-c", script], {
+        env: { PATH: process.env.PATH, SRCROOT: srcRoot, BUILT_PRODUCTS_DIR: products, UNLOCALIZED_RESOURCES_FOLDER_PATH: "resources" },
+        encoding: "utf8",
+      });
+      assert.equal(copy.status, 0, copy.stderr);
+      assert.deepEqual(readdirSync(dest), ["index.html"]);
+      assert.deepEqual(readFileSync(join(dest, "index.html")), readFileSync(join(dist, "index.html")));
+    }
   });
 });
 const TOKEN_MODERN_ON = () => "app-webview.configured=configured\napp-webview.modern=on\napp-webview.atomic=off\n";

@@ -543,7 +543,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\nSRC=\"${SRCROOT}/../../../packages/app-webview/dist\"\nDEST=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/WebUI\"\nif [ ! -f \"${SRC}/index.html\" ]; then\n  echo \"error: Still web UI build missing at ${SRC} — run: pnpm --filter @still/app-webview build\"\n  exit 1\nfi\nmkdir -p \"${DEST}\"\nrsync -a --delete --exclude='.DS_Store' --exclude='.env-state' \"${SRC}/\" \"${DEST}/\"\n";
+			shellScript = "set -euo pipefail\nSRC=\"${SRCROOT}/../../../packages/app-webview/dist\"\nDEST=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/WebUI\"\nif [ ! -f \"${SRC}/index.html\" ]; then\n  echo \"error: Still web UI build missing at ${SRC} — run: pnpm --filter @still/app-webview build\"\n  exit 1\nfi\nmkdir -p \"${DEST}\"\nrsync -a --delete --delete-excluded --include='/index.html' --exclude='*' \"${SRC}/\" \"${DEST}/\"\n";
 		};
 		7032E4A88B4C9FA11815A4E5 /* Copy Still Web UI */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -562,7 +562,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\nSRC=\"${SRCROOT}/../../../packages/app-webview/dist\"\nDEST=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/WebUI\"\nif [ ! -f \"${SRC}/index.html\" ]; then\n  echo \"error: Still web UI build missing at ${SRC} — run: pnpm --filter @still/app-webview build\"\n  exit 1\nfi\nmkdir -p \"${DEST}\"\nrsync -a --delete --exclude='.DS_Store' --exclude='.env-state' \"${SRC}/\" \"${DEST}/\"\n";
+			shellScript = "set -euo pipefail\nSRC=\"${SRCROOT}/../../../packages/app-webview/dist\"\nDEST=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/WebUI\"\nif [ ! -f \"${SRC}/index.html\" ]; then\n  echo \"error: Still web UI build missing at ${SRC} — run: pnpm --filter @still/app-webview build\"\n  exit 1\nfi\nmkdir -p \"${DEST}\"\nrsync -a --delete --delete-excluded --include='/index.html' --exclude='*' \"${SRC}/\" \"${DEST}/\"\n";
 		};
 		DC102694116D440915AA842D /* Copy Safari Web Extension Resources */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -807,7 +807,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = "Shared (Extension)/StillExtension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "iOS (Extension)/Info.plist";
@@ -842,7 +842,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = "Shared (Extension)/StillExtension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "iOS (Extension)/Info.plist";
@@ -881,7 +881,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Shared (App)/Still.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "iOS (App)/Info.plist";
@@ -924,7 +924,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Shared (App)/Still.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = UM9HVDH3P3;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -966,7 +966,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = "Shared (Extension)/StillExtension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UM9HVDH3P3;
 				ENABLE_APP_SANDBOX = YES;
@@ -1006,7 +1006,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = "Shared (Extension)/StillExtension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UM9HVDH3P3;
 				ENABLE_APP_SANDBOX = YES;
@@ -1049,7 +1049,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Shared (App)/Still.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1094,7 +1094,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Shared (App)/Still.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 15;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
