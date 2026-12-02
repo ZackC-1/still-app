@@ -33,12 +33,14 @@ interface NativeAnalytics {
   /** Compiled into the native handler, so it cannot confuse an iPad for a Mac. */
   readonly platform: "ios" | "macos" | null;
   readonly device: AnalyticsDevice | null;
+  /** When the Apple app stamped `installed` (ms), or null before the app has. */
+  readonly installedAt: number | null;
 }
 
 export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
   const analytics = (reply as { analytics?: unknown } | null)?.analytics;
   if (typeof analytics !== "object" || analytics === null) return null;
-  const { installId, anchorId, consent, platform, device } =
+  const { installId, anchorId, consent, platform, device, installedAt } =
     analytics as Record<string, unknown>;
   if (!isAnalyticsId(installId) || !isAnalyticsId(anchorId)) return null;
   return {
@@ -47,6 +49,10 @@ export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
     consent: consent === true, // fails closed if the field is ever missing
     platform: platform === "ios" || platform === "macos" ? platform : null,
     device: isDeviceClass(device) ? device : null,
+    installedAt:
+      typeof installedAt === "number" && Number.isSafeInteger(installedAt) && installedAt > 0
+        ? installedAt
+        : null,
   };
 }
 
@@ -206,6 +212,10 @@ export function createSafariBackgroundAnalytics(
         created: false,
         returning: false,
       };
+    },
+    installedAt: async (deviceId) => {
+      const reply = await bounded(() => deps.sendNative({ kind: "analyticsContext", deviceId }));
+      return parseNativeAnalytics(reply)?.installedAt ?? null;
     },
     noticeApplies: false,
     // V3 builds: signed-in use reports under the device's identity the app was issued (owner

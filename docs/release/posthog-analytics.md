@@ -192,8 +192,10 @@ different surfaces, so label every insight with the definition it uses.
   switch flip, or the content script's nudge when a supported site is opened. A background start by
   itself (a browser restart, the analytics alarm) records nothing. Events recorded from a nudge or a
   background start carry only their day (local midnight) and are sent later, so never read
-  hour-of-day from them. Use weekly active persons as the headline; daily as a
-  trend.
+  hour-of-day from them. When Safari can read an install timestamp from the same day and sharing
+  identity, its setup events use one millisecond after that timestamp. An extension that runs
+  before Still records the install uses the ordinary day-only timestamp. Historical events keep
+  their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
