@@ -118,3 +118,8 @@ reporter for successful direct edits. It derives the site from the feature regis
 the existing consent-aware analytics port. An unavailable write, incoming sync update or view
 render produces no feature event. The packaged popup test checks both the persisted switch
 and the exact message received by the background after reopening.
+
+When verifying consent in a new browser profile, compare the **first displayed switch** with the
+worker’s permission answer. Startup account confirmation can invalidate an in-flight capability
+read. A later screen can show the correct state while the first screen still shows off. Repeat
+the capability check after an interrupted account generation before answering the settings page.
