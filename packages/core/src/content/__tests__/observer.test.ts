@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import seed from "../../../rules/seed.json";
-import type { SignedRuleSet } from "@still/shared-types";
+import { DEFAULT_SETTINGS, type SignedRuleSet } from "@still/shared-types";
 import { SettingsCache } from "../../storage/cache.js";
 import { InMemoryStorageAdapter } from "../../storage/adapter.js";
 import { createContentScript, createReapplyObserver } from "../index.js";
@@ -32,6 +32,28 @@ beforeEach(() => {
 });
 
 describe("content script — MutationObserver re-application (U7)", () => {
+  it.each([true, false])("honors a saved globalOn=%s during the first legacy read", async (globalOn) => {
+    const stored = new InMemoryStorageAdapter({ ...DEFAULT_SETTINGS, globalOn: !globalOn, updatedAt: 10 });
+    const initial = await stored.get();
+    let release!: () => void;
+    vi.spyOn(stored, "get").mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve(initial);
+    }));
+    const script = createContentScript({
+      win: makeWin("https://www.youtube.com/"), doc: document, ruleSet, cache: new SettingsCache(stored),
+    });
+    try {
+      const loading = script.start();
+      stored.emitExternal({ ...DEFAULT_SETTINGS, globalOn, updatedAt: 20 });
+      expect(document.documentElement.classList.contains("still-active")).toBe(false);
+      release();
+      await loading;
+      expect(document.documentElement.classList.contains("still-active")).toBe(globalOn);
+    } finally {
+      script.stop();
+    }
+  });
+
   it("removes a reel shelf injected after load (lazy / infinite scroll, same URL)", async () => {
     const cs = createContentScript({
       win: makeWin("https://www.youtube.com/feed/subscriptions"),
