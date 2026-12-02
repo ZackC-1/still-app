@@ -93,7 +93,7 @@ struct KeychainAuthSessionBacking: AuthSessionBacking {
 /// Both the app and extension use the same native renewal path. An extension operation only
 /// receives credentials inside native code. Only the signed-in host may install or retire a session.
 struct SharedAuthSession {
-  enum Failure: Error { case unavailable, invalidSession, expired }
+  enum Failure: Error { case unavailable, invalidSession }
   struct Credential {
     let raw: String
     let access: String
