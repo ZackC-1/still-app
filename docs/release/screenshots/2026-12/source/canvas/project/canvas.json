@@ -1,0 +1,638 @@
+{
+ "v": 3,
+ "createdOnFiles": {
+  "v": 1,
+  "at": "2026-11-06T21:40:00Z"
+ },
+ "title": "Still App Store screenshots",
+ "launch": {
+  "view": "canvas",
+  "page": "c"
+ },
+ "pages": [
+  {
+   "id": "c",
+   "name": "Direction C · ad-style, real captures"
+  }
+ ],
+ "boards": {
+  "c-iphone-01.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 01 · The result",
+   "page": "c"
+  },
+  "c-iphone-02.dc.html": {
+   "x": 520,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 02 · Before and after",
+   "page": "c"
+  },
+  "c-iphone-03.dc.html": {
+   "x": 1040,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 03 · Where it works",
+   "page": "c"
+  },
+  "c-iphone-04.dc.html": {
+   "x": 1560,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 04 · Instagram",
+   "page": "c"
+  },
+  "c-iphone-05.dc.html": {
+   "x": 2080,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 05 · YouTube",
+   "page": "c"
+  },
+  "c-iphone-06.dc.html": {
+   "x": 2600,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 06 · Facebook",
+   "page": "c"
+  },
+  "c-iphone-07.dc.html": {
+   "x": 3120,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 07 · TikTok",
+   "page": "c"
+  },
+  "c-iphone-08.dc.html": {
+   "x": 3640,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 08 · The reason to download",
+   "page": "c"
+  },
+  "c-iphone-09.dc.html": {
+   "x": 4160,
+   "y": 0,
+   "w": 440,
+   "h": 956,
+   "title": "C · iPhone 09 · Still Pro",
+   "page": "c"
+  },
+  "c-header.dc.html": {
+   "x": 0,
+   "y": -1300,
+   "w": 960,
+   "h": 412,
+   "title": "C · Product page header · 21:9 (3840 × 1646)",
+   "page": "c"
+  },
+  "c-search.dc.html": {
+   "x": 1040,
+   "y": -1300,
+   "w": 960,
+   "h": 640,
+   "title": "C · Search result · 3:2 (3840 × 2560)",
+   "page": "c"
+  },
+  "c-header-video.dc.html": {
+   "x": 2080,
+   "y": -1300,
+   "w": 960,
+   "h": 412,
+   "title": "C · Product page header · VIDEO · 15 s loop (same file as B)",
+   "page": "c"
+  },
+  "c-iphone-01b.dc.html": {
+   "x": 0,
+   "y": 1600,
+   "w": 440,
+   "h": 956,
+   "title": "C · Opener B · Name the pain (for the first test)",
+   "page": "c"
+  },
+  "c-ipad-01.dc.html": {
+   "x": 0,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 01 · The result",
+   "page": "c"
+  },
+  "c-ipad-02.dc.html": {
+   "x": 596,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 02 · Before and after",
+   "page": "c"
+  },
+  "c-ipad-03.dc.html": {
+   "x": 1192,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 03 · Where it works",
+   "page": "c"
+  },
+  "c-ipad-04.dc.html": {
+   "x": 1788,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 04 · Instagram",
+   "page": "c"
+  },
+  "c-ipad-05.dc.html": {
+   "x": 2384,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 05 · YouTube",
+   "page": "c"
+  },
+  "c-ipad-06.dc.html": {
+   "x": 2980,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 06 · Facebook",
+   "page": "c"
+  },
+  "c-ipad-07.dc.html": {
+   "x": 3576,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 07 · TikTok",
+   "page": "c"
+  },
+  "c-ipad-08.dc.html": {
+   "x": 4172,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 08 · The reason to download",
+   "page": "c"
+  },
+  "c-ipad-09.dc.html": {
+   "x": 4768,
+   "y": 3100,
+   "w": 516,
+   "h": 688,
+   "title": "C · iPad 09 · Still Pro",
+   "page": "c"
+  },
+  "c-chrome-tile.dc.html": {
+   "x": 6800,
+   "y": 5300,
+   "w": 440,
+   "h": 280,
+   "title": "C · Chrome small promo tile · 440 × 280",
+   "page": "c"
+  },
+  "c-mac-01.dc.html": {
+   "x": 0,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 01 · The result",
+   "page": "c"
+  },
+  "c-mac-02.dc.html": {
+   "x": 1360,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 02 · Before and after",
+   "page": "c"
+  },
+  "c-mac-03.dc.html": {
+   "x": 2720,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 03 · The reason to download",
+   "page": "c"
+  },
+  "c-mac-04.dc.html": {
+   "x": 4080,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 04 · Instagram",
+   "page": "c"
+  },
+  "c-mac-05.dc.html": {
+   "x": 5440,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 05 · YouTube",
+   "page": "c"
+  },
+  "c-mac-06.dc.html": {
+   "x": 6800,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 06 · Facebook",
+   "page": "c"
+  },
+  "c-mac-07.dc.html": {
+   "x": 8160,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 07 · TikTok",
+   "page": "c"
+  },
+  "c-mac-08.dc.html": {
+   "x": 9520,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 08 · Where it works",
+   "page": "c"
+  },
+  "c-mac-09.dc.html": {
+   "x": 10880,
+   "y": 4100,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Mac 09 · Still Pro",
+   "page": "c"
+  },
+  "c-chrome-01.dc.html": {
+   "x": 0,
+   "y": 5300,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Chrome 01 · The result",
+   "page": "c"
+  },
+  "c-chrome-02.dc.html": {
+   "x": 1360,
+   "y": 5300,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Chrome 02 · Before and after",
+   "page": "c"
+  },
+  "c-chrome-03.dc.html": {
+   "x": 2720,
+   "y": 5300,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Chrome 03 · Instagram and Facebook",
+   "page": "c"
+  },
+  "c-chrome-04.dc.html": {
+   "x": 4080,
+   "y": 5300,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Chrome 04 · The reason to download",
+   "page": "c"
+  },
+  "c-chrome-05.dc.html": {
+   "x": 5440,
+   "y": 5300,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Chrome 05 · Still Pro",
+   "page": "c"
+  },
+  "c-firefox-01.dc.html": {
+   "x": 0,
+   "y": 6500,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Firefox 01 · The result",
+   "page": "c"
+  },
+  "c-firefox-02.dc.html": {
+   "x": 1360,
+   "y": 6500,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Firefox 02 · Before and after",
+   "page": "c"
+  },
+  "c-firefox-03.dc.html": {
+   "x": 2720,
+   "y": 6500,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Firefox 03 · Instagram and Facebook",
+   "page": "c"
+  },
+  "c-firefox-04.dc.html": {
+   "x": 4080,
+   "y": 6500,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Firefox 04 · The reason to download",
+   "page": "c"
+  },
+  "c-firefox-05.dc.html": {
+   "x": 5440,
+   "y": 6500,
+   "w": 1280,
+   "h": 800,
+   "title": "C · Firefox 05 · Still Pro",
+   "page": "c"
+  }
+ },
+ "order": [
+  "c-iphone-01.dc.html",
+  "c-iphone-02.dc.html",
+  "c-iphone-03.dc.html",
+  "c-iphone-04.dc.html",
+  "c-iphone-05.dc.html",
+  "c-iphone-06.dc.html",
+  "c-iphone-07.dc.html",
+  "c-iphone-08.dc.html",
+  "c-iphone-09.dc.html",
+  "c-header.dc.html",
+  "c-search.dc.html",
+  "c-header-video.dc.html",
+  "c-iphone-01b.dc.html",
+  "c-ipad-01.dc.html",
+  "c-ipad-02.dc.html",
+  "c-ipad-03.dc.html",
+  "c-ipad-04.dc.html",
+  "c-ipad-05.dc.html",
+  "c-ipad-06.dc.html",
+  "c-ipad-07.dc.html",
+  "c-ipad-08.dc.html",
+  "c-ipad-09.dc.html",
+  "c-mac-01.dc.html",
+  "c-mac-02.dc.html",
+  "c-mac-03.dc.html",
+  "c-mac-04.dc.html",
+  "c-mac-05.dc.html",
+  "c-mac-06.dc.html",
+  "c-mac-07.dc.html",
+  "c-mac-08.dc.html",
+  "c-mac-09.dc.html",
+  "c-chrome-01.dc.html",
+  "c-chrome-02.dc.html",
+  "c-chrome-03.dc.html",
+  "c-chrome-04.dc.html",
+  "c-chrome-05.dc.html",
+  "c-firefox-01.dc.html",
+  "c-firefox-02.dc.html",
+  "c-firefox-03.dc.html",
+  "c-firefox-04.dc.html",
+  "c-firefox-05.dc.html",
+  "c-chrome-tile.dc.html"
+ ],
+ "notes": {
+  "cs-1": {
+   "x": 0,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Opener A sells the result: the same woman as the header, calm, phone in hand, and the promise in five words. The Still card is the app’s real wording, so the frame still shows the app. The photo is a generated concept image; the owner chose to keep it for the final (1 Dec)."
+  },
+  "cs-2": {
+   "x": 520,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Real captures from your iPhone (23 Nov): the search “Sourdough bread recipe” on youtube.com in Safari with Still off and Still on. Your profile photo is covered and Safari’s bar is shown open in both. The loud tiles around the left phone are drawn. 1 Dec: the thrown-off tiles are now cut from your real Shorts and Reels screenshots, each with its real address bar, and every ✕ is red."
+  },
+  "cs-3": {
+   "x": 1040,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "The headline speaks to people who deleted the apps and says Still covers the browser; the browser names sit in the line under it. The Mac shows a real desktop capture taken 14 Nov with the Chrome 3.0.0 build: the search “sourdough bread” with Still on (Shorts shelf, chip and tab gone). The iPhone shows your real shot 2 (23 Nov). The blue card is settings sync; the bottom lines list the browsers by device. Desktop pair saved in Documents/Still QA/store-images-2026-11/captures/desktop."
+  },
+  "cs-4": {
+   "x": 1560,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Real captures from your iPhone (1 Dec). The phone shows instagram.com in Safari with Still on: a photo post in the feed, no Reels tab in the bottom bar, and Safari’s own address bar at the foot of the screen. The phone is smaller and higher than before so that bar clears the white card (owner, 1 Dec). The two thrown-off tiles are cut from your two real Still-off screenshots of the Reels tab; the Reels label on each is drawn, and the address pill at the foot of each tile is the real one from your screenshot, enlarged so it can be read. The second tile is cropped to leave out the lower part of that Reel."
+  },
+  "cs-5": {
+   "x": 2080,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Real captures from your iPhone. The phone shows youtube.com in Safari with Still on (search results, no Shorts shelf), smaller and higher to match frame 4 so Safari’s own address bar shows above the card. The three thrown-off tiles are cut from your three real Shorts screenshots (1 Dec), cropped above YouTube’s search suggestion and channel name; the Shorts label is drawn and the address pill is the real one from the same screenshots. The red ✕ sits in the middle of each tile, as on frames 4 and 6."
+  },
+  "cs-6": {
+   "x": 2600,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Real captures from your iPhone (1 Dec). The phone shows facebook.com in Safari with Still on: a family photo post. At the owner’s request the poster’s name and the baby’s name are replaced with made-up ones (in the caption and on the wooden sign) and Facebook’s Open app button is removed. Also changed for privacy: the profile photo is a plain avatar and the caption no longer gives the date and time of birth. The screenshot had Safari’s bar collapsed, so the open bar is rebuilt from the Reels shots of the same site. The two thrown-off tiles are cut from your two real Still-off Reels screenshots, below Facebook’s Open in the app banner; the Reels label is drawn and the address pill is the rebuilt one. The photo shows a real newborn; the owner confirmed on 1 Dec that the parents are OK with it being used."
+  },
+  "cs-7": {
+   "x": 3120,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "The two thrown-off tiles are cut from your two real tiktok.com screenshots with Still off (1 Dec), cropped below TikTok’s Open app and Get Coins prompts and above the account name and caption; the TikTok label is drawn and the address pill is the real one from your screenshot. The red ✕ sits in the middle of each tile and the phone is smaller and higher, as on frames 4 to 6. The phone shows the drawn light page with tiktok.com in the address bar. Your real Still-on screenshot (dark page, Safari search field in the bar) was tried on 1 Dec and you asked for the earlier drawing back; the screenshot is kept on file."
+  },
+  "cs-8": {
+   "x": 3640,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Closing frame, eighth since 1 Dec: the reason to download, the app itself and real proof. 1 Dec, owner: a large phone now shows the Still app as it looks on iPhone for someone signed in who owns Still Pro (Still is active, the four Blockers, Settings sync with the account line and its Still Pro tag, the Still Pro card marked Purchased). It is drawn from the 3.0 app; the address is a made-up example the owner chose. The photo of the woman and the row of four site icons came off this frame to make room (the phone shows the four sites). The quote is from a real 5-star App Store review (Germany, 9 Nov 2026, title “Best short remover”), pulled from App Store Connect; the stars are that review’s rating, drawn in Still’s style. Only three written reviews exist so far, so no average rating is claimed. Later on 1 Dec the owner had the phone tilted and styled like the other frames, and removed the Sign out row, the wording under Still Pro and the line “Shorts and Reels removed, the TikTok website closed”. The line under the headline now reads “No account needed”, and the help links came off the phone (owner, 1 Dec)."
+  },
+  "cs-9": {
+   "x": 4160,
+   "y": 1000,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "1 Dec, owner: Still Pro is now the last frame and shows what the app looks like on iPhone for someone signed in who owns Still Pro. Three phones (Instagram, YouTube, Facebook), each drawn like the app: all four Blockers in the app’s order, that phone’s site opened with every setting switched on, the others closed, then Settings sync with the account line and its Still Pro tag, then the Still Pro card marked Purchased. Labels are the 3.0 iPhone labels (Facebook on a phone: Reels, Stories, Video tab). The address shown is a made-up example, not a real account. No price, no buy button; the card says one-time purchase. Final: keep this drawing or use real captures of the 3.0 app with each Blocker opened (shots 9 and 10, plus one for Facebook); owner to choose."
+  },
+  "ct-iphone": {
+   "x": 0,
+   "y": -300,
+   "text": "iPhone screenshots · Direction C · each frame works like an ad",
+   "kind": "title1",
+   "maxW": 4600,
+   "page": "c"
+  },
+  "cs-story": {
+   "x": 0,
+   "y": 1240,
+   "w": 900,
+   "size": "s",
+   "page": "c",
+   "fill": "blue",
+   "text": "The sequence: 1 sells the result (a calm phone), 2 shows the shift with a real before and after, 3 says where it works (browsers on iPhone, iPad and Mac, not the apps), 4 to 7 deliver the features in your order (Instagram, YouTube, Facebook, TikTok) with the Still Pro extras on each card, 8 closes on proof and the reason to download, 9 shows the app itself with Still Pro (order swapped 1 Dec at the owner’s request). One line of copy per frame, keyword in blue, real captures wherever we have them, one background that continues across the row."
+  },
+  "ct-assets": {
+   "x": 0,
+   "y": -1600,
+   "text": "Apple header and search image · Direction C",
+   "kind": "title1",
+   "maxW": 3000,
+   "page": "c"
+  },
+  "cs-header": {
+   "x": 0,
+   "y": -840,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Header: the photo you approved, now with Reels and Shorts thrown out of her phone to the edges, each marked with the ✕. No headline (Apple shows the name and icon beside it). The dashed box is Apple’s safe area; everything that matters stays inside it. The box comes off before export. 1 Dec: the Still switch moved beside her face; it used to sit over her eyes. 1 Dec: the thrown-off tiles are now cut from your real Shorts and Reels screenshots, each with its real address bar, and every ✕ is red."
+  },
+  "cs-search": {
+   "x": 1040,
+   "y": -610,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Search result, rebuilt 2 Dec to fill the frame. The headline and the phone are now as big as Apple’s safe area allows (the dashed box: Apple only promises to show what is inside it). The thrown-off Shorts and Reels sit outside the box and fill the rest of the picture, on both sides, so nothing important is lost if Apple crops it. Same words, same real captures. The box comes off before export."
+  },
+  "cs-video": {
+   "x": 2080,
+   "y": -840,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "The 15 s header video from Direction B, brought over for a side-by-side. If you choose C’s look, the loop gets the same loud tiles."
+  },
+  "cs-playbook": {
+   "x": 1000,
+   "y": 1240,
+   "w": 900,
+   "size": "s",
+   "page": "c",
+   "fill": "blue",
+   "text": "Playbook rules applied 13 Nov: no price words in screenshots (so no “free”; it stays in the description), no download or buy buttons, one message per frame, phones zoomed so the shelf reads at thumbnail size, keyword in blue, dark set on the light store page, real captures or honest stand-ins only. Recommended upload order: 1 the result, 2 the shift, 3 where it works, 4 to 7 the sites, 8 proof and closing, 9 Still Pro (swapped 1 Dec); proof moves up to 3 once the reviews grow. First test in App Store Connect: Opener A (the result) against Opener B (the pain), one change at a time."
+  },
+  "ct-alt": {
+   "x": 0,
+   "y": 1500,
+   "text": "Opener B · the pain version · test A against B in App Store Connect",
+   "kind": "title1",
+   "maxW": 1400,
+   "page": "c"
+  },
+  "cs-1b": {
+   "x": 0,
+   "y": 2600,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Opener B names the pain (real YouTube capture at 1:47 AM, loud stand-in tiles). It is not in the upload order; it is the first thing to test against Opener A once the set is live."
+  },
+  "cs-shots": {
+   "x": 2000,
+   "y": 1240,
+   "w": 900,
+   "size": "s",
+   "page": "c",
+   "fill": "blue",
+   "text": "Shot list for Zack (iPhone, Safari, portrait, Still 3.0, test account signed in; turn Still off and on from the Still app, reload the page between shots): 1 youtube-off: m.youtube.com, search “sourdough bread”, Shorts shelf in view. 2 youtube-on: same page. 3 instagram-off: instagram.com home feed scrolled so Reels are in view. 4 instagram-on: same spot. 5 facebook-off: facebook.com feed scrolled to the “Reels and short videos” shelf. 6 facebook-on: same spot. 7 tiktok-off: tiktok.com. 8 tiktok-on: the “TikTok stays closed.” page. 9 still-app-youtube: the Still app with YouTube Blocker expanded. 10 still-app-instagram: Instagram Blocker expanded. (Both for frame 9, the Still Pro frame; a Facebook one would make three.) AirDrop to the Mac, folder Documents/Still QA/store-images-2026-11/captures/iphone. Nobody who looks under 18 in frame, nothing explicit, no private name or message visible."
+  },
+  "ct-ipad": {
+   "x": 0,
+   "y": 2800,
+   "text": "iPad screenshots · Direction C · 2064 × 2752 · same nine frames as iPhone",
+   "kind": "title1",
+   "maxW": 5300,
+   "page": "c"
+  },
+  "cs-ipad": {
+   "x": 0,
+   "y": 3830,
+   "w": 516,
+   "size": "s",
+   "page": "c",
+   "text": "Built on 1 Dec from the approved iPhone frames: same words, same real captures, same order, fitted to the iPad shape. They are generated from the iPhone frames, so a change to an iPhone frame needs the iPad frame rebuilt. The captures are from Safari on iPhone; there are no iPad captures yet."
+  },
+  "cs-tile": {
+   "x": 6800,
+   "y": 5620,
+   "w": 440,
+   "size": "s",
+   "page": "c",
+   "text": "Chrome small promo tile. Google asks for little or no text, so it shows two real blocked tiles and the Still switch only."
+  },
+  "ct-mac": {
+   "x": 0,
+   "y": 4000,
+   "text": "Mac App Store · 2880 × 1800 · nine frames · Safari on a MacBook",
+   "kind": "title1",
+   "maxW": 12000,
+   "page": "c"
+  },
+  "cs-mac": {
+   "x": 0,
+   "y": 4940,
+   "w": 1280,
+   "size": "s",
+   "page": "c",
+   "text": "Built for the Mac App Store only. Every frame shows Safari on a MacBook, with no phone or app wording and no other browser named. Order changed on 2 Dec at your request: “Turn it on and that’s it” is now frame 3 and the sync frame (“Set it once, synced across your devices”) is now frame 8. Frame 1 says “Your Mac, calm again”, and the line under frames 1, 3 and 8 says “Works in Safari on your Mac” with “Also in Safari on iPhone and iPad”. Real captures: the YouTube pages, the Still menu in frame 3, the Instagram page in frame 4 and the Facebook page in frame 6 (your screenshots with Still on, private details covered or renamed). Only stand-in left: the TikTok page in frame 7, a drawing."
+  },
+  "ct-chrome": {
+   "x": 0,
+   "y": 5200,
+   "text": "Chrome Web Store · 1280 × 800 · five frames and the small tile · Chrome on a MacBook",
+   "kind": "title1",
+   "maxW": 12000,
+   "page": "c"
+  },
+  "cs-chrome": {
+   "x": 0,
+   "y": 6140,
+   "w": 1280,
+   "size": "s",
+   "page": "c",
+   "text": "Rebuilt on 2 Dec to your order. 1: the result. 2: YouTube, before and after: “Still off” is a real YouTube page filled with attention-grabbing Shorts (a search for “life hacks” with the Shorts filter), and “Still on” is a search with full-length videos only. 3: Instagram and Facebook together, with their Reels thrown out. 4: turn it on. 5: Still Pro. The line under the words says “Works as a Chrome extension in your browser”, your wording. In frame 3 the Instagram window is your own screenshot of 2 Dec with Still on (your name, the Stories pictures and the suggested accounts are covered with gray placeholders), and the big thrown-off Reel is your Reel screenshot. The Facebook window is your own screenshot of 2 Dec with Still on, with made-up names and plain gray pictures in place of the real ones, and the thrown-off Facebook Reels are cut from your Still-off screenshot. No stand-ins are left in this set. The App Store review is left out here, because it is a review from another store."
+  },
+  "ct-firefox": {
+   "x": 0,
+   "y": 6400,
+   "text": "Firefox Add-ons · 1280 × 800 · five frames, the same five as Chrome · Firefox on a MacBook",
+   "kind": "title1",
+   "maxW": 12000,
+   "page": "c"
+  },
+  "cs-firefox": {
+   "x": 0,
+   "y": 7340,
+   "w": 1280,
+   "size": "s",
+   "page": "c",
+   "text": "Rebuilt on 2 Dec to match the Chrome set, frame for frame, with Firefox as the browser. 1: the result. 2: YouTube, before and after. 3: Instagram and Facebook together, with their Reels thrown out. 4: turn it on. 5: Still Pro. The line under the words says “Works as a Firefox extension in your browser”. In frame 3 the Instagram window is your own screenshot of 2 Dec with Still on (your name, the Stories pictures and the suggested accounts are covered with gray placeholders), and the big thrown-off Reel is your Reel screenshot. The Facebook window is your own screenshot of 2 Dec with Still on, with made-up names and plain gray pictures in place of the real ones, and the thrown-off Facebook Reels are cut from your Still-off screenshot. No stand-ins are left in this set. The sync and TikTok frames are no longer in this set."
+  }
+ },
+ "designSystems": [
+  {
+   "title": "Still",
+   "namespace": "still",
+   "artifact": "https://claude.ai/artifact/E3YyJJkeKmSft9mxH8YXX9",
+   "version": "1790638242-239e",
+   "copiedAt": "2026-11-06T21:40:00Z"
+  }
+ ]
+}
