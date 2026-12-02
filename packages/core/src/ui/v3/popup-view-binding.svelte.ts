@@ -188,7 +188,7 @@ export function createPopupViewBinding(
       },
       feature: (feature: FeatureId, enabled: boolean) => {
         if (!currentPopup(binding)) return;
-        runPopupCommand(binding, () => binding.setFeature(feature, enabled));
+        runPopupCommand(binding, () => binding.setFeature(feature, enabled), { feature, enabled });
       },
     };
   }

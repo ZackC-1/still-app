@@ -167,7 +167,7 @@ describe("actual desktop presentation on the maintained authority", () => {
     expect(saved.sites["youtube.shorts"]).toBe(true);
   });
 
-  it("saves the free core feature without changing its service or reporting a feature analytics event", async () => {
+  it("reports the committed free feature and leaves its site enabled", async () => {
     const f = await browser();
     const state = capture();
     await flush();
@@ -193,7 +193,7 @@ describe("actual desktop presentation on the maintained authority", () => {
       ],
     ).toBe(true);
     expect(legacy).not.toHaveBeenCalled();
-    expect(view.telemetry).not.toHaveBeenCalled();
+    expect(view.telemetry).toHaveBeenCalledExactlyOnceWith({ feature: "youtube.shorts", enabled: false });
     await fireEvent.click(
       screen.getByRole("button", { name: "Instagram Blocker" }),
     );
@@ -1179,7 +1179,9 @@ describe("retained local-only authority in the actual desktop host", () => {
     expect(saved).toMatchObject({ settings: { globalOn: true, services: { facebook: false, tiktok: false },
       clocks: { globalOn: { localStep: 1 }, "sites.youtube.shorts": { localStep: 1 } } },
       atomic: { ownership: "unknown", sequence: 2, pending: [], paused: null } });
-    expect(telemetry).toHaveBeenCalledExactlyOnceWith({ enabled: true });
+    await waitFor(() => expect(telemetry).toHaveBeenCalledTimes(2));
+    expect(telemetry).toHaveBeenNthCalledWith(1, { enabled: true });
+    expect(telemetry).toHaveBeenNthCalledWith(2, { feature: "youtube.shorts", enabled: false });
     view.unmount(); state.binding.stop();
     const reopened = capture(); await flush();
     expect(reopened.binding.current().commandAvailability).toBe("ready");

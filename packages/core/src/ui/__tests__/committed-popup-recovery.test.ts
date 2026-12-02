@@ -129,7 +129,7 @@ describe("current-authority recovery in the same mounted host", () => {
       expect(saved.services.instagram).toBe(route.endsWith("service"));
       expect(saved.sites["youtube.shorts"]).toBe(route.endsWith("feature"));
       expect(saved.services.facebook).toBe(true);
-      if (route.endsWith("feature")) expect(h.telemetry).not.toHaveBeenCalled();
+      if (route.endsWith("feature")) expect(h.telemetry).toHaveBeenCalledExactlyOnceWith({ feature: "youtube.shorts", enabled: true });
       else
         await waitFor(() =>
           expect(h.telemetry).toHaveBeenCalledExactlyOnceWith(
