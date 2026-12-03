@@ -23,11 +23,15 @@ test("a saved feature switch sends one closed-schema event to the extension work
   await expect(shorts).toHaveAttribute("aria-checked", "true");
   await shorts.click();
   await expect(shorts).toHaveAttribute("aria-checked", "false");
+  // The popup can render the setting before its commit receipt reaches the reporting callback.
+  // Observe delivery before destroying the page, then check that reopening never replays the event.
+  const reports = () => worker.evaluate(() => globalThis.stillTestFeatureReports);
+  const expected = [{ site: "youtube", switch: "youtube.shorts", enabled: false, where: "popup" }];
+  await expect.poll(reports).toEqual(expected);
   await page.reload();
   const section = page.getByRole("button", { name: "YouTube Blocker" });
   await expect(section).toBeVisible();
   if (await section.getAttribute("aria-expanded") === "false") await section.click();
   await expect(shorts).toHaveAttribute("aria-checked", "false");
-  await expect.poll(() => worker.evaluate(() => globalThis.stillTestFeatureReports))
-    .toEqual([{ site: "youtube", switch: "youtube.shorts", enabled: false, where: "popup" }]);
+  expect(await reports()).toEqual(expected);
 });
