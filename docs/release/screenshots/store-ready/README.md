@@ -1,5 +1,9 @@
 # Store-ready screenshots: Still 2.1 upload manifest
 
+> A newer set, made in December 2026, is in [`../2026-12/`](../2026-12/). Its
+> [`MANIFEST.md`](../2026-12/MANIFEST.md) records which stores have it. The files below are the
+> Still 2.1 set, kept because the website and the tests still use them.
+
 Everything in this folder is ready to upload, one folder per store. Upload the files **in the order
 listed**; the first three are the ones people see in search results. Every image is an exact store
 size, checked by `tests/playwright/showcase-frames.spec.ts` together with the listing's accuracy
