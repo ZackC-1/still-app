@@ -338,26 +338,43 @@ test.describe("the V3 bundle in WebKit over file://", () => {
   }
 
 
-  // ISS-0112 (owner, 20 Oct): the support address under "Contact support" is a plain line people
-  // can select and copy, with no Copy button. It is one unit: a click, a double-click on the Mac or
-  // a long-press on the iPhone takes the whole address, never only "stillapp.fit" (WebKit's word
-  // rule stops at "@" and "."). Measured in WebKit, the engine of the app's web view.
+  // #613 F (owner, 8 Dec): the Help card holds links only, in two columns: Setup guide | Privacy
+  // policy, then Safari setup | Contact support. Contact support opens the mail app with the support
+  // address filled in, so the address is no longer printed (it replaces ISS-0112's selectable line).
+  // Measured in WebKit, the engine of the app's web view.
   for (const platform of ["ios", "macos"] as const) {
-    test(`D04 settings on ${platform}: one click selects the whole support address`, async () => {
+    test(`D04 settings on ${platform}: the Help links in two rows, and Contact support hands native the support mailto`, async () => {
       const { page, errors } = await open(false, platform);
       const help = page.getByRole("region", { name: "Help" });
-      const address = help.getByText(SUPPORT_EMAIL, { exact: true });
-      await address.scrollIntoViewIfNeeded();
-      expect(await address.evaluate((el) => getComputedStyle(el).webkitUserSelect)).toBe("all");
-      await address.click();
-      expect(await page.evaluate(() => String(getSelection()).trim())).toBe(SUPPORT_EMAIL);
-      // The rest of the card keeps its ordinary behavior: the address is the only unit.
-      expect(await help.evaluate((el) => getComputedStyle(el).webkitUserSelect)).not.toBe("all");
-      // The Help links' invisible hit areas stay off each other's labels and off the address.
+      await help.scrollIntoViewIfNeeded();
+      await expect(help.getByText(SUPPORT_EMAIL, { exact: true })).toHaveCount(0);
+      await expect(help.getByRole("button")).toHaveText(["Setup guide", "Privacy policy", "Safari setup", "Contact support"]);
+      const box = async (name: string) => (await help.getByRole("button", { name }).boundingBox())!;
+      const [setup, privacy, safari, contact] = await Promise.all(
+        ["Setup guide", "Privacy policy", "Safari setup", "Contact support"].map(box),
+      );
+      expect(Math.abs(setup.y - privacy.y)).toBeLessThan(1);
+      expect(Math.abs(safari.y - contact.y)).toBeLessThan(1);
+      expect(Math.abs(safari.x - setup.x)).toBeLessThan(1);
+      expect(Math.abs(contact.x - privacy.x)).toBeLessThan(1);
+      expect(safari.y).toBeGreaterThan(setup.y + setup.height - 1);
+      // The Help links' invisible hit areas stay off each other's labels.
       const { heights, stolen } = await helpHitAreas(page);
       for (const name of ["Setup guide", "Privacy policy", "Contact support"])
         expect(heights[name], `${name} hit area on ${platform}`).toBeGreaterThanOrEqual(24);
-      expect(stolen, `labels and address taken by another hit area on ${platform}`).toEqual([]);
+      expect(stolen, `labels taken by another hit area on ${platform}`).toEqual([]);
+      // The anchor the page clicks for native (openExternalLink) is exactly the support mailto.
+      await page.evaluate(() => {
+        const w = window as unknown as { __clicked: string[] };
+        w.__clicked = [];
+        HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+          w.__clicked.push(this.getAttribute("href") ?? "");
+        };
+      });
+      await help.getByRole("button", { name: "Contact support" }).click();
+      expect(await page.evaluate(() => (window as unknown as { __clicked: string[] }).__clicked)).toEqual([
+        `mailto:${SUPPORT_EMAIL}`,
+      ]);
       expect(errors).toEqual([]);
       await page.context().close();
     });

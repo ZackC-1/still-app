@@ -19,7 +19,6 @@
   import SharingCard from "./SharingCard.svelte";
   import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import { SHARED_DATA_COPY } from "./withdrawal-copy.js";
-  import { SUPPORT_EMAIL } from "../config.js";
   import "./design/styles.css";
   let {
     settings,
@@ -281,7 +280,9 @@
     account={sync.account
       ? {
           ...sync.account,
-          // Delete account moved to the Help card (owner, 19 Oct); the card never shows it.
+          // Sign out and Delete account live in the Help card (owner, 19 Oct and 8 Dec, #613 F);
+          // the card never shows them.
+          onSignOut: undefined,
           onDeleteAccount: undefined,
           sharedData: sync.account.sharedData
             ? {
@@ -333,11 +334,12 @@
   {/if}
   {#if restore}<RestoreStatusCard {...restore} />{/if}
   {#if link}<AccountLinkCard {...link} />{/if}
-  <!-- Help (owner, 12 Oct): the three links only, no heading, divider or note. Delete account
-    lives here as a plain link since 19 Oct (owner: no need to highlight it), not in the sync card.
-    Two columns since 21 Oct (owner): Setup guide and Delete account on the left; Privacy policy,
-    then Contact support with its address, on the right. Delete account comes last in the markup so
-    it stays last in Tab order; the data attributes place each cell. -->
+  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. Two columns, in reading
+    and Tab order (#613 F, owner 8 Dec): Setup guide and Privacy policy; Contact support alone on
+    the left; then, signed in, Sign out and Delete account. Sign out moved here from the sync card;
+    Delete account keeps the right column even without Sign out, so the data attributes place each
+    cell. Contact support opens the mail app with the support address filled in, so the address is
+    no longer printed under it. -->
   <section class="card card-stack help" aria-label="Help">
     <button
       type="button"
@@ -355,20 +357,26 @@
       disabled={!help.onPrivacy}
       onclick={help.onPrivacy}>Privacy policy</button
     >
-    <div class="help-contact" data-help-column="right" data-help-row="2">
-      <button
-        type="button"
-        class="link"
-        disabled={!help.onSupport}
-        onclick={help.onSupport}>Contact support</button
-      >
-      <p class="muted sync-row-sub support-address">{SUPPORT_EMAIL}</p>
-    </div>
-    {#if sync.account?.onDeleteAccount}<button
+    <button
+      type="button"
+      class="link"
+      data-help-column="left"
+      data-help-row="2"
+      disabled={!help.onSupport}
+      onclick={help.onSupport}>Contact support</button
+    >
+    {#if sync.account?.onSignOut}<button
         type="button"
         class="link"
         data-help-column="left"
-        data-help-row="2"
+        data-help-row="3"
+        onclick={sync.account.onSignOut}>Sign out</button
+      >{/if}
+    {#if sync.account?.onDeleteAccount}<button
+        type="button"
+        class="link"
+        data-help-column="right"
+        data-help-row="3"
         onclick={openDelete}>Delete account</button
       >{/if}
   </section>

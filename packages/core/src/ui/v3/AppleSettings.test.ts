@@ -649,7 +649,8 @@ describe("controlled D04 Apple settings", () => {
     expect(other).toHaveBeenCalledOnce();
     await fireEvent.click(screen.getByRole("button", { name: "Verify purchase" }));
     expect(verify).toHaveBeenCalledOnce();
-    expect(screen.getByText(SUPPORT_EMAIL)).toBeVisible();
+    // #613 F: Contact support opens the mail app; the address is no longer printed.
+    expect(screen.queryByText(SUPPORT_EMAIL)).toBeNull();
     await fireEvent.click(
       screen.getByRole("button", { name: "Contact support" }),
     );
@@ -1999,35 +2000,33 @@ describe("ISS-0029 owner copy pass on the Mac and iPhone app settings screen", (
     expect(screen.queryByRole("heading", { name: "Help" })).toBeNull();
     expect(screen.queryByText(/Contact support opens your email app/)).toBeNull();
     const help = screen.getByRole("region", { name: "Help" });
-    // Two columns since the owner's 21 Oct review (owner-layout-pass.test.ts pins the grid).
+    // Two columns, in reading order (#613 F; owner-layout-pass.test.ts pins the grid).
     expect(within(help).getAllByRole("button").map((b) => b.textContent?.trim())).toEqual([
       "Setup guide",
-      "Safari setup",
       "Privacy policy",
+      "Safari setup",
       "Contact support",
     ]);
-    expect(within(help).getByText(SUPPORT_EMAIL)).toBeVisible();
-    // One selectable unit (user-select: all), scoped to the address alone.
-    expect(within(help).getByText(SUPPORT_EMAIL)).toHaveClass("support-address");
-    expect(help.querySelectorAll(".support-address")).toHaveLength(1);
-    expect(
-      within(help).getByRole("button", { name: "Contact support" })
-        .nextElementSibling?.textContent,
-    ).toBe(SUPPORT_EMAIL);
+    // #613 F (owner, 8 Dec): no plain support address; Contact support opens the mail app.
+    expect(within(help).queryByText(SUPPORT_EMAIL)).toBeNull();
+    expect(help.querySelector(".support-address, .help-contact")).toBeNull();
+    expect([...help.children].every((cell) => cell.matches("button.link"))).toBe(true);
     expect(within(help).queryByRole("link")).toBeNull();
     expect(help.querySelector(".account, .section-label, .caption")).toBeNull();
   });
 
   it.each(["ios", "mac"] as const)(
-    "%s: Safari setup (ISS-0075) sits after Setup guide and asks only for the native sheet",
+    "%s: Safari setup (ISS-0075) opens the second row, under Setup guide, and asks only for the native sheet",
     async (platform) => {
       const { props } = await fixture();
       render(AppleSettings, { props: { ...props, platform } });
       const help = screen.getByRole("region", { name: "Help" });
       const link = within(help).getByRole("button", { name: "Safari setup" });
       expect(link.previousElementSibling).toBe(
-        within(help).getByRole("button", { name: "Setup guide" }),
+        within(help).getByRole("button", { name: "Privacy policy" }),
       );
+      expect(link.dataset.helpColumn).toBe("left");
+      expect(link.dataset.helpRow).toBe("2");
       expect(link).toHaveClass("link");
       await fireEvent.click(link);
       expect(props.help.onSafariSetup).toHaveBeenCalledOnce();
@@ -2044,5 +2043,125 @@ describe("ISS-0029 owner copy pass on the Mac and iPhone app settings screen", (
     });
     expect(screen.getByRole("button", { name: "Safari setup" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Setup guide" })).toBeEnabled();
+  });
+});
+
+describe("#613 E and F (owner, 8 Dec): the sync status on the heading row, Sign out in the links", () => {
+  const signedIn = (status: NonNullable<AppleSettingsProps["sync"]["account"]>["status"], lastSyncedAt: number | null = null) => ({
+    address: "person@still.test",
+    confirmed: true,
+    identity: "account-a",
+    revision: 1,
+    lastSyncedAt,
+    status,
+    onSignOut: vi.fn(),
+    onDeleteAccount: vi.fn(),
+  });
+  const card = () => screen.getByRole("heading", { name: "Settings sync" }).closest("section")!;
+  const headingRow = () => screen.getByRole("heading", { name: "Settings sync" }).parentElement!;
+  const addressRow = () => within(card()).getByText("person@still.test").parentElement!;
+
+  it("success: the check and Synced · {time} sit on the heading row, right of the heading", async () => {
+    const time = Date.UTC(2026, 9, 15, 21, 24);
+    const { props } = await fixture();
+    props.sync.account = signedIn({ tone: "success", text: STRINGS.sync.synced }, time);
+    render(AppleSettings, { props });
+    const status = within(headingRow()).getByRole("status");
+    expect(status).toHaveClass("sync-head-status");
+    expect(status.dataset.tone).toBe("success");
+    expect(headingRow().lastElementChild).toBe(status);
+    expect(status.querySelector("svg")!.getAttribute("width")).toBe("16");
+    // SyncSummary's own output: the screen-reader "Last synced" label and the time element.
+    expect(status.querySelector(".sr-only")!.textContent!.trim()).toBe(STRINGS.sync.lastSynced);
+    expect(status.querySelector("time")!.dateTime).toBe(new Date(time).toISOString());
+    expect(status.textContent!.replace(/\s+/g, " ").trim()).toMatch(/^Synced · Last synced /);
+    // Nothing under the address: the address row follows the heading row directly.
+    expect(headingRow().nextElementSibling).toBe(addressRow());
+    expect(card().querySelector(".status-line")).toBeNull();
+  });
+
+  it.each([STRINGS.sync.syncing, STRINGS.sync.checking])(
+    "in progress (%s): the 14px spinner and the words alone, on the heading row",
+    async (text) => {
+      const { props } = await fixture();
+      props.sync.account = signedIn({ tone: "pending", text }, Date.now());
+      render(AppleSettings, { props });
+      const status = within(headingRow()).getByRole("status");
+      expect(status.dataset.tone).toBe("pending");
+      expect(status.textContent!.trim()).toBe(text);
+      expect(status.querySelector("svg")!.getAttribute("width")).toBe("14");
+      expect(status.querySelector("time")).toBeNull();
+      expect(card().querySelector(".status-line")).toBeNull();
+    },
+  );
+
+  it("failed: the line with Try again stays under the address, and the heading row carries no status", async () => {
+    const retry = vi.fn();
+    const { props } = await fixture();
+    props.sync.account = signedIn(
+      { tone: "failed", text: STRINGS.sync.failed, actionLabel: STRINGS.sync.tryAgain, onAction: retry },
+      Date.now(),
+    );
+    render(AppleSettings, { props });
+    expect(within(headingRow()).queryByRole("status")).toBeNull();
+    const failed = within(card()).getByRole("alert");
+    expect(failed).toHaveClass("status-line");
+    expect(addressRow().nextElementSibling).toBe(failed);
+    await fireEvent.click(within(failed).getByRole("button", { name: STRINGS.sync.tryAgain }));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("a status with a detail line or an action stays under the address, even in progress", async () => {
+    const { props } = await fixture();
+    props.sync.account = signedIn({ tone: "pending", text: "Fixture pending", detail: "Fixture detail" });
+    render(AppleSettings, { props });
+    expect(within(headingRow()).queryByRole("status")).toBeNull();
+    expect(addressRow().nextElementSibling).toHaveClass("status-line");
+  });
+
+  it("Sign out in the links box calls the account's handler; the sync card has none", async () => {
+    const { props } = await fixture();
+    props.sync.account = signedIn({ tone: "success", text: STRINGS.sync.synced });
+    render(AppleSettings, { props });
+    expect(within(card()).queryByRole("button", { name: "Sign out" })).toBeNull();
+    const help = screen.getByRole("region", { name: "Help" });
+    await fireEvent.click(within(help).getByRole("button", { name: "Sign out" }));
+    expect(props.sync.account!.onSignOut).toHaveBeenCalledOnce();
+    expect(props.sync.account!.onDeleteAccount).not.toHaveBeenCalled();
+  });
+
+  it("Delete account in the links box confirms first, then calls the account's handler", async () => {
+    const { props } = await fixture();
+    props.sync.account = signedIn({ tone: "success", text: STRINGS.sync.synced });
+    render(AppleSettings, { props });
+    const help = screen.getByRole("region", { name: "Help" });
+    await fireEvent.click(within(help).getByRole("button", { name: "Delete account" }));
+    expect(props.sync.account!.onDeleteAccount).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Delete your account?" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Delete account" }));
+    expect(props.sync.account!.onDeleteAccount).toHaveBeenCalledOnce();
+    expect(props.sync.account!.onSignOut).not.toHaveBeenCalled();
+  });
+
+  it("Tab order follows reading order and ends on Delete account", async () => {
+    const { props } = await fixture();
+    props.sync.account = signedIn({ tone: "success", text: STRINGS.sync.synced });
+    render(AppleSettings, { props });
+    const help = screen.getByRole("region", { name: "Help" });
+    // No positive tabindex anywhere in the card, so Tab follows the markup order.
+    const order: string[] = [];
+    for (const button of within(help).getAllByRole("button")) {
+      expect(button.tabIndex).toBe(0);
+      order.push(button.textContent!.trim());
+    }
+    expect(help.querySelector("[tabindex]")).toBeNull();
+    expect(order).toEqual([
+      "Setup guide",
+      "Privacy policy",
+      "Safari setup",
+      "Contact support",
+      "Sign out",
+      "Delete account",
+    ]);
   });
 });

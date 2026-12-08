@@ -97,25 +97,7 @@
         </div>
       </div>
     {/if}
-    {#if account.onSignOut || account.onDeleteAccount}
-      <!-- No divider or extra space above Sign out (owner, 21 Oct); the popup's row keeps its own. -->
-      <div class="sync-account">
-        {#if account.onSignOut}
-          <button
-            type="button"
-            class="link"
-            disabled={!account.onSignOut}
-            onclick={account.onSignOut}>Sign out</button
-          >{/if}
-        {#if account.onDeleteAccount}
-          <button
-            type="button"
-            class="link danger"
-            disabled={!account.onDeleteAccount}
-            onclick={account.onDeleteAccount}>Delete account</button
-          >{/if}
-      </div>
-    {/if}
+    <!-- Sign out and Delete account live in the Help card's links (#613 F, owner 8 Dec). -->
     {#if shared}
       <div class="card-stack" data-shared-data>
         {#if sharedOffered}

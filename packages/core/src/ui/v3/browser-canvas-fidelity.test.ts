@@ -62,15 +62,21 @@ describe("Help card and site expanders, canvas measurements (owner rulings B1 an
     // Toward a 44px target, but never past half the 10px row gap: no link covers its neighbour.
     expect(hit).toContain("inset-block: max(calc(-1 * var(--hit-reach, 22px)), min(0px, calc((var(--tap-target) - 100%) / -2)));");
     expect(line(".card-stack.help")).toContain("--hit-reach: 5px;");
-    // The address paints above Contact support's hit area, so a click selects it (ISS-0112).
-    expect(line(".help-contact > .sync-row-sub")).toContain("position: relative;");
   });
 
-  it("puts the support address 2px under Contact support, at the card's line height", () => {
-    expect(line(".help-contact")).toContain("gap: 2px;");
-    const address = line(".help-contact > .sync-row-sub");
-    expect(address).toContain("line-height: 1.4;");
-    expect(address).not.toContain("padding");
+  it("holds only links, 14px each, with no support address under Contact support (#613 F)", async () => {
+    expect(line(".card-stack.help .link")).toContain("font-size: calc(14px * var(--text-scale, 1));");
+    expect(css).not.toMatch(/\.help-contact/);
+    const { props } = await settingsFixture("locked");
+    props.sync = {
+      account: { address: "person@still.test", confirmed: true, identity: "a", revision: 1, onSignOut: vi.fn(), onDeleteAccount: vi.fn() },
+    };
+    const view = render(ExtensionSettings, { props });
+    const help = screen.getByRole("region", { name: "Help" });
+    expect([...help.children].map((cell) => `${cell.tagName}.${cell.className}`)).toEqual(
+      Array(5).fill("BUTTON.link"),
+    );
+    view.unmount();
   });
 
   it("draws every site expander's chevron at 14px", () => {

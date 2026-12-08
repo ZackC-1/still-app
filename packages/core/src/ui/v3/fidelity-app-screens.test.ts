@@ -199,3 +199,58 @@ describe("status actions: Try again is a plain 13px link", () => {
     expect(css).not.toMatch(/font-weight/);
   });
 });
+
+// Issue #613 E and F (owner, 8 Dec 2026): the sync card's heading row carries the sync status, the
+// Still Pro tag closes the address row, and Sign out joins the links box.
+describe("P-AppSync, signed in (#613 E)", () => {
+  it.each(["ios", "mac"] as const)("%s: status on the heading row, address then tag on the next row", async (platform) => {
+    render(AppleSettings, {
+      props: await props("purchased", {
+        platform,
+        pro: holder,
+        sync: {
+          account: { ...ACCOUNT, holdsPro: true, lastSyncedAt: Date.now(), status: { tone: "success", text: "Synced" } },
+        },
+      }),
+    });
+    const heading = screen.getByRole("heading", { name: "Settings sync" });
+    expect(heading).toHaveClass("card-title");
+    const headRow = heading.parentElement!;
+    expect(headRow).toHaveClass("offer-head");
+    expect(headRow.querySelector(".sync-head-status[role=status]")).not.toBeNull();
+    expect(headRow.querySelector(".still-pro-tag")).toBeNull();
+    const addressRow = headRow.nextElementSibling!;
+    expect(addressRow).toHaveClass("synced", "account-line");
+    expect([...addressRow.children].map((child) => child.className)).toEqual([
+      "account-address",
+      "access-tag boxed still-pro-tag success",
+    ]);
+    expect(rule(components(), ".card-stack.sync .account-line")).toContain(
+      "font-size: calc(16px * var(--text-scale, 1));",
+    );
+  });
+});
+
+describe("Links box, signed in (#613 F)", () => {
+  it.each(["ios", "mac"] as const)("%s: three rows, Sign out under Safari setup, Delete account on the right", async (platform) => {
+    render(AppleSettings, {
+      props: await props("locked", { platform, sync: { account: { ...ACCOUNT } } }),
+    });
+    const help = screen.getByRole("region", { name: "Help" });
+    expect(
+      [...help.children].map(
+        (cell) => `${cell.getAttribute("data-help-row")}${cell.getAttribute("data-help-column")}:${cell.textContent!.trim()}`,
+      ),
+    ).toEqual([
+      "1left:Setup guide",
+      "1right:Privacy policy",
+      "2left:Safari setup",
+      "2right:Contact support",
+      "3left:Sign out",
+      "3right:Delete account",
+    ]);
+    // Two columns, 10px between rows, 16px between columns, 14px links, as before.
+    expect(rule(components(), ".card-stack.help")).toContain("gap: 10px var(--space-4);");
+    expect(rule(components(), ".card-stack.help .link")).toContain("font-size: calc(14px * var(--text-scale, 1));");
+  });
+});
