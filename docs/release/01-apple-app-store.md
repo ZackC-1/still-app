@@ -84,6 +84,10 @@ are build 8. Follow [Apple build helpers](../../apps/apple/scripts/README.md) an
 artifact manifest for the package being discussed; never infer its build number from current source
 alone. Native deployment targets are iOS/iPadOS 15.0 and macOS 12.0.
 
+Before submitting a new version, confirm production will sell it:
+`node scripts/release/sales-admission.mjs live <production project origin>` must pass. See
+[Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
+
 For a new authorized build: freeze source/public configuration, select an unused build number after
 checking portal history, build configured webview/Safari resources, create signed Release archives
 and distribution exports, and verify nested identifiers, entitlements, versions and hashes. iOS and

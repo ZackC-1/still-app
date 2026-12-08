@@ -13,6 +13,10 @@ with `storage`, `alarms`, `declarativeNetRequestWithHostAccess` and host access 
 four supported services. There is no `tabs`, `activeTab` or `<all_urls>` permission.
 Chromium uses network-layer Shorts redirection with the content-script SPA fallback.
 
+Before submitting a new version, confirm production will sell it:
+`node scripts/release/sales-admission.mjs live <production project origin>` must pass. See
+[Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
+
 For a future authorized candidate:
 
 ```bash

@@ -8,6 +8,8 @@ import { generateKeyPairSync } from "node:crypto";
 import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
+import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
+import { describeMissing, liveSalesProblems, missingSalesAdmissions, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -104,6 +106,63 @@ test("setVersion refuses to go backwards", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---- a released version must be allowed to sell ----
+
+// 3.0.1 shipped on 3 December 2026 without being added to the production sales list, and every Buy
+// on it was refused before any charge. A version change now fails here until the list admits it.
+test("the production sales list admits the version this repository ships, on every selling surface", () => {
+  const missing = missingSalesAdmissions(readVersions(), PRODUCTION_SALES_BUILDS);
+  assert.deepEqual(missing, [], `the production sales list does not admit ${describeMissing(missing)}: every Buy on that version would be refused. `
+    + "Add it to PRODUCTION_SALES_BUILDS and both production-sales-policy SQL templates, then apply it (docs/release/production-sales-policy.md)");
+});
+
+test("a paid version missing from the sales list is reported per surface; the match is exact; a free line needs none", () => {
+  const versions = { extension: "3.0.2", apple: "3.1", appleBuild: 17, paidTier: true };
+  assert.deepEqual(requiredSalesBuilds(versions), [
+    { surface: "chrome_desktop", build: "3.0.2" },
+    { surface: "firefox_desktop", build: "3.0.2" },
+    { surface: "apple_mobile_host", build: "3.1" },
+    { surface: "apple_macos_host", build: "3.1" },
+  ]);
+  assert.deepEqual(Object.keys(SALES_SURFACES), ["chrome_desktop", "firefox_desktop", "apple_mobile_host", "apple_macos_host"]);
+  assert.deepEqual(missingSalesAdmissions(versions, PRODUCTION_SALES_BUILDS), requiredSalesBuilds(versions));
+  // An Apple 3.1 is not 3.1.0, and one surface's admission never covers another's.
+  const near = [{ surface: "apple_mobile_host", build: "3.1.0" }, { surface: "chrome_desktop", build: "3.0.2" }, { surface: "apple_macos_host", build: "3.1" }];
+  assert.deepEqual(missingSalesAdmissions(versions, near), [{ surface: "firefox_desktop", build: "3.0.2" }, { surface: "apple_mobile_host", build: "3.1" }]);
+  assert.deepEqual(missingSalesAdmissions(versions, undefined), requiredSalesBuilds(versions));
+  assert.deepEqual(missingSalesAdmissions({ ...versions, paidTier: false }, []), []);
+  // Earlier versions stay admitted: people keep an old version for weeks after an update ships.
+  for (const [surface, build] of [["chrome_desktop", "3.0.0"], ["firefox_desktop", "3.0.0"], ["apple_mobile_host", "3.0"], ["apple_macos_host", "3.0"]])
+    assert.ok(PRODUCTION_SALES_BUILDS.some((entry) => entry.surface === surface && entry.build === build), `${surface} ${build} was removed from the sales list`);
+});
+
+test("the live check passes only on a production policy that is on and admits every surface; any failure is a problem", async () => {
+  const versions = { extension: "3.0.1", apple: "3.0.1", appleBuild: 16, paidTier: true };
+  const body = { schema: 1, environment: "production", revision: 2, salesEnabled: true, builds: requiredSalesBuilds(versions) };
+  const calls = [];
+  const serve = (status, json) => async (url, init) => {
+    calls.push({ url: String(url), init });
+    return { status, json: async () => json };
+  };
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, body)), []);
+  assert.equal(calls[0].url, "https://project.example/functions/v1/product-policy");
+  assert.equal(calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { namespace: "sales", environment: "production" });
+  assert.deepEqual(Object.keys(calls[0].init.headers), ["Content-Type"], "no key, token or identifier is sent");
+  // The 3 December 2026 state: revision 1 admitted only the launch versions.
+  const launch = { ...body, revision: 1, builds: [{ surface: "chrome_desktop", build: "3.0.0" }, { surface: "firefox_desktop", build: "3.0.0" }, { surface: "apple_mobile_host", build: "3.0" }, { surface: "apple_macos_host", build: "3.0" }] };
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, launch)),
+    ["revision 1 does not admit chrome_desktop 3.0.1, firefox_desktop 3.0.1, apple_mobile_host 3.0.1, apple_macos_host 3.0.1"]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, { ...body, salesEnabled: false })), ["sales are off at revision 2"]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(503, body)), ["the policy function answered 503"]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, { ...body, environment: "sandbox" })), ["the answer is not a production sales policy"]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, async () => { throw new Error("offline"); }), ["the policy function could not be read"]);
+  const before = calls.length;
+  for (const origin of ["http://project.example", "https://project.example/other", "not a url"])
+    assert.equal((await liveSalesProblems(origin, versions, serve(200, body))).length, 1, origin);
+  assert.equal(calls.length, before, "a refused origin is never contacted");
 });
 
 // ---- the build counter only goes up ----

@@ -2811,6 +2811,10 @@ test("production sales pin the four released-free benefits and exclude QA/Androi
     { surface: "firefox_desktop", build: "3.0.0" },
     { surface: "apple_mobile_host", build: "3.0" },
     { surface: "apple_macos_host", build: "3.0" },
+    { surface: "chrome_desktop", build: "3.0.1" },
+    { surface: "firefox_desktop", build: "3.0.1" },
+    { surface: "apple_mobile_host", build: "3.0.1" },
+    { surface: "apple_macos_host", build: "3.0.1" },
   ]);
   for (const mode of ["off", "on"]) {
     const op = OPERATIONS[`production-sales-policy-${mode}`];
@@ -2841,7 +2845,7 @@ test("production sales pin the four released-free benefits and exclude QA/Androi
   }
 });
 
-test("production sales on applies only the admitted 3.0 builds once final package admission is verified", async (t) => {
+test("production sales on applies only the admitted released builds once final package admission is verified", async (t) => {
   const { root, head } = await repo(t);
   const on = await plan(root, head, "production-sales-policy", {
     policyMode: "on",
@@ -2856,6 +2860,10 @@ test("production sales on applies only the admitted 3.0 builds once final packag
     { surface: "firefox_desktop", build: "3.0.0" },
     { surface: "apple_mobile_host", build: "3.0" },
     { surface: "apple_macos_host", build: "3.0" },
+    { surface: "chrome_desktop", build: "3.0.1" },
+    { surface: "firefox_desktop", build: "3.0.1" },
+    { surface: "apple_mobile_host", build: "3.0.1" },
+    { surface: "apple_macos_host", build: "3.0.1" },
   ]);
   assert.deepEqual(on.cutoff, PRODUCTION_CUTOFF);
   assert.deepEqual(on.provisional, []);
