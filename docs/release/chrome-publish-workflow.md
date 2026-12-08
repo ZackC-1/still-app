@@ -45,7 +45,10 @@ mode), `confirm_submit`.
 3. Test that exact zip (load it unpacked). The fingerprint names exactly what you tested; the build uses a
    fixed Node version, so a zip built on your own computer may have a different fingerprint.
 4. Run `upload` with the same commit, version and fingerprint. Approve the build, then approve the store
-   step. The package becomes a dashboard draft; nothing is sent for review.
+   step. The package becomes a dashboard draft; nothing is sent for review. Before it builds, an
+   `upload` or `upload-and-submit` run asks production whether this version may sell Still Pro and
+   stops with "Production cannot sell this version yet" when it may not. Apply the sales list first:
+   [production sales policy](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
 5. In the Chrome Developer Dashboard, check the draft, then submit it for review with automatic
    publication unchecked.
 6. Once Google approves it, the item is held. The owner publishes it in the dashboard together with the

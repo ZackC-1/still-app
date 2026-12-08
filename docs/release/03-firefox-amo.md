@@ -20,7 +20,7 @@ The Firefox target shares `packages/ext-chromium` with Chrome and builds to `dis
 It uses content-script Shorts redirection, without Chromium's DNR permission/rules.
 
 Before submitting a new version, confirm production will sell it:
-`node scripts/release/sales-admission.mjs live <production project origin>` must pass. See
+`node scripts/release/sales-admission.mjs live` must pass. See
 [Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
 
 | Manifest field | Current source value |

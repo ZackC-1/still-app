@@ -51,8 +51,10 @@ the list only run when backend files change, which a version edit is not.
 - `scripts/release/sales-admission.mjs check` compares `version.json` with the reviewed list, and
   `scripts/release/release.test.mjs` runs that comparison in `pnpm test:release`, which CI runs on
   every change. A version edit without a list edit now fails CI.
-- `scripts/release/sales-admission.mjs live <origin>` asks a deployed policy the public question the
-  apps ask and fails unless sales are on and every surface of the current version is admitted.
+- `scripts/release/sales-admission.mjs live` asks production the public question the apps ask and
+  fails unless sales are on and every surface of the current version is admitted. Every command
+  that builds a store package asks it first and refuses: `apps/apple/scripts/archive.sh`,
+  `scripts/release/package.mjs` and the Chrome release workflow before a store-bound build.
 
 ## Prevention
 
@@ -73,6 +75,8 @@ the list only run when backend files change, which a version edit is not.
 - `node --test scripts/backend/deploy/operations.test.mjs`: 51 passed with the extended list.
 - The three new tests in `scripts/release/release.test.mjs` pass, including the exact 3 December
   state as a failing case.
+- The list was applied the same day as production revision 2 through the protected workflow, and
+  `sales-admission.mjs live` then passed against production for all four surfaces.
 
 Procedure: [production sales policy](../../release/production-sales-policy.md). Related:
 [StoreKit decides a purchase the store SDK reports late or wrong](storekit-decides-a-purchase-the-store-sdk-reports-late-or-wrong.md).

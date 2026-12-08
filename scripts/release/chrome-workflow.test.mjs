@@ -161,6 +161,14 @@ const checks = {
     for (const forbidden of ["pnpm", "npm ", "npx", "yarn", "corepack", "package.mjs", "chrome-package.mjs"]) assert.ok(!run.includes(forbidden), forbidden);
     assert.ok(steps(w.jobs.store).every((s) => !s.run || /^node scripts\/release\/chrome-release\.mjs [a-z-]+( --dir "\$RUNNER_TEMP\/chrome-release")?$/.test(s.run.trim()) || s === steps(w.jobs.store)[0]));
   },
+  "a store-bound run stops before the build when production cannot sell the version": (_t, w) => {
+    const build = steps(w.jobs.package);
+    const sales = build.findIndex((s) => (s.run ?? "").trim() === 'node scripts/release/sales-admission.mjs live --only "chrome_desktop=$RELEASE_VERSION"');
+    assert.ok(sales > 0 && sales < build.findIndex((s) => s.id === "package"), "the sales check must come before the build");
+    assert.equal(build[sales].if, "inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'");
+    assert.equal(build[sales].env, undefined, "the check needs no variable beyond the job's inputs");
+    assert.equal(w.jobs.package.env.RELEASE_VERSION, "${{ inputs.version }}");
+  },
   "Chrome identifiers are checked in their own step before the first sign-in": (_t, w) => {
     const store = steps(w.jobs.store);
     const check = store.findIndex((s) => (s.run ?? "").trim() === "node scripts/release/chrome-release.mjs check-ids");
@@ -237,6 +245,8 @@ const BREAKS = [
   ["the store job runs only the five allowlisted actions, and setup-node there caches nothing", (t) => t.replace("      - name: Verify it is byte-for-byte the approved package\n", "      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830\n        with:\n          path: ~/.npm\n          key: npm\n      - name: Verify it is byte-for-byte the approved package\n")],
   ["the store job runs only the five allowlisted actions, and setup-node there caches nothing", (t) => t.replace('          node-version: "22.23.3"\n      - name: Check the inputs and that this is the real workflow on main', '          node-version: "22.23.3"\n          cache: pnpm\n      - name: Check the inputs and that this is the real workflow on main')],
   ["exact Node version in both jobs", (t) => t.replace('node-version: "22.23.3"', 'node-version: "22"')],
+  ["a store-bound run stops before the build when production cannot sell the version", (t) => t.replace("if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'\n        run: node scripts/release/sales-admission.mjs", "if: inputs.mode == 'upload-and-submit'\n        run: node scripts/release/sales-admission.mjs")],
+  ["a store-bound run stops before the build when production cannot sell the version", (t) => t.replace('live --only "chrome_desktop=$RELEASE_VERSION"', "check")],
 ];
 
 test("every workflow guard fails on a copy broken the way it guards against", async () => {

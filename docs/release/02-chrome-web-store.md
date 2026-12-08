@@ -14,7 +14,7 @@ four supported services. There is no `tabs`, `activeTab` or `<all_urls>` permiss
 Chromium uses network-layer Shorts redirection with the content-script SPA fallback.
 
 Before submitting a new version, confirm production will sell it:
-`node scripts/release/sales-admission.mjs live <production project origin>` must pass. See
+`node scripts/release/sales-admission.mjs live` must pass. See
 [Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
 
 For a future authorized candidate:
