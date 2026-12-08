@@ -1,0 +1,37 @@
+name: Sales admission watch
+
+# Once a day, asks production the question every app asks on Buy: may this version sell Still Pro?
+# Fails when the version in version.json on main is not admitted on every selling surface, or when
+# sales are off. Version 3.0.1 shipped on 3 December 2026 without being admitted and every Buy on
+# it was refused for five days before anyone noticed; this run turns that into a failed check within
+# a day. GitHub notifies the repository owner of a failed scheduled run.
+#
+# Read-only: one public question, no account, key, secret, environment or identifier. It writes
+# nowhere and talks to no store. Fix: docs/release/production-sales-policy.md.
+on:
+  schedule:
+    - cron: "23 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sales-admission-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    name: Production admits the current version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Ask production whether the current version can sell
+        run: node scripts/release/sales-admission.mjs live

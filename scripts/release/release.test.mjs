@@ -9,7 +9,7 @@ import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
 import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
-import { describeMissing, liveSalesProblems, missingSalesAdmissions, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
+import { describeMissing, liveSalesProblems, missingSalesAdmissions, onlyOption, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -163,6 +163,36 @@ test("the live check passes only on a production policy that is on and admits ev
   for (const origin of ["http://project.example", "https://project.example/other", "not a url"])
     assert.equal((await liveSalesProblems(origin, versions, serve(200, body))).length, 1, origin);
   assert.equal(calls.length, before, "a refused origin is never contacted");
+  // One package's upload asks about exactly its own surface and version, whatever version.json says.
+  const chrome302 = onlyOption(["--only", "chrome_desktop=3.0.2"]);
+  assert.deepEqual(chrome302, [{ surface: "chrome_desktop", build: "3.0.2" }]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, body), chrome302), ["revision 2 does not admit chrome_desktop 3.0.2"]);
+  assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, launch), onlyOption(["--only", "apple_macos_host=3.0", "--only", "firefox_desktop=3.0.0"])), []);
+  assert.equal(onlyOption([]), null);
+  for (const bad of [["--only"], ["--only", "android=3.0.1"], ["--only", "chrome_desktop"], ["--only", "chrome_desktop=3.0.1=x"], ["--only", "chrome_desktop=3.0.1; rm"], ["chrome_desktop=3.0.1"]])
+    assert.throws(() => onlyOption(bad), bad.join(" "));
+  // A release line with the paid tier off sells nothing, so it is never asked about.
+  const asked = calls.length;
+  assert.deepEqual(await liveSalesProblems("https://project.example", { ...versions, paidTier: false }, serve(200, { ...body, salesEnabled: false })), []);
+  assert.equal(calls.length, asked);
+});
+
+test("every path a package takes to a store asks production first, and a daily run keeps asking", () => {
+  const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+  // Apple: before anything is built.
+  const archive = read("apps/apple/scripts/archive.sh");
+  const asks = archive.indexOf('node "$REPO/scripts/release/sales-admission.mjs" live\n');
+  assert.ok(asks > 0 && asks < archive.indexOf("pnpm --filter @still/app-webview build"), "archive.sh must ask before it builds");
+  // Chrome: chrome-workflow.test.mjs pins the step. Firefox is uploaded by hand: its runbook step and the daily run cover it.
+  for (const runbook of ["01-apple-app-store.md", "02-chrome-web-store.md", "03-firefox-amo.md"])
+    assert.ok(read(`docs/release/${runbook}`).includes("sales-admission.mjs live"), `${runbook} lost the pre-submission check`);
+  // The daily run: scheduled, main only, read-only, and nothing that could hold or reach a credential.
+  const watch = read(".github/workflows/sales-admission-watch.yml");
+  assert.match(watch, /\n  schedule:\n    - cron: "\d+ \d+ \* \* \*"\n/);
+  assert.ok(watch.includes("\npermissions:\n  contents: read\n"));
+  assert.ok(watch.includes("    if: github.ref == 'refs/heads/main'\n"));
+  assert.ok(watch.includes("        run: node scripts/release/sales-admission.mjs live\n"));
+  for (const forbidden of ["secrets.", "vars.", "environment:", "id-token", "continue-on-error", "pnpm", "npm "]) assert.ok(!watch.includes(forbidden), forbidden);
 });
 
 // ---- the build counter only goes up ----

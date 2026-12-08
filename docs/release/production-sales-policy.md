@@ -12,9 +12,9 @@ that cutoff. They never modify rights, purchase records, settings, roles or sand
 The admission list is every released version that may sell: Chrome and Firefox desktop `3.0.0`
 and `3.0.1`, Apple mobile/macOS hosts `3.0` and `3.0.1`. The launch versions were confirmed by the
 owner on 21 October 2026; `3.0.1` was added on 8 December 2026. QA may require different final
-version numbers. Android is excluded. **The on operation remains provisional and refuses production apply**
-until the final packaged version strings have been checked against this list and the provisional
-reason is removed in a reviewed change. It can be planned and rehearsed before that gate clears.
+version numbers. Android is excluded. The on operation's provisional hold was removed before the
+3.0 launch, once the final packaged version strings had been checked against this list; a future
+hold is recorded in the operation's `provisional` list and refuses production apply while it stands.
 The off operation remains available independently so a release hold cannot prevent stopping sales.
 
 Use the standard workflow sequence: pin a reviewed commit on main, run plan-only, inspect the
@@ -39,13 +39,26 @@ For every version change, in this order:
    pinned hashes. Keep every earlier version: people stay on an old version for weeks. CI refuses a
    `version.json` the list does not admit (`pnpm test:release`, or
    `node scripts/release/sales-admission.mjs check`).
-2. Apply `production-sales-policy` with `policy_mode=on` through the protected workflow below.
+2. Apply `production-sales-policy` with `policy_mode=on` through the protected workflow above.
 3. Before submitting a package to any store, confirm what production serves:
-   `node scripts/release/sales-admission.mjs live <production project origin>`. It must print
-   "production admits this version on every surface". A merged list that was never applied still
-   refuses every Buy.
+   `node scripts/release/sales-admission.mjs live`. It must print "production admits this version
+   on every surface". A merged list that was never applied still refuses every Buy.
 4. After the version is live, read `purchase_failed` with reason `not_allowed` by `app_version` in
    PostHog. A new version that shows only that outcome is not admitted.
+
+Step 3 is also enforced where a package leaves the repository, so it cannot be skipped by
+forgetting it:
+
+- `apps/apple/scripts/archive.sh` asks before it builds anything and refuses the archive.
+- The Chrome release workflow asks for `chrome_desktop` at the version being released before it
+  builds a package headed for the store (`upload` and `upload-and-submit`; `package-only` still
+  builds, for testing).
+- `.github/workflows/sales-admission-watch.yml` asks once a day for the version on main and fails
+  when it is not admitted or sales are off. GitHub notifies the owner of the failed run. This is the
+  only automatic check for Firefox, which is uploaded by hand, and for a Mac archive made in Xcode
+  instead of through `archive.sh`.
+
+A failed daily run between merging a version change and applying it is expected; apply the list.
 
 The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change.
 

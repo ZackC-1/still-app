@@ -10,7 +10,8 @@ name: Chrome Web Store release
 # the `chrome-release` environment. Renaming or copying this file, or renaming the repository,
 # makes sign-in fail (closed). There is no key, refresh token or any other credential to fall back on.
 #
-#   package  builds the Chrome package for one commit on main and fingerprints it. It is bound to
+#   package  refuses a store-bound run whose version the production sales list does not admit,
+#            then builds the Chrome package for one commit on main and fingerprints it. It is bound to
 #            `chrome-release` only to read the public build values (by owner decision) and therefore
 #            waits for the owner's approval; it has NO id-token permission, so the npm packages it
 #            installs can never request a Google token.
@@ -96,6 +97,12 @@ jobs:
         run: corepack enable
       - name: Check the inputs
         run: node scripts/release/chrome-release.mjs check-inputs
+      # A version the production sales list does not admit has every Buy refused (3.0.1, December
+      # 2026). A run headed for the store stops here; package-only still builds, for testing.
+      # One public question to the pinned production project, no account, key or identifier.
+      - name: Refuse a store upload of a version production cannot sell
+        if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'
+        run: node scripts/release/sales-admission.mjs live --only "chrome_desktop=$RELEASE_VERSION"
       - name: Build the named commit and fingerprint the Chrome package
         id: package
         env:

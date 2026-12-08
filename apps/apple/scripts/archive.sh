@@ -67,6 +67,10 @@ node "$TRUST" check ${SERVER_GATE[@]+"${SERVER_GATE[@]}"}
 # Explicit exported inputs take precedence over both packages' .env files. Validate before building;
 # apple-apply consumes these same inputs and refuses incomplete or non-production configuration.
 node "$TRUST" apple-config-check
+# Refuse to build a version the production sales list does not admit: every Buy on it would be
+# refused before any charge (3.0.1, December 2026). One public question, no account or key.
+# See docs/release/production-sales-policy.md.
+node "$REPO/scripts/release/sales-admission.mjs" live
 export VITE_BACKEND_ROUTE_PROFILE=production
 while IFS='=' read -r key value; do
   case "$key" in VITE_ACCESS_ENVIRONMENT|VITE_ACCESS_PUBLIC_KEYS) export "$key=$value" ;; *) echo "unexpected trust line" >&2; exit 1 ;; esac
