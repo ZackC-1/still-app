@@ -116,6 +116,10 @@ describe("controlled D04 Apple settings", () => {
     // Owner (19 Oct): the Mac mirrors the iPhone, so the sync card comes first on both.
     expect(Boolean(sync.compareDocumentPosition(pro) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     expect(pro).toHaveTextContent("One-time purchase. Lifetime access.");
+    // #613 H: the ready card is the heading, Get Still Pro and the terms line, no Restore purchase.
+    expect(within(pro).getAllByRole("button").map((button) => button.textContent!.trim())).toEqual([
+      "Get Still Pro",
+    ]);
   });
 
   it("disables saved-setting switches while authority is unavailable", async () => {
@@ -940,10 +944,27 @@ describe("D04 destructive and native recovery port lifetimes", () => {
     const { props, storage } = await fixture("locked");
     const restore = vi.fn(),
       buy = vi.fn();
+    // #613 H: beside Get Still Pro (idle or waiting) the card has no Restore purchase at all.
     props.pro = {
       ownership: "none",
       channel: "ready",
       offer: { price: "fixture native offer" },
+      onBuy: buy,
+      onRestore: restore,
+    };
+    const ready = render(AppleSettings, { props });
+    expect(screen.getByRole("button", { name: "Get Still Pro" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Restore purchase" })).toBeNull();
+    props.pro = { ...props.pro, state: "pending" };
+    await ready.rerender(props);
+    expect(screen.getByRole("button", { name: "Waiting for Apple…" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore purchase" })).toBeNull();
+    ready.unmount();
+    // Where the card does show Restore purchase ("Still Pro can’t be bought here yet … Restore it
+    // below."), a click retained from before a native purchase went pending still never runs.
+    props.pro = {
+      ownership: "none",
+      channel: "unavailable",
       onBuy: buy,
       onRestore: restore,
     };
@@ -1672,7 +1693,8 @@ describe("D04 sync card carries no optional-account caption (owner, ISS-0029 ite
       await view.rerender(props);
       expect(screen.queryByText(/without an account/)).toBeNull();
       // Nor the old "No account needed. Payment is handled by Apple." under a ready offer, nor the
-      // refund note: the card is heading, price note, Get Still Pro and Restore purchase.
+      // refund note: the card is heading, Get Still Pro and the price note (Restore purchase left
+      // the ready card on 8 Dec, #613 H).
       expect(screen.queryByText(/Payment is handled by Apple/)).toBeNull();
       expect(screen.queryByText(/refund process/)).toBeNull();
       view.unmount();
