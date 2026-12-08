@@ -28,6 +28,8 @@ function fixture(options: {
   items?: Record<string, unknown>;
   timeout?: number;
   config?: QaManagedCheckoutConfig;
+  // The create reply expands the Session's line items unless a test says the provider left them out.
+  unexpanded?: boolean;
 } = {}) {
   const calls: Call[] = [];
   const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
@@ -37,7 +39,9 @@ function fixture(options: {
     const payload = target.endsWith("/account") ? { object: "account", id: CONFIG.stripeAccountId } :
       target.includes("/payment_intents/") ? { object: "payment_intent",id: "pi_Fixture",livemode: false,currency: "usd",amount: options.session?.amount_total ?? 1087,status: "succeeded",latest_charge: "ch_Fixture" } :
       target.includes("/charges/") ? { object: "charge",id: "ch_Fixture",livemode: false,currency: "usd",amount: options.session?.amount_total ?? 1087,paid: true,payment_intent: "pi_Fixture",amount_refunded: 0,refunded: false } :
-      target.includes("/line_items?") ? options.items ?? lines() : target.includes("revenuecat.com") ? {} : options.session ?? checkout(options.paid);
+      target.includes("/line_items?") ? options.items ?? lines() : target.includes("revenuecat.com") ? {} :
+      init.method === "POST" && !options.unexpanded ? { ...(options.session ?? checkout(options.paid)), line_items: options.items ?? lines() } :
+      options.session ?? checkout(options.paid);
     return Promise.resolve(changed ?? new Response(JSON.stringify(payload)));
   }) as typeof fetch;
   return { calls, client: new QaSandboxManagedCheckout(options.config ?? CONFIG, fetcher, options.timeout ?? 8000) };
@@ -46,9 +50,8 @@ function fixture(options: {
 Deno.test("managed creation checks canonical account, session and sole expanded price before returning URL", async () => {
   const { client, calls } = fixture();
   assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
-  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions",
-    `https://api.stripe.com/v1/checkout/sessions/${ID}`,
-    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
+  // #612: the Session and its expanded line items are verified from the create reply; no read-backs.
+  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions"]);
   for (const call of calls) {
     assertEquals(call.init.redirect, "error");
     assertEquals(new Headers(call.init.headers).get("Stripe-Version"), QA_STRIPE_API_VERSION);
@@ -58,7 +61,14 @@ Deno.test("managed creation checks canonical account, session and sole expanded 
     ["mode", "payment"], ["line_items[0][price]", CONFIG.priceId], ["line_items[0][quantity]", "1"],
     ["managed_payments[enabled]", "true"], ["client_reference_id", OP.holderId], ["metadata[operation_id]", OP.operationId],
     ["success_url", CONFIG.successUrl], ["cancel_url", CONFIG.cancelUrl],
+    ["expand[]", "line_items"], ["expand[]", "line_items.data.price.product"],
   ].sort()); // Exact allowlist also proves unsupported tax/payment-method/Connect fields absent.
+});
+Deno.test("a create reply without expanded line items falls back to exactly one line-item read", async () => {
+  const { client, calls } = fixture({ unexpanded: true });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
+  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions",
+    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
 });
 Deno.test("each initial operation has its stable distinct idempotency key", async () => {
   const { client, calls } = fixture();
@@ -111,10 +121,19 @@ Deno.test("unknown/live/unmanaged/wrong-identity session fields fail closed at c
     assertEquals(calls.some((c) => c.url.includes("revenuecat.com")), false);
   }
 });
-Deno.test("creation uses readback identity and managed flag rather than only the successful POST", async () => {
-  for (const patch of [{ id: "cs_test_Other" }, { managed_payments: { enabled: false } },
-    { client_reference_id: "33333333-3333-3333-3333-333333333333" }]) {
-    const { client } = fixture({ replace: (url, init) => url.endsWith(`/${ID}`) && !init.method ? new Response(JSON.stringify({ ...checkout(), ...patch })) : undefined });
+Deno.test("creation verifies the create reply's identity, managed flag, Price and product before any URL", async () => {
+  for (const patch of [{ id: "cs_live_Other" }, { livemode: true }, { managed_payments: { enabled: false } },
+    { client_reference_id: "33333333-3333-3333-3333-333333333333" }, { metadata: { operation_id: "other" } }, { amount_subtotal: 899 }]) {
+    const { client, calls } = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), ...patch, line_items: lines() })) : undefined });
+    assertEquals(await client.createCheckout(OP, Date.now()), UNKNOWN);
+    assertEquals(calls.filter((call) => !call.url.endsWith("/account") && !call.init.method).length, 0);
+  }
+  const base = (lines().data as Record<string, unknown>[])[0]!;
+  const price = base.price as Record<string, unknown>;
+  for (const items of [{ ...lines(), data: [{ ...base, price: { ...price, id: "price_Other" } }] },
+    { ...lines(), data: [{ ...base, price: { ...price, product: { object: "product", id: "prod_Other", livemode: false } } }] },
+    { ...lines(), data: [base, base] }, { ...lines(), has_more: true }, { object: "list" }]) {
+    const { client } = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), line_items: items })) : undefined });
     assertEquals(await client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
   }
 });
@@ -285,10 +304,10 @@ Deno.test("valid 999-cent inclusive or 1087-cent exclusive totals do not require
   }
 });
 
-Deno.test("successful POST retains its verified ID when canonical session or line-item readback fails", async () => {
-  for (const failedPath of [`/checkout/sessions/${ID}`, "/line_items?"]) {
+Deno.test("successful POST retains its verified ID when the fallback line-item read fails", async () => {
+  for (const failedPath of ["/line_items?"]) {
     for (const failure of ["timeout", "http500"]) {
-      const { client, calls } = fixture({ timeout: 5, replace: (url, init) => {
+      const { client, calls } = fixture({ timeout: 5, unexpanded: true, replace: (url, init) => {
         if (!init.method && (failedPath === "/line_items?" ? url.includes(failedPath) : url.endsWith(failedPath))) {
           return failure === "timeout" ? new Promise<Response>(() => {}) : new Response("private failure", { status: 500 });
         }
