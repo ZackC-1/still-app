@@ -7,6 +7,7 @@ import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, Purchas
 import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
 import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
+import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
 
 export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedCheckoutProcessingDeps, "operations"> {
   readonly accounts: ConfirmedAppleAccountPort;
@@ -68,7 +69,38 @@ const statusResponse = (operation: PurchaseOperation, extra: Record<string,unkno
 });
 const unavailable = () => jsonResponse(502,{ error: "checkout_unavailable" });
 
-export function handleManagedCheckout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean): Promise<Response> {
+// Fixed step names for the create-web-checkout timing line (checkout-timing.ts).
+const OPERATION_STEPS = { prepare: "db.prepare", read: "db.read", claimCreation: "db.claim", bindSession: "db.bind", recordStatus: "db.status" } as const;
+const BILLING_STEPS = { createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
+const RIGHTS_STEPS = { begin: "access.begin", commit: "access.commit", confirm: "access.confirm", removals: "access.removals" } as const;
+
+function timedRuntime(runtime: ManagedCheckoutRequestDeps, timer: StepTimer): ManagedCheckoutRequestDeps {
+  const access = runtime.access && { ...runtime.access,
+    rights: timedPort(timer, runtime.access.rights, RIGHTS_STEPS),
+    provider: timedPort(timer, runtime.access.provider, { getRights: "access.rights_lookup" }),
+    ...(runtime.access.apple ? { apple: timedPort(timer, runtime.access.apple, { refresh: "access.apple_refresh" }) } : {}) };
+  return { ...runtime,
+    accounts: timedPort(timer, runtime.accounts, { confirmed: "auth.confirm" }),
+    limiter: timedPort(timer, runtime.limiter, { consume: "db.rate_limit" }),
+    operationStore: (admission, analytics) => timedPort(timer, runtime.operationStore(admission, analytics), OPERATION_STEPS),
+    billing: timedPort(timer, runtime.billing, BILLING_STEPS),
+    canGrant: holder => timer.time("sales_gate", () => runtime.canGrant(holder)),
+    ...(access ? { access } : {}) };
+}
+
+export async function handleManagedCheckout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean): Promise<Response> {
+  // The completion route is unchanged; create-web-checkout logs one timing line per request.
+  if (complete || req.method !== "POST") return checkout(req, runtime, complete);
+  const timer = createStepTimer();
+  let status = 500;
+  try {
+    const response = await checkout(req, timedRuntime(runtime, timer), complete);
+    status = response.status;
+    return response;
+  } finally { console.log(JSON.stringify(timer.summary(status))); }
+}
+
+function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean): Promise<Response> {
   return withAuthenticatedUser(req,runtime,async holder => {
     const limited = await enforceRateLimit(runtime.limiter,"checkout",holder,req,CHECKOUT_RATE);
     if (limited) return limited;
