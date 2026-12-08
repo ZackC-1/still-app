@@ -381,6 +381,15 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 .offer-list li { display: flex; gap: 6px; align-items: baseline; }
 .offer-list li::before { content: ""; flex: none; inline-size: 5px; block-size: 5px; border-radius: 999px; background: var(--ink-secondary); transform: translateY(-2px); }
 .offer-site { font-size: calc(12px * var(--text-scale, 1)); font-weight: 600; color: var(--ink-secondary); margin: var(--space-1) 0 0; }
+/* The Apple apps' Still Pro screen (#613 A3): each heading is the site's 22px logo, then "{Site} Blocking"
+   in 14px ink. The Chrome and Firefox Settings card keeps the plain .offer-site heading above. */
+.offer-site.with-logo { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-1) 0 6px; font-size: calc(14px * var(--text-scale, 1)); font-weight: 600; color: var(--ink); }
+.offer-site.with-logo img { display: block; flex: none; inline-size: 22px; block-size: 22px; }
+/* The Apple apps' Still Pro screen (#613 A2): Get Still Pro over "{price} · Lifetime access", centred, 1px
+   apart, in a 54px button. Line height 1.2 keeps the two lines inside the 54px with 9px padding. */
+.primary.block.pro-buy { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-block-size: 54px; padding: 9px var(--space-4); line-height: 1.2; }
+.pro-buy .pro-buy-title { font-size: calc(16px * var(--text-scale, 1)); font-weight: 600; color: var(--on-blue); }
+.pro-buy .pro-buy-term { font-size: calc(13px * var(--text-scale, 1)); font-weight: 500; color: var(--on-blue-secondary); }
 .still-ui .primary[aria-busy="true"] { cursor: progress; opacity: 0.75; }
 /* Settings Still Pro card (ISS-0032): what the extras hide, by site, then the one-time terms. */
 .value-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }

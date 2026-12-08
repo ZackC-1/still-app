@@ -2,6 +2,8 @@ import { render, screen, fireEvent, cleanup } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import PurchaseView from "./PurchaseView.svelte";
+import AppleProBuyButton from "./AppleProBuyButton.svelte";
+import { serviceIconSrc } from "./service-icons.js";
 import type { PurchaseViewProps } from "./purchase-presentation.js";
 
 afterEach(cleanup);
@@ -494,5 +496,159 @@ describe("Apple purchase screen sign-in to restore", () => {
     render(PurchaseView, { props: apple() });
     expect(buy()).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+  });
+});
+
+// #613 A (owner, 8 Dec 2026, review board comments 1 to 4): the iPhone and Mac apps' Still Pro
+// screen. No intro paragraph; Get Still Pro carries the price and the term on a second line; each
+// list heading is the site's logo, then "{Site} Blocking". The browser variant (not mounted in
+// production) keeps its wording.
+describe("Apple Still Pro screen (#613 A)", () => {
+  const INTRO =
+    "More control over Instagram, Facebook and YouTube. One-time purchase. Lifetime access. No subscription.";
+  const appleControls = [
+    { site: "YouTube", label: "Comments" },
+    { site: "Facebook", label: "Stories" },
+    { site: "Instagram", label: "Stories and Highlights" },
+  ];
+
+  it("A1: the heading is followed directly by the list card, with no intro paragraph", () => {
+    const view = render(PurchaseView, { props: apple() });
+    expect(screen.queryByText(INTRO)).toBeNull();
+    expect(view.container.querySelector(".lede")).toBeNull();
+    const heading = screen.getByRole("heading", { name: "Still Pro" });
+    expect(heading.nextElementSibling).toHaveClass("card", "card-stack");
+    // The existing 16px gap between them.
+    expect(heading.parentElement).toHaveStyle({ gap: "16px" });
+  });
+
+  it("A1: the browser variant keeps its intro paragraph", () => {
+    render(PurchaseView, { props: browser() });
+    expect(screen.getByText(INTRO)).toHaveClass("lede");
+  });
+
+  it("A2: Get Still Pro is two lines, the verified App Store price unchanged, a middle dot, then Lifetime access", async () => {
+    const props = apple({ offer: { price: "€9,99", verified: true } });
+    render(PurchaseView, { props });
+    const button = buy()!;
+    expect(button).toHaveClass("primary", "block", "pro-buy");
+    const lines = [...button.children];
+    expect(lines.map((line) => line.className)).toEqual(["pro-buy-title", "pro-buy-term"]);
+    expect(lines.map((line) => line.textContent)).toEqual([
+      "Get Still Pro",
+      "€9,99 · Lifetime access",
+    ]);
+    // The name is the action; the price line describes it.
+    expect(button).toHaveAccessibleName("Get Still Pro");
+    expect(button).toHaveAccessibleDescription("€9,99 · Lifetime access");
+    await fireEvent.click(button);
+    expect(props.native.onBuy).toHaveBeenCalledOnce();
+  });
+
+  it("A2: the price is shown exactly as the host supplies it", () => {
+    render(PurchaseView, { props: apple({ offer: { price: "US$ 9.99", verified: true } }) });
+    expect(buy()!.querySelector(".pro-buy-term")!.textContent).toBe(
+      "US$ 9.99 · Lifetime access",
+    );
+  });
+
+  it("A2: a failed purchase offers the same two-line button again", () => {
+    render(PurchaseView, { props: apple({ purchase: { state: "failed", notCharged: true } }) });
+    expect(buy()!.querySelector(".pro-buy-term")!.textContent).toBe(
+      "verified fixture · Lifetime access",
+    );
+  });
+
+  it("A2: the waiting state stays one line", () => {
+    render(PurchaseView, { props: apple({ purchase: { state: "pending" } }) });
+    const waiting = screen.getByRole("button", { name: "Waiting for Apple…" });
+    expect(waiting.textContent).toBe("Waiting for Apple…");
+    expect(waiting.children).toHaveLength(0);
+    expect(waiting).not.toHaveClass("pro-buy");
+    expect(buy()).toBeNull();
+    expect(document.body).not.toHaveTextContent("Lifetime access");
+  });
+
+  it("A2: every other state is as before", () => {
+    render(PurchaseView, { props: apple() });
+    expect(screen.getByRole("button", { name: "Restore purchase" })).toBeVisible();
+    expect(screen.getByText("Payment is handled by Apple.")).toBeVisible();
+    cleanup();
+    render(PurchaseView, {
+      props: apple({ access: { state: "purchased", verified: true } }),
+    });
+    expect(screen.getByText("You have Still Pro.")).toBeVisible();
+    expect(buy()).toBeNull();
+    expect(document.body).not.toHaveTextContent("Lifetime access");
+  });
+
+  it("A2: the browser variant keeps its one-line Get Still Pro", () => {
+    render(PurchaseView, { props: browser() });
+    const button = buy()!;
+    expect(button.textContent).toBe("Get Still Pro");
+    expect(button).not.toHaveClass("pro-buy");
+    expect(button.children).toHaveLength(0);
+  });
+
+  it("A3: each heading is the site's 22px logo, decorative, then {Site} Blocking, in site order", () => {
+    const view = render(PurchaseView, { props: apple({ controls: appleControls }) });
+    const headings = [...view.container.querySelectorAll(".offer-site")];
+    expect(headings.map((heading) => heading.textContent)).toEqual([
+      "Instagram Blocking",
+      "Facebook Blocking",
+      "YouTube Blocking",
+    ]);
+    for (const [index, heading] of headings.entries()) {
+      expect(heading).toHaveClass("offer-site", "with-logo");
+      const logo = heading.firstElementChild!;
+      expect(logo.tagName).toBe("IMG");
+      expect(logo).toHaveAttribute("alt", "");
+      expect(logo.getAttribute("src")).toBe(
+        serviceIconSrc[(["instagram", "facebook", "youtube"] as const)[index]!],
+      );
+    }
+    expect(view.container).not.toHaveTextContent("Options");
+    // The list items, their grid and the 10px group gap are unchanged.
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "Stories and Highlights",
+      "Stories",
+      "Comments",
+    ]);
+    expect(view.container.querySelector(".card-stack > div")).toHaveStyle({ gap: "10px" });
+    expect(view.container.querySelectorAll("ul.offer-list")).toHaveLength(3);
+  });
+
+  it("A3: the browser variant keeps {Site} Blocking Options with no logo", () => {
+    const view = render(PurchaseView, { props: browser({ controls: appleControls }) });
+    expect([...view.container.querySelectorAll(".offer-site")].map((h) => h.textContent)).toEqual([
+      "Instagram Blocking Options",
+      "Facebook Blocking Options",
+      "YouTube Blocking Options",
+    ]);
+    expect(view.container.querySelector(".offer-site img")).toBeNull();
+    expect(view.container.querySelector(".with-logo")).toBeNull();
+  });
+});
+
+describe("AppleProBuyButton without a price (#613 A2)", () => {
+  it.each([undefined, "", "  "])("renders line 1 alone for %j", async (price) => {
+    const onclick = vi.fn();
+    render(AppleProBuyButton, { props: { price, onclick } });
+    const button = screen.getByRole("button", { name: "Get Still Pro" });
+    expect([...button.children].map((line) => line.className)).toEqual(["pro-buy-title"]);
+    expect(button.textContent).toBe("Get Still Pro");
+    expect(button).not.toHaveAttribute("aria-describedby");
+    await fireEvent.click(button);
+    expect(onclick).toHaveBeenCalledOnce();
+  });
+
+  it("is disabled when the screen says so", () => {
+    render(AppleProBuyButton, { props: { price: "verified fixture", disabled: true, onclick: vi.fn() } });
+    expect(screen.getByRole("button", { name: "Get Still Pro" })).toBeDisabled();
+  });
+
+  it("writes no price of its own", () => {
+    const source = readFileSync(`${import.meta.dirname}/AppleProBuyButton.svelte`, "utf8");
+    expect(source).not.toMatch(/[$€£¥]\s?\d|\d[.,]\d\d/);
   });
 });

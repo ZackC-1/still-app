@@ -308,6 +308,119 @@ test.describe("the V3 bundle in WebKit over file://", () => {
     });
   }
 
+  // #613 A2 and A3 (review board, 8 Dec 2026): the Still Pro screen's two-line Get Still Pro and its
+  // logo headings, computed in WebKit with the bundle's own stylesheet, in light and in dark. The
+  // markup is exactly what AppleProBuyButton.svelte and StaticProControlList.svelte render (pinned
+  // in PurchaseView.test.ts); this bundle has no paid producer, so the screen itself is not reachable.
+  for (const platform of ["ios", "macos"] as const) {
+    for (const theme of ["light", "dark"] as const) {
+      test(`Still Pro screen on ${platform}, ${theme}: the two-line Get Still Pro and the logo headings`, async () => {
+        const { page, errors } = await open(false, platform);
+        await expect(page.getByRole("heading", { name: "Still is active" })).toBeVisible();
+        const drawn = await page.evaluate((theme) => {
+          document.documentElement.dataset.theme = theme;
+          const host = document.createElement("main");
+          host.className = "still-ui ob";
+          host.dataset.host = "apple";
+          host.innerHTML = [
+            '<section class="card card-stack"><div><p class="offer-site with-logo"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="">Instagram Blocking</p><ul class="offer-list"><li>Stories and Highlights</li></ul></div></section>',
+            '<div class="ob-actions"><button type="button" class="primary block pro-buy" aria-label="Get Still Pro"><span class="pro-buy-title">Get Still Pro</span><span class="pro-buy-term">$9.99 \u00b7 Lifetime access</span></button></div>',
+          ].join("");
+          document.body.append(host);
+          /** A token's computed colour, resolved the way the button's own colours are. */
+          const token = (name: string) => {
+            const probe = document.createElement("span");
+            probe.style.color = `var(${name})`;
+            host.append(probe);
+            const value = getComputedStyle(probe).color;
+            probe.remove();
+            return value;
+          };
+          const button = host.querySelector<HTMLElement>(".pro-buy")!;
+          const [title, term] = [...button.children] as HTMLElement[];
+          const heading = host.querySelector<HTMLElement>(".offer-site")!;
+          const logo = heading.querySelector("img")!;
+          const b = getComputedStyle(button);
+          const t = getComputedStyle(title!);
+          const d = getComputedStyle(term!);
+          const h = getComputedStyle(heading);
+          const titleBox = title!.getBoundingClientRect();
+          const termBox = term!.getBoundingClientRect();
+          const buttonBox = button.getBoundingClientRect();
+          return {
+            tokens: {
+              blue: token("--still-blue"),
+              onBlue: token("--on-blue"),
+              onBlue2: token("--on-blue-secondary"),
+              ink: token("--ink"),
+            },
+            button: {
+              height: Math.round(buttonBox.height),
+              fullWidth: Math.round(buttonBox.width) === Math.round(button.parentElement!.getBoundingClientRect().width),
+              minHeight: b.minHeight,
+              padding: [b.paddingTop, b.paddingRight, b.paddingBottom, b.paddingLeft],
+              display: b.display,
+              direction: b.flexDirection,
+              align: b.alignItems,
+              justify: b.justifyContent,
+              gap: b.rowGap,
+              radius: b.borderTopLeftRadius,
+              background: b.backgroundColor,
+              lineGap: Math.round((termBox.top - titleBox.bottom) * 10) / 10,
+              centred:
+                Math.abs(titleBox.left + titleBox.width / 2 - (buttonBox.left + buttonBox.width / 2)) < 1 &&
+                Math.abs(termBox.left + termBox.width / 2 - (buttonBox.left + buttonBox.width / 2)) < 1,
+            },
+            title: { size: t.fontSize, weight: t.fontWeight, color: t.color },
+            term: { size: d.fontSize, weight: d.fontWeight, color: d.color },
+            heading: {
+              display: h.display,
+              align: h.alignItems,
+              gap: h.columnGap,
+              margin: [h.marginTop, h.marginRight, h.marginBottom, h.marginLeft],
+              size: h.fontSize,
+              weight: h.fontWeight,
+              color: h.color,
+              logo: [logo.getBoundingClientRect().width, logo.getBoundingClientRect().height, getComputedStyle(logo).flexShrink],
+              logoFirst: heading.firstChild === logo,
+            },
+          };
+        }, theme);
+        expect(drawn.tokens.onBlue).not.toBe(drawn.tokens.blue);
+        expect(drawn.button).toEqual({
+          height: 54,
+          fullWidth: true,
+          minHeight: "54px",
+          padding: ["9px", "16px", "9px", "16px"],
+          display: "flex",
+          direction: "column",
+          align: "center",
+          justify: "center",
+          gap: "1px",
+          radius: "16px",
+          background: drawn.tokens.blue,
+          lineGap: 1,
+          centred: true,
+        });
+        expect(drawn.title).toEqual({ size: "16px", weight: "600", color: drawn.tokens.onBlue });
+        expect(drawn.term).toEqual({ size: "13px", weight: "500", color: drawn.tokens.onBlue2 });
+        expect(drawn.heading).toEqual({
+          display: "flex",
+          align: "center",
+          gap: "8px",
+          margin: ["4px", "0px", "6px", "0px"],
+          size: "14px",
+          weight: "600",
+          color: drawn.tokens.ink,
+          logo: [22, 22, "0"],
+          logoFirst: true,
+        });
+        expect(errors).toEqual([]);
+        await page.context().close();
+      });
+    }
+  }
+
   // The site list is one card whose dividers sit directly between the rows (owner, 19 Oct): on the
   // iPhone 55px rows, 56px per site and a 223px card; the Mac keeps its 12.5% tighter rows (52px),
   // so 53px per site and a 211px card. Measured in WebKit, the engine of the app's web view.
