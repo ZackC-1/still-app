@@ -126,12 +126,12 @@ Must not change: the database sales admission stays; an owner of Still Pro is re
 handoff; sign-out or account change mid-request stops the checkout before a session is created; one
 open checkout per account; the returned session is verified as Still's own product and price.
 
-Measurement (owner approved 8 Dec 2026): the protected deploy applies only main commits, and the
-sandbox route is `qa-sandbox-create-web-checkout`. Sequence: `baseline-only` readiness, deploy
-current main to the QA sandbox and time a handful of test-mode checkouts with a QA account (before),
-merge, deploy the new main and time again (after). Before merge, the pull request carries local
-before/after timings with a stubbed provider and the QA "before" number; the QA "after" number is
-added after merge. No live checkout, no payment. Then deploy to production through the protected
+Measurement: the QA sandbox shares the production database project, so creating test checkouts there
+would write production rows; it is not used. Before and after numbers come from a local run of main's
+handler and the new handler with a stubbed provider and auth endpoint whose latencies are calibrated
+from measured, write-free round trips (the public auth health endpoint and an unauthenticated provider
+request), plus exact counts of auth confirmations, provider calls and database calls. After merge,
+the new per-step server log shows real timings. No live checkout, no payment. Then deploy to production through the protected
 `purchase-functions` operation: plan-only, read the plan, then apply. It refuses while any migration
 is unapplied, and a change to the shared checkout code also redeploys `complete-web-checkout` and the
 payment webhook. The server half does not depend on 3.1.0; only the Chrome warm-up ships with it.
