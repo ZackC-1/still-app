@@ -28,6 +28,12 @@ node scripts/release/version.mjs check                  # exits 1 if any consume
 node scripts/release/version.mjs sync                   # rewrite consumers from version.json
 ```
 
+A new `extension` or `apple` version cannot sell Still Pro until the production sales policy admits
+it, and the policy matches the version string exactly. Add the version to the sales list in the same
+change and apply it to production before any store submission: follow
+[Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
+`pnpm test:release` fails while `version.json` is missing from the reviewed list.
+
 `appleBuild` only ever goes up and is never reset when `apple` changes. A test reads every committed
 revision of `version.json` and fails if the number ever fell. Every App Store Connect upload needs a
 build number higher than anything already uploaded for the app, so bump it before each archive, even

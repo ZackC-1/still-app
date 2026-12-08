@@ -9,9 +9,10 @@ transaction. Its benefits are exactly `facebook.reels`, `instagram.reels`, `tikt
 `youtube.shorts`, approved by the owner on 21 October 2026. Subsequent on/off operations preserve
 that cutoff. They never modify rights, purchase records, settings, roles or sandbox policy rows.
 
-The owner-confirmed planned admission list (21 October 2026) is Chrome and Firefox desktop
-`3.0.0`, Apple mobile/macOS hosts `3.0`. QA may require different final version numbers.
-Android is excluded. **The on operation remains provisional and refuses production apply**
+The admission list is every released version that may sell: Chrome and Firefox desktop `3.0.0`
+and `3.0.1`, Apple mobile/macOS hosts `3.0` and `3.0.1`. The launch versions were confirmed by the
+owner on 21 October 2026; `3.0.1` was added on 8 December 2026. QA may require different final
+version numbers. Android is excluded. **The on operation remains provisional and refuses production apply**
 until the final packaged version strings have been checked against this list and the provisional
 reason is removed in a reviewed change. It can be planned and rehearsed before that gate clears.
 The off operation remains available independently so a release hold cannot prevent stopping sales.
@@ -21,6 +22,32 @@ exact body and cutoff in its summary, then request apply of that same plan throu
 environment. Migrations and function lists remain empty. The plan binds the SQL and verification
 bytes by hash. The operation checks the expected revision under the policy advisory lock; a stale
 revision or a body differing from the reviewed plan rolls back without writes.
+
+## Every new version must be admitted before it ships
+
+Each client sends its own version string with a Buy (the extension manifest version; the Apple
+apps' marketing version) and the match against the list is exact. A version that is not listed has
+every Buy refused before any charge, with "Still Pro couldn't be bought right now. Nothing was
+charged." and one `purchase_failed` with reason `not_allowed`. Version 3.0.1 reached the App Store
+on 3 December 2026 without being listed and could not sell until the list was corrected.
+
+For every version change, in this order:
+
+1. In the same change that edits `version.json`, append the new version for all four surfaces to
+   `PRODUCTION_SALES_BUILDS` in `scripts/backend/deploy/operations.mjs` and to the `v_template` of
+   both `production-sales-policy-on.sql` and `production-sales-policy-off.sql`, and update the two
+   pinned hashes. Keep every earlier version: people stay on an old version for weeks. CI refuses a
+   `version.json` the list does not admit (`pnpm test:release`, or
+   `node scripts/release/sales-admission.mjs check`).
+2. Apply `production-sales-policy` with `policy_mode=on` through the protected workflow below.
+3. Before submitting a package to any store, confirm what production serves:
+   `node scripts/release/sales-admission.mjs live <production project origin>`. It must print
+   "production admits this version on every surface". A merged list that was never applied still
+   refuses every Buy.
+4. After the version is live, read `purchase_failed` with reason `not_allowed` by `app_version` in
+   PostHog. A new version that shows only that outcome is not admitted.
+
+The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change.
 
 `off` stops new sales. It does not revoke paid access, erase the cutoff, interrupt free sync or
 prevent recovery of already-paid checkout attempts. Roll forward with another reviewed revision
