@@ -124,8 +124,30 @@ final class PurchaseManager {
   /// task itself keeps running until StoreKit settles.
   private nonisolated static let purchaseWaitNs: UInt64 = 120_000_000_000
 
+  /// #611: moves on every identity change this file makes (`invalidatePurchaseWarmup`), so a read
+  /// made before one is never reused after it (`StoreIdentityObservation`).
+  private var identityGeneration: UInt64 = 0
+  /// The latest warmed "already has Still Pro" read, and the one in flight with the identity it
+  /// started under. Read-only state: filled by `warmPurchaseChecks`, used once by a purchase.
+  private var warmedOwnership: WarmedOwnershipRead?
+  private var ownershipWarmup: Task<WarmedOwnershipRead, Never>?
+  private var ownershipWarmupIdentity: StoreIdentityObservation?
+
+  /// The tap's own reads, handed to `purchaseStillPro` so it does not make them again (#611). Used
+  /// there only while `identity` still holds (`ApplePurchasePreparation.reusable`).
+  struct PreparedPurchase {
+    let identity: StoreIdentityObservation
+    let preflightRead: ReceiptRead
+    let package: Package
+    /// The latest sellable transaction before this charge, for new-purchase attribution.
+    let before: (Bool, String?)
+    let ownership: Task<WarmedOwnershipRead, Never>?
+    let timer: PurchaseStepTimer
+  }
+
   /// Privacy-safe purchase diagnostics for device QA (ISS-0136): outcomes, error domains and codes,
-  /// receipt states. Never a transaction, account, device or customer identifier.
+  /// receipt states, and per-step durations (#611: step names and milliseconds only, one summary
+  /// line per purchase attempt). Never a transaction, account, device or customer identifier.
   private static var purchaseLog: Logger {
     Logger(subsystem: Bundle.main.bundleIdentifier ?? "still", category: "purchase")
   }
@@ -189,6 +211,7 @@ final class PurchaseManager {
       return
     }
     guard !isConfigured else { return }
+    invalidatePurchaseWarmup()
     Purchases.logLevel = .warn
     Purchases.configure(with: Configuration.Builder(withAPIKey: key).build())
     isConfigured = true
@@ -206,6 +229,8 @@ final class PurchaseManager {
       return
     }
     currentAppUserID = appUserID
+    invalidatePurchaseWarmup()
+    defer { invalidatePurchaseWarmup() } // the re-key settles (or not) across the await below
     if !isConfigured {
       // Launch configure was skipped (should not happen in production ordering) — configure
       // directly with the identity rather than anonymous-then-login.
@@ -230,9 +255,82 @@ final class PurchaseManager {
   /// purchase to the fresh anonymous customer).
   func reset() async {
     currentAppUserID = nil
+    invalidatePurchaseWarmup()
     guard isConfigured else { return }
     _ = await Self.awaitSettled { done in
       Purchases.shared.logOut { _, error in done(error == nil) }
+    }
+    invalidatePurchaseWarmup()
+  }
+
+  // MARK: - Purchase warm-up (#611)
+
+  /// Monotonic nanoseconds for the purchase timing and the warm-up's age.
+  private nonisolated static func monotonicNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+  /// The store identity as it is now, read without changing it; nil before configuration.
+  private func storeIdentity() -> StoreIdentityObservation? {
+    guard isConfigured else { return nil }
+    return StoreIdentityObservation(generation: identityGeneration, signedInAppUserID: currentAppUserID,
+      storeAppUserID: Purchases.shared.appUserID, storeIsAnonymous: Purchases.shared.isAnonymous)
+  }
+
+  /// Forget every warmed read: called on every identity change this file makes, before and after.
+  private func invalidatePurchaseWarmup() {
+    identityGeneration &+= 1
+    warmedOwnership = nil
+    ownershipWarmup = nil
+    ownershipWarmupIdentity = nil
+  }
+
+  /// #611: start the "already has Still Pro" read early, when the Still Pro screen asks for the offer
+  /// (and again at the tap, which asks for it too), so the tap finds it ready. READ-ONLY: it reads the
+  /// identity's anonymous flag and the store SDK's customer record, and only on an identity that is
+  /// already account-free and anonymous. It never logs out, re-keys or repairs an identity; only a
+  /// deliberate purchase may (`ensureAnonymousIdentity`). Returns the read in flight, a new one, or
+  /// nil when a fresh warmed read already exists or the identity may not be warmed.
+  @discardableResult
+  func warmPurchaseChecks() -> Task<WarmedOwnershipRead, Never>? {
+    guard let identity = storeIdentity(), ApplePurchaseWarmup.mayWarm(identity) else { return nil }
+    if let ownershipWarmup, ownershipWarmupIdentity == identity { return ownershipWarmup }
+    let startedAt = Self.monotonicNs()
+    if ApplePurchaseWarmup.reusable(warmedOwnership, at: identity, nowNs: startedAt) { return nil }
+    let task = Task { @MainActor () -> WarmedOwnershipRead in
+      let info = try? await Purchases.shared.customerInfo()
+      let read = WarmedOwnershipRead(identity: identity, startedAtNs: startedAt,
+        sellableEntitled: info.map { Self.sellableEntitlementIsActive(in: $0) })
+      // An identity change meanwhile discards it: it is kept only under the identity it was read on.
+      if self.storeIdentity() == identity { self.warmedOwnership = read }
+      if self.ownershipWarmupIdentity == identity {
+        self.ownershipWarmup = nil
+        self.ownershipWarmupIdentity = nil
+      }
+      return read
+    }
+    ownershipWarmup = task
+    ownershipWarmupIdentity = identity
+    return task
+  }
+
+  /// Run one read and note when it finished, for the per-step purchase timing.
+  private static func timed<T>(_ read: @MainActor () async -> T) async -> (T, UInt64) {
+    let value = await read()
+    return (value, monotonicNs())
+  }
+
+  /// Write an attempt's timing summary to the purchase log, once (step names and milliseconds only).
+  private static func logTiming(_ timer: inout PurchaseStepTimer, _ stop: PurchaseTimingStop) {
+    guard let line = timer.finish(stop, atNs: monotonicNs()) else { return }
+    purchaseLog.notice("purchase: timing \(line, privacy: .public)")
+  }
+
+  /// The latest sellable transaction before a charge, for new-purchase attribution: (known, id).
+  /// Bounded at 3 s; a timeout or an unverified transaction is "not known".
+  private static func preChargeTransaction() async -> (Bool, String?) {
+    await bounded(3_000_000_000, fallback: (false, Optional<String>.none), cancelOnTimeout: true) {
+      guard let latest = await Transaction.latest(for: ApplePurchaseCatalog.stillProV3.productID) else { return (true, nil) }
+      guard case .verified(let transaction) = latest else { return (false, nil) }
+      return (true, String(transaction.id))
     }
   }
 
@@ -459,23 +557,53 @@ final class PurchaseManager {
     }
     unclaimedPurchaseResult = nil
     let task = Task { @MainActor in
-      // Only the sellable product means this device already owns Still Pro (ISS-0132): a historical
-      // purchase must not turn Get Still Pro into a Restore that the server then refuses.
-      let owned = await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation)
-      if owned.status == .entitled {
+      var timer = PurchaseStepTimer(startNs: Self.monotonicNs())
+      // #611: the "already has Still Pro" read starts now too, unless the Still Pro screen's warm-up
+      // already holds a fresh one. Read-only; it never repairs the identity.
+      let ownership = self.warmPurchaseChecks()
+      // #611: the three independent reads run together and every one is awaited before any
+      // decision: the receipt (only the sellable product means this device already owns Still Pro,
+      // ISS-0132, so a historical purchase never turns Get Still Pro into a Restore the server then
+      // refuses), the offer re-read against what the screen showed, and the latest transaction
+      // before this charge (new-purchase attribution, bounded at 3 s).
+      async let ownedRead = Self.timed { await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation) }
+      async let packageRead = Self.timed { await self.stillProPackage() }
+      async let beforeRead = Self.timed { await Self.preChargeTransaction() }
+      let (owned, ownedAt) = await ownedRead
+      let (package, packageAt) = await packageRead
+      let (before, beforeAt) = await beforeRead
+      timer.record(.receipt, fromNs: timer.startNs, toNs: ownedAt)
+      timer.record(.offer, fromNs: timer.startNs, toNs: packageAt)
+      timer.record(.latestTransaction, fromNs: timer.startNs, toNs: beforeAt)
+      timer.record(.reads, fromNs: timer.startNs, toNs: max(ownedAt, packageAt, beforeAt))
+      // The same order as ever: an owner is answered first, then a gone or changed offer.
+      switch ApplePurchasePreparation.firstStop(receiptEntitled: owned.status == .entitled,
+        offerMatches: package.flatMap { self.offering(for: $0) } == offer) {
+      case .alreadyOwned?:
+        Self.logTiming(&timer, .alreadyOwned)
         return ApplePurchaseActionResult(.restored, receipt: owned.status, productId: owned.productID)
-      }
-      guard let fresh = await self.lifetimeOffering(), fresh == offer else {
+      case .offerChanged?:
+        Self.logTiming(&timer, .offerChanged)
         Self.purchaseLog.notice("purchase: unavailable, the sellable offer is gone or changed")
         return ApplePurchaseActionResult(.unavailable)
+      case nil:
+        break
       }
+      guard let package else { return ApplePurchaseActionResult(.unavailable) } // matched above
+      let identityStart = Self.monotonicNs()
       // Deliberate purchase may repair a stale SDK identity; ordinary V3 sign-in never re-keys it.
-      guard self.currentAppUserID == nil, await self.ensureAnonymousIdentity() else {
+      guard self.currentAppUserID == nil, await self.ensureAnonymousIdentity(), let identity = self.storeIdentity() else {
+        Self.logTiming(&timer, .staleIdentity)
         Self.purchaseLog.notice("purchase: refused, the store SDK identity is not verifiably anonymous")
         return ApplePurchaseActionResult(.staleIdentity)
       }
+      timer.record(.identity, fromNs: identityStart, toNs: Self.monotonicNs())
+      // #611: hand over the receipt read, the identity check, the package and the pre-charge
+      // transaction read, so `purchaseStillPro` does not make them again.
+      let prepared = PreparedPurchase(identity: identity, preflightRead: owned, package: package,
+        before: before, ownership: ownership, timer: timer)
       var newPurchaseEvidence: [String: String]?
-      let outcome = await self.purchaseStillPro(expectedOffer: offer, historicalCountsAsOwned: false,
+      let outcome = await self.purchaseStillPro(expectedOffer: offer, historicalCountsAsOwned: false, prepared: prepared,
         onNewPurchase: { newPurchaseEvidence = $0 }, onVerifiedRevocation: onVerifiedRevocation)
       let status = await self.refreshReceiptStatus(onVerifiedRevocation: onVerifiedRevocation)
       let mapped: ApplePurchaseActionOutcome
@@ -606,9 +734,11 @@ final class PurchaseManager {
   private func ensureAnonymousIdentity() async -> Bool {
     guard isConfigured, currentAppUserID == nil else { return false }
     if Purchases.shared.isAnonymous { return true }
+    invalidatePurchaseWarmup()
     _ = await Self.awaitSettled { done in
       Purchases.shared.logOut { _, error in done(error == nil) }
     }
+    invalidatePurchaseWarmup()
     return Purchases.shared.isAnonymous
   }
 
@@ -639,37 +769,85 @@ final class PurchaseManager {
   /// `historicalCountsAsOwned` is false for the V3 purchase (ISS-0132): only the sellable product
   /// and entitlement then stop the purchase as already owned or count as bought, so a historical
   /// `still_sync` holder's Get Still Pro actually reaches Apple. The 2.x purchase keeps both.
+  ///
+  /// `prepared` (#611) carries the V3 tap's own receipt read, identity check, package and
+  /// pre-charge transaction read, made together in `purchasePro`; they are used instead of making
+  /// them again only while the identity they were made under still holds, and anything else
+  /// refuses as a changed identity. The offer comparison, the readiness gate and the fresh server
+  /// sales check still run here on every path.
   func purchaseStillPro(expectedOffer: AppleLifetimeOffering? = nil, historicalCountsAsOwned: Bool = true,
+    prepared: PreparedPurchase? = nil,
     onNewPurchase: (([String: String]) -> Void)? = nil,
     onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> Outcome {
     let startingUserID = currentAppUserID
     let entitlementActive: (CustomerInfo?) -> Bool = historicalCountsAsOwned
       ? Self.proEntitlementIsActive(in:) : Self.sellableEntitlementIsActive(in:)
+    var timer = prepared?.timer ?? PurchaseStepTimer(startNs: Self.monotonicNs())
+    var stop = PurchaseTimingStop.notReady
+    defer { Self.logTiming(&timer, stop) }
+    if let prepared, !ApplePurchasePreparation.reusable(preparedUnder: prepared.identity, current: storeIdentity(),
+      historicalCountsAsOwned: historicalCountsAsOwned) {
+      stop = .staleIdentity
+      Self.purchaseLog.notice("purchase: refused, the store SDK identity changed after the pre-purchase checks")
+      return .staleIdentity
+    }
     // Receipt pre-flight (R14): a device that provably owns Pro never re-enters the purchase or
     // restore machinery — under default transfer semantics a RevenueCat receipt-post from a fresh
     // identity would move the entitlement OFF the account it is attached to. The whole read is
     // kept: whether it was conclusive decides what an entitled receipt after an SDK failure means.
     let preflightRead: ReceiptRead
-    if historicalCountsAsOwned {
+    if let prepared {
+      preflightRead = prepared.preflightRead
+    } else if historicalCountsAsOwned {
+      let start = Self.monotonicNs()
       _ = await refreshReceiptStatus(onVerifiedRevocation: onVerifiedRevocation)
       preflightRead = lastReceiptRead
+      timer.record(.receipt, fromNs: start, toNs: Self.monotonicNs())
     } else {
+      let start = Self.monotonicNs()
       preflightRead = await sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation)
+      timer.record(.receipt, fromNs: start, toNs: Self.monotonicNs())
     }
-    if preflightRead.status == .entitled { return .purchased }
+    if preflightRead.status == .entitled { stop = .alreadyOwned; return .purchased }
     // R15 ordering (review finding, 3 independent reviewers): verify the anonymous identity
     // BEFORE trusting CustomerInfo. A failed prior logOut leaves the SDK keyed to a departed
     // account; probing hasStillPro() against it would return a false `.purchased` — success
     // screen, no charge, no receipt, nothing unlocked — and make the staleIdentity retry
     // permanently unreachable. The CustomerInfo short-circuit is trusted only for a signed-in
-    // session or a VERIFIED anonymous identity.
-    let verifiedAnonymous = startingUserID == nil ? await ensureAnonymousIdentity() : false
-    if startingUserID != nil || verifiedAnonymous {
-      // Already unlocked on this identity; never double-charge.
-      let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil
-      if entitlementActive(info) { return .purchased }
+    // session or a VERIFIED anonymous identity. A prepared purchase verified it in `purchasePro`
+    // under the identity checked unchanged above.
+    let verifiedAnonymous: Bool
+    if prepared != nil {
+      verifiedAnonymous = true
+    } else {
+      let start = Self.monotonicNs()
+      verifiedAnonymous = startingUserID == nil ? await ensureAnonymousIdentity() : false
+      timer.record(.identity, fromNs: start, toNs: Self.monotonicNs())
     }
-    let package = await stillProPackage()
+    if startingUserID != nil || verifiedAnonymous {
+      // Already unlocked on this identity; never double-charge. A prepared purchase may use the
+      // warmed read only if it is fresh and was read under exactly the current identity.
+      let start = Self.monotonicNs()
+      var warmed: WarmedOwnershipRead?
+      if let prepared { warmed = await prepared.ownership?.value ?? warmedOwnership }
+      if prepared != nil, ApplePurchaseWarmup.reusable(warmed, at: storeIdentity(), nowNs: Self.monotonicNs()) {
+        timer.record(.storeOwnershipWarm, fromNs: start, toNs: Self.monotonicNs())
+        warmedOwnership = nil // used once
+        if warmed?.sellableEntitled == true { stop = .alreadyOwned; return .purchased }
+      } else {
+        let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil
+        timer.record(.storeOwnership, fromNs: start, toNs: Self.monotonicNs())
+        if entitlementActive(info) { stop = .alreadyOwned; return .purchased }
+      }
+    }
+    let package: Package?
+    if let prepared {
+      package = prepared.package
+    } else {
+      let start = Self.monotonicNs()
+      package = await stillProPackage()
+      timer.record(.offer, fromNs: start, toNs: Self.monotonicNs())
+    }
     switch PurchaseDecision.readiness(
       isConfigured: isConfigured,
       startingAppUserID: startingUserID,
@@ -684,18 +862,26 @@ final class PurchaseManager {
     case .notConfigured:
       return .failed("not configured")
     case .staleIdentity:
+      stop = .staleIdentity
       return .staleIdentity
     case .identityChanged:
+      stop = .staleIdentity
       return .failed("identity changed")
     }
     guard let package else { return .unavailable }
-    if let expectedOffer, offering(for: package) != expectedOffer { return .unavailable }
+    if let expectedOffer, offering(for: package) != expectedOffer { stop = .offerChanged; return .unavailable }
     // Optional provenance reads precede the fresh sales boundary, so their latency cannot
-    // lengthen the interval between sales admission and the actual SDK charge.
-    let before = onNewPurchase == nil ? (false, Optional<String>.none) : await Self.bounded(3_000_000_000, fallback: (false, Optional<String>.none), cancelOnTimeout: true) {
-      guard let latest = await Transaction.latest(for: ApplePurchaseCatalog.stillProV3.productID) else { return (true, nil) }
-      guard case .verified(let transaction) = latest else { return (false, nil) }
-      return (true, String(transaction.id))
+    // lengthen the interval between sales admission and the actual SDK charge. A prepared purchase
+    // made this read together with its receipt and offer reads.
+    let before: (Bool, String?)
+    if onNewPurchase == nil {
+      before = (false, nil)
+    } else if let prepared {
+      before = prepared.before
+    } else {
+      let start = Self.monotonicNs()
+      before = await Self.preChargeTransaction()
+      timer.record(.latestTransaction, fromNs: start, toNs: Self.monotonicNs())
     }
     // The new-purchase evidence for analytics attribution, from StoreKit's own verified transaction
     // and the pre-charge read above. `sdkID` is the SDK completion's transaction id; nil for a
@@ -716,10 +902,17 @@ final class PurchaseManager {
       guard eligible else { return nil }
       return ["productId": transaction.productID, "bundleId": identity.appBundleId, "signedTransaction": latest.jwsRepresentation]
     }
-    return await NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy(), unavailable: Outcome.unavailable,
+    // The server sales check: always fresh, always last, immediately before the purchase call. It is
+    // never answered from an earlier read, and the warm-up never asks it.
+    let salesStart = Self.monotonicNs()
+    stop = .notForSale
+    let outcome = await NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy(), unavailable: Outcome.unavailable,
                                                      installEnvironment: { await Self.verifiedInstallEnvironment() }) {
+      timer.record(.serverSalesCheck, fromNs: salesStart, toNs: Self.monotonicNs())
       // The policy await must not allow a departed identity to receive this new charge.
-      guard self.currentAppUserID == startingUserID else { return .failed("identity changed") }
+      guard self.currentAppUserID == startingUserID else { stop = .staleIdentity; return .failed("identity changed") }
+      stop = .purchaseCall
+      Self.logTiming(&timer, .purchaseCall)
       do {
         let result = try await Purchases.shared.purchase(package: package)
         if result.userCancelled { return .cancelled }
@@ -760,6 +953,9 @@ final class PurchaseManager {
         }
       }
     }
+    // A refusal at the boundary never reached the charge: its check still gets its duration.
+    if stop == .notForSale { timer.record(.serverSalesCheck, fromNs: salesStart, toNs: Self.monotonicNs()) }
+    return outcome
   }
 
   /// Apple's verified installation environment for the sandbox pre-charge check. Anything short of a
