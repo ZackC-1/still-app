@@ -48,6 +48,10 @@ configuration, exactly like the script. It checks both packages' production envi
 real Vite and WXT loaders and never prints a value; it covers the extension build the phase runs,
 and the prebuilt web bundle is checked through `packages/app-webview/dist/.env-state`, a token-only stamp (never a value) that `pnpm --filter @still/app-webview build` writes. A missing or differing stamp refuses; rebuild the web bundle. Node must be on PATH.
 
+These raw commands also do not ask whether production may sell this version. Before a store archive
+made this way, `node scripts/release/sales-admission.mjs live` must pass (`archive.sh` runs it itself);
+see [production sales policy](../../../docs/release/production-sales-policy.md).
+
 These raw commands do not apply the pinned production access trust. For a store archive, apply it first
 (`node scripts/release/access-trust.mjs apple-apply --backup <empty dir>`, plus `--server-secrets-json <file>`
 once the release is paid; restore with `apple-restore` afterwards) and build the web bundle with the output of `node scripts/release/access-trust.mjs env`, as

@@ -16,15 +16,14 @@
 //
 // `check` runs in CI on every change (scripts/release/release.test.mjs). `live` must pass before a
 // package goes to any store: a list that is merged but not yet applied to production still refuses
-// every Buy. It runs in apps/apple/scripts/archive.sh, in the Chrome release workflow before a
-// store upload, and once a day in .github/workflows/sales-admission-watch.yml. `live` sends the
-// same public question the apps send, with no account, key or identifier, to the pinned production
-// project (or to an https origin given as the next argument). Nothing here writes anywhere or talks
-// to a store.
+// every Buy. Every command that builds a store package asks it first and refuses: package.mjs
+// (Chrome and Firefox by hand), the Chrome release workflow before a store upload, and
+// apps/apple/scripts/archive.sh. `live` sends the same public question the apps send, with no
+// account, key or identifier, to the pinned production project (or to an https origin given as the
+// next argument). Nothing here writes anywhere or talks to a store.
 
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { readVersions } from "./version.mjs";
 
@@ -114,12 +113,20 @@ export async function liveSalesProblems(origin, versions, fetcher = fetch, requi
 }
 
 const USAGE = "usage: sales-admission.mjs check | live [https://project-origin] [--only <surface>=<version>]...\n";
+/** Refuse (throw) unless production can sell the version in version.json on every surface now. */
+export async function assertProductionSells(versions, fetcher = fetch) {
+  const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, versions, fetcher);
+  if (problems.length) throw new Error(`Production cannot sell this version yet: ${problems.join("; ")}.\n${FIX}`);
+}
+
 const FIX = "Add the version to PRODUCTION_SALES_BUILDS and both production-sales-policy SQL templates, then apply it: docs/release/production-sales-policy.md.";
 
 async function main([command, ...rest]) {
   const versions = readVersions();
   const origin = rest[0]?.startsWith("https://") ? rest.shift() : PRODUCTION_SUPABASE_ORIGIN;
   if (command === "check") {
+    // Loaded here only: the packagers import this file and have no use for the deploy tooling.
+    const { PRODUCTION_SALES_BUILDS } = await import("../backend/deploy/operations.mjs");
     const missing = missingSalesAdmissions(versions, PRODUCTION_SALES_BUILDS);
     if (missing.length) {
       process.stderr.write(`The reviewed sales list does not admit ${describeMissing(missing)}. Every Buy on that version would be refused.\n${FIX}\n`);

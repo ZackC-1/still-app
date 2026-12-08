@@ -52,9 +52,9 @@ the list only run when backend files change, which a version edit is not.
   `scripts/release/release.test.mjs` runs that comparison in `pnpm test:release`, which CI runs on
   every change. A version edit without a list edit now fails CI.
 - `scripts/release/sales-admission.mjs live` asks production the public question the apps ask and
-  fails unless sales are on and every surface of the current version is admitted. It runs in
-  `apps/apple/scripts/archive.sh`, in the Chrome release workflow before a store-bound build, and
-  once a day in `.github/workflows/sales-admission-watch.yml`.
+  fails unless sales are on and every surface of the current version is admitted. Every command
+  that builds a store package asks it first and refuses: `apps/apple/scripts/archive.sh`,
+  `scripts/release/package.mjs` and the Chrome release workflow before a store-bound build.
 
 ## Prevention
 

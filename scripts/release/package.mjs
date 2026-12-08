@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 // Reproducible release packages and their hashes. Local only: this never contacts a store.
+// Before building, the command asks production one public question (no account, key or identifier):
+// may this version sell Still Pro? A paid version production does not admit is refused, because
+// every Buy on it would be refused (3.0.1, December 2026). See docs/release/production-sales-policy.md.
 //
 //   node scripts/release/package.mjs --out <dir> [--env VITE_X=value]... [--server-secrets-json <file>] [--allow-dirty]
 //
@@ -42,6 +45,7 @@ import { assertServerGate, paidDeclared, readServerDigests, readStoreTrust, TRUS
 import { readVersions, findMismatches, ROOT } from "./version.mjs";
 import { createZip } from "./zip.mjs";
 import { StoreRefusal } from "./chrome-store.mjs";
+import { assertProductionSells } from "./sales-admission.mjs";
 
 export const PAID_FLAG_FILE = "packages/shared-types/src/entitlement.ts";
 
@@ -298,7 +302,7 @@ export function buildPackages({ out, root = ROOT, env = {}, allowDirty = false, 
   }
 }
 
-function main(argv) {
+async function main(argv) {
   let out;
   let allowDirty = false;
   let serverDigests;
@@ -319,13 +323,14 @@ function main(argv) {
     process.exitCode = 2;
     return;
   }
+  await assertProductionSells(readVersions());
   const manifest = buildPackages({ out, env, allowDirty, serverDigests });
   for (const [name, f] of Object.entries(manifest.files)) process.stdout.write(`${f.sha256}  ${name}\n`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;

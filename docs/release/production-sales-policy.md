@@ -46,19 +46,17 @@ For every version change, in this order:
 4. After the version is live, read `purchase_failed` with reason `not_allowed` by `app_version` in
    PostHog. A new version that shows only that outcome is not admitted.
 
-Step 3 is also enforced where a package leaves the repository, so it cannot be skipped by
-forgetting it:
+Step 3 is also enforced by every command that builds a store package, so it cannot be skipped by
+forgetting it. Each asks production before it builds and refuses a version production does not
+admit:
 
-- `apps/apple/scripts/archive.sh` asks before it builds anything and refuses the archive.
-- The Chrome release workflow asks for `chrome_desktop` at the version being released before it
-  builds a package headed for the store (`upload` and `upload-and-submit`; `package-only` still
-  builds, for testing).
-- `.github/workflows/sales-admission-watch.yml` asks once a day for the version on main and fails
-  when it is not admitted or sales are off. GitHub notifies the owner of the failed run. This is the
-  only automatic check for Firefox, which is uploaded by hand, and for a Mac archive made in Xcode
-  instead of through `archive.sh`.
-
-A failed daily run between merging a version change and applying it is expected; apply the list.
+- `apps/apple/scripts/archive.sh` (the iPhone and iPad archive). It asks about all four surfaces, so
+  it also answers for the Mac app, which ships the same version from a raw `xcodebuild archive`.
+  Run `node scripts/release/sales-admission.mjs live` yourself before a Mac archive that is not
+  part of an iPhone release.
+- `scripts/release/package.mjs` (Firefox, and Chrome by hand).
+- The Chrome release workflow, for `chrome_desktop` at the version being released, on `upload` and
+  `upload-and-submit` runs. A `package-only` run still builds, for testing.
 
 The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change.
 

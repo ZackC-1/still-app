@@ -9,7 +9,7 @@ import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
 import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
-import { describeMissing, liveSalesProblems, missingSalesAdmissions, onlyOption, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
+import { assertProductionSells, describeMissing, liveSalesProblems, missingSalesAdmissions, onlyOption, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -177,22 +177,27 @@ test("the live check passes only on a production policy that is on and admits ev
   assert.equal(calls.length, asked);
 });
 
-test("every path a package takes to a store asks production first, and a daily run keeps asking", () => {
+test("every command that builds a store package asks production first and refuses", async () => {
   const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-  // Apple: before anything is built.
+  // Apple: before anything is built. The question covers all four surfaces, so the Mac app, which
+  // ships the same version from a raw archive, is asked about here too.
   const archive = read("apps/apple/scripts/archive.sh");
   const asks = archive.indexOf('node "$REPO/scripts/release/sales-admission.mjs" live\n');
   assert.ok(asks > 0 && asks < archive.indexOf("pnpm --filter @still/app-webview build"), "archive.sh must ask before it builds");
-  // Chrome: chrome-workflow.test.mjs pins the step. Firefox is uploaded by hand: its runbook step and the daily run cover it.
+  // Chrome and Firefox by hand: the packaging command asks before it builds.
+  const packager = read("scripts/release/package.mjs");
+  const main = packager.slice(packager.indexOf("async function main(argv)"));
+  const packagerAsks = main.indexOf("await assertProductionSells(readVersions());");
+  assert.ok(packagerAsks > 0 && packagerAsks < main.indexOf("buildPackages({"), "package.mjs must ask before it builds");
+  // The Chrome release workflow: chrome-workflow.test.mjs pins its step.
   for (const runbook of ["01-apple-app-store.md", "02-chrome-web-store.md", "03-firefox-amo.md"])
     assert.ok(read(`docs/release/${runbook}`).includes("sales-admission.mjs live"), `${runbook} lost the pre-submission check`);
-  // The daily run: scheduled, main only, read-only, and nothing that could hold or reach a credential.
-  const watch = read(".github/workflows/sales-admission-watch.yml");
-  assert.match(watch, /\n  schedule:\n    - cron: "\d+ \d+ \* \* \*"\n/);
-  assert.ok(watch.includes("\npermissions:\n  contents: read\n"));
-  assert.ok(watch.includes("    if: github.ref == 'refs/heads/main'\n"));
-  assert.ok(watch.includes("        run: node scripts/release/sales-admission.mjs live\n"));
-  for (const forbidden of ["secrets.", "vars.", "environment:", "id-token", "continue-on-error", "pnpm", "npm "]) assert.ok(!watch.includes(forbidden), forbidden);
+  // What those commands call: silent when production sells, a refusal that names the gap when not.
+  const versions = { extension: "3.0.1", apple: "3.0.1", appleBuild: 16, paidTier: true };
+  const serve = (builds) => async () => ({ status: 200, json: async () => ({ schema: 1, environment: "production", revision: 2, salesEnabled: true, builds }) });
+  await assertProductionSells(versions, serve(requiredSalesBuilds(versions)));
+  await assert.rejects(assertProductionSells(versions, serve([])), /Production cannot sell this version yet: revision 2 does not admit chrome_desktop 3\.0\.1/);
+  await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), /could not be read/);
 });
 
 // ---- the build counter only goes up ----
