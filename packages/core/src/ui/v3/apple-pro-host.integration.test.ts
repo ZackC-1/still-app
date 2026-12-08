@@ -494,6 +494,34 @@ describe("Apple settings to real native Pro screen integration", () => {
   });
 });
 
+// #613 "verify only" (owner comment 16: "can this deep link to step 2 of the iphone purchase
+// flow?"): Safari's Get Still Pro opens still://pro (pinned on the Safari side in ext-safari's
+// app-handoff and safari-v3-handoff tests, iPhone and Mac); here the app takes that route straight
+// to the Still Pro screen, step 2, with the price inside Get Still Pro and nothing bought yet.
+describe("still://pro, the Safari Get Still Pro hand-off, opens the Still Pro screen", () => {
+  it.each([
+    ["iPhone", { ok: true, platform: "ios", extensionStatus: "enabled", enableLocation: "settingsAppSafariExtensionPage" }],
+    ["Mac", { ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings" }],
+  ] satisfies [string, SafariSetupObservation][])("%s", async (_name, observation) => {
+    const f = await compose({ observeSetup: async () => observation });
+    expect(screen.queryByRole("heading", { name: "Still Pro", level: 1 })).toBeNull();
+    f.setRoute(70);
+    window.dispatchEvent(new Event("still:route"));
+    await waitFor(() => expect(f.acknowledgments).toContain(70));
+    expect(await screen.findByRole("heading", { name: "Still Pro", level: 1 })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Close" })).toBeVisible();
+    const buy = await waitFor(() => {
+      const found = screen
+        .getAllByRole("button", { name: "Get Still Pro" })
+        .find((button) => button.classList.contains("pro-buy"));
+      expect(found).toBeDefined();
+      return found!;
+    });
+    expect(buy).toHaveAccessibleDescription("€9.99 · Lifetime access");
+    expect(f.purchase).not.toHaveBeenCalled();
+  });
+});
+
 describe("a conclusive no-purchase Restore (App Review's fresh account)", () => {
   it("the Settings card's Restore says no purchase was found, never verify again", async () => {
     const f = await compose();
