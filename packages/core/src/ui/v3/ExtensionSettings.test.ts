@@ -214,7 +214,7 @@ describe("controlled D03 extension settings", () => {
     view.unmount();
   });
 
-  it("puts the last sync time on the synced line under the address, the one place it appears", async () => {
+  it("puts the last sync time on the heading row, right of Settings sync, the one place it appears (#613 E)", async () => {
     const { props } = await fixture();
     const syncedAt = Date.now();
     props.sync.account = {
@@ -231,11 +231,14 @@ describe("controlled D03 extension settings", () => {
     );
     expect(formatSyncTime(new Date(syncedAt))).toMatch(/^Today at /);
     expect(document.querySelectorAll("time")).toHaveLength(1);
-    // The address line comes first, the synced line under it.
+    // #613 E (owner, 8 Dec): the status shares the heading row; the address row follows it.
+    const heading = within(card).getByRole("heading", { name: "Settings sync" });
+    expect(status.parentElement).toBe(heading.parentElement);
     const address = within(card).getByText("fixture@still.test");
     expect(
-      address.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING,
+      status.compareDocumentPosition(address) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(card.querySelector(".status-line")).toBeNull();
 
     props.sync.account = { ...props.sync.account, lastSyncedAt: null };
     await view.rerender(props);

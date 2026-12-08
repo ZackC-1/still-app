@@ -205,20 +205,22 @@ describe("Safari V3 popup: what is never offered", () => {
       expect(screen.queryByRole("button", { name })).toBeNull();
   });
 
-  it.each(["ios", "mac"])("%s signed in: the synced line carries the time the Still app reported", async (platform) => {
+  it.each(["ios", "mac"])("%s signed in: the heading row's synced status carries the time the Still app reported", async (platform) => {
     // Owner, 19 Oct: "Synced · Today at 2:10 PM" on the iPhone sheet and the Mac popover, as in the
-    // app. The time is the app's own, read from the App Group account status.
+    // app. The time is the app's own, read from the App Group account status. Since #613 G (owner,
+    // 8 Dec) it sits on the "Settings sync" heading row, as on the Settings card.
     const syncedAt = Date.now() - 60_000;
     await open("atomic", { platform, signedIn: true, lastSyncedAt: syncedAt });
     const time = await waitFor(() => {
-      const found = document.querySelector<HTMLTimeElement>(".status-line time");
+      const found = document.querySelector<HTMLTimeElement>(".offer-head > .sync-head-status time");
       expect(found).not.toBeNull();
       return found!;
     });
     expect(time.getAttribute("datetime")).toBe(new Date(syncedAt).toISOString());
     expect(time.textContent).toBe(formatSyncTime(new Date(syncedAt)));
     expect(time.textContent).toMatch(/^Today at /);
-    expect(time.closest(".status-line")!.textContent!.replace(/\s+/g, " ")).toContain(` · `);
+    expect(time.closest(".sync-head-status")!.textContent!.replace(/\s+/g, " ")).toContain(` · `);
+    expect(document.querySelector(".status-line")).toBeNull();
   });
 
   it.each(["ios", "mac"])("%s configured build with modern sync: V3 over the atomic record, the account read-only (the app owns it)", async (platform) => {

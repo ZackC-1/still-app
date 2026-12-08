@@ -333,6 +333,19 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
    Sign in when signed out. A long address wraps under its own line; the tag never shrinks. */
 .account-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
 .account-line > .account-address { min-inline-size: 0; overflow-wrap: anywhere; }
+/* #613 E and G (owner, 8 Dec): signed in, the Still Pro tag sits at the right edge of the address
+   row, on the Settings sync card and in the popups. The card's address row is 16px, weight 500, in
+   the ink colour (.synced); the popups' is 14px (.sync-row-account). */
+.account-line > .still-pro-tag { margin-inline-start: auto; }
+.card-stack.sync .account-line { font-size: calc(16px * var(--text-scale, 1)); }
+.sync-row-account { margin: 2px 0 0; font-size: calc(14px * var(--text-scale, 1)); font-weight: 500; line-height: 1.4; color: var(--ink); }
+/* The signed-in heading row's sync status (SyncHeadStatus): 13px, the glyph 6px before the words.
+   Success is the success-green check, "Synced" in the ink and the time in the secondary ink; in
+   progress, the spinner and the words are all the secondary ink. */
+.sync-head-status { display: inline-flex; align-items: center; gap: 6px; font-size: calc(13px * var(--text-scale, 1)); line-height: 1.4; color: var(--ink); }
+.sync-head-status > .glyph { display: inline-flex; flex: none; color: var(--status-success); }
+.sync-head-status[data-tone="pending"], .sync-head-status[data-tone="pending"] > .glyph { color: var(--ink-secondary); }
+.sync-head-status[data-tone="pending"] > .glyph { animation: still-spin 900ms linear infinite; }
 /* Line height 1.4 as on the canvas (the tag box is 20.8px tall at 12px), so the heading row it sits
    on keeps the canvas height. "Still Pro on this device" is the neutral boxed tag; only "Still Pro
    User" (StillProTag kind "account") is green. */
@@ -442,7 +455,7 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 
 @media (prefers-reduced-motion: reduce) {
   .still-ui *, .still-ui *::before, .still-ui *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
-  .status-line[data-tone="pending"] .glyph { animation: none; }
+  .status-line[data-tone="pending"] .glyph, .sync-head-status[data-tone="pending"] > .glyph { animation: none; }
 }
 
 /* Safari actions keep their destination caption directly below their own button. */

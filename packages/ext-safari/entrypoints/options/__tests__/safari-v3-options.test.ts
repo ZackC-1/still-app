@@ -257,9 +257,10 @@ describe("Safari V3 settings page", () => {
     await open("atomic", true);
     await waitFor(() => expect(screen.getByText("person@example.invalid")).toBeTruthy());
     for (const name of ["Sign out", "Delete account", "Sign in"]) expect(screen.queryByRole("button", { name })).toBeNull();
-    // The synced line carries the app's reported time, as on the popup and the app itself.
+    // The synced status carries the app's reported time, as on the popup and the app itself; it
+    // sits on the card's heading row (#613 E).
     const time = await waitFor(() => {
-      const found = document.querySelector<HTMLTimeElement>('[data-still-card="sync"] .status-line time');
+      const found = document.querySelector<HTMLTimeElement>('[data-still-card="sync"] .offer-head > .sync-head-status time');
       expect(found).not.toBeNull();
       return found!;
     });

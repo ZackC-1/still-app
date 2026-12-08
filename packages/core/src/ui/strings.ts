@@ -271,7 +271,8 @@ export const STRINGS = {
     // rather than advertising an account (the host app carries the invitation instead).
     deviceOnly: "Settings are saved on this device.",
     pending: "Getting Still ready.",
-    syncing: "Syncing your settings.",
+    // Owner (8 Dec, #613 I): one word, no stop, beside the spinner on the heading row.
+    syncing: "Syncing",
     // Owner (19 Oct): one word; the time after it says when ("Synced · Today at 2:10 PM").
     synced: "Synced",
     checking: "Checking sync…",
