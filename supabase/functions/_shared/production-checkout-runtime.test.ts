@@ -371,11 +371,11 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
 }
 const reset = (c: Composed) => { for (const key of Object.keys(c.counts) as (keyof Composed["counts"])[]) c.counts[key] = 0; c.rpcCalls.length = 0; c.logs.length = 0; };
 
-Deno.test("#612 a new checkout makes 8 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
+Deno.test("#612 a new checkout makes 4 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
   await withComposed({},async c => {
     const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
     assertEquals(first.checkout_url,CHECKOUT);
-    assertEquals(c.counts,{ auth:8,stripe:2,posts:1,revenuecat:1,sql:9 });
+    assertEquals(c.counts,{ auth:4,stripe:2,posts:1,revenuecat:1,sql:9 });
     assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation","begin_access_observation","read_linked_apple_transactions",
       "commit_access_observation","confirm_access_observation","production_claim_checkout_creation","production_bind_checkout_session","production_claim_checkout_creation"]);
   });
@@ -384,7 +384,7 @@ Deno.test("#612 a new checkout makes 8 account confirmations, 2 payment provider
     await handleProductionCheckout(await request(),c.runtime,false);
     c.forgetOperation(); reset(c);
     assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
-    assertEquals(c.counts,{ auth:8,stripe:1,posts:1,revenuecat:1,sql:9 });
+    assertEquals(c.counts,{ auth:4,stripe:1,posts:1,revenuecat:1,sql:9 });
   });
 });
 
@@ -404,6 +404,24 @@ Deno.test("#612 an account that already owns Still Pro is refused before a new p
     assertEquals((await response.json()).error,"already_entitled");
     assertEquals([c.counts.stripe,c.counts.posts],[0,0]);
     assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+  });
+});
+
+Deno.test("#612 a sign-out or account change at any point stops the checkout at the next kept confirmation", async () => {
+  // confirmations = how many live confirmations succeed before Auth stops confirming the account.
+  // Kept confirmations: 1 start, 2 before the one-way claim, 3 immediately before the payment session
+  // is created, 4 after it is created and before its address is returned.
+  for (const [confirmations,status,claims,posts] of [[0,403,0,0],[1,502,0,0],[2,502,1,0],[3,502,1,1]] as const) {
+    await withComposed({ confirmations },async c => {
+      const response = await handleProductionCheckout(await request(),c.runtime,false);
+      assertEquals(response.status,status,`after ${confirmations}`);
+      assertEquals("checkout_url" in await response.json(),false,`after ${confirmations}`);
+      assertEquals(c.rpcCalls.filter(rpc => rpc === "production_claim_checkout_creation").length,claims,`after ${confirmations}`);
+      assertEquals(c.counts.posts,posts,`after ${confirmations}`);
+    });
+  }
+  await withComposed({ confirmations:4 },async c => {
+    assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
   });
 });
 
@@ -444,7 +462,7 @@ Deno.test("#612 create-web-checkout logs one timing line of step names and milli
     const summary = JSON.parse(lines[0]!);
     assertEquals(Object.keys(summary).sort(),["event","status","steps","total_ms"]);
     assertEquals([summary.event,summary.status,typeof summary.total_ms],["checkout_timing",200,"number"]);
-    assertEquals(summary.steps["auth.confirm"].n,8);
+    assertEquals(summary.steps["auth.confirm"].n,4);
     assertEquals(summary.steps["provider.create"].n,1);
     for (const [step,total] of Object.entries(summary.steps as Record<string,{ n: number; ms: number }>)) {
       assert(/^[a-z_]+(?:\.[a-z_]+)?$/.test(step),step);

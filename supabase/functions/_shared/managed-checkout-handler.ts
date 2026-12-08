@@ -108,16 +108,26 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     if (!input) return jsonResponse(400,{ error: "invalid_checkout_request" });
     const deps = { ...runtime,operations: runtime.operationStore(input.admission,input.analytics) };
     const bearer = req.headers.get("Authorization")!.slice(7);
+    // validUntil is this request's own record of its latest live account confirmation. A failed
+    // confirmation sets it to 0, so every later check in the same request also fails.
     let validUntil = 0;
     const authorize = async () => { validUntil = await authorized(bearer,holder,deps) ?? 0; return validUntil > Date.now(); };
     const isCurrent = () => validUntil > Date.now();
     const canGrant = async () => await authorize() && await runtime.canGrant(holder) && isCurrent();
+    // A NEW checkout confirms the account live four times: here at the start; before the one-way
+    // creation claim, which is never released (a claim left without a payment session would leave the
+    // account's one open checkout unrecoverable); immediately before the payment session is created;
+    // and after it is created, before its address is returned (in processManagedCheckout). The checks
+    // in between reuse the confirmation this same request made a moment earlier; nothing is shared
+    // across requests. The sales gate itself still runs every time.
+    const confirmedEarlier = () => Promise.resolve(isCurrent());
+    const canGrantEarlier = async () => isCurrent() && await runtime.canGrant(holder) && isCurrent();
     if (!await authorize()) return jsonResponse(403,{ error: "confirmed_account_required" });
     try {
       let operation = input.operation ? await deps.operations.read(input.operation,holder) : null;
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
-        if (complete || !await canGrant()) return jsonResponse(403,{ error: runtime.admissionError });
+        if (complete || !await canGrantEarlier()) return jsonResponse(403,{ error: runtime.admissionError });
         operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash);
       }
       if (!scoped(operation,holder,deps)) return unavailable();
@@ -126,20 +136,22 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
       if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
       else if (operation.creation_started_at) recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at));
       else {
-        if (complete || !await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
+        if (complete || !await canGrantEarlier()) return await authorize() ? statusResponse(operation) : unavailable();
         // Refuse a known current account purchase before a NEW payment handoff. An unknown
         // first-customer RC lookup cannot prove absence and supplies no grant, but is not a
         // blanket first-purchase prohibition. The one-open operation still fences retries.
         if (deps.access) {
           const observation = await deps.access.rights.begin(holder,deps.environment);
-          const existing = await (await reconcileScopedAccess(holder,deps.access,observation,{}, { authorize,canGrant })).json();
+          const existing = await (await reconcileScopedAccess(holder,deps.access,observation,{}, { authorize: confirmedEarlier,canGrant: canGrantEarlier })).json();
           if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
         }
+        // Live confirmation before the one-way claim.
         if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
         const claim = await deps.operations.claimCreation(operation.operation_id,holder,deps.configurationHash);
         operation = claim.operation;
         if (!scoped(operation,holder,deps)) return unavailable();
         if (claim.claimed) {
+          // Live confirmation immediately before the payment session is created.
           if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
           recovery = await deps.billing.createCheckout(identity(operation),Date.parse(operation.creation_started_at!));
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
