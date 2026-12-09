@@ -149,6 +149,9 @@ final class PurchaseManager {
     /// The latest sellable transaction before this charge, for new-purchase attribution.
     let before: (Bool, String?)
     let ownership: Task<WarmedOwnershipRead, Never>?
+    /// `warmupEpoch` when the tap began: a clear since then (Restore, receipt change, background)
+    /// voids the warmed read, even one the task above still returns.
+    let warmupEpoch: UInt64
     let timer: PurchaseStepTimer
   }
 
@@ -589,6 +592,7 @@ final class PurchaseManager {
     unclaimedPurchaseResult = nil
     let task = Task { @MainActor in
       var timer = PurchaseStepTimer(startNs: Self.monotonicNs())
+      let warmupEpoch = self.warmupEpoch
       // #611: the "already has Still Pro" read starts now too, unless the Still Pro screen's warm-up
       // already holds a fresh one. Read-only; it never repairs the identity.
       let ownership = self.warmPurchaseChecks()
@@ -632,7 +636,7 @@ final class PurchaseManager {
       // #611: hand over the receipt read, the identity check, the package and the pre-charge
       // transaction read, so `purchaseStillPro` does not make them again.
       let prepared = PreparedPurchase(identity: identity, preflightRead: owned, package: package,
-        before: before, ownership: ownership, timer: timer)
+        before: before, ownership: ownership, warmupEpoch: warmupEpoch, timer: timer)
       var newPurchaseEvidence: [String: String]?
       let outcome = await self.purchaseStillPro(expectedOffer: offer, historicalCountsAsOwned: false, prepared: prepared,
         onNewPurchase: { newPurchaseEvidence = $0 }, onVerifiedRevocation: onVerifiedRevocation)
@@ -866,7 +870,11 @@ final class PurchaseManager {
       // warmed read only if it is fresh and was read under exactly the current identity.
       let start = Self.monotonicNs()
       var warmed: WarmedOwnershipRead?
-      if let prepared { warmed = await prepared.ownership?.value ?? warmedOwnership }
+      if let prepared {
+        warmed = await prepared.ownership?.value ?? warmedOwnership
+        // Cleared since the tap began: the warmed read no longer counts; read it fresh below.
+        if warmupEpoch != prepared.warmupEpoch { warmed = nil }
+      }
       // A warmed "not owned" counts only after a conclusive receipt read (`ApplePurchaseWarmup.answer`).
       if prepared != nil, let answer = ApplePurchaseWarmup.answer(warmed, at: storeIdentity(), nowNs: Self.monotonicNs(),
         receiptConclusive: preflightRead.conclusive) {

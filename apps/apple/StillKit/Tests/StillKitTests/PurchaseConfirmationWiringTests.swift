@@ -222,6 +222,16 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     let modern = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
     let settled = try slice(modern, from: "modernPurchaseInFlight = task", to: "return await Self.bounded")
     XCTAssertTrue(settled.contains("self.forgetWarmedPurchaseChecks()"), "every purchasePro outcome, early stops included")
+    // A clear during the tap's reads voids the warmed read, even one the warm task still returns:
+    // the epoch is taken when the tap begins and compared after the await, before the answer is used.
+    let tapStart = try XCTUnwrap(modern.range(of: "let warmupEpoch = self.warmupEpoch"))
+    XCTAssertLessThan(tapStart.lowerBound, try XCTUnwrap(modern.range(of: "let ownership = self.warmPurchaseChecks()")).lowerBound)
+    XCTAssertTrue(modern.contains("ownership: ownership, warmupEpoch: warmupEpoch, timer: timer)"))
+    let consumed = try XCTUnwrap(purchase.range(of: "warmed = await prepared.ownership?.value ?? warmedOwnership"))
+    let voided = try XCTUnwrap(purchase.range(of: "if warmupEpoch != prepared.warmupEpoch { warmed = nil }"))
+    let used = try XCTUnwrap(purchase.range(of: "let answer = ApplePurchaseWarmup.answer(warmed,"))
+    XCTAssertLessThan(consumed.lowerBound, voided.lowerBound)
+    XCTAssertLessThan(voided.lowerBound, used.lowerBound)
     let refresh = try slice(manager, from: "func refreshReceiptStatus(", to: "\n  }\n")
     XCTAssertTrue(refresh.contains("if read != lastReceiptRead { forgetWarmedPurchaseChecks() }"))
     let router = try source("WebBridgeRouter.swift")
