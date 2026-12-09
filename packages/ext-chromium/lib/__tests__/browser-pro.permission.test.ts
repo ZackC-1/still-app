@@ -4,7 +4,8 @@ import { initialAccessSnapshot, ACCESS_BENEFITS } from "@still/core/entitlement"
 import type { AccessRecheck } from "@still/core/ui";
 import type { DataPermission, DataPermissionKind } from "@still/core/ui/data-permission";
 import type { WebCheckoutOutcome } from "@still/core/sync";
-import { createBrowserPro, type BrowserProDeps, type BrowserProState, type ProOwnership } from "../browser-pro.js";
+import { createBrowserPro, type BrowserProDeps, type BrowserProState } from "../browser-pro.js";
+import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 
 // Firefox: Get Still Pro starts a checkout for the account, which sends purchase data, an optional
 // data-collection permission there. Its tap (and Try again's) asks first, synchronously and before
@@ -107,7 +108,7 @@ function harness(initiallyGranted: boolean) {
     grant(next: boolean) {
       granted = next;
     },
-    observe(ownership: ProOwnership, userId: string | null = ACCOUNT) {
+    observe(ownership: BrowserProOwnership, userId: string | null = ACCOUNT) {
       controller.userId = userId;
       flow.observe({ userId, signInOpen: controller.signInOpen, ownership });
     },

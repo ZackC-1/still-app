@@ -1,16 +1,18 @@
 <script lang="ts">
   import SiteAccessCard from "./SiteAccessCard.svelte";
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { PAID_TIER_ENABLED } from "@still/shared-types";
   import type { ExtensionSettingsProps } from "./extension-settings-presentation.js";
   import Toggle from "./Toggle.svelte";
   import Glyph from "./Glyph.svelte";
   import SettingsSiteList from "./SettingsSiteList.svelte";
-  import { createProOfferLatch, proOfferLatchKey } from "./pro-access-verdict.js";
   import {
+    createProOfferLatch,
     proAccessChecking,
-    proKnownMissing,
+    proAccessHolds,
+    proAccessVerdict,
+    proOfferLatchKey,
     stillProTag,
-  } from "./presentation.js";
+  } from "./pro-access-verdict.js";
   import PopupProCard from "./PopupProCard.svelte";
   import SyncCard from "./SyncCard.svelte";
   import ProOfferCard from "./ProOfferCard.svelte";
@@ -64,37 +66,25 @@
     if (deleteTarget && !deleteTargetCurrent) deleteTarget = null;
   });
   // Purchase entries read the real snapshot: nothing here asks for money while Still is unsure.
-  let knownMissing = $derived(proKnownMissing(access));
-  let accessHeld = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" &&
-        ["checking", "verification_required"].includes(access.states[row.id]),
-    ),
-  );
-  let accessChecking = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "checking",
-    ),
-  );
-  let accessVerify = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" && access.states[row.id] === "verification_required",
-    ),
-  );
+  let verdict = $derived(proAccessVerdict(access));
+  let knownMissing = $derived(verdict === "known_missing");
+  let holds = $derived(proAccessHolds(verdict));
+  let accessHeld = $derived(holds.checking || holds.verify);
+  let accessChecking = $derived(holds.checking);
+  let accessVerify = $derived(holds.verify);
   // The rows, and Safari's app hand-off (which takes no money here), draw from the latched access:
   // a sync or setting change re-confirms access and never takes the lock chips or the hand-off
   // card away (ISS-0032). The Still Pro card above keeps its own held "checking" state meanwhile.
   const offerAccess = createProOfferLatch();
   let shownAccess = $derived(offerAccess(access, proOfferLatchKey(sync.account)));
+  let shownVerdict = $derived(proAccessVerdict(shownAccess));
   // Safari (no `pro` producer): the Still app owns Still Pro, so the settings page shows the same
   // compact card as the Safari popup, and it and the lock chips open the app (ISS-0032).
   let handoffReady = $derived(
-    !pro && Boolean(proHandoff) && proKnownMissing(shownAccess),
+    !pro && Boolean(proHandoff) && shownVerdict === "known_missing",
   );
   let handoffChecking = $derived(
-    !pro && Boolean(proHandoff) && proAccessChecking(shownAccess),
+    !pro && Boolean(proHandoff) && proAccessChecking(shownVerdict),
   );
   function openHandoff() {
     if (handoffReady) proHandoff?.();
@@ -272,7 +262,7 @@
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and the account's sync status,
     beside the Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->
   <SyncCard
-    stillPro={stillProTag(access, sync.account)}
+    stillPro={stillProTag(verdict, sync.account)}
     onSignIn={sync.onSignIn}
     notice={sync.notice}
     appHandoff={sync.appHandoff}

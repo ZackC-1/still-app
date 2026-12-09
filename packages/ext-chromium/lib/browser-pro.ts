@@ -1,4 +1,8 @@
-import { FEATURE_REGISTRY, type BenefitAccessSnapshot } from "@still/shared-types";
+import {
+  browserProOwnership,
+  proAccessVerdict,
+  type BrowserProOwnership,
+} from "@still/core/ui/v3/pro-access-verdict";
 import type { AccessRecheck, UiAnalytics, UiCheckout, UiController } from "@still/core/ui";
 import type { RestoreStatusCardProps } from "@still/core/ui/v3/extension-settings-presentation";
 import type { DataPermission } from "@still/core/ui/data-permission";
@@ -52,18 +56,6 @@ export const RECONNECT_GRACE_MS = 15_000;
  * these delays (the first requests often fail). They start within RECONNECT_GRACE_MS. */
 export const RECONNECT_RETRY_MS: readonly number[] = Object.freeze([1_000, 3_000, 6_000]);
 
-/** The card's reading of the access observation's twelve Still Pro rows. */
-export type ProOwnership = "owned" | "verify" | "checking" | "none" | "hidden";
-
-export function proOwnership(access: Pick<BenefitAccessSnapshot, "states">): ProOwnership {
-  const states = FEATURE_REGISTRY.filter((row) => row.tier === "pro").map((row) => access.states[row.id]);
-  if (states.includes("purchased")) return "owned";
-  // Protection that is not a purchase keeps the card out of the way, as before.
-  if (states.includes("protected")) return "hidden";
-  if (states.includes("verification_required")) return "verify";
-  if (states.includes("checking")) return "checking";
-  return states.includes("locked") ? "none" : "hidden";
-}
 
 export interface BrowserProRuntime {
   sendMessage(message: unknown): Promise<unknown>;
@@ -268,7 +260,7 @@ export interface BrowserProState {
 export interface BrowserProObservation {
   readonly userId: string | null;
   readonly signInOpen: boolean;
-  readonly ownership: ProOwnership;
+  readonly ownership: BrowserProOwnership;
 }
 
 export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
@@ -393,7 +385,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
    * online) re-checks a known none held offline; a mere access change while still offline does
    * not. */
   function renew(again = false): void {
-    const expected: ProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
+    const expected: BrowserProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
     if (stopped || renewFlight || expected === null || seen?.userId == null || seen.ownership !== "verify") return;
     if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) {
       syncKnown();
@@ -406,7 +398,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     const startedUnsettled = unsettled();
     // A held known none re-checks behind its offline line; otherwise the card shows checking.
     if (!state.offlineNone) set({ renewing: true });
-    const confirmed = (result: AccessRecheck | null) => result !== null && proOwnership(result.access) === expected;
+    const confirmed = (result: AccessRecheck | null) => result !== null && browserProOwnership(proAccessVerdict(result.access)) === expected;
     const answered = (result: AccessRecheck | null) =>
       result !== null && (result.outcome === "entitled" || result.outcome === "not-entitled");
     void (async () => {
@@ -464,7 +456,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     // check ends the wait too, so the card is not left pending.
     if (returning && state.purchase === "waiting") set({ purchase: "idle" });
     if (result === null) return null;
-    if (proOwnership(result.access) === "none") {
+    if (browserProOwnership(proAccessVerdict(result.access)) === "none") {
       if (state.channel === "unknown" || state.channel === "offline" || refreshChannel) void askChannel(true);
       armKeepAlive();
     }
@@ -491,7 +483,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     const result = await recheck();
     if (stopped || ticket !== generation) return;
     restoreFlight = false;
-    const ownership = result ? proOwnership(result.access) : null;
+    const ownership = result ? browserProOwnership(proAccessVerdict(result.access)) : null;
     if (measured) track("restore_completed", {
       purchase_origin: "web",
       outcome: ownership === "owned" ? "restored"

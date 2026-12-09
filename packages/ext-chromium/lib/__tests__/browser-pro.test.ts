@@ -19,12 +19,11 @@ import {
   extensionCheckoutTabs,
   sessionPendingStore,
   createBrowserPro,
-  proOwnership,
   type BrowserProDeps,
   type CheckoutPendingLike,
   type BrowserProState,
-  type ProOwnership,
 } from "../browser-pro.js";
+import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 import { CHECKOUT_AVAILABLE_ACTION } from "../checkout-availability.js";
 import { SESSION_MESSAGE_KIND } from "../session-messages.js";
 
@@ -116,7 +115,7 @@ function harness(options: {
     offline() { isOnline = false; },
     reconnect() { isOnline = true; for (const listener of [...networkListeners]) listener(); },
     answer(state: AccessState, outcome: CheckoutReconcileOutcome = "not-entitled") { next = { access: access(state), outcome }; },
-    observe(ownership: ProOwnership, userId: string | null = ACCOUNT) {
+    observe(ownership: BrowserProOwnership, userId: string | null = ACCOUNT) {
       controller.userId = userId;
       flow.observe({ userId, signInOpen: controller.signInOpen, ownership });
     },
@@ -255,22 +254,6 @@ describe("browser purchase measurement", () => {
       ["purchase_started", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
     h.flow.stop();
-  });
-});
-
-describe("proOwnership reads only the access observation", () => {
-  it.each([
-    ["purchased", "owned"], ["protected", "hidden"], ["verification_required", "verify"],
-    ["checking", "checking"], ["locked", "none"], ["unsupported", "hidden"], ["free", "hidden"],
-  ] as const)("%s → %s", (state, expected) => {
-    expect(proOwnership(access(state))).toBe(expected);
-  });
-
-  it("one purchased extra is owned even beside held ones; one held extra is never known none", () => {
-    const pro = FEATURE_REGISTRY.filter(row => row.tier === "pro");
-    expect(proOwnership(access("verification_required", { [pro[0]!.id]: "purchased" }))).toBe("owned");
-    expect(proOwnership(access("locked", { [pro[0]!.id]: "verification_required" }))).toBe("verify");
-    expect(proOwnership(access("locked", { [pro[0]!.id]: "checking" }))).toBe("checking");
   });
 });
 
