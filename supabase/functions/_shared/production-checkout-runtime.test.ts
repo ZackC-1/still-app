@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "@std/assert";
 import { readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
-import type { ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
+import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 import type { PurchaseOperation, PurchaseOperationStatus, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { authenticatedClaims, signHs256 } from "./jwt.ts";
 
@@ -292,11 +292,12 @@ Deno.test("switch redeployment refreshes a warmed checkout attribution gate in b
 // #612: the composed production runtime with fake SQL and a fake network, counting every account
 // confirmation, provider call and database call one new checkout makes.
 type Composed = { runtime: ManagedCheckoutRequestDeps; counts: { auth: number; stripe: number; posts: number; revenuecat: number; sql: number };
-  rpcCalls: string[]; logs: string[]; forgetOperation: () => void };
-async function withComposed(options: { owned?: boolean; confirmations?: number; salesRefused?: boolean;
+  rpcCalls: string[]; logs: string[]; forgetOperation: () => void; committed: number[] };
+async function withComposed(options: { owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
   lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch, originalLog = console.log;
-  const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [];
+  const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
+  const pause = () => options.lookupDelayMs ? new Promise(resolve => setTimeout(resolve,options.lookupDelayMs)) : Promise.resolve();
   let operation: PurchaseOperation<"production"> | null = null;
   const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
     const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? ""; rpcCalls.push(rpc); counts.sql++;
@@ -323,8 +324,9 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
       assert(operation); operation = { ...operation,status:parameters[2] as PurchaseOperationStatus }; return Promise.resolve([{ result:{ ...operation } }]);
     }
     if (rpc === "begin_access_observation") return Promise.resolve([{ token:FOREIGN }]);
-    if (rpc === "read_linked_apple_transactions") return Promise.resolve([{ result:[] }]);
+    if (rpc === "read_linked_apple_transactions") return pause().then(() => [{ result:[] }]);
     if (rpc === "commit_access_observation") {
+      committed.push((parameters[3] as unknown[]).length);
       const hasRights = (parameters[3] as unknown[]).length > 0, time = Date.now();
       const rights = hasRights ? [{ right:OP,holder:HOLDER,revision:1,verified_at:time }] : [];
       return Promise.resolve([{ result:{ status:"committed",rights,observed_rights:rights,revocations:[],issuer_time:time } }]);
@@ -354,6 +356,7 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
       return respond(session);
     }
     counts.revenuecat++;
+    const lookup = () => {
     const entitlement = { object:"entitlement",id:"entl_synthetic",state:"active",project_id:"proj_synthetic",lookup_key:"still_pro_v3" };
     if (url.includes("/entitlements/entl_synthetic?expand=product")) {
       return respond({ ...entitlement,products:{ object:"list",next_page:null,items:[{ object:"product",id:"product_rc",state:"active",app_id:"app_live",store_identifier:"price_synthetic",type:"one_time",one_time:{ is_consumable:null } }] } });
@@ -362,20 +365,22 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
     return respond({ object:"list",next_page:null,items:options.owned ? [{ object:"purchase",id:"purchase_synthetic",customer_id:HOLDER,environment:"production",
       product_id:"product_rc",store:"stripe",status:"owned",ownership:"purchased",purchased_at:Date.now(),revenue_in_usd:{ currency:"USD",gross:9.99 },
       entitlements:{ object:"list",next_page:null,items:[entitlement] } }] : [] });
+    };
+    return pause().then(lookup);
   };
   console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
   try {
     const runtime = await readProductionCheckoutRuntime(name => values[name],() => sql); assert(runtime);
-    await run({ runtime,counts,rpcCalls,logs,forgetOperation: () => { operation = null; } });
+    await run({ runtime,counts,rpcCalls,logs,committed,forgetOperation: () => { operation = null; } });
   } finally { globalThis.fetch = originalFetch; console.log = originalLog; }
 }
 const reset = (c: Composed) => { for (const key of Object.keys(c.counts) as (keyof Composed["counts"])[]) c.counts[key] = 0; c.rpcCalls.length = 0; c.logs.length = 0; };
 
-Deno.test("#612 a new checkout makes 4 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
+Deno.test("#612 a new checkout makes 6 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
   await withComposed({},async c => {
     const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
     assertEquals(first.checkout_url,CHECKOUT);
-    assertEquals(c.counts,{ auth:4,stripe:2,posts:1,revenuecat:1,sql:9 });
+    assertEquals(c.counts,{ auth:6,stripe:2,posts:1,revenuecat:1,sql:9 });
     assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation","begin_access_observation","read_linked_apple_transactions",
       "commit_access_observation","confirm_access_observation","production_claim_checkout_creation","production_bind_checkout_session","production_claim_checkout_creation"]);
   });
@@ -384,11 +389,13 @@ Deno.test("#612 a new checkout makes 4 account confirmations, 2 payment provider
     await handleProductionCheckout(await request(),c.runtime,false);
     c.forgetOperation(); reset(c);
     assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
-    assertEquals(c.counts,{ auth:4,stripe:1,posts:1,revenuecat:1,sql:9 });
+    assertEquals(c.counts,{ auth:6,stripe:1,posts:1,revenuecat:1,sql:9 });
   });
 });
 
-Deno.test("#612 the database sales admission still refuses an unlisted version before any provider call", async () => {
+// The SQL admission itself (production_checkout_admission refusing an unlisted surface or build) is
+// proven against a real database in supabase/tests/production_purchase_operations_test.ts.
+Deno.test("#612 a refused prepare (sales admission) returns 502 before any claim or provider call", async () => {
   await withComposed({ salesRefused:true },async c => {
     const response = await handleProductionCheckout(await request({ access_schema:1,surface:"chrome_desktop",build:"9.9.9" }),c.runtime,false);
     assertEquals(response.status,502);
@@ -409,9 +416,10 @@ Deno.test("#612 an account that already owns Still Pro is refused before a new p
 
 Deno.test("#612 a sign-out or account change at any point stops the checkout at the next kept confirmation", async () => {
   // confirmations = how many live confirmations succeed before Auth stops confirming the account.
-  // Kept confirmations: 1 start, 2 before the one-way claim, 3 immediately before the payment session
-  // is created, 4 after it is created and before its address is returned.
-  for (const [confirmations,status,claims,posts] of [[0,403,0,0],[1,502,0,0],[2,502,1,0],[3,502,1,1]] as const) {
+  // Live confirmations: 1 start, 2 before the existing-purchase check commits, 3 before it confirms,
+  // 4 before the one-way claim, 5 immediately before the payment session is created, 6 after it is
+  // created and before its address is returned.
+  for (const [confirmations,status,claims,posts] of [[0,403,0,0],[1,502,0,0],[2,502,0,0],[3,502,0,0],[4,502,1,0],[5,502,1,1]] as const) {
     await withComposed({ confirmations },async c => {
       const response = await handleProductionCheckout(await request(),c.runtime,false);
       assertEquals(response.status,status,`after ${confirmations}`);
@@ -420,8 +428,33 @@ Deno.test("#612 a sign-out or account change at any point stops the checkout at 
       assertEquals(c.counts.posts,posts,`after ${confirmations}`);
     });
   }
-  await withComposed({ confirmations:4 },async c => {
+  await withComposed({ confirmations:6 },async c => {
     assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
+  });
+});
+
+Deno.test("#612 an owner signed out during the existing-purchase check: nothing recorded, no already_entitled, no claim", async () => {
+  // Revoked after the start check: the check's live confirmation before its commit fails, so no
+  // right is recorded (the shared check still commits an empty observation, which grants nothing).
+  await withComposed({ owned:true,confirmations:1 },async c => {
+    const response = await handleProductionCheckout(await request(),c.runtime,false);
+    assertEquals(response.status,502);
+    assertEquals(c.committed.every(count => count === 0),true);
+    assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.counts.posts,0);
+  });
+  // Revoked after the commit: the live confirmation before confirming the observation fails, so the
+  // owner gets no already_entitled answer and still no claim.
+  await withComposed({ owned:true,confirmations:2 },async c => {
+    const response = await handleProductionCheckout(await request(),c.runtime,false);
+    assertEquals(response.status,502);
+    assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.counts.posts,0);
+  });
+  await withComposed({ owned:true,confirmations:3 },async c => {
+    assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,409);
   });
 });
 
@@ -460,13 +493,16 @@ Deno.test("#612 create-web-checkout logs one timing line of step names and milli
     const lines = c.logs.filter(line => line.includes("checkout_timing"));
     assertEquals(lines.length,1);
     const summary = JSON.parse(lines[0]!);
-    assertEquals(Object.keys(summary).sort(),["event","status","steps","total_ms"]);
-    assertEquals([summary.event,summary.status,typeof summary.total_ms],["checkout_timing",200,"number"]);
-    assertEquals(summary.steps["auth.confirm"].n,4);
-    assertEquals(summary.steps["provider.create"].n,1);
-    for (const [step,total] of Object.entries(summary.steps as Record<string,{ n: number; ms: number }>)) {
-      assert(/^[a-z_]+(?:\.[a-z_]+)?$/.test(step),step);
-      assertEquals(Object.keys(total).sort(),["ms","n"]);
+    assertEquals(Object.keys(summary).sort(),["event","first_request","inner","status","steps","total_ms"]);
+    assertEquals([summary.event,summary.status,typeof summary.total_ms,typeof summary.first_request],["checkout_timing",200,"number","boolean"]);
+    // Four top-level confirmations; the two inside the existing-purchase check are listed as inner.
+    assertEquals([summary.steps["auth.confirm"].n,summary.inner["auth.confirm"].n],[4,2]);
+    assertEquals([summary.steps["auth.jwt"].n,summary.steps["access.check"].n,summary.steps["provider.create"].n],[1,1,1]);
+    for (const part of [summary.steps,summary.inner] as Record<string,{ n: number; ms: number }>[]) {
+      for (const [step,total] of Object.entries(part)) {
+        assert(/^[a-z_]+(?:\.[a-z_]+)?$/.test(step),step);
+        assertEquals(Object.keys(total).sort(),["ms","n"]);
+      }
     }
     for (const secret of [HOLDER,first.operation_id,SESSION,CHECKOUT,token,"acct_synthetic","price_synthetic","prod_synthetic"]) {
       assertEquals(lines[0]!.includes(secret),false);
@@ -486,5 +522,33 @@ Deno.test("#612 an unsigned OPTIONS warm-up is answered at once, before auth, ra
     assertEquals(c.counts,{ auth:0,stripe:0,posts:0,revenuecat:0,sql:0 });
     assertEquals(c.rpcCalls.includes("consume_rate_limit"),false);
     assertEquals(c.logs.length,0);
+  });
+});
+
+Deno.test("#612 lookups run together are counted once: top-level steps never add up to more than total_ms", async () => {
+  await withComposed({ lookupDelayMs:40 },async c => {
+    await handleProductionCheckout(await request(),c.runtime,false);
+    const summary = JSON.parse(c.logs.find(line => line.includes("checkout_timing"))!);
+    const steps = Object.values(summary.steps as Record<string,{ ms: number }>).reduce((sum,step) => sum + step.ms,0);
+    assert(steps <= summary.total_ms,`${steps} > ${summary.total_ms}`);
+    // The two 40 ms lookups overlap: each is listed as inner, inside the one access.check step.
+    assert(summary.inner["access.rights_lookup"].ms >= 39 && summary.inner["access.apple_refresh"].ms >= 39);
+    assert(summary.steps["access.check"].ms < summary.inner["access.rights_lookup"].ms + summary.inner["access.apple_refresh"].ms);
+    assertEquals(summary.steps["access.rights_lookup"],undefined);
+  });
+});
+
+Deno.test("#612 the timing line says whether a request is the instance's first, a warm-up OPTIONS included", async () => {
+  await withComposed({},async c => {
+    const firstLines = async (warm: boolean) => {
+      const instance = { served: false }; // A fresh function instance.
+      if (warm) assertEquals((await handleManagedCheckout(new Request(URL,{ method:"OPTIONS" }),c.runtime,false,instance)).status,204);
+      for (let i = 0; i < 2; i++) { c.forgetOperation(); await handleManagedCheckout(await request(),c.runtime,false,instance); }
+      const flags = c.logs.filter(line => line.includes("checkout_timing")).map(line => JSON.parse(line).first_request);
+      c.logs.length = 0;
+      return flags;
+    };
+    assertEquals(await firstLines(false),[true,false]);
+    assertEquals(await firstLines(true),[false,false]);
   });
 });

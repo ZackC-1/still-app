@@ -305,20 +305,18 @@ Deno.test("valid 999-cent inclusive or 1087-cent exclusive totals do not require
 });
 
 Deno.test("successful POST retains its verified ID when the fallback line-item read fails", async () => {
-  for (const failedPath of ["/line_items?"]) {
-    for (const failure of ["timeout", "http500"]) {
-      const { client, calls } = fixture({ timeout: 5, unexpanded: true, replace: (url, init) => {
-        if (!init.method && (failedPath === "/line_items?" ? url.includes(failedPath) : url.endsWith(failedPath))) {
-          return failure === "timeout" ? new Promise<Response>(() => {}) : new Response("private failure", { status: 500 });
-        }
-        return undefined;
-      } });
-      const result = await client.createCheckout(OP, Date.now());
-      assertEquals(result, UNKNOWN_SESSION);
-      assertEquals("checkoutUrl" in result, false);
-      assertEquals(calls.filter((call) => call.init.method === "POST").length, 1);
-      assertEquals(calls.some((call) => call.url.includes("revenuecat.com")), false);
-    }
+  for (const failure of ["timeout", "http500"]) {
+    const { client, calls } = fixture({ timeout: 5, unexpanded: true, replace: (url, init) => {
+      if (!init.method && url.includes("/line_items?")) {
+        return failure === "timeout" ? new Promise<Response>(() => {}) : new Response("private failure", { status: 500 });
+      }
+      return undefined;
+    } });
+    const result = await client.createCheckout(OP, Date.now());
+    assertEquals(result, UNKNOWN_SESSION);
+    assertEquals("checkoutUrl" in result, false);
+    assertEquals(calls.filter((call) => call.init.method === "POST").length, 1);
+    assertEquals(calls.some((call) => call.url.includes("revenuecat.com")), false);
   }
 });
 Deno.test("post-dispatch malformed reply, error or timeout is unknown without an unverified session ID", async () => {
