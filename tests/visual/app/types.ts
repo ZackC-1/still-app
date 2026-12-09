@@ -83,6 +83,39 @@ export interface Deviation {
   pad?: number;
 }
 
+/**
+ * A screen drawn on an owner review board that has no reference PNG in the design package (the
+ * board itself is a private design artifact and is never committed). The runner captures it with
+ * the same frame and theme as a reference case, so it can be put beside the board frame by eye,
+ * but there is nothing to compare its pixels with: it is reported as CAPTURED, never as a PASS.
+ */
+export interface BoardCase {
+  /** Stable id: `<board code>-<index>`, e.g. `b613-01`. */
+  id: string;
+  /** The board frame this case reproduces (its file name on the private board). */
+  board: string;
+  caption: string;
+  /** Repository component under test (for the report). */
+  component: string;
+  theme: "light" | "dark";
+  width: number;
+  frame: FrameSpec;
+  render: () => Rendered | Promise<Rendered>;
+  actions?: ({ click: string } | { press: string })[];
+  /** Reference page for this case's review chrome, when it differs from the board's default. */
+  page?: string;
+  /** What the case stands in for (a controller stand-in, sample values) and known board drift. */
+  notes?: string;
+}
+
+export interface BoardCases {
+  /** The review board, by issue and date. */
+  board: string;
+  /** Reference page under the design package whose review chrome (device frames) is applied. */
+  page: string;
+  cases: BoardCase[];
+}
+
 export interface ScreenCases {
   screen: string;
   /** Reference page under the design package, for its review-chrome styles. */

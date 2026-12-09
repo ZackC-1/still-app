@@ -19,9 +19,13 @@
 // changes product source: a frame passes only when differing pixels * 200 <= total pixels, the
 // same unrounded 0.5% gate as the package's compare script.
 //
+// Board cases (cases/board613.ts) reproduce screens from an owner review board that has no
+// reference PNG here. They are captured with their frame and theme for a side-by-side review and
+// reported as CAPTURED, never as PASS; a harness error, page error, or wrong theme or width is a FAIL.
+//
 // Output (gitignored): tests/visual/.output/{report.json,report.md,impl/*.png,diff/*.png}
-// Exit code: 0 when every mapped frame passes, 1 when inputs are missing or any frame fails,
-// 2 for a usage error such as --only matching no case.
+// Exit code: 0 when every mapped frame passes and every board frame is captured, 1 when inputs
+// are missing or any frame fails, 2 for a usage error such as --only matching no case.
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -449,6 +453,74 @@ async function measure(c, { perturb = 0, out = OUT } = {}) {
   return row;
 }
 
+/**
+ * Capture one board case (no reference to compare with): the same page, frame, theme and real
+ * input as measure(), then the frame screenshot. CAPTURED when the screen rendered without page
+ * errors in the declared theme and width; FAIL otherwise.
+ */
+async function captureBoard(c, { out = OUT } = {}) {
+  const row = {
+    id: c.id,
+    board: c.board,
+    caption: c.caption,
+    component: c.component,
+    notes: c.notes ?? null,
+  };
+  try {
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+    // The hosts follow the system appearance, and the design tokens' semantic aliases (for
+    // example --status-success) resolve on :root, so a dark board frame is captured with a dark
+    // system appearance as well as its frame's data-theme.
+    await page.emulateMedia({ colorScheme: c.theme });
+    await page.goto(`${base}?case=${encodeURIComponent(c.id)}&x=0&y=0`, {
+      waitUntil: "networkidle",
+    });
+    await page.waitForFunction(
+      () => window.__visualReady === true || window.__visualError,
+      null,
+      { timeout: 15000 },
+    );
+    const failure = await page.evaluate(() => window.__visualError ?? null);
+    if (failure) throw new Error(failure);
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(800);
+    for (const action of c.actions ?? []) {
+      if ("click" in action) await page.locator(action.click).first().click();
+      else await page.keyboard.press(action.press);
+    }
+    await page.mouse.move(0, 0);
+    if (c.actions?.length) await page.waitForTimeout(800);
+    const frame = page.locator("[data-visual-frame]");
+    const rendered = await frame.evaluate((el) => ({
+      theme: el.closest("[data-theme]")?.getAttribute("data-theme") ?? "light",
+      width: el.getBoundingClientRect().width,
+    }));
+    row.theme = rendered.theme;
+    row.width = rendered.width;
+    const implementation = join(out, "impl", `${c.id}.png`);
+    await frame.screenshot({ path: implementation, animations: "disabled" });
+    row.implementation = relative(REPO, implementation);
+    row.pageErrors = errors;
+    await page.close();
+    const problems = [
+      row.theme !== c.theme &&
+        `rendered theme ${row.theme} does not match ${c.theme}`,
+      Math.abs(row.width - c.width) > 0.01 &&
+        `rendered width ${row.width} does not match ${c.width}`,
+      errors.length > 0 && `page errors: ${errors.join(" | ")}`,
+    ].filter(Boolean);
+    row.status = problems.length ? "FAIL" : "CAPTURED";
+    row.reason = problems.join("; ");
+  } catch (error) {
+    row.status = "FAIL";
+    row.reason = `harness: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  return row;
+}
+
 const registry = await loadRegistry();
 const prepare = (dir) => {
   rmSync(dir, { recursive: true, force: true });
@@ -482,12 +554,13 @@ if (selfTest) {
   process.exit(ok ? 0 : 1);
 }
 
-const cases = registry.cases.filter(
-  (c) => only.length === 0 || only.some((prefix) => c.id.startsWith(prefix)),
-);
-if (cases.length === 0) {
+const selected = (c) =>
+  only.length === 0 || only.some((prefix) => c.id.startsWith(prefix));
+const cases = registry.cases.filter(selected);
+const boardCases = (registry.board ?? []).filter(selected);
+if (cases.length === 0 && boardCases.length === 0) {
   console.error(
-    `No case id starts with ${only.map((o) => `"${o}"`).join(", ")}. Case ids look like d01-01 or d29-28.`,
+    `No case id starts with ${only.map((o) => `"${o}"`).join(", ")}. Case ids look like d01-01, d29-28 or b613-01.`,
   );
   await browser.close();
   await server.close();
@@ -501,6 +574,12 @@ for (const c of cases) {
   results.push(row);
   const pct = row.percent === undefined ? "n/a" : `${row.percent.toFixed(9)}%`;
   console.log(`${row.status}  ${c.id}  ${pct}  ${row.reason}`);
+}
+const boardResults = [];
+for (const c of boardCases) {
+  const row = await captureBoard(c);
+  boardResults.push(row);
+  console.log(`${row.status}  ${c.id}  ${row.board}  ${row.reason}`);
 }
 await browser.close();
 await server.close();
@@ -557,10 +636,13 @@ const summary = {
   counts: {
     compared: results.length,
     pass: results.filter((r) => r.status === "PASS").length,
-    fail: results.filter((r) => r.status === "FAIL").length,
+    fail: [...results, ...boardResults].filter((r) => r.status === "FAIL")
+      .length,
     unmapped: unmapped.length,
+    boardCaptured: boardResults.filter((r) => r.status === "CAPTURED").length,
   },
   results,
+  boardResults,
   unmapped,
   outOfScope,
 };
@@ -578,7 +660,7 @@ const md = [
   "",
   `Design ${summary.designVersion} · Chromium ${summary.chromium} · deviceScaleFactor 2 · ${summary.gate}`,
   "",
-  `Compared ${summary.counts.compared}: ${summary.counts.pass} PASS, ${summary.counts.fail} FAIL. Unmapped frames: ${summary.counts.unmapped}.`,
+  `Compared ${summary.counts.compared}: ${summary.counts.pass} PASS, ${summary.counts.fail} FAIL. Unmapped frames: ${summary.counts.unmapped}. Board frames captured: ${summary.counts.boardCaptured}.`,
   "",
   "Theme, width and text scale are what the implementation rendered; a value that differs from the reference is shown as `rendered (reference X)` and fails the frame.",
   "",
@@ -589,6 +671,17 @@ const md = [
       v === undefined ? "n/a" : v === ref ? v : `${v} (reference ${ref})`;
     return `| ${cell(r.id)} | ${cell(r.caption)} | ${cell(show(r.theme, r.referenceTheme))} | ${cell(show(r.width, r.referenceWidth))} | ${cell(show(r.textScale, r.referenceTextScale))} | ${r.percent === undefined ? "n/a" : r.percent.toFixed(9)} | ${r.status} | ${cell(r.reason)} | ${cell(r.callerCopy ?? "")} | ${cell(r.diff ?? "")} |`;
   }),
+  "",
+  "## Board frames (captured, not compared)",
+  "",
+  "These screens come from an owner review board with no reference PNG in the design package. Each is captured with its frame and theme for a side-by-side review with the named board frame; nothing is compared, so none counts as a PASS. A harness error is a FAIL.",
+  "",
+  "| Frame | Caption | Board frame | Theme | Width | Result | Reason | Capture |",
+  "|---|---|---|---|---|---|---|---|",
+  ...boardResults.map(
+    (r) =>
+      `| ${cell(r.id)} | ${cell(r.caption)} | ${cell(r.board)} | ${cell(r.theme ?? "n/a")} | ${cell(r.width ?? "n/a")} | ${r.status} | ${cell(r.reason)} | ${cell(r.implementation ?? "")} |`,
+  ),
   "",
   "## Frames not mapped",
   "",
@@ -606,6 +699,6 @@ const md = [
 ].join("\n");
 writeFileSync(join(OUT, "report.md"), md);
 console.log(
-  `\n${summary.counts.pass} PASS, ${summary.counts.fail} FAIL, ${summary.counts.unmapped} unmapped. Report: ${relative(REPO, join(OUT, "report.md"))}`,
+  `\n${summary.counts.pass} PASS, ${summary.counts.fail} FAIL, ${summary.counts.unmapped} unmapped, ${summary.counts.boardCaptured} board frames captured. Report: ${relative(REPO, join(OUT, "report.md"))}`,
 );
 process.exit(summary.counts.fail > 0 ? 1 : 0);
