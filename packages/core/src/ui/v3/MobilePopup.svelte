@@ -2,8 +2,8 @@
   import SiteAccessCard from "./SiteAccessCard.svelte";
   import { untrack } from "svelte";
   import type { ServiceId } from "@still/shared-types";
+  import { createProOfferLatch, proOfferLatchKey } from "./pro-access-verdict.js";
   import {
-    createProOfferLatch,
     proAccessChecking,
     proKnownMissing,
     stillProTag,
@@ -76,7 +76,7 @@
   } as const;
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, account?.address ?? null));
+  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(account)));
   let knownMissing = $derived(proKnownMissing(shownAccess));
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.

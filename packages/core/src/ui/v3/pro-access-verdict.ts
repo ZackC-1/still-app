@@ -224,3 +224,58 @@ export function proOfferLatchKey(
 ): string | null {
   return account?.identity ?? account?.address ?? null;
 }
+
+const ENDS_LATCH = {
+  purchased: true,
+  purchased_checking: true,
+  purchased_verify: true,
+  purchased_checking_verify: true,
+  protected: true,
+  protected_checking: true,
+  protected_verify: true,
+  protected_checking_verify: true,
+  checking: false,
+  verify: false,
+  checking_verify: false,
+  known_missing: false,
+  unavailable: false,
+} as const satisfies Record<ProAccessVerdict, boolean>;
+
+/**
+ * The access a Still Pro offer surface draws from (ISS-0032, reopened 15 Oct 2026). Once this view
+ * has seen Still Pro conclusively missing (the verdict is `known_missing`), a later hold is Still
+ * re-confirming the same answer, not a new one: the access cache holds Pro rows as `checking` or
+ * `verification_required` whenever the account's access record changes, a freshness deadline passes
+ * or one read fails, which happens during an ordinary sync or setting change. Shown raw, that hold
+ * made the Still Pro card and every lock chip vanish until the popup was reopened.
+ *
+ * While latched, held Pro rows are drawn `locked`, so the card and the chips stay; other states
+ * (free, unsupported) are drawn as they are. Any Pro row purchased or protected (verified
+ * ownership) ends the latch at once and the real snapshot is drawn again; so does another account
+ * (the host passes the account it shows). Display only: a locked row has no switch, so a hold can
+ * never make a Pro row usable, and commands keep validating against the binding's own snapshot.
+ * Purchase entries that take money must read the real snapshot instead. One latch per mounted
+ * view; it never outlives the view.
+ */
+export function createProOfferLatch(): (
+  access: BenefitAccessSnapshot,
+  account?: string | null,
+) => BenefitAccessSnapshot {
+  let latched = false;
+  let latchedFor: string | null = null;
+  return (access, account = null) => {
+    const verdict = proAccessVerdict(access);
+    const ended = ENDS_LATCH[verdict];
+    // Another account (signing in or out, or a switch) is a new answer, never a re-check.
+    if (ended || account !== latchedFor) latched = false;
+    latchedFor = account;
+    if (verdict === "known_missing") latched = true;
+    if (!latched) return access;
+    const holds = proAccessHolds(verdict);
+    if (!holds.checking && !holds.verify) return access;
+    const states = { ...access.states };
+    for (const id of PRO_ROWS)
+      if (states[id] === "checking" || states[id] === "verification_required") states[id] = "locked";
+    return { ...access, states };
+  };
+}
