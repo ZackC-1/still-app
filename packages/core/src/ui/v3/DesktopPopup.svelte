@@ -5,8 +5,11 @@
   import {
     createProOfferLatch,
     proAccessChecking,
-    proKnownMissing,
+    proAccessVerdict,
+    proOfferLatchKey,
     stillProTag,
+  } from "./pro-access-verdict.js";
+  import {
     proRowsDormant,
     rowsFor,
     type DesktopPopupProps,
@@ -69,8 +72,8 @@
   };
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, account?.address ?? null));
-  let knownMissing = $derived(proKnownMissing(shownAccess));
+  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(account)));
+  let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
   function openPro() {
@@ -85,11 +88,11 @@
   let proCardShown = $derived(proDestinationReady && proOfferReady && popupClear);
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
-    Boolean(onSeePro) && proOfferReady && proAccessChecking(shownAccess) && popupClear,
+    Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
   );
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
-  let stillPro = $derived(stillProTag(access, account));
+  let stillPro = $derived(stillProTag(proAccessVerdict(access), account));
   let invitationReady = $derived(
     invitation?.identity.surface === browser.toLowerCase() &&
       !desktopSetup &&

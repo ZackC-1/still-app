@@ -68,9 +68,9 @@ export interface AppleSettingsProps extends Pick<
   };
   /**
    * Absent while no trusted paid producer is supplied; never fabricate an offer. The held
-   * flags are not caller inputs: AppleSettings derives `accessChecking` (any Pro row
-   * "checking") and `accessVerify` (any Pro row "verification_required") separately from
-   * `access.states`, plus `accessHeld`/`restoreHeld` from rights not known missing and Restore.
+   * flags are not caller inputs: AppleSettings takes `accessChecking` (any Pro row "checking")
+   * and `accessVerify` (any Pro row "verification_required") from `proAccessHolds` of the
+   * access verdict, plus `accessHeld`/`restoreHeld` from rights not known missing and Restore.
    */
   pro?: Omit<
     NativeProOfferCardProps,

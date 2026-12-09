@@ -17,7 +17,8 @@ import MobilePopup from "./MobilePopup.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
 import { fixture as desktopFixture } from "./DesktopPopup.fixtures.js";
 import { fixture as settingsFixture } from "./ExtensionSettings.test-fixtures.js";
-import { POPUP_PRO_VALUE, proKnownMissing, proValueBySite } from "./presentation.js";
+import { POPUP_PRO_VALUE, proValueBySite } from "./presentation.js";
+import { proAccessVerdict } from "./pro-access-verdict.js";
 import type { MobilePopupProps } from "./mobile-presentation.js";
 
 afterEach(cleanup);
@@ -46,7 +47,7 @@ function parts(container: HTMLElement) {
 describe("paid tier off: Still Pro entry stays dormant", () => {
   it("is compiled off in this suite", () => {
     expect(PAID_TIER_ENABLED).toBe(false);
-    expect(proKnownMissing(initialAccessSnapshot())).toBe(false);
+    expect(proAccessVerdict(initialAccessSnapshot())).toBe("unavailable");
   });
 
   it.each(["Chrome", "Firefox"] as const)(
@@ -125,26 +126,6 @@ describe("paid tier off: Still Pro entry stays dormant", () => {
     expect(screen.queryByText("Still Pro and sync")).toBeNull();
     expect(screen.queryByRole("region", { name: "Still Pro" })).toBeNull();
     expect(document.body.textContent).not.toMatch(ENTRY);
-  });
-});
-
-describe("proKnownMissing", () => {
-  const states = (base: string, other?: [string, string]) => {
-    const access = initialAccessSnapshot();
-    const next = { ...access.states } as Record<string, string>;
-    for (const id of Object.keys(next))
-      if (!["youtube.shorts", "instagram.reels", "facebook.reels", "tiktok.all"].includes(id))
-        next[id] = base;
-    if (other) next[other[0]] = other[1];
-    return { states: next } as Parameters<typeof proKnownMissing>[0];
-  };
-  it("is true only when some Still Pro row is locked and none is unsure, owned or protected", () => {
-    expect(proKnownMissing(states("locked"))).toBe(true);
-    expect(proKnownMissing(states("locked", ["youtube.comments", "unsupported"]))).toBe(true);
-    for (const other of ["checking", "verification_required", "purchased", "protected"])
-      expect(proKnownMissing(states("locked", ["youtube.comments", other])), other).toBe(false);
-    for (const all of ["unsupported", "checking", "purchased", "protected", "free"])
-      expect(proKnownMissing(states(all)), all).toBe(false);
   });
 });
 

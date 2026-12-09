@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FEATURE_REGISTRY, type AccessState, type BenefitAccessSnapshot } from "@still/shared-types";
 import { ACCESS_BENEFITS, initialAccessSnapshot } from "../../entitlement/access-policy.js";
-import { createProOfferLatch, proKnownMissing } from "./presentation.js";
+import { createProOfferLatch, proAccessVerdict } from "./pro-access-verdict.js";
 
 // ISS-0032: the display latch behind every Still Pro offer surface.
 const base = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
@@ -26,7 +26,7 @@ describe("createProOfferLatch", () => {
       const shown = latch(pro(held, { [PRO[0]!]: "unsupported" }));
       expect(shown.states[PRO[0]!]).toBe("unsupported");
       for (const id of PRO.slice(1)) expect(shown.states[id]).toBe("locked");
-      expect(proKnownMissing(shown)).toBe(true);
+      expect(proAccessVerdict(shown) === "known_missing").toBe(true);
       expect(shown.states["youtube.shorts"]).toBe(base.states["youtube.shorts"]);
     }
   });

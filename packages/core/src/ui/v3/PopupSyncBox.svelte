@@ -4,7 +4,7 @@
   // decides whether it shows (the sync invitation replaces it) and supplies every value.
   // Styling is global (design/tokens/components.css); keep this file free of <style>.
   import type { DesktopPopupProps } from "./presentation.js";
-  import type { StillProTagKind } from "./presentation.js";
+  import type { StillProTagKind } from "./pro-access-verdict.js";
   import Glyph from "./Glyph.svelte";
   import SyncSummary from "./SyncSummary.svelte";
   import StillProTag from "./StillProTag.svelte";
@@ -13,7 +13,7 @@
   interface Props {
     /** The signed-in account the popup shows; undefined while signed out. */
     account: DesktopPopupProps["account"];
-    /** The popup's Still Pro tag, already derived by the popup (stillProTag(access, account)). */
+    /** The popup's Still Pro tag, already derived by the popup (stillProTag(proAccessVerdict(access), account)). */
     stillPro: StillProTagKind | undefined;
     /** The host's Sign in; undefined means no Sign in button. Shown only while signed out. */
     onSignIn: DesktopPopupProps["onSignIn"];
