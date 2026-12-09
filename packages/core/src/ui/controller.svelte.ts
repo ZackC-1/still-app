@@ -79,16 +79,12 @@ export type DeleteFlow = "idle" | "confirming" | "deleting" | "error";
  * app's "Link Still Pro to your account", or anything else (settings sync). */
 export type SignInPurpose = "sync" | "purchase" | "restore" | "link";
 
-/** How long a price step on show waits for its host to offer it again after the host withdrew it
- * (the Settings card can be rebuilt while its settings are read again, as after a sign-in pulls
- * synced settings) before it closes. Matches the settings-read bound (SETTINGS_READ_BOUND_MS). */
-export const PRICE_STEP_REOFFER_MS = 8_000;
-
 /**
  * Chrome and Firefox Settings only (#613 D): the step the sign-in panel turns into when a purchase
- * sign-in completes in it, so one more click opens checkout. The browser Settings card supplies it
- * (InformationalProSettings); no other host offers one, so every other sign-in closes on success.
- * Core never knows a price: `price` is the browser build's formatted configured web price.
+ * sign-in completes in it, so one more click opens checkout. The browser options page's page-lived
+ * Pro flow supplies it through `priceStepPort` (ext-chromium lib/browser-pro-page.svelte.ts); no
+ * other host sets a port, so every other sign-in closes on success. Core never knows a price:
+ * `price` is the browser build's formatted configured web price.
  */
 export interface SignInPriceStep {
   /** The amount alone (for example "$9.99"), or undefined when no price is configured. */
@@ -100,6 +96,17 @@ export interface SignInPriceStep {
   /** The existing buy path. Called synchronously inside the click: Firefox asks for its purchase
    * permission only from a user action, and the checkout tab opens from it. */
   buy(): void;
+}
+
+/**
+ * Chrome and Firefox Settings only (#613 D): where the price step comes from. The browser options
+ * page's page-lived Pro flow supplies it (ext-chromium lib/browser-pro-page.svelte.ts); no other
+ * host sets one, so every other sign-in closes on success. Core never knows a price.
+ */
+export interface PriceStepPort {
+  /** Reactive. The step the panel shows for the signed-in account now, or null when the browser
+   * Settings card would not offer Get Still Pro. The same object while non-null. */
+  readonly current: SignInPriceStep | null;
 }
 
 /** How long the quieter-web success payoff stays before auto-dismissing the paywall
@@ -341,7 +348,7 @@ export class UiController {
   }
   set userId(next: string | null) {
     // A sign-out or another account (from any path, another tab included) closes a price step
-    // opened for the previous account at once, even while its card is being rebuilt (#613 D).
+    // opened for the previous account at once (#613 D). This is the one home of that rule.
     if (next !== this.#userId && this.priceStepFor !== null && next !== this.priceStepFor) this.closePriceStep();
     this.#userId = next;
   }
@@ -405,15 +412,16 @@ export class UiController {
    * settings-sync sign-in. Set on each open,
    * so a closed purchase sheet never colours a later sync sign-in. */
   signInPurpose = $state<SignInPurpose>("sync");
-  /** The price step on show in the sign-in panel (#613 D), or null. Set only when a purchase
-   * sign-in completes on a page whose host offered one; closing it never reports an abandoned
-   * sign-in, because the sign-in completed. */
-  priceStep = $state.raw<SignInPriceStep | null>(null);
-  /** The account the price step opened for: a sign-out or another account closes it. */
+  /** Where the price step comes from (#613 D): set only by the browser options page's Pro flow. */
+  priceStepPort = $state.raw<PriceStepPort | undefined>(undefined);
+  /** The step is on show, for this account: set when a purchase sign-in completes on a page whose
+   * port offers a step. A sign-out or another account closes it. */
   priceStepFor = $state<string | null>(null);
-  /** What the host would show after a purchase sign-in (offerPriceStep), not yet on show. */
-  #priceStepOffer: SignInPriceStep | null = null;
-  #priceStepReofferTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The price step on show in the sign-in panel (#613 D), or null: the port's step while one is on
+   * show. Closing it never reports an abandoned sign-in, because the sign-in completed. */
+  get priceStep(): SignInPriceStep | null {
+    return this.priceStepFor === null ? null : (this.priceStepPort?.current ?? null);
+  }
   /** Set once this run of the sign-in flow has satisfied the surface's email-consent rule. Held in
    * memory rather than persisted: leaving the flow starts it again from the disclosure, which is
    * the conservative reading of "before the email is collected", and it costs one tap. */
@@ -544,8 +552,6 @@ export class UiController {
    * controller when it unmounts; safe to call more than once. */
   dispose(): void {
     for (const stop of this.teardowns.splice(0)) stop();
-    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
-    this.#priceStepReofferTimer = null;
   }
 
   // ── "Share usage data" ───────────────────────────────────────────────────────────────────────
@@ -906,45 +912,15 @@ export class UiController {
     this.signInOpen = true;
   }
 
-  /** Chrome and Firefox Settings (#613 D): the price step this page shows after a purchase sign-in
-   * completes in its panel, or null to offer none. Only the browser Settings card offers one. */
-  offerPriceStep(step: SignInPriceStep | null): void {
-    this.#priceStepOffer = step;
-    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
-    this.#priceStepReofferTimer = null;
-    if (this.priceStep === null) return;
-    // The step on show belongs to the panel's one price-step slot, not to one copy of the card: a
-    // card rebuilt while it shows (its settings read again) takes the step over, and a withdrawn
-    // one holds it, busy and inert, until the card comes back, closing only if it does not.
-    if (step !== null) {
-      this.priceStep = step;
-      return;
-    }
-    const shown = this.priceStep;
-    this.priceStep = { ...(shown.price ? { price: shown.price } : {}), status: "checking", buy: () => {} };
-    this.#priceStepReofferTimer = setTimeout(() => {
-      this.#priceStepReofferTimer = null;
-      if (this.#priceStepOffer === null && this.priceStep !== null) this.closePriceStep();
-    }, PRICE_STEP_REOFFER_MS);
-  }
-
-  /** The host that offered `step` is going away: withdraw it, unless another copy of the card has
-   * already offered its own (a rebuilt card may mount before the old one is torn down). */
-  withdrawPriceStep(step: SignInPriceStep): void {
-    if (this.#priceStepOffer === step) this.offerPriceStep(null);
-  }
-
   /** Close the price step: Cancel, Escape, the dimmed area, or a state in which the Settings card
    * would not offer the purchase. The sign-in completed, so no sign_in_abandoned. */
   closePriceStep(): void {
-    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
-    this.#priceStepReofferTimer = null;
-    this.priceStep = null;
     this.priceStepFor = null;
   }
 
   dismissSignIn(): void {
-    if (this.priceStep !== null) {
+    // A step on show, even one its port has just withdrawn before the page closes it.
+    if (this.priceStepFor !== null) {
       this.closePriceStep();
       return;
     }
@@ -1407,12 +1383,8 @@ export class UiController {
       // Chrome and Firefox Settings (#613 D): a purchase sign-in turns the same panel into the
       // price step, in this same update, so the panel never closes and reopens. Restore and sync
       // sign-ins close on success as before.
-      const priceStep =
-        this.signInPurpose === "purchase" && !continueToPaywall ? this.#priceStepOffer : null;
-      if (priceStep !== null) {
-        this.priceStep = priceStep;
+      if (this.signInPurpose === "purchase" && !continueToPaywall && this.priceStepPort?.current != null)
         this.priceStepFor = outcome.userId;
-      }
       this.signInOpen = false;
       this.persistence?.setPendingOtp(null);
       this.setPurchaseIntent(false);
