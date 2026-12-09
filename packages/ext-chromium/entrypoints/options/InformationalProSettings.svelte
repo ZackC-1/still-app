@@ -21,9 +21,9 @@
   import {
     createBrowserPro,
     INITIAL_BROWSER_PRO_STATE,
-    proOwnership,
     type BrowserProState,
   } from "../../lib/browser-pro.js";
+  import { browserProOwnership, proAccessVerdict } from "@still/core/ui/v3/pro-access-verdict";
   import { useSiteAccessCard } from "../../lib/site-access-card.svelte.js";
   import { stillProPriceAmount, stillProPriceLine } from "../../lib/still-pro-price.js";
 
@@ -39,7 +39,7 @@
     : undefined;
   // The committed access observation is the only authority. Historical Boolean entitlements,
   // a reconcile's own answer and the existence of a navigation destination cannot verify Pro.
-  let ownership = $derived(proOwnership(props.access));
+  let ownership = $derived(browserProOwnership(proAccessVerdict(props.access)));
   // The account the flow last observed: until it has seen the one that just signed in, its answers
   // (Buy offered or not) belong to the previous state, so the price step waits (#613 D).
   let observedUser = $state<string | null | undefined>(undefined);

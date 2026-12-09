@@ -1,8 +1,5 @@
 import type { ApplePurchaseAnalytics } from "../../analytics/apple-purchase-analytics.js";
-import {
-  FEATURE_REGISTRY,
-  type BenefitAccessSnapshot,
-} from "@still/shared-types";
+import type { BenefitAccessSnapshot } from "@still/shared-types";
 import type {
   NativeBridge,
   NativeAppRoute,
@@ -15,7 +12,7 @@ import type {
 } from "../../sync/apple-session.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { PurchaseViewProps } from "./purchase-presentation.js";
-import { proPurchased } from "./presentation.js";
+import { appleProOwnership, proAccessVerdict } from "./pro-access-verdict.js";
 import { STRINGS } from "../strings.js";
 import type { UiAnalytics } from "../controller.svelte.js";
 
@@ -96,19 +93,6 @@ export const APPLE_PURCHASE_SIGN_IN_COPY = {
   ...STRINGS.purchaseAuth,
   skip: "Buy without an account",
 } as const;
-
-export function appleProOwnership(
-  access: BenefitAccessSnapshot,
-): "none" | "owned" | "checking" | "verify" {
-  const states = FEATURE_REGISTRY.filter((row) => row.tier === "pro").map(
-    (row) => access.states[row.id],
-  );
-  if (states.includes("checking")) return "checking";
-  if (states.includes("verification_required")) return "verify";
-  if (states.includes("purchased") || states.includes("protected"))
-    return "owned";
-  return states.includes("locked") ? "none" : "verify";
-}
 
 /** ISS-0140: how a Buy that reached the store ended, as the page shows it. One of ADR 0004's
  * closed purchase outcome events is reported for it, exactly once per attempt. */
@@ -233,7 +217,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   // every foreground) must not orphan a purchase Apple's sheet is still showing (ISS-0138) or
   // drop a link card (ISS-0139).
   let seenAccount = accountKey(deps.account());
-  const owner = () => (access ? appleProOwnership(access) : "checking");
+  const owner = () => (access ? appleProOwnership(proAccessVerdict(access)) : "checking");
   const signedOut = () => (deps.signedIn ? !deps.signedIn() : !deps.account());
   /** ISS-0132: signed out with a historical still_sync purchase and nothing owned. The card and
    * the purchase screen show only "Bought Still Pro before? Sign in to restore it." with Sign in;
@@ -451,7 +435,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       pendingKind &&
       rights.status === "fulfilled" &&
       access === rights.value &&
-      appleProOwnership(rights.value) === "owned"
+      appleProOwnership(proAccessVerdict(rights.value)) === "owned"
     ) {
       purchase =
         pendingKind === "buy"
@@ -699,7 +683,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         const verified = await deps.verifyLocalPurchase();
         if (stopped) return;
         if (verifying === accessEpoch) access = verified;
-        if (access === verified && appleProOwnership(verified) === "owned") {
+        if (access === verified && appleProOwnership(proAccessVerdict(verified)) === "owned") {
           // This also accepts isolated App Review rights: canonical production purchase
           // attribution (purchase_recorded) is the server's own event over the native
           // new-purchase evidence, never this.
@@ -1313,7 +1297,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
      * a read still pending or refused reads "Still Pro on this device". */
     get accountHoldsPro() {
       const current = deps.account();
-      if (!current?.confirmed || !access || !proPurchased(access)) return false;
+      if (!current?.confirmed || !access || proAccessVerdict(access) !== "purchased") return false;
       if (eligibilityFresh && linkedHere()) return true;
       return accountProvenance?.account === current.id && accountProvenance.access === accessEpoch;
     },
