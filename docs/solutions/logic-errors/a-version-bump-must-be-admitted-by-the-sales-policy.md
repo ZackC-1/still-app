@@ -61,7 +61,13 @@ the list only run when backend files change, which a version edit is not.
 - Treat the sales list as a version consumer. Change it in the same commit as `version.json`.
 - Apply the policy to production before any store submission, then run the live check. A merged
   list that was not applied refuses every Buy exactly as a missing one does.
-- Keep earlier versions listed; updates roll out over weeks.
+- Keep earlier versions listed; updates roll out over weeks. `release.test.mjs` reads every
+  committed `version.json` and fails when a revision with `paidTier` true is no longer admitted on
+  every surface, and reads every committed sales template and fails when an entry disappears
+  without being named as retired. Applied to the 3.0.1 tree before #609, the first fails on
+  647ba03b. Revisions that declared the paid tier but never shipped paid are exempted by hash.
+- Before a store submission, `sales-admission.mjs live --all-listed` checks every listed version
+  against production in one read and prints the live revision.
 - After a release, read `purchase_failed` reason `not_allowed` by `app_version`. A version whose
   purchase attempts all end there is not admitted.
 - When a fail-safe gate is keyed on a value that changes every release, a test must tie the gate's

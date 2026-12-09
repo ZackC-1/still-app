@@ -9,9 +9,11 @@ transaction. Its benefits are exactly `facebook.reels`, `instagram.reels`, `tikt
 `youtube.shorts`, approved by the owner on 21 October 2026. Subsequent on/off operations preserve
 that cutoff. They never modify rights, purchase records, settings, roles or sandbox policy rows.
 
-The admission list is every released version that may sell: Chrome and Firefox desktop `3.0.0`
-and `3.0.1`, Apple mobile/macOS hosts `3.0` and `3.0.1`. The launch versions were confirmed by the
-owner on 21 October 2026; `3.0.1` was added on 8 December 2026. QA may require different final
+The admission list is every released version that may sell: Chrome and Firefox desktop `3.0.0`,
+`3.0.1` and `3.1.0`, Apple mobile/macOS hosts `3.0`, `3.0.1` and `3.1.0`. The launch versions were
+confirmed by the owner on 21 October 2026; `3.0.1` and `3.1.0` were added on 8 December 2026, when
+the owner asked that production accept purchases from the latest released version and every
+earlier one. QA may require different final
 version numbers. Android is excluded. The on operation's provisional hold was removed before the
 3.0 launch, once the final packaged version strings had been checked against this list; a future
 hold is recorded in the operation's `provisional` list and refuses production apply while it stands.
@@ -38,11 +40,17 @@ For every version change, in this order:
    both `production-sales-policy-on.sql` and `production-sales-policy-off.sql`, and update the two
    pinned hashes. Keep every earlier version: people stay on an old version for weeks. CI refuses a
    `version.json` the list does not admit (`pnpm test:release`, or
-   `node scripts/release/sales-admission.mjs check`).
+   `node scripts/release/sales-admission.mjs check`). It also refuses a list that no longer admits
+   any committed `version.json` revision with `paidTier` true, or that drops any entry an earlier
+   commit listed (`scripts/release/release.test.mjs`; both need full Git history and only see
+   commits reachable from `main`, so build store packages only from those).
 2. Apply `production-sales-policy` with `policy_mode=on` through the protected workflow above.
 3. Before submitting a package to any store, confirm what production serves:
    `node scripts/release/sales-admission.mjs live`. It must print "production admits this version
    on every surface". A merged list that was never applied still refuses every Buy.
+   `node scripts/release/sales-admission.mjs live --all-listed` asks the same question for every
+   entry on the reviewed list in one read and prints the live revision, the value the protected
+   workflow takes as `policy_expected_revision`.
 4. After the version is live, read `purchase_failed` with reason `not_allowed` by `app_version` in
    PostHog. A new version that shows only that outcome is not admitted.
 
@@ -58,7 +66,11 @@ admit:
 - The Chrome release workflow, for `chrome_desktop` at the version being released, on `upload` and
   `upload-and-submit` runs. A `package-only` run still builds, for testing.
 
-The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change.
+The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change
+and name each dropped entry in `RETIRED_SALES_BUILDS` in `scripts/release/release.test.mjs`; any
+other removal fails CI. A version that shipped with the paid tier on also needs each of its
+`version.json` revisions named, with the owner's recorded approval, in `OWNER_RETIRED_PAID_REVISIONS`:
+retiring it stops every install still on it from buying.
 
 `off` stops new sales. It does not revoke paid access, erase the cutoff, interrupt free sync or
 prevent recovery of already-paid checkout attempts. Roll forward with another reviewed revision

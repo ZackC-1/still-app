@@ -2815,6 +2815,10 @@ test("production sales pin the four released-free benefits and exclude QA/Androi
     { surface: "firefox_desktop", build: "3.0.1" },
     { surface: "apple_mobile_host", build: "3.0.1" },
     { surface: "apple_macos_host", build: "3.0.1" },
+    { surface: "chrome_desktop", build: "3.1.0" },
+    { surface: "firefox_desktop", build: "3.1.0" },
+    { surface: "apple_mobile_host", build: "3.1.0" },
+    { surface: "apple_macos_host", build: "3.1.0" },
   ]);
   for (const mode of ["off", "on"]) {
     const op = OPERATIONS[`production-sales-policy-${mode}`];
@@ -2864,6 +2868,10 @@ test("production sales on applies only the admitted released builds once final p
     { surface: "firefox_desktop", build: "3.0.1" },
     { surface: "apple_mobile_host", build: "3.0.1" },
     { surface: "apple_macos_host", build: "3.0.1" },
+    { surface: "chrome_desktop", build: "3.1.0" },
+    { surface: "firefox_desktop", build: "3.1.0" },
+    { surface: "apple_mobile_host", build: "3.1.0" },
+    { surface: "apple_macos_host", build: "3.1.0" },
   ]);
   assert.deepEqual(on.cutoff, PRODUCTION_CUTOFF);
   assert.deepEqual(on.provisional, []);
