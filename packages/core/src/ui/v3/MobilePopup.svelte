@@ -290,16 +290,16 @@
           status on the heading row, and the tag at the right edge of the address row. -->
         <div class="offer-head">
           <h2 class="sync-row-title">Settings sync</h2>
-          {#if stillPro && !tagAboveSignIn && !account?.address}<StillProTag kind={stillPro} />{/if}
+          {#if stillPro && !tagAboveSignIn && !account}<StillProTag kind={stillPro} />{/if}
           {#if headStatus}<SyncHeadStatus
               tone={headStatus.tone}
               text={headStatus.text}
               lastSyncedAt={account?.lastSyncedAt}
             />{/if}
         </div>
-        {#if account?.address}<p class="sync-row-account account-line">
-            <span class="account-address">{account.address}</span
-            >{#if stillPro}<StillProTag kind={stillPro} />{/if}
+        {#if account && (account.address || stillPro)}<p class="sync-row-account account-line">
+            {#if account.address}<span class="account-address">{account.address}</span
+              >{/if}{#if stillPro}<StillProTag kind={stillPro} />{/if}
           </p>{:else if !account}<p class="muted sync-row-sub">
             Sync settings across devices and browsers. Free.
           </p>{/if}
