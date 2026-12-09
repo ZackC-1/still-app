@@ -94,11 +94,14 @@ export function isShallow(root = ROOT) {
 
 /**
  * Every committed revision of one tracked file reachable from HEAD, oldest first, as { hash, text }.
- * Throws on a shallow clone: a truncated history would make any check over it pass vacuously.
+ * Full history: a revision that lived only on a branch merged into main is included, even when the
+ * merge result hides it, because a package may have been built from it. Store packages must come
+ * from commits reachable from main, or these checks never see them. Throws on a shallow clone: a
+ * truncated history would make any check over it pass vacuously.
  */
 export function committedRevisions(path, root = ROOT) {
   if (isShallow(root)) throw new Error(`this is a shallow clone, so the history of ${path} cannot be checked; fetch full history (git fetch --unshallow, or fetch-depth: 0 in CI)`);
-  return gitText(root, ["log", "--format=%H", "--reverse", "--", path]).split("\n").filter(Boolean)
+  return gitText(root, ["log", "--full-history", "--format=%H", "--reverse", "--", path]).split("\n").filter(Boolean)
     .map((hash) => ({ hash, text: gitText(root, ["show", `${hash}:${path}`]) }));
 }
 

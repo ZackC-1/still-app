@@ -182,10 +182,21 @@ const USAGE = "usage: sales-admission.mjs check | live [https://project-origin] 
 /** Refuse (throw) unless production can sell the version in version.json on every surface now. */
 export async function assertProductionSells(versions, fetcher = fetch) {
   const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, versions, fetcher);
-  if (problems.length) throw new Error(`Production cannot sell this version yet: ${problems.join("; ")}.\n${FIX}`);
+  if (problems.length) throw new Error(`Production cannot sell this version yet: ${problems.join("; ")}.\n${adviceFor(problems)}`);
 }
 
 const FIX = "Add the version to PRODUCTION_SALES_BUILDS and both production-sales-policy SQL templates, then apply it: docs/release/production-sales-policy.md.";
+const SALES_OFF = "Production sales are off: apply production-sales-policy with policy_mode=on (docs/release/production-sales-policy.md).";
+const UNREAD = "The live policy could not be checked: retry, and if it keeps failing check that the product-policy function is deployed and answering. Nothing was found missing from the list.";
+
+/** What to do about `problems`: the list fix only when a version is missing, never for a failed read. */
+export function adviceFor(problems) {
+  const advice = [];
+  if (problems.some((problem) => / does not admit /.test(problem))) advice.push(FIX);
+  if (problems.some((problem) => /^sales are off /.test(problem))) advice.push(SALES_OFF);
+  if (!advice.length) advice.push(UNREAD);
+  return advice.join("\n");
+}
 
 async function main([command, ...rest]) {
   const versions = readVersions();
@@ -207,7 +218,7 @@ async function main([command, ...rest]) {
     const { PRODUCTION_SALES_BUILDS } = await import("../backend/deploy/operations.mjs");
     const { revision, problems } = await liveListedReport(origin, PRODUCTION_SALES_BUILDS);
     if (problems.length) {
-      process.stderr.write(`Production cannot sell every listed version: ${problems.join("; ")}.\n${FIX}\n`);
+      process.stderr.write(`Production cannot sell every listed version: ${problems.join("; ")}.\n${adviceFor(problems)}\n`);
       if (revision !== null) process.stderr.write(`the live sales revision is ${revision}\n`);
       process.exitCode = 1;
     } else process.stdout.write(`production admits all ${PRODUCTION_SALES_BUILDS.length} listed versions at revision ${revision}\n`);
@@ -222,7 +233,7 @@ async function main([command, ...rest]) {
     }
     const problems = await liveSalesProblems(origin, versions, fetch, only);
     if (problems.length) {
-      process.stderr.write(`Production cannot sell this version yet: ${problems.join("; ")}.\n${FIX}\n`);
+      process.stderr.write(`Production cannot sell this version yet: ${problems.join("; ")}.\n${adviceFor(problems)}\n`);
       process.exitCode = 1;
     } else if (!versions.paidTier) process.stdout.write("this release line does not sell, so it needs no admission\n");
     else process.stdout.write(`production admits ${only ? describeMissing(only) : "this version on every surface"}\n`);

@@ -10,7 +10,7 @@ import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, committedRevisions, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
 import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
-import { assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, SALES_SURFACES, templateBuilds } from "./sales-admission.mjs";
+import { adviceFor, assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, SALES_SURFACES, templateBuilds } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -161,6 +161,14 @@ test("the live check passes only on a production policy that is on and admits ev
   assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve(200, { ...body, environment: "sandbox" })), ["the answer is not a production sales policy"]);
   assert.deepEqual(await liveSalesProblems("https://project.example", versions, async () => { throw new Error("offline"); }), ["the policy function could not be read"]);
   const before = calls.length;
+  // The list fix is advised only when a version is missing; a failed read says to retry instead.
+  assert.match(adviceFor(["revision 1 does not admit chrome_desktop 3.0.1"]), /Add the version to PRODUCTION_SALES_BUILDS/);
+  assert.match(adviceFor(["sales are off at revision 2"]), /policy_mode=on/);
+  assert.doesNotMatch(adviceFor(["sales are off at revision 2"]), /PRODUCTION_SALES_BUILDS/);
+  for (const failure of ["the policy function answered 503", "the policy function could not be read", "the answer is not a production sales policy"]) {
+    assert.match(adviceFor([failure]), /retry.*product-policy function/s, failure);
+    assert.doesNotMatch(adviceFor([failure]), /PRODUCTION_SALES_BUILDS/, failure);
+  }
   for (const origin of ["http://project.example", "https://project.example/other", "not a url"])
     assert.equal((await liveSalesProblems(origin, versions, serve(200, body))).length, 1, origin);
   assert.equal(calls.length, before, "a refused origin is never contacted");
@@ -198,7 +206,8 @@ test("every command that builds a store package asks production first and refuse
   const serve = (builds) => async () => ({ status: 200, json: async () => ({ schema: 1, environment: "production", revision: 2, salesEnabled: true, builds }) });
   await assertProductionSells(versions, serve(requiredSalesBuilds(versions)));
   await assert.rejects(assertProductionSells(versions, serve([])), /Production cannot sell this version yet: revision 2 does not admit chrome_desktop 3\.0\.1/);
-  await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), /could not be read/);
+  await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), (error) => /could not be read/.test(error.message) && /retry/.test(error.message) && !/PRODUCTION_SALES_BUILDS/.test(error.message));
+  await assert.rejects(assertProductionSells(versions, serve([])), /Add the version to PRODUCTION_SALES_BUILDS/);
 });
 
 // ---- every version that ever shipped paid stays able to sell ----
@@ -210,7 +219,15 @@ test("every command that builds a store package asks production first and refuse
 const UNSOLD_PAID_REVISIONS = Object.freeze(["357b27051b90d6d91730c3a26c8221f89c737f6b"]);
 // Entries removed from the sales list deliberately (it holds at most 32), as { surface, build }.
 // Name an entry here in the same reviewed change that drops it; nothing else may disappear.
+// Retiring an entry does NOT silence the paid-history guard below: a version that shipped paid
+// stays required until its version.json revisions are also named in OWNER_RETIRED_PAID_REVISIONS.
 const RETIRED_SALES_BUILDS = Object.freeze([]);
+// OWNER APPROVAL REQUIRED. Committed version.json revisions that shipped paid and whose versions the
+// owner has agreed may stop selling, as { hash, approval } with the full hash and where and when the
+// owner approved it. Retiring a paid version stops every install still on it from buying, against
+// the owner's 8 December 2026 rule, so nothing goes here without that approval on record.
+const OWNER_RETIRED_PAID_REVISIONS = Object.freeze([]);
+const PAID_HISTORY_EXEMPT = [...UNSOLD_PAID_REVISIONS, ...OWNER_RETIRED_PAID_REVISIONS.map(({ hash }) => hash)];
 const SALES_SQL = ["on", "off"].map((mode) => `scripts/backend/deploy/operations/production-sales-policy-${mode}.sql`);
 
 // The owner's rule (8 December 2026): production accepts purchases from the latest released version
@@ -219,9 +236,11 @@ const SALES_SQL = ["on", "off"].map((mode) => `scripts/backend/deploy/operations
 test("every committed version.json that declared the paid tier is still admitted on every surface", () => {
   const history = committedRevisions("version.json").map(({ hash, text }) => ({ hash, versions: parseVersions(text) }));
   assert.ok(history.length >= 10, "the version.json history looks truncated");
-  for (const hash of UNSOLD_PAID_REVISIONS)
-    assert.ok(history.some((revision) => revision.hash === hash), `${hash} is not a committed revision of version.json`);
-  const gaps = historicalSalesGaps(history, [...PRODUCTION_SALES_BUILDS, ...RETIRED_SALES_BUILDS], UNSOLD_PAID_REVISIONS);
+  for (const { hash, approval } of OWNER_RETIRED_PAID_REVISIONS)
+    assert.ok(typeof approval === "string" && approval.trim().length > 10, `${hash} needs the owner's approval on record`);
+  for (const hash of PAID_HISTORY_EXEMPT)
+    assert.ok(/^[0-9a-f]{40}$/.test(hash) && history.some((revision) => revision.hash === hash), `${hash} is not a committed revision of version.json`);
+  const gaps = historicalSalesGaps(history, PRODUCTION_SALES_BUILDS, PAID_HISTORY_EXEMPT);
   assert.deepEqual(gaps, [], gaps.map(({ hash, missing }) => `${hash.slice(0, 8)} declares ${describeMissing(missing)}, which the sales list does not admit`).join("; "));
 });
 
@@ -253,6 +272,13 @@ test("the history checks catch an unlisted paid version and a dropped entry, and
   assert.deepEqual(removedSalesBuilds(listed, launch.slice(1)), [{ hash: "a", surface: "chrome_desktop", build: "3.0.0" }, { hash: "b", surface: "chrome_desktop", build: "3.0.1" }]);
   assert.deepEqual(removedSalesBuilds(listed, launch.slice(1), [{ surface: "chrome_desktop", build: "3.0.0" }, { surface: "chrome_desktop", build: "3.0.1" }]), []);
   assert.deepEqual(removedSalesBuilds(listed, listed[1].builds), []);
+  // Retiring a paid version passes the removal guard but not the paid-history guard: dropping 3.0
+  // on Apple fails on every revision that shipped it until those revisions are owner-exempted too.
+  const apple30 = launch.slice(2);
+  const after = [...launch.slice(0, 2), ...requiredSalesBuilds(history[2].versions)];
+  assert.deepEqual(removedSalesBuilds([{ hash: "a", builds: launch }], after, apple30), []);
+  assert.deepEqual(historicalSalesGaps(history, after), [{ hash: "launch", missing: apple30 }]);
+  assert.deepEqual(historicalSalesGaps(history, after, ["launch"]), []);
   assert.throws(() => templateBuilds("select 1;"), /no v_template/);
   assert.deepEqual(templateBuilds(`v_template constant jsonb := '${JSON.stringify({ builds: launch })}';`), launch);
 });
@@ -293,6 +319,12 @@ test("the live check of every listed version reports the revision and every gap 
       assert.equal(run.status, status, run.stderr);
       assert.match(run.stdout + run.stderr, out);
     }
+    // A failed read through the command line advises a retry, never a list change.
+    writeFileSync(stub, "globalThis.fetch = async () => ({ status: 503, json: async () => ({}) });\n");
+    const down = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed"], { encoding: "utf8" });
+    assert.equal(down.status, 1);
+    assert.match(down.stderr, /answered 503[^]*retry/);
+    assert.doesNotMatch(down.stderr, /PRODUCTION_SALES_BUILDS|live sales revision/);
     const mixed = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed", "--only", "chrome_desktop=3.1.0"], { encoding: "utf8" });
     assert.equal(mixed.status, 2);
   } finally {
@@ -324,6 +356,29 @@ test("bumping the build counter increases it in every Xcode target and survives 
 test("version.json's appleBuild never decreased anywhere in git history", () => {
   // Fails (never skips) on a shallow clone: a truncated history would make this check pass vacuously.
   assert.ok(assertBuildHistory() >= BUILD_FLOOR);
+});
+
+test("the history checks see a version.json revision that lived only on a merged branch", () => {
+  const root = mkdtempSync(join(tmpdir(), "still-history-"));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" });
+  try {
+    git("init", "-q", "-b", "main");
+    const write = (extension) => writeFileSync(join(root, "version.json"), JSON.stringify({ extension, apple: "3.0", appleBuild: 1, paidTier: true }));
+    write("3.0.0");
+    git("add", "version.json");
+    git("commit", "-qm", "base");
+    git("checkout", "-qb", "side");
+    write("3.0.9");
+    git("commit", "-qam", "branch-only version");
+    write("3.0.0");
+    git("commit", "-qam", "back");
+    git("checkout", "-q", "main");
+    git("merge", "-q", "--no-ff", "-m", "merge", "side");
+    // The merge result equals main's tree, so plain history simplification would hide 3.0.9.
+    assert.ok(committedRevisions("version.json", root).some(({ text }) => JSON.parse(text).extension === "3.0.9"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a shallow clone is detected and the history check refuses to pass", () => {

@@ -42,7 +42,8 @@ For every version change, in this order:
    `version.json` the list does not admit (`pnpm test:release`, or
    `node scripts/release/sales-admission.mjs check`). It also refuses a list that no longer admits
    any committed `version.json` revision with `paidTier` true, or that drops any entry an earlier
-   commit listed (`scripts/release/release.test.mjs`; both need full Git history).
+   commit listed (`scripts/release/release.test.mjs`; both need full Git history and only see
+   commits reachable from `main`, so build store packages only from those).
 2. Apply `production-sales-policy` with `policy_mode=on` through the protected workflow above.
 3. Before submitting a package to any store, confirm what production serves:
    `node scripts/release/sales-admission.mjs live`. It must print "production admits this version
@@ -67,7 +68,9 @@ admit:
 
 The list holds at most 32 entries. When it nears that, drop the oldest versions in a reviewed change
 and name each dropped entry in `RETIRED_SALES_BUILDS` in `scripts/release/release.test.mjs`; any
-other removal fails CI.
+other removal fails CI. A version that shipped with the paid tier on also needs each of its
+`version.json` revisions named, with the owner's recorded approval, in `OWNER_RETIRED_PAID_REVISIONS`:
+retiring it stops every install still on it from buying.
 
 `off` stops new sales. It does not revoke paid access, erase the cutoff, interrupt free sync or
 prevent recovery of already-paid checkout attempts. Roll forward with another reviewed revision
