@@ -189,11 +189,21 @@ describe("canvas: the popup's signed-in sync box (#613 G)", () => {
     const status = rule(".sync-head-status");
     expect(status).toContain("font-size: calc(13px * var(--text-scale, 1));");
     expect(status).toContain("gap: 6px;");
+    // Both popups render the one shared sync box (#629), which owns the heading-row status and
+    // drops the separate line for it.
+    const box = source("PopupSyncBox.svelte");
+    expect(box).toContain('import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";');
+    expect(box).toContain("{#if account?.status && !headStatus}");
+    // No style block and no stylesheet import of its own: the popups load the global stylesheet,
+    // and either would change the built CSS. Comments are stripped first, because the box's header
+    // comment names the rule.
+    const code = box.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    expect(code).not.toContain("<style");
+    expect(code).not.toContain("styles.css");
     for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"]) {
       const text = source(file);
-      // Both popups share one heading-row status and drop the separate line for it.
-      expect(text).toContain('import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";');
-      expect(text).toContain("{#if account?.status && !headStatus}");
+      expect(text).toContain('import PopupSyncBox from "./PopupSyncBox.svelte";');
+      expect(text).toContain("<PopupSyncBox ");
     }
   });
 

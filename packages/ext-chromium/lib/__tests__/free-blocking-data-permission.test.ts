@@ -108,6 +108,7 @@ describe("the popup's free controls", () => {
       join(pkg, "entrypoints", "popup", "PopupApp.svelte"),
       join(core, "ui", "v3", "MobilePopup.svelte"),
       join(core, "ui", "v3", "DesktopPopup.svelte"),
+      join(core, "ui", "v3", "PopupSyncBox.svelte"),
       join(core, "ui", "v3", "desktop-popup-binding.ts"),
     ]) {
       const text = readFileSync(path, "utf8");
