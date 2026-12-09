@@ -220,7 +220,7 @@ describe("merged: the browser card's ownership reads only the access observation
 });
 
 describe("merged: known missing", () => {
-  // Was pro-entry.test.ts "proKnownMissing".
+  // Was the known-missing describe in pro-entry.test.ts.
   const states = (fill: string, other?: [string, string]) => {
     const access = initialAccessSnapshot();
     const next = { ...access.states } as Record<string, string>;
@@ -241,7 +241,7 @@ describe("merged: known missing", () => {
 });
 
 describe("merged: verified as purchased", () => {
-  // Was still-pro-tag.test.ts "proPurchased"; its NOT_PURCHASED rows copied literally.
+  // Was the verified-purchase describe in still-pro-tag.test.ts; its NOT_PURCHASED rows copied literally.
   const NOT_PURCHASED: [string, AccessState, AccessState?][] = [
     ["protected (released-free protection)", "protected"],
     ["checking", "checking"],

@@ -4,7 +4,7 @@
   // decides whether it shows (the sync invitation replaces it) and supplies every value.
   // Styling is global (design/tokens/components.css); keep this file free of <style>.
   import type { DesktopPopupProps } from "./presentation.js";
-  import type { StillProTagKind } from "./presentation.js";
+  import type { StillProTagKind } from "./pro-access-verdict.js";
   import Glyph from "./Glyph.svelte";
   import SyncSummary from "./SyncSummary.svelte";
   import StillProTag from "./StillProTag.svelte";

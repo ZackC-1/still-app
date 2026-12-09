@@ -12,7 +12,7 @@ import {
 import { FEATURE_REGISTRY, type BenefitId } from "@still/shared-types";
 import { parseNativeBenefitReply } from "../native-benefits.js";
 import { appManagedPopupAccount, appManagedSettingsSync } from "../safari-v3.js";
-import { stillProTag } from "../../../core/src/ui/v3/presentation.js";
+import { proAccessVerdict, stillProTag } from "../../../core/src/ui/v3/pro-access-verdict.js";
 
 // A purchased snapshot as the native handler commits it (shape only; values are synthetic).
 const base = initialAccessSnapshot(packagedAccessContext("safari", "desktop"));
@@ -147,7 +147,7 @@ describe("a kept snapshot never puts one account's Still Pro User tag beside ano
     const before = first.currentAccessSnapshot();
     const accountA = appManagedPopupAccount(signedIn(A), TEXT, before);
     expect(accountA?.holdsPro).toBe(true);
-    expect(stillProTag(before, accountA)).toBe("account");
+    expect(stillProTag(proAccessVerdict(before), accountA)).toBe("account");
 
     // In the app: sign out, sign in as B (who holds no Still Pro). The popup reopens at once.
     reply = lane({ ok: true, snapshot: { ...seed, states, accountHoldsPro: false, accountHoldsProFor: null } });
@@ -160,7 +160,7 @@ describe("a kept snapshot never puts one account's Still Pro User tag beside ano
     // ...and B's line still reads "Still Pro on this device".
     const accountB = appManagedPopupAccount(signedIn(B), TEXT, kept);
     expect(accountB?.holdsPro).toBe(false);
-    expect(stillProTag(kept, accountB)).toBe("device");
-    expect(stillProTag(kept, appManagedSettingsSync(signedIn(B), TEXT, undefined, kept).account)).toBe("device");
+    expect(stillProTag(proAccessVerdict(kept), accountB)).toBe("device");
+    expect(stillProTag(proAccessVerdict(kept), appManagedSettingsSync(signedIn(B), TEXT, undefined, kept).account)).toBe("device");
   });
 });

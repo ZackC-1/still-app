@@ -1,4 +1,5 @@
-import type { DesktopPopupProps, StillProTagKind } from "./presentation.js";
+import type { DesktopPopupProps } from "./presentation.js";
+import type { StillProTagKind } from "./pro-access-verdict.js";
 import type { FeatureId } from "@still/shared-types";
 import type { Snippet } from "svelte";
 
