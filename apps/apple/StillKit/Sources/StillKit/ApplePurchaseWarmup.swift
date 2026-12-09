@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // #611: Get Still Pro took seconds to open Apple's payment sheet because the app made its checks
@@ -76,6 +77,32 @@ public enum ApplePurchaseWarmup {
           mayWarm(warmed.identity), warmed.identity == identity,
           nowNs >= warmed.startedAtNs else { return false }
     return nowNs - warmed.startedAtNs <= maxAgeNs
+  }
+
+  /// The warmed answer the tap may use, or nil to read the customer record fresh. Only a reusable
+  /// read counts. Its "owned" always stands (an owner is never sent to Apple's sheet); its "not
+  /// owned" stands only when the tap's own receipt read was conclusive, so a timed-out or
+  /// unverifiable receipt read is never backed by an earlier answer.
+  public static func answer(_ warmed: WarmedOwnershipRead?, at identity: StoreIdentityObservation?,
+                            nowNs: UInt64, receiptConclusive: Bool, maxAgeNs: UInt64 = maxAgeNs) -> Bool? {
+    guard reusable(warmed, at: identity, nowNs: nowNs, maxAgeNs: maxAgeNs), let entitled = warmed?.sellableEntitled else { return nil }
+    if entitled { return true }
+    return receiptConclusive ? false : nil
+  }
+}
+
+/// The clock for the warm-up's age and the purchase timing: monotonic nanoseconds that keep counting
+/// while the device sleeps (`mach_continuous_time`). The uptime clock (`DispatchTime`,
+/// `mach_absolute_time`) stops during sleep, so a read warmed an hour before a sleep could pass a
+/// 30 second age check after it.
+public enum PurchaseClock {
+  public static func nowNs() -> UInt64 {
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    let ticks = mach_continuous_time()
+    let numer = UInt64(timebase.numer), denom = UInt64(max(timebase.denom, 1))
+    // Split so the multiplication cannot overflow for any realistic uptime.
+    return ticks / denom * numer + ticks % denom * numer / denom
   }
 }
 

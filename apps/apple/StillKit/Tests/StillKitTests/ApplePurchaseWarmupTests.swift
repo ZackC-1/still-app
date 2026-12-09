@@ -91,6 +91,41 @@ final class ApplePurchaseWarmupTests: XCTestCase {
     XCTAssertFalse(ApplePurchasePreparation.reusable(preparedUnder: signedIn, current: signedIn, historicalCountsAsOwned: false))
   }
 
+  /// A warmed "owned" always stands; a warmed "not owned" only after a conclusive receipt read at
+  /// the tap. Anything not reusable is read fresh.
+  func testAWarmedNotOwnedCountsOnlyAfterAConclusiveReceiptRead() {
+    let now: UInt64 = 11_000_000_000
+    XCTAssertEqual(ApplePurchaseWarmup.answer(warmed(true), at: anonymous, nowNs: now, receiptConclusive: true), true)
+    XCTAssertEqual(ApplePurchaseWarmup.answer(warmed(true), at: anonymous, nowNs: now, receiptConclusive: false), true)
+    XCTAssertEqual(ApplePurchaseWarmup.answer(warmed(false), at: anonymous, nowNs: now, receiptConclusive: true), false)
+    XCTAssertNil(ApplePurchaseWarmup.answer(warmed(false), at: anonymous, nowNs: now, receiptConclusive: false),
+      "an inconclusive receipt read is never backed by an earlier \"not owned\"")
+    XCTAssertNil(ApplePurchaseWarmup.answer(warmed(nil), at: anonymous, nowNs: now, receiptConclusive: true))
+    XCTAssertNil(ApplePurchaseWarmup.answer(warmed(true), at: anonymous, nowNs: now + 31 * second, receiptConclusive: true),
+      "a stale owner answer is read again, never trusted (e.g. after a refund)")
+  }
+
+  /// The age check must use a clock that keeps counting while the device sleeps: the uptime clock
+  /// stops during sleep, so an hour-old read could pass. `PurchaseClock` reads the continuous clock,
+  /// which agrees with CLOCK_MONOTONIC_RAW (which includes sleep on Darwin), never the uptime clock.
+  func testThePurchaseClockKeepsCountingThroughSleep() throws {
+    let before = PurchaseClock.nowNs()
+    let reference = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    let after = PurchaseClock.nowNs()
+    XCTAssertLessThanOrEqual(before, after)
+    XCTAssertLessThan(max(reference, before) - min(reference, before), 50_000_000,
+      "PurchaseClock tracks the continuous clock (sleep included)")
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let clock = try String(contentsOf: root.appendingPathComponent("Sources/StillKit/ApplePurchaseWarmup.swift"), encoding: .utf8)
+    XCTAssertTrue(clock.contains("let ticks = mach_continuous_time()"))
+    XCTAssertFalse(clock.contains("mach_absolute_time()\n") || clock.contains("uptimeNanoseconds"))
+    let manager = try String(contentsOf: root.deletingLastPathComponent().appendingPathComponent("Still/Shared (App)/Purchases/PurchaseManager.swift"), encoding: .utf8)
+    XCTAssertTrue(manager.contains("private nonisolated static func monotonicNs() -> UInt64 { PurchaseClock.nowNs() }"))
+    for uptime in ["DispatchTime", "uptimeNanoseconds", "mach_absolute_time", "ProcessInfo.processInfo.systemUptime"] {
+      XCTAssertFalse(manager.contains(uptime), "the purchase layer must not time with the uptime clock: \(uptime)")
+    }
+  }
+
   func testTheTimingSummaryHoldsStepNamesAndMillisecondsOnlyAndIsWrittenOnce() throws {
     var timer = PurchaseStepTimer(startNs: 1_000_000_000)
     timer.record(.receipt, fromNs: 1_000_000_000, toNs: 1_062_400_000)

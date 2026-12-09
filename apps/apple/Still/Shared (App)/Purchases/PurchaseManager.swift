@@ -29,6 +29,11 @@ import os
 import RevenueCat
 import StoreKit
 import StillKit
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// The app target's cached receipt snapshot — the synchronous provider EntitlementBridge's stamp
 /// policy consumes (StoreKit reads are async; freshness is owned by the refresh sites: launch,
@@ -132,6 +137,8 @@ final class PurchaseManager {
   private var warmedOwnership: WarmedOwnershipRead?
   private var ownershipWarmup: Task<WarmedOwnershipRead, Never>?
   private var ownershipWarmupIdentity: StoreIdentityObservation?
+  /// Moves whenever the warmed reads are forgotten, so a read in flight then is not kept.
+  private var warmupEpoch: UInt64 = 0
 
   /// The tap's own reads, handed to `purchaseStillPro` so it does not make them again (#611). Used
   /// there only while `identity` still holds (`ApplePurchasePreparation.reusable`).
@@ -152,7 +159,21 @@ final class PurchaseManager {
     Logger(subsystem: Bundle.main.bundleIdentifier ?? "still", category: "purchase")
   }
 
-  private init() {}
+  /// The background observer that forgets warmed purchase reads (#611). Lives as long as the app.
+  private var backgroundToken: NSObjectProtocol?
+
+  private init() {
+    // #611: a warmed read never survives the app leaving the foreground (on iPhone, going to the
+    // background; on the Mac, the app resigning active).
+    #if os(iOS)
+    let left = UIApplication.didEnterBackgroundNotification
+    #elseif os(macOS)
+    let left = NSApplication.didResignActiveNotification
+    #endif
+    backgroundToken = NotificationCenter.default.addObserver(forName: left, object: nil, queue: .main) { _ in
+      Task { @MainActor in PurchaseManager.shared.forgetWarmedPurchaseChecks() }
+    }
+  }
 
   /// The RevenueCat public SDK key, injected from Config/Secrets.xcconfig via Info.plist. Empty on a
   /// fresh clone with no Secrets.local.xcconfig — we then skip configuration rather than crash.
@@ -266,7 +287,9 @@ final class PurchaseManager {
   // MARK: - Purchase warm-up (#611)
 
   /// Monotonic nanoseconds for the purchase timing and the warm-up's age.
-  private nonisolated static func monotonicNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+  /// Keeps counting while the device sleeps (`PurchaseClock`), so a warmed read's age is never
+  /// understated across a sleep.
+  private nonisolated static func monotonicNs() -> UInt64 { PurchaseClock.nowNs() }
 
   /// The store identity as it is now, read without changing it; nil before configuration.
   private func storeIdentity() -> StoreIdentityObservation? {
@@ -278,6 +301,13 @@ final class PurchaseManager {
   /// Forget every warmed read: called on every identity change this file makes, before and after.
   private func invalidatePurchaseWarmup() {
     identityGeneration &+= 1
+    forgetWarmedPurchaseChecks()
+  }
+
+  /// Forget the warmed read and any in flight (whose answer is then not kept): on leaving the
+  /// foreground, a Restore, every purchase outcome, a receipt change, and every identity change.
+  func forgetWarmedPurchaseChecks() {
+    warmupEpoch &+= 1
     warmedOwnership = nil
     ownershipWarmup = nil
     ownershipWarmupIdentity = nil
@@ -295,13 +325,14 @@ final class PurchaseManager {
     if let ownershipWarmup, ownershipWarmupIdentity == identity { return ownershipWarmup }
     let startedAt = Self.monotonicNs()
     if ApplePurchaseWarmup.reusable(warmedOwnership, at: identity, nowNs: startedAt) { return nil }
+    let epoch = warmupEpoch
     let task = Task { @MainActor () -> WarmedOwnershipRead in
       let info = try? await Purchases.shared.customerInfo()
       let read = WarmedOwnershipRead(identity: identity, startedAtNs: startedAt,
         sellableEntitled: info.map { Self.sellableEntitlementIsActive(in: $0) })
       // An identity change meanwhile discards it: it is kept only under the identity it was read on.
-      if self.storeIdentity() == identity { self.warmedOwnership = read }
-      if self.ownershipWarmupIdentity == identity {
+      if self.storeIdentity() == identity, self.warmupEpoch == epoch { self.warmedOwnership = read }
+      if self.warmupEpoch == epoch, self.ownershipWarmupIdentity == identity {
         self.ownershipWarmup = nil
         self.ownershipWarmupIdentity = nil
       }
@@ -624,6 +655,7 @@ final class PurchaseManager {
     modernPurchaseInFlight = task
     Task { @MainActor in
       let result = await task.value
+      self.forgetWarmedPurchaseChecks() // every outcome, early stops included
       if self.modernPurchaseInFlight == task {
         self.modernPurchaseInFlight = nil
         // Kept for a page whose bounded wait ended first (ISS-0134); the next start replaces it.
@@ -722,6 +754,8 @@ final class PurchaseManager {
   @discardableResult
   func refreshReceiptStatus(onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> ReceiptStatus {
     let read = await Self.boundedReceiptRead(onVerifiedRevocation: onVerifiedRevocation)
+    // #611: a changed receipt (a purchase, a refund, an Ask-to-Buy approval) forgets warmed reads.
+    if read != lastReceiptRead { forgetWarmedPurchaseChecks() }
     lastReceiptRead = read
     stillReceiptStatusCache.set(read.status)
     return read.status
@@ -784,7 +818,10 @@ final class PurchaseManager {
       ? Self.proEntitlementIsActive(in:) : Self.sellableEntitlementIsActive(in:)
     var timer = prepared?.timer ?? PurchaseStepTimer(startNs: Self.monotonicNs())
     var stop = PurchaseTimingStop.notReady
-    defer { Self.logTiming(&timer, stop) }
+    defer {
+      Self.logTiming(&timer, stop)
+      forgetWarmedPurchaseChecks() // every outcome: a warmed read is used at most once
+    }
     if let prepared, !ApplePurchasePreparation.reusable(preparedUnder: prepared.identity, current: storeIdentity(),
       historicalCountsAsOwned: historicalCountsAsOwned) {
       stop = .staleIdentity
@@ -830,10 +867,12 @@ final class PurchaseManager {
       let start = Self.monotonicNs()
       var warmed: WarmedOwnershipRead?
       if let prepared { warmed = await prepared.ownership?.value ?? warmedOwnership }
-      if prepared != nil, ApplePurchaseWarmup.reusable(warmed, at: storeIdentity(), nowNs: Self.monotonicNs()) {
+      // A warmed "not owned" counts only after a conclusive receipt read (`ApplePurchaseWarmup.answer`).
+      if prepared != nil, let answer = ApplePurchaseWarmup.answer(warmed, at: storeIdentity(), nowNs: Self.monotonicNs(),
+        receiptConclusive: preflightRead.conclusive) {
         timer.record(.storeOwnershipWarm, fromNs: start, toNs: Self.monotonicNs())
         warmedOwnership = nil // used once
-        if warmed?.sellableEntitled == true { stop = .alreadyOwned; return .purchased }
+        if answer { stop = .alreadyOwned; return .purchased }
       } else {
         let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil
         timer.record(.storeOwnership, fromNs: start, toNs: Self.monotonicNs())
@@ -911,6 +950,9 @@ final class PurchaseManager {
       timer.record(.serverSalesCheck, fromNs: salesStart, toNs: Self.monotonicNs())
       // The policy await must not allow a departed identity to receive this new charge.
       guard self.currentAppUserID == startingUserID else { stop = .staleIdentity; return .failed("identity changed") }
+      // #611: the handed-over reads were made under `prepared.identity`; the sales check awaited, so
+      // check it again here, synchronously, before the purchase call.
+      if let prepared, storeIdentity() != prepared.identity { stop = .staleIdentity; return .staleIdentity }
       stop = .purchaseCall
       Self.logTiming(&timer, .purchaseCall)
       do {
@@ -992,6 +1034,8 @@ final class PurchaseManager {
   /// whose transfer semantics would strip the entitlement from whichever account it is attached
   /// to. Only receipt-negative devices (true recovery) reach RevenueCat.
   func restore(onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> Bool {
+    forgetWarmedPurchaseChecks() // #611: a Restore may change what this identity owns
+    defer { forgetWarmedPurchaseChecks() }
     let startingUserID = currentAppUserID
     if await refreshReceiptStatus(onVerifiedRevocation: onVerifiedRevocation) == .entitled { return true }
     // Same R15 ordering as purchaseStillPro(): never trust CustomerInfo on an unverified

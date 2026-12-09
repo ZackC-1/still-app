@@ -129,8 +129,9 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     XCTAssertTrue(purchase.contains("before = await Self.preChargeTransaction()"))
     // A warmed customer record counts only when fresh and read under exactly the current identity; an
     // owner it reports is answered without the sheet; anything else is read fresh.
-    XCTAssertTrue(purchase.contains("if prepared != nil, ApplePurchaseWarmup.reusable(warmed, at: storeIdentity(), nowNs: Self.monotonicNs()) {"))
-    XCTAssertTrue(purchase.contains("if warmed?.sellableEntitled == true { stop = .alreadyOwned; return .purchased }"))
+    XCTAssertTrue(purchase.contains("if prepared != nil, let answer = ApplePurchaseWarmup.answer(warmed, at: storeIdentity(), nowNs: Self.monotonicNs(),\n        receiptConclusive: preflightRead.conclusive) {"),
+      "a warmed \"not owned\" counts only after a conclusive receipt read")
+    XCTAssertTrue(purchase.contains("if answer { stop = .alreadyOwned; return .purchased }"))
     XCTAssertTrue(purchase.contains("let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil"))
     XCTAssertTrue(purchase.contains("if entitlementActive(info) { stop = .alreadyOwned; return .purchased }"))
     // Kept on every path: the readiness gate and the offer comparison against what the screen showed.
@@ -139,13 +140,17 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     // The server sales check: fresh (a new runtime per charge), last, immediately before the call.
     let sales = try XCTUnwrap(purchase.range(of: "await NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy(), unavailable: Outcome.unavailable,"))
     for earlier in ["preflightRead = ", "switch PurchaseDecision.readiness(", "offering(for: package) != expectedOffer",
-                    "before = prepared.before", "before = await Self.preChargeTransaction()", "ApplePurchaseWarmup.reusable(warmed"] {
+                    "before = prepared.before", "before = await Self.preChargeTransaction()", "ApplePurchaseWarmup.answer(warmed"] {
       XCTAssertLessThan(try XCTUnwrap(purchase.range(of: earlier), earlier).lowerBound, sales.lowerBound, "\(earlier) before the sales check")
     }
     let call = try XCTUnwrap(purchase.range(of: "try await Purchases.shared.purchase(package: package)"))
     XCTAssertLessThan(sales.lowerBound, call.lowerBound)
     let charge = String(purchase[sales.upperBound..<call.lowerBound])
     XCTAssertTrue(charge.contains("guard self.currentAppUserID == startingUserID else { stop = .staleIdentity; return .failed(\"identity changed\") }"))
+    // The handed-over reads' identity is checked again after the sales check's await, synchronously,
+    // before the logged purchase call.
+    let recheck = try XCTUnwrap(charge.range(of: "if let prepared, storeIdentity() != prepared.identity { stop = .staleIdentity; return .staleIdentity }"))
+    XCTAssertLessThan(recheck.lowerBound, try XCTUnwrap(charge.range(of: "Self.logTiming(&timer, .purchaseCall)")).lowerBound)
     let body = charge[try XCTUnwrap(charge.range(of: ") {\n")).upperBound...].split(separator: "\n")
       .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
     for read in ["await", "customerInfo", "Transaction.latest", "stillProPackage", "sellableReceiptRead"] {
@@ -167,7 +172,6 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     let warm = try slice(manager, from: "func warmPurchaseChecks()", to: "\n  }\n")
     XCTAssertTrue(warm.contains("guard let identity = storeIdentity(), ApplePurchaseWarmup.mayWarm(identity) else { return nil }"))
     XCTAssertTrue(warm.contains("try? await Purchases.shared.customerInfo()"))
-    XCTAssertTrue(warm.contains("if self.storeIdentity() == identity { self.warmedOwnership = read }"))
     for forbidden in ["logOut", "logIn", "ensureAnonymousIdentity", "syncPurchases", "restorePurchases", "purchase(package",
                       "freshSalesPolicy", "NativeSalesPurchaseBoundary", "currentAppUserID =", "invalidatePurchaseWarmup"] {
       XCTAssertFalse(warm.contains(forbidden), "the warm-up must not reach \(forbidden)")
@@ -175,9 +179,14 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     let identity = try slice(manager, from: "private func storeIdentity()", to: "\n  }\n")
     XCTAssertTrue(identity.contains("storeAppUserID: Purchases.shared.appUserID, storeIsAnonymous: Purchases.shared.isAnonymous)"))
     let invalidate = try slice(manager, from: "private func invalidatePurchaseWarmup()", to: "\n  }\n")
-    for cleared in ["identityGeneration &+= 1", "warmedOwnership = nil", "ownershipWarmup = nil", "ownershipWarmupIdentity = nil"] {
-      XCTAssertTrue(invalidate.contains(cleared), cleared)
+    XCTAssertTrue(invalidate.contains("identityGeneration &+= 1"))
+    XCTAssertTrue(invalidate.contains("forgetWarmedPurchaseChecks()"))
+    let forget = try slice(manager, from: "func forgetWarmedPurchaseChecks()", to: "\n  }\n")
+    for cleared in ["warmupEpoch &+= 1", "warmedOwnership = nil", "ownershipWarmup = nil", "ownershipWarmupIdentity = nil"] {
+      XCTAssertTrue(forget.contains(cleared), cleared)
     }
+    // A read in flight when the warmed reads are forgotten is not kept.
+    XCTAssertTrue(warm.contains("if self.storeIdentity() == identity, self.warmupEpoch == epoch { self.warmedOwnership = read }"))
     let launch = try slice(manager, from: "func configure() {", to: "\n  }\n")
     XCTAssertLessThan(try XCTUnwrap(launch.range(of: "invalidatePurchaseWarmup()")).lowerBound,
       try XCTUnwrap(launch.range(of: "Purchases.configure(")).lowerBound)
@@ -194,6 +203,31 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     let start = try XCTUnwrap(offer.range(of: "purchases.warmPurchaseChecks()"))
     XCTAssertLessThan(paidGuard.lowerBound, start.lowerBound, "no warm-up while the paid tier is off")
     XCTAssertEqual(router.components(separatedBy: "warmPurchaseChecks()").count - 1, 1, "started from the offer message only")
+  }
+
+  /// #611: a warmed read is used at most once and never outlives a change that could alter what the
+  /// identity owns: leaving the foreground, a Restore, every purchase outcome, a receipt change.
+  func testWarmedReadsAreForgottenAfterAnythingThatCouldChangeOwnership() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let initializer = try slice(manager, from: "private init() {", to: "\n  }\n")
+    XCTAssertTrue(initializer.contains("let left = UIApplication.didEnterBackgroundNotification"))
+    XCTAssertTrue(initializer.contains("let left = NSApplication.didResignActiveNotification"))
+    XCTAssertTrue(initializer.contains("PurchaseManager.shared.forgetWarmedPurchaseChecks()"))
+    let restore = try slice(manager, from: "func restore(onVerifiedRevocation:", to: "\n  }\n")
+    XCTAssertTrue(restore.contains("forgetWarmedPurchaseChecks() // #611"))
+    XCTAssertTrue(restore.contains("defer { forgetWarmedPurchaseChecks() }"))
+    let purchase = try slice(manager, from: "func purchaseStillPro(", to: "\n  }\n")
+    let deferred = try slice(purchase, from: "defer {", to: "\n    }\n")
+    XCTAssertTrue(deferred.contains("forgetWarmedPurchaseChecks()"), "every purchaseStillPro outcome")
+    let modern = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
+    let settled = try slice(modern, from: "modernPurchaseInFlight = task", to: "return await Self.bounded")
+    XCTAssertTrue(settled.contains("self.forgetWarmedPurchaseChecks()"), "every purchasePro outcome, early stops included")
+    let refresh = try slice(manager, from: "func refreshReceiptStatus(", to: "\n  }\n")
+    XCTAssertTrue(refresh.contains("if read != lastReceiptRead { forgetWarmedPurchaseChecks() }"))
+    let router = try source("WebBridgeRouter.swift")
+    let restorePro = try slice(router, from: "case \"restorePro\":", to: "\n    case \"")
+    XCTAssertLessThan(try XCTUnwrap(restorePro.range(of: "self.purchases.forgetWarmedPurchaseChecks()")).lowerBound,
+      try XCTUnwrap(restorePro.range(of: "self.proRestore.run()")).lowerBound)
   }
 
   /// #611: the timing line holds step names and milliseconds only, and is the only public field it adds.

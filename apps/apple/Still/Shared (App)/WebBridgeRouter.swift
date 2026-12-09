@@ -619,6 +619,8 @@ final class WebBridgeRouter {
           // conclusively reports absence only after an actual successful AppStore.sync. Never RC
           // transfer. The reply's receipt is the same product's, so a historical purchase alone
           // reads exactly like no purchase, and a conclusive none is a conclusive nothing-found.
+          // #611: a Restore may change what this device owns; no warmed purchase read survives it.
+          self.purchases.forgetWarmedPurchaseChecks()
           let checked = await self.proRestore.run()
           await self.refreshReceiptStamp()
           let read = await self.purchases.sellableReceiptRead { self.commitVerifiedRevocation($0) }
