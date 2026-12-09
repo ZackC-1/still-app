@@ -13,7 +13,7 @@
   interface Props {
     /** The signed-in account the popup shows; undefined while signed out. */
     account: DesktopPopupProps["account"];
-    /** The popup's Still Pro tag, already derived by the popup (stillProTag(access, account)). */
+    /** The popup's Still Pro tag, already derived by the popup (stillProTag(proAccessVerdict(access), account)). */
     stillPro: StillProTagKind | undefined;
     /** The host's Sign in; undefined means no Sign in button. Shown only while signed out. */
     onSignIn: DesktopPopupProps["onSignIn"];
