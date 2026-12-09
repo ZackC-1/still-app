@@ -81,6 +81,7 @@ async function host(options: Fixture = {}) {
   let lapses = 0;
   // While held, the sales check does not answer (Still is still checking whether sales are open).
   let availableHold: Promise<void> | null = null;
+  let reconcileHold: Promise<void> | null = null;
   const messages: Record<string, unknown>[] = [];
   const original = chrome.runtime.sendMessage.bind(chrome.runtime);
   const sendMessage = vi.fn(async (message: Record<string, unknown>) => {
@@ -93,7 +94,7 @@ async function host(options: Fixture = {}) {
         case "setCheckoutPending": pending = (message.pending as Record<string, unknown> | null) ?? null; return "ok";
         case "getSyncStatus": return accountId ? { accountId, email: "fixture@still.test", lastSyncedAt: 1, pendingUpload: false, cloudReachable: true, updatedAt: 1 } : null;
         case "getVerifiedAccount": return accountId ? { id: accountId, email: "fixture@still.test", emailConfirmed: true } : null;
-        case "reconcile": snapshot = access(after); return outcome;
+        case "reconcile": if (reconcileHold) await reconcileHold; snapshot = access(after); return outcome;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
         case "createCheckout": return checkout;
         case "requestCode": return { kind: "sent" };
@@ -141,6 +142,12 @@ async function host(options: Fixture = {}) {
       await flush();
     },
     actions: () => messages.map(message => String(message.action ?? message.kind)),
+    /** Hold the background's reconcile until the returned release is called. */
+    holdReconcile(): () => void {
+      let release!: () => void;
+      reconcileHold = new Promise<void>(resolve => { release = () => { reconcileHold = null; resolve(); }; });
+      return release;
+    },
     /** Hold the sales check's answers until the returned release is called. */
     holdAvailable(): () => void {
       let release!: () => void;
@@ -794,5 +801,86 @@ describe("the price step after a purchase sign-in (#613 D)", () => {
     await fireEvent.click(within(dialog).getByRole("button", { name: "Verify code" }));
     await closed();
     expect(screen.queryByRole("dialog", { name: "Get Still Pro" })).toBeNull();
+  });
+
+  // The coordinator's race review (#613 D, P1): after a real sign-in the background marks the new
+  // account's evidence unknown until its reconcile lands, so access briefly reads "verify again".
+  // That is Still still checking: the step stays, busy, and then offers Get Still Pro or closes.
+  it.each([
+    ["locked", "the step offers Get Still Pro"],
+    ["purchased", "the step closes: the account owns Still Pro"],
+  ] as const)("locked → verify again → %s across the sign-in: %s", async (after, _outcome) => {
+    const f = await host({ signedIn: false, before: "locked", after, outcome: after === "purchased" ? "entitled" : "not-entitled" });
+    render(OptionsApp);
+    const card = await region();
+    await fireEvent.click(await within(card).findByRole("button", { name: "Get Still Pro" }));
+    const dialog = await screen.findByRole("dialog", { name: "Sign In to get Still Pro" });
+    await fireEvent.input(within(dialog).getByLabelText("Email address"), { target: { value: "fixture@still.test" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Send code" }));
+    await fireEvent.input(await within(dialog).findByLabelText("6\u2011digit code"), { target: { value: "123456" } });
+    // The sign-in invalidates the access context: the page already reads "verify again" when the
+    // new account arrives, and the account's own re-check (its reconcile) is still running.
+    await f.lapse();
+    await within(card).findByText("Still Pro needs to be verified again.");
+    const release = f.holdReconcile();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Verify code" }));
+    expect(await priceStep()).toBe(dialog);
+    await waitFor(() => expect(f.actions()).toContain("reconcile"));
+    await flush(); await flush();
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+    expect(panelButton(dialog).disabled).toBe(true);
+    expect(panelButton(dialog).getAttribute("aria-busy")).toBe("true");
+    release();
+    if (after === "locked") {
+      await waitFor(() => expect(panelButton(dialog).disabled).toBe(false));
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+    } else {
+      await closed();
+    }
+    expect(f.actions()).not.toContain("createCheckout");
+  });
+
+  // P2: a buyer who leaves the tab while the step shows comes back to it, not to a closed panel.
+  it("hidden while its known none goes stale, the step waits (busy) and is offered again on return", async () => {
+    const f = await host({ signedIn: false, before: "locked" });
+    render(OptionsApp);
+    const dialog = await signInFromCard();
+    await waitFor(() => expect(panelButton(dialog).disabled).toBe(false));
+    visibility("hidden");
+    await f.lapse();
+    await flush();
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+    expect(panelButton(dialog).disabled).toBe(true);
+    visibility("visible");
+    await waitFor(() => expect(panelButton(dialog).disabled).toBe(false));
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+  });
+
+  it("a stale known none whose renewal does not confirm it closes the step, and the card asks to verify", async () => {
+    const f = await host({ signedIn: false, before: "locked" });
+    render(OptionsApp);
+    const dialog = await signInFromCard();
+    await waitFor(() => expect(panelButton(dialog).disabled).toBe(false));
+    f.set({ after: "verification_required", outcome: "unknown" });
+    await f.lapse();
+    await closed();
+    await within(await region()).findByText("Still Pro needs to be verified again.");
+  });
+
+  // P3a: closing while the card offers no Get Still Pro (waiting for checkout) puts focus on the
+  // Still Pro card, never on the page's body.
+  it("Escape while waiting for checkout closes the step with focus on the Still Pro card", async () => {
+    const f = await host({ signedIn: false, before: "locked" });
+    render(OptionsApp);
+    const dialog = await signInFromCard();
+    await waitFor(() => expect(panelButton(dialog).disabled).toBe(false));
+    await fireEvent.click(panelButton(dialog));
+    await waitFor(() => expect(f.pending).toMatchObject({ tabId: 7 }));
+    await waitFor(() => expect(panelButton(dialog).textContent?.trim()).toBe("Waiting for checkout…"));
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await closed();
+    const card = await region();
+    await waitFor(() => expect(document.activeElement).toBe(card));
+    expect(card.getAttribute("tabindex")).toBe("-1");
   });
 });

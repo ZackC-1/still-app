@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { UiController } from "../controller.svelte.js";
+  import type { SignInPriceStep, UiController } from "../controller.svelte.js";
   import { isValidEmail } from "../email.js";
   import { trapFocus } from "../focus-trap.js";
   import { STRINGS } from "../strings.js";
@@ -30,6 +30,7 @@
   /** Chrome and Firefox Settings (#613 D): the purchase sign-in completed and this panel is now the
    * price step. Only the browser Settings card offers one. */
   const priceStep = $derived(c.priceStep);
+  const inPriceStep = $derived(priceStep !== null);
   // Where the current press and release on the dimmed layer landed (see the layer's markup).
   let pressOnLayer = false;
   let releaseOnLayer = false;
@@ -163,9 +164,9 @@
     void c.authFlow;
     void c.needsEmailConsent;
     // The price step (#613 D): focus moves to its button, or to its heading while the button is
-    // disabled. Only when the step appears, not on each change of its button's state.
-    const step = priceStep;
-    if (step) {
+    // disabled. Only when the step appears, not on each change of its button's state (nor when a
+    // rebuilt Settings card takes the step over).
+    if (inPriceStep) {
       untrack(() => {
         const buy = sheet?.querySelector<HTMLButtonElement>("button.price-buy");
         if (buy && !buy.disabled) buy.focus();
@@ -174,6 +175,17 @@
       return;
     }
     sheet?.querySelector<HTMLElement>("button, input")?.focus();
+  });
+
+  // The step appeared while Still was checking, so focus went to its heading: once the button is
+  // enabled, focus moves to it, if the person has not moved focus elsewhere meanwhile.
+  let lastPriceStatus: SignInPriceStep["status"] | undefined;
+  $effect(() => {
+    const status = priceStep?.status;
+    const previous = lastPriceStatus;
+    lastPriceStatus = status;
+    if (previous === "checking" && status === "ready" && priceHeading && document.activeElement === priceHeading)
+      sheet?.querySelector<HTMLButtonElement>("button.price-buy")?.focus();
   });
 </script>
 

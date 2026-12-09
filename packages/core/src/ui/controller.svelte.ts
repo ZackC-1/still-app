@@ -79,6 +79,11 @@ export type DeleteFlow = "idle" | "confirming" | "deleting" | "error";
  * app's "Link Still Pro to your account", or anything else (settings sync). */
 export type SignInPurpose = "sync" | "purchase" | "restore" | "link";
 
+/** How long a price step on show waits for its host to offer it again after the host withdrew it
+ * (the Settings card can be rebuilt while its settings are read again, as after a sign-in pulls
+ * synced settings) before it closes. Matches the settings-read bound (SETTINGS_READ_BOUND_MS). */
+export const PRICE_STEP_REOFFER_MS = 8_000;
+
 /**
  * Chrome and Firefox Settings only (#613 D): the step the sign-in panel turns into when a purchase
  * sign-in completes in it, so one more click opens checkout. The browser Settings card supplies it
@@ -399,6 +404,7 @@ export class UiController {
   priceStepFor = $state<string | null>(null);
   /** What the host would show after a purchase sign-in (offerPriceStep), not yet on show. */
   #priceStepOffer: SignInPriceStep | null = null;
+  #priceStepReofferTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set once this run of the sign-in flow has satisfied the surface's email-consent rule. Held in
    * memory rather than persisted: leaving the flow starts it again from the disclosure, which is
    * the conservative reading of "before the email is collected", and it costs one tap. */
@@ -529,6 +535,8 @@ export class UiController {
    * controller when it unmounts; safe to call more than once. */
   dispose(): void {
     for (const stop of this.teardowns.splice(0)) stop();
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
   }
 
   // ── "Share usage data" ───────────────────────────────────────────────────────────────────────
@@ -893,12 +901,35 @@ export class UiController {
    * completes in its panel, or null to offer none. Only the browser Settings card offers one. */
   offerPriceStep(step: SignInPriceStep | null): void {
     this.#priceStepOffer = step;
-    if (step === null && this.priceStep !== null) this.closePriceStep();
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
+    if (this.priceStep === null) return;
+    // The step on show belongs to the panel's one price-step slot, not to one copy of the card: a
+    // card rebuilt while it shows (its settings read again) takes the step over, and a withdrawn
+    // one holds it, busy and inert, until the card comes back, closing only if it does not.
+    if (step !== null) {
+      this.priceStep = step;
+      return;
+    }
+    const shown = this.priceStep;
+    this.priceStep = { ...(shown.price ? { price: shown.price } : {}), status: "checking", buy: () => {} };
+    this.#priceStepReofferTimer = setTimeout(() => {
+      this.#priceStepReofferTimer = null;
+      if (this.#priceStepOffer === null && this.priceStep !== null) this.closePriceStep();
+    }, PRICE_STEP_REOFFER_MS);
+  }
+
+  /** The host that offered `step` is going away: withdraw it, unless another copy of the card has
+   * already offered its own (a rebuilt card may mount before the old one is torn down). */
+  withdrawPriceStep(step: SignInPriceStep): void {
+    if (this.#priceStepOffer === step) this.offerPriceStep(null);
   }
 
   /** Close the price step: Cancel, Escape, the dimmed area, or a state in which the Settings card
    * would not offer the purchase. The sign-in completed, so no sign_in_abandoned. */
   closePriceStep(): void {
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
     this.priceStep = null;
     this.priceStepFor = null;
   }
@@ -1645,8 +1676,7 @@ export class UiController {
     this.accountDeletion = null;
     this.sharedDataSending = false;
     this.emailConsentGiven = false;
-    this.priceStep = null;
-    this.priceStepFor = null;
+    this.closePriceStep();
     this.paywallOpen = false;
     this.successScreen = "none";
     this.purchaseFlow = "idle";

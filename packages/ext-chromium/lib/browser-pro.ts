@@ -195,7 +195,7 @@ export type BrowserProController = Pick<
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
 > &
   // The price step the card hands the sign-in panel (#613 D); the flow below never uses it.
-  Partial<Pick<UiController, "offerPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
+  Partial<Pick<UiController, "offerPriceStep" | "withdrawPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
@@ -250,6 +250,19 @@ export interface BrowserProState {
    * online (ISS-0090). A known owned answer is never held this way.
    */
   readonly offlineNone: boolean;
+  /**
+   * A re-check for the current account has finished since it signed in here (or the page opened).
+   * Right after a sign-in the background marks the account's evidence unknown until its own
+   * reconcile lands, so access briefly reads "verify again"; until this is true that is Still
+   * still checking, not a lapse (the price step after a purchase sign-in, #613 D).
+   */
+  readonly accountChecked: boolean;
+  /**
+   * A known answer for this account (none or owned) is held: a "verify again" now is that answer
+   * going stale, which a re-check renews (immediately when visible, else when the page is shown
+   * again). False once a renewal ran and did not confirm it.
+   */
+  readonly knownAnswer: boolean;
 }
 
 export interface BrowserProObservation {
@@ -264,6 +277,8 @@ export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
   restore: undefined,
   renewing: false,
   offlineNone: false,
+  accountChecked: false,
+  knownAnswer: false,
 });
 
 /**
@@ -315,6 +330,11 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (stopped) return;
     state = { ...state, ...next };
     publish(state);
+  }
+  /** Publish whether a known answer is held, after knownNone or knownOwned changed. */
+  function syncKnown(): void {
+    const held = knownNone || knownOwned;
+    if (state.knownAnswer !== held) set({ knownAnswer: held });
   }
   const visible = () => page.visibilityState === "visible";
   const current = (): BrowserProState => state;
@@ -400,6 +420,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       // Not confirmed: the stale answer is not renewed and the card says "verify again".
       if (!confirmed(result)) { knownNone = false; knownOwned = false; }
       set({ renewing: false, offlineNone: false });
+      syncKnown();
     })();
   }
 
@@ -431,6 +452,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       result = null;
     }
     if (stopped || ticket !== generation) return null;
+    if (!state.accountChecked) set({ accountChecked: true });
     // Back from the checkout tab: the purchase either shows through the access observation or
     // Buy is offered again (a second create resumes the same server-held checkout). A failed
     // check ends the wait too, so the card is not left pending.
@@ -662,6 +684,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
           purchase: "idle",
           renewing: false,
           offlineNone: false,
+          // Nothing is known about the new account until its own re-check lands.
+          accountChecked: deps.controller.recheckAccess === undefined,
+          knownAnswer: false,
           // A declined Get Still Pro belonged to the previous account (or none).
           ...(state.restore?.state === "permission" ? { restore: undefined } : {}),
         });
@@ -676,6 +701,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       else if (next.ownership === "none") knownNone = true;
       if (next.userId === null || next.ownership === "none" || next.ownership === "hidden") knownOwned = false;
       else if (next.ownership === "owned") knownOwned = true;
+      syncKnown();
       if (next.ownership !== "verify" && state.offlineNone) set({ offlineNone: false });
       if (next.ownership === "verify") renew();
       if (next.ownership === "none" && next.userId !== null) {
