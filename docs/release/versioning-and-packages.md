@@ -32,7 +32,10 @@ A new `extension` or `apple` version cannot sell Still Pro until the production 
 it, and the policy matches the version string exactly. Add the version to the sales list in the same
 change and apply it to production before any store submission: follow
 [Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
-`pnpm test:release` fails while `version.json` is missing from the reviewed list.
+`pnpm test:release` fails while `version.json` is missing from the reviewed list, and while any
+committed `version.json` with `paidTier` true is. Those history checks read every revision reachable
+from the checked-out commit, so build store packages only from commits reachable from `main`: a
+package built from an unmerged branch is invisible to them.
 
 `appleBuild` only ever goes up and is never reset when `apple` changes. A test reads every committed
 revision of `version.json` and fails if the number ever fell. Every App Store Connect upload needs a

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { UiController } from "../controller.svelte.js";
+  import { untrack } from "svelte";
+  import type { SignInPriceStep, UiController } from "../controller.svelte.js";
   import { isValidEmail } from "../email.js";
   import { trapFocus } from "../focus-trap.js";
   import { STRINGS } from "../strings.js";
@@ -25,6 +26,11 @@
   let email = $state("");
   let code = $state("");
   let sheet = $state<HTMLDivElement>();
+  let priceHeading = $state<HTMLHeadingElement>();
+  /** Chrome and Firefox Settings (#613 D): the purchase sign-in completed and this panel is now the
+   * price step. Only the browser Settings card offers one. */
+  const priceStep = $derived(c.priceStep);
+  const inPriceStep = $derived(priceStep !== null);
   // Where the current press and release on the dimmed layer landed (see the layer's markup).
   let pressOnLayer = false;
   let releaseOnLayer = false;
@@ -69,7 +75,7 @@
   // (ISS-0123): that sign-in's words (owner rulings P2-19 and C, lead ruling on linking), never
   // "Sign-in is optional", because each of them needs the account. Only the Apple apps link, and
   // they have no consent step; a browser link would get the Still Pro consent body.
-  const stillPro = $derived(
+  const stillPro: { title: string; prompt: string; note?: string } | undefined = $derived(
     c.signInPurpose === "purchase"
       ? STRINGS.purchaseAuth
       : c.signInPurpose === "restore"
@@ -83,16 +89,36 @@
     prompt ?? stillPro?.prompt ?? STRINGS.auth.prompt,
   );
   const addedNote = $derived(note ?? stillPro?.note);
-  /** The consent step's own title, which differs in voice: Chrome states a fact, Firefox asks. */
+  /** The consent step's own title, which differs in voice: Chrome states a fact, Firefox asks. A
+   * purchase sign-in has no consent step (#613 C): its notice is on the email step. */
   const consentTitle = $derived(
     c.emailConsent !== "opt-in"
       ? STRINGS.emailConsent.disclosureTitle
-      : c.signInPurpose === "purchase"
-        ? STRINGS.emailConsent.purchaseOptInTitle
-        : c.signInPurpose === "restore"
-          ? STRINGS.emailConsent.restoreOptInTitle
-          : STRINGS.emailConsent.optInTitle,
+      : c.signInPurpose === "restore"
+        ? STRINGS.emailConsent.restoreOptInTitle
+        : STRINGS.emailConsent.optInTitle,
   );
+  /** Cancel sits 6px under a link (its -6px margin in the 12px gap), so the two invisible hit
+   * areas share that gap rather than overlap (#613 B5). */
+  const cancelAfterLink = $derived(
+    !priceStep &&
+      !c.needsEmailConsent &&
+      (inCodeEntry || c.authFlow === "sent" || Boolean(skip)),
+  );
+  const emailDescribedBy = $derived(
+    [
+      c.emailNoticeOnEmailStep ? "still-email-notice" : "",
+      showEmailHint ? "still-email-hint" : "",
+    ]
+      .filter(Boolean)
+      .join(" ") || undefined,
+  );
+
+  /** The price step's one action: the host's existing buy path, called synchronously inside this
+   * click (Firefox's purchase permission prompt and the checkout tab need the user action). */
+  function buyFromPriceStep(): void {
+    if (priceStep?.status === "ready") priceStep.buy();
+  }
 
   const codeErrorLine = $derived.by(() => {
     // The verify lock disables the Verify button straight off verifyBlockRemaining, so its
@@ -137,7 +163,29 @@
     // The consent step is a third view, so its exit has to move focus too.
     void c.authFlow;
     void c.needsEmailConsent;
+    // The price step (#613 D): focus moves to its button, or to its heading while the button is
+    // disabled. Only when the step appears, not on each change of its button's state (nor when a
+    // rebuilt Settings card takes the step over).
+    if (inPriceStep) {
+      untrack(() => {
+        const buy = sheet?.querySelector<HTMLButtonElement>("button.price-buy");
+        if (buy && !buy.disabled) buy.focus();
+        else priceHeading?.focus();
+      });
+      return;
+    }
     sheet?.querySelector<HTMLElement>("button, input")?.focus();
+  });
+
+  // The step appeared while Still was checking, so focus went to its heading: once the button is
+  // enabled, focus moves to it, if the person has not moved focus elsewhere meanwhile.
+  let lastPriceStatus: SignInPriceStep["status"] | undefined;
+  $effect(() => {
+    const status = priceStep?.status;
+    const previous = lastPriceStatus;
+    lastPriceStatus = status;
+    if (previous === "checking" && status === "ready" && priceHeading && document.activeElement === priceHeading)
+      sheet?.querySelector<HTMLButtonElement>("button.price-buy")?.focus();
   });
 </script>
 
@@ -184,173 +232,213 @@
     tabindex="-1"
   >
     <div class="grip" aria-hidden="true"></div>
-    <!-- The dialog is named by its own heading rather than by a fixed string, because the heading
-         changes on the consent step. A screen reader must not announce "sign in" on the one screen
-         that is asking a question about an email address. -->
-    <h2 id="still-signin-title">
-      {c.needsEmailConsent ? consentTitle : heading}
-    </h2>
-    <p class="body">
-      {#if c.needsEmailConsent}
-        {stillPro
-          ? STRINGS.emailConsent.purchaseBody
-          : STRINGS.emailConsent.body}
-      {:else}
-        {inCodeEntry ? STRINGS.codeAuth.prompt : emailPrompt}
-      {/if}
-    </p>
-    <!-- The purchase note and its skip belong to the email step; the code step shows the code
-         field only (owner ruling D5, 22 Oct 2026). Cancel stays on every step. -->
-    {#if addedNote && !inCodeEntry && !c.needsEmailConsent}<p class="body">
-        {addedNote}
-      </p>{/if}
-
-    {#if c.needsEmailConsent}
-      <!-- Nothing below this point renders until the surface's own rule is satisfied, which is the
-           point: the email field does not exist yet, so no address can be typed, pasted, or sent. -->
-      {#if c.emailConsent === "opt-in"}
-        <label class="agree">
-          <input type="checkbox" bind:checked={agreedToShareEmail} />
-          <span
-            >{stillPro
-              ? STRINGS.emailConsent.purchaseAgree
-              : STRINGS.emailConsent.agree}</span
-          >
-        </label>
-      {/if}
+    {#if priceStep}
+      <!-- The price step (#613 D, owner comments 14, 15 and 22): the same panel after a purchase
+           sign-in completes. The amount comes from the browser build; with none configured the
+           row shows the terms alone. -->
+      <h2 id="still-signin-title" tabindex="-1" bind:this={priceHeading}>
+        {STRINGS.priceStep.title}
+      </h2>
+      <div class="price-row">
+        {#if priceStep.price}<span class="price-amount">{priceStep.price}</span>{/if}
+        <span class="price-terms">{STRINGS.priceStep.terms}</span>
+      </div>
       <button
-        class="primary"
-        disabled={!consentSatisfied}
-        onclick={() => c.acceptEmailConsent()}
+        type="button"
+        class="primary price-buy"
+        disabled={priceStep.status !== "ready"}
+        aria-busy={priceStep.status !== "ready" || undefined}
+        onclick={buyFromPriceStep}
       >
-        {STRINGS.emailConsent.proceed}
+        {priceStep.status === "waiting"
+          ? STRINGS.priceStep.waiting
+          : STRINGS.priceStep.buy}
       </button>
-    {:else if inCodeEntry}
-      <form
-        class="auth-form"
-        novalidate
-        onsubmit={(event) => {
-          event.preventDefault();
-          if (!verifyDisabled) void c.verifyCode(code);
-        }}
-      >
-        <p class="sent">{STRINGS.codeAuth.sentTo} {c.codeEmail}</p>
-        <label class="field-label" for="still-code"
-          >{STRINGS.codeAuth.codeLabel}</label
-        >
-        <input
-          id="still-code"
-          class="code"
-          name="code"
-          type="text"
-          inputmode="numeric"
-          pattern="[0-9]*"
-          autocomplete="one-time-code"
-          spellcheck="false"
-          maxlength="6"
-          bind:value={code}
-          oninput={onCodeInput}
-          aria-label={STRINGS.codeAuth.codeLabel}
-        />
-        <button type="submit" class="primary" disabled={verifyDisabled}>
-          {c.authFlow === "verifying"
-            ? STRINGS.codeAuth.verifying
-            : STRINGS.codeAuth.verify}
-        </button>
-        {#if codeErrorLine}<p class="error" role="status">
-            {codeErrorLine}
-          </p>{/if}
-        <button
-          type="button"
-          class="link code-step"
-          disabled={resendWaitSeconds > 0}
-          onclick={() => c.resendCode()}
-        >
-          {resendWaitSeconds > 0
-            ? `${STRINGS.codeAuth.resendWait} ${resendWaitSeconds}s`
-            : STRINGS.codeAuth.resend}
-        </button>
-        <button
-          type="button"
-          class="link code-step"
-          onclick={() => c.useDifferentEmail()}
-        >
-          {STRINGS.codeAuth.differentEmail}
-        </button>
-      </form>
-    {:else if c.authFlow === "sent"}
-      <p class="sent">{STRINGS.auth.sent}</p>
-      <button class="link" onclick={() => c.signIn(email)}
-        >{STRINGS.auth.resend}</button
-      >
+      <p class="price-note">{STRINGS.priceStep.note}</p>
     {:else}
-      <form
-        class="auth-form"
-        novalidate
-        onsubmit={(event) => {
-          event.preventDefault();
-          if (!sendDisabled) void c.signIn(email);
-        }}
-      >
-        <label class="field-label" for="still-email"
-          >{STRINGS.auth.emailLabel}</label
+      <!-- The dialog is named by its own heading rather than by a fixed string, because the heading
+           changes on the consent step. A screen reader must not announce "sign in" on the one screen
+           that is asking a question about an email address. -->
+      <h2 id="still-signin-title">
+        {c.needsEmailConsent ? consentTitle : heading}
+      </h2>
+      <!-- The code step's one prompt line names the address (#613 B3), so both purchase steps have
+           the same rows and the same height in the apps (B6). -->
+      <p class="body" class:code-prompt={inCodeEntry && !c.needsEmailConsent}>
+        {#if c.needsEmailConsent}
+          {stillPro
+            ? STRINGS.emailConsent.purchaseBody
+            : STRINGS.emailConsent.body}
+        {:else if inCodeEntry}
+          {STRINGS.codeAuth.sentPrompt} {c.codeEmail}.
+        {:else}
+          {emailPrompt}
+        {/if}
+      </p>
+      <!-- A host's added note (restore, link) and its skip belong to the email step; the code step
+           shows the code field only (owner ruling D5, 22 Oct 2026). Cancel stays on every step. -->
+      {#if addedNote && !inCodeEntry && !c.needsEmailConsent}<p class="body">
+          {addedNote}
+        </p>{/if}
+
+      {#if c.needsEmailConsent}
+        <!-- Nothing below this point renders until the surface's own rule is satisfied, which is the
+             point: the email field does not exist yet, so no address can be typed, pasted, or sent. -->
+        {#if c.emailConsent === "opt-in"}
+          <label class="agree">
+            <input type="checkbox" bind:checked={agreedToShareEmail} />
+            <span
+              >{stillPro
+                ? STRINGS.emailConsent.purchaseAgree
+                : STRINGS.emailConsent.agree}</span
+            >
+          </label>
+        {/if}
+        <button
+          class="primary"
+          disabled={!consentSatisfied}
+          onclick={() => c.acceptEmailConsent()}
         >
-        <input
-          id="still-email"
-          class="email"
-          type="email"
-          name="email"
-          autocomplete="email"
-          autocapitalize="none"
-          spellcheck="false"
-          bind:value={email}
-          placeholder={STRINGS.auth.emailPlaceholder}
-          aria-invalid={showEmailHint}
-          aria-describedby={showEmailHint ? "still-email-hint" : undefined}
-        />
-        <button type="submit" class="primary" disabled={sendDisabled}>
-          {c.authFlow === "sending"
-            ? STRINGS.auth.sending
-            : c.canUseCode
-              ? STRINGS.codeAuth.send
-              : STRINGS.auth.send}
+          {STRINGS.emailConsent.proceed}
         </button>
-        {#if showEmailHint}
-          <p id="still-email-hint" class="hint" role="status">
-            {STRINGS.auth.invalidEmail}
-          </p>
-        {/if}
-        {#if c.authFlow === "error"}
-          <!-- Every host gets a written line, the code or the email by its sign-in mode; the raw
-               reason (authError) goes to the console only (copy audit, 22 Oct 2026), as a failed
-               account deletion does.
-               A live send lock (R2) shows the wait copy instead — it must never claim a code
-               exists, because under the hourly cap none was ever sent. The lock's elapse clears
-               this state. -->
-          <p class="error" role="status">
-            {c.sendBlockRemaining > 0
-              ? `${STRINGS.codeAuth.sendBlocked} ${c.sendBlockRemaining}s.`
+      {:else if inCodeEntry}
+        <form
+          class="auth-form"
+          novalidate
+          onsubmit={(event) => {
+            event.preventDefault();
+            if (!verifyDisabled) void c.verifyCode(code);
+          }}
+        >
+          <label class="field-label" for="still-code"
+            >{STRINGS.codeAuth.codeLabel}</label
+          >
+          <input
+            id="still-code"
+            class="code"
+            name="code"
+            type="text"
+            inputmode="numeric"
+            pattern="[0-9]*"
+            autocomplete="one-time-code"
+            spellcheck="false"
+            maxlength="6"
+            bind:value={code}
+            oninput={onCodeInput}
+            aria-label={STRINGS.codeAuth.codeLabel}
+          />
+          <button type="submit" class="primary" disabled={verifyDisabled}>
+            {c.authFlow === "verifying"
+              ? STRINGS.codeAuth.verifying
+              : STRINGS.codeAuth.verify}
+          </button>
+          {#if codeErrorLine}<p class="error" role="status">
+              {codeErrorLine}
+            </p>{/if}
+          <!-- No "Use a different email" (#613 B4): someone who typed the wrong address cancels
+               and starts again. -->
+          <button
+            type="button"
+            class="link"
+            disabled={resendWaitSeconds > 0}
+            onclick={() => c.resendCode()}
+          >
+            {resendWaitSeconds > 0
+              ? `${STRINGS.codeAuth.resendWait} ${resendWaitSeconds}s`
+              : STRINGS.codeAuth.resend}
+          </button>
+        </form>
+      {:else if c.authFlow === "sent"}
+        <p class="sent">{STRINGS.auth.sent}</p>
+        <button class="link" onclick={() => c.signIn(email)}
+          >{STRINGS.auth.resend}</button
+        >
+      {:else}
+        <form
+          class="auth-form"
+          novalidate
+          onsubmit={(event) => {
+            event.preventDefault();
+            if (sendDisabled) return;
+            // A purchase sign-in on Chrome and Firefox (#613 C): the notice beside this button is
+            // the store-required disclosure, and this click is the agreement. Firefox's own data
+            // permission is still asked inside signIn, synchronously within this click.
+            if (c.emailNoticeOnEmailStep) c.acceptEmailConsent();
+            void c.signIn(email);
+          }}
+        >
+          <label class="field-label" for="still-email"
+            >{STRINGS.auth.emailLabel}</label
+          >
+          <input
+            id="still-email"
+            class="email"
+            type="email"
+            name="email"
+            autocomplete="email"
+            autocapitalize="none"
+            spellcheck="false"
+            bind:value={email}
+            placeholder={STRINGS.auth.emailPlaceholder}
+            aria-invalid={showEmailHint}
+            aria-describedby={emailDescribedBy}
+          />
+          {#if c.emailNoticeOnEmailStep}
+            <!-- Always visible, never behind a link or a toggle: it is the disclosure at the point
+                 of collection, and nothing is sent before the click on Send code. -->
+            <p id="still-email-notice" class="notice">
+              {STRINGS.emailConsent.purchaseNotice}
+            </p>
+          {/if}
+          <button type="submit" class="primary" disabled={sendDisabled}>
+            {c.authFlow === "sending"
+              ? STRINGS.auth.sending
               : c.canUseCode
-                ? STRINGS.codeAuth.sendError
-                : STRINGS.auth.sendError}
-          </p>
-        {/if}
-      </form>
+                ? STRINGS.codeAuth.send
+                : STRINGS.auth.send}
+          </button>
+          {#if showEmailHint}
+            <p id="still-email-hint" class="hint" role="status">
+              {STRINGS.auth.invalidEmail}
+            </p>
+          {/if}
+          {#if c.authFlow === "error"}
+            <!-- Every host gets a written line, the code or the email by its sign-in mode; the raw
+                 reason (authError) goes to the console only (copy audit, 22 Oct 2026), as a failed
+                 account deletion does.
+                 A live send lock (R2) shows the wait copy instead — it must never claim a code
+                 exists, because under the hourly cap none was ever sent. The lock's elapse clears
+                 this state. -->
+            <p class="error" role="status">
+              {c.sendBlockRemaining > 0
+                ? `${STRINGS.codeAuth.sendBlocked} ${c.sendBlockRemaining}s.`
+                : c.canUseCode
+                  ? STRINGS.codeAuth.sendError
+                  : STRINGS.auth.sendError}
+            </p>
+          {/if}
+        </form>
+      {/if}
+
+      {#if c.dataPermissionNotice === "email" && !c.needsEmailConsent}
+        <!-- Firefox: the person declined (or withdrew) the permission to send their email address,
+             so nothing was sent. One line, where they clicked. -->
+        <p class="hint" role="status">{DATA_PERMISSION_COPY.email}</p>
+      {/if}
+
+      {#if skip && !inCodeEntry}
+        <button type="button" class="link" onclick={skip.onSkip}
+          >{skip.label}</button
+        >
+      {/if}
     {/if}
 
-    {#if c.dataPermissionNotice === "email" && !c.needsEmailConsent}
-      <!-- Firefox: the person declined (or withdrew) the permission to send their email address,
-           so nothing was sent. One line, where they clicked. -->
-      <p class="hint" role="status">{DATA_PERMISSION_COPY.email}</p>
-    {/if}
-
-    {#if skip && !inCodeEntry}
-      <button type="button" class="link" onclick={skip.onSkip}
-        >{skip.label}</button
-      >
-    {/if}
-
-    <button type="button" class="dismiss" onclick={onDismiss}>
+    <button
+      type="button"
+      class="dismiss"
+      class:after-link={cancelAfterLink}
+      onclick={onDismiss}
+    >
       {c.needsEmailConsent && c.emailConsent === "opt-in"
         ? STRINGS.emailConsent.notNow
         : STRINGS.auth.cancel}
@@ -405,9 +493,9 @@
     color: var(--ink);
     border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
     box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.18);
-    /* The owner's canvas (22 Oct 2026): 10 px above the grip, 20 px at the sides, 28 px below the
-       last control plus the home-indicator inset. */
-    padding: 10px 20px calc(28px + env(safe-area-inset-bottom));
+    /* The purchase review board (#613 B5, 8 Dec 2026): 10 px above the grip, 20 px at the sides,
+       8 px below the last control plus the home-indicator inset. As tall as its content. */
+    padding: 10px 20px calc(8px + env(safe-area-inset-bottom));
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
@@ -443,10 +531,67 @@
     /* The design system's global .sheet h2 tightens its letters; the canvas title does not. */
     letter-spacing: normal;
   }
+  /* The price step's heading takes focus while its button is disabled; it is not a control. */
+  .sheet h2[tabindex="-1"]:focus {
+    outline: none;
+  }
   .body {
     margin: 0;
     font-size: calc(15px * var(--text-scale, 1));
     color: var(--ink-secondary);
+  }
+  /* "Enter the 6‑digit code sent to {address}." breaks inside a long address, never overflows. */
+  .code-prompt {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  /* Chrome and Firefox purchase sign-in (#613 C): the notice between the field and Send code. */
+  .notice {
+    margin: 0;
+    font-size: calc(13px * var(--text-scale, 1));
+    line-height: 1.45;
+    color: var(--ink-secondary);
+    text-align: center;
+  }
+  /* The price step (#613 D). The row is one line at the default text size in the 480 px panel
+     (owner, 8 Dec 2026); at a large text scale or in a narrower panel the terms move under the
+     price, and wrap inside themselves, rather than overflow or clip. */
+  .price-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+  .price-amount {
+    flex: none;
+    font-size: calc(24px * var(--text-scale, 1));
+    line-height: 1.1;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .price-terms {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    font-size: calc(18px * var(--text-scale, 1));
+    line-height: 1.2;
+    font-weight: 600;
+    color: var(--ink-secondary);
+  }
+  .price-note {
+    margin: 0;
+    font-size: calc(13px * var(--text-scale, 1));
+    color: var(--ink-secondary);
+    text-align: center;
+  }
+  .primary.price-buy {
+    font-size: calc(16px * var(--text-scale, 1));
+  }
+  /* Checking or waiting for checkout: disabled, busy, at 0.6. */
+  .primary.price-buy:disabled {
+    opacity: 0.6;
+    cursor: progress;
   }
   .agree {
     display: flex;
@@ -468,6 +613,10 @@
     font-weight: 600;
   }
   .primary {
+    /* Above the links' invisible hit areas: where a fractional layout leaves Cancel's area a
+       fraction into the main button's edge, the button keeps the click. */
+    position: relative;
+    z-index: 1;
     background: var(--still-blue);
     color: var(--on-blue);
     border: none;
@@ -520,25 +669,53 @@
     font-size: calc(14px * var(--text-scale, 1));
     margin: 0;
   }
-  /* The secondary actions sit centred under the main button, as on the owner's canvas. */
+  /* The secondary actions sit centred under the main button, as on the owner's canvas. The
+     purchase review board (#613 B5): 32 px tall at 16 px, and Cancel 6 px closer to what is above
+     it. */
   .link,
   .dismiss {
+    position: relative;
     background: transparent;
     border: none;
     /* --link, not --still-blue: on the dark raised panel Still Blue measures 4.4:1, under the
        4.5:1 text minimum; --link is the same blue in light mode and 5.3:1 in dark. */
     color: var(--link, var(--still-blue));
     font: inherit;
+    font-size: calc(16px * var(--text-scale, 1));
     line-height: normal;
     cursor: pointer;
     align-self: center;
-    min-block-size: 44px;
+    min-block-size: 32px;
     padding: 0 var(--space-2);
   }
-  /* The code step's "Send a new code" and "Use a different email" are a size smaller. */
-  .link.code-step {
-    min-block-size: 36px;
-    font-size: calc(15px * var(--text-scale, 1));
+  .sheet > .dismiss {
+    margin-block-start: -6px;
+  }
+  /* The invisible hit area (the shared pattern in v3/design/tokens/components.css): the ::before
+     grows the 32 px link toward a 44 px tap target without changing the drawn layout, but never
+     further than its reach past either edge. A link and the Cancel under it are 6 px apart, so each
+     reaches 3 px into that gap and their areas never overlap; every other edge reaches 6 px, which
+     is at most the space to the next control (the 12 px gap, the 6 px above Cancel, or the 8 px
+     panel padding). */
+  .link::before,
+  .dismiss::before {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: max(
+      calc(-1 * var(--hit-reach-start, 6px)),
+      min(0px, calc((var(--tap-target, 44px) - 100%) / -2))
+    );
+    inset-block-end: max(
+      calc(-1 * var(--hit-reach-end, 6px)),
+      min(0px, calc((var(--tap-target, 44px) - 100%) / -2))
+    );
+  }
+  .link {
+    --hit-reach-end: 3px;
+  }
+  .dismiss.after-link {
+    --hit-reach-start: 3px;
   }
   :global(.toggle:disabled) {
     opacity: 0.6;

@@ -259,8 +259,9 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
 
   test("the Help card keeps two columns of links with clear hit areas, and one column above 1.5×", async () => {
     test.setTimeout(240_000);
-    // Owner, 21 Oct: Setup guide on the left; Privacy policy, then Contact support with its
-    // address, on the right. Signed out in this lane, so Delete account is absent.
+    // #613 F (owner, 8 Dec): Setup guide and Privacy policy on the first row, Contact support alone
+    // under Setup guide, and no printed address. Signed out in this lane, so Sign out and Delete
+    // account are absent.
     for (const [fontSize, columns] of [
       [16, 2],
       [24, 2],
@@ -281,24 +282,23 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
           const setup = await box("Setup guide");
           const privacy = await box("Privacy policy");
           const contact = await box("Contact support");
-          const address = await help.getByText(/@/).boundingBox();
-          expect(address!.y, `address under Contact support, ${where}`).toBeGreaterThanOrEqual(contact.y + contact.height - 1);
+          await expect(help.getByText(/@/), `no printed address, ${where}`).toHaveCount(0);
           expect(contact.y, `Contact support under Privacy policy, ${where}`).toBeGreaterThanOrEqual(privacy.y + privacy.height - 1);
           if (columns === 2) {
             expect(Math.abs(setup.y - privacy.y), where).toBeLessThan(1);
             expect(privacy.x, where).toBeGreaterThan(setup.x + setup.width);
-            expect(Math.abs(contact.x - privacy.x), where).toBeLessThan(1);
+            expect(Math.abs(contact.x - setup.x), `Contact support in the left column, ${where}`).toBeLessThan(1);
           } else {
             expect(Math.abs(setup.x - privacy.x), where).toBeLessThan(1);
             expect(privacy.y, where).toBeGreaterThanOrEqual(setup.y + setup.height - 1);
           }
           // Each link's invisible hit area is at least 24px tall, and none of them takes a click on
-          // another link's label or on the support address (ISS-0112: the address stays selectable).
+          // another link's label.
           // Measured last: it scrolls the card into view.
           const { heights, stolen } = await helpHitAreas(page);
           for (const name of ["Setup guide", "Privacy policy", "Contact support"])
             expect(heights[name], `${name} hit area, ${where}`).toBeGreaterThanOrEqual(24);
-          expect(stolen, `labels and address taken by another hit area, ${where}`).toEqual([]);
+          expect(stolen, `labels taken by another hit area, ${where}`).toEqual([]);
           await expectNoSidewaysOverflow(page);
           await page.close();
         }

@@ -41,44 +41,54 @@ async function open(c: UiController, purpose?: "purchase" | "restore" | "sync") 
 }
 
 describe("purchase sign-in copy (owner ruling P2-19)", () => {
-  it("states the exact owner wording", () => {
+  it("states the exact owner wording (#613 B1 and B2: capital I, no added note)", () => {
     expect(STRINGS.purchaseAuth).toEqual({
-      title: "Sign in to get Still Pro",
+      title: "Sign In to get Still Pro",
       prompt: `Enter your email to get a 6${NBH}digit sign-in code.`,
-      note: "Sign in first to keep Still Pro with your account.",
     });
   });
 
-  it("Chrome: the disclosure fits a purchase, then the email step is the purchase sign-in", async () => {
-    const c = controller("disclosure");
+  // #613 C (owner comment 13, 8 Dec 2026): no separate notice step for a purchase on either
+  // browser. The panel opens on the email step with the notice between the field and Send code.
+  it.each(["disclosure", "opt-in"] as const)("%s: the panel opens on the purchase email step, with the notice above Send code", async (consent) => {
+    const c = controller(consent);
     const sheet = await open(c, "purchase");
-    expect(within(sheet).getByRole("heading", { name: STRINGS.emailConsent.disclosureTitle })).toBeTruthy();
-    expect(within(sheet).getByText(STRINGS.emailConsent.purchaseBody)).toBeTruthy();
-    expect(within(sheet).queryByText(STRINGS.emailConsent.body)).toBeNull();
-    await fireEvent.click(within(sheet).getByRole("button", { name: STRINGS.emailConsent.proceed }));
-    await tick();
-    expect(within(sheet).getByRole("heading", { name: "Sign in to get Still Pro" })).toBeTruthy();
+    expect(c.needsEmailConsent).toBe(false);
+    expect(within(sheet).queryByRole("heading", { name: STRINGS.emailConsent.disclosureTitle })).toBeNull();
+    expect(within(sheet).queryByText("Share your email to get Still Pro?")).toBeNull();
+    expect(within(sheet).queryByRole("checkbox")).toBeNull();
+    expect(within(sheet).queryByRole("button", { name: STRINGS.emailConsent.proceed })).toBeNull();
+    expect(within(sheet).getByRole("heading", { name: "Sign In to get Still Pro" })).toBeTruthy();
     expect(within(sheet).getByText(STRINGS.purchaseAuth.prompt)).toBeTruthy();
-    expect(within(sheet).getByText("Sign in first to keep Still Pro with your account.")).toBeTruthy();
+    expect(within(sheet).queryByText("Sign in first to keep Still Pro with your account.")).toBeNull();
     expect(within(sheet).queryByText(OPTIONAL)).toBeNull();
     expect(within(sheet).queryByText(STRINGS.auth.title)).toBeNull();
     // No way to buy without an account on a browser.
     expect(within(sheet).queryByRole("button", { name: "Buy without an account" })).toBeNull();
+    const notice = within(sheet).getByText(
+      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+    );
+    // Order: grip, heading, prompt, label, field, the notice, Send code, Cancel.
+    const order = [...sheet.querySelectorAll("h2, p, label, input, button")].map(
+      (el) => el.textContent?.trim() || el.getAttribute("id"),
+    );
+    expect(order).toEqual([
+      "Sign In to get Still Pro",
+      STRINGS.purchaseAuth.prompt,
+      "Email address",
+      "still-email",
+      notice.textContent?.trim(),
+      "Send code",
+      "Cancel",
+    ]);
+    expect(within(sheet).getByLabelText("Email address").getAttribute("aria-describedby")).toBe("still-email-notice");
   });
 
-  it("Firefox: the opt-in asks about Still Pro, then the email step is the purchase sign-in", async () => {
-    const c = controller("opt-in");
+  it("the Apple apps (no consent rule) never show the notice", async () => {
+    const c = controller("none");
     const sheet = await open(c, "purchase");
-    expect(within(sheet).getByRole("heading", { name: STRINGS.emailConsent.purchaseOptInTitle })).toBeTruthy();
-    expect(within(sheet).queryByText(STRINGS.emailConsent.optInTitle)).toBeNull();
-    expect(within(sheet).getByText(STRINGS.emailConsent.purchaseBody)).toBeTruthy();
-    expect(within(sheet).getByText(STRINGS.emailConsent.purchaseAgree)).toBeTruthy();
-    await fireEvent.click(within(sheet).getByRole("checkbox"));
-    await fireEvent.click(within(sheet).getByRole("button", { name: STRINGS.emailConsent.proceed }));
-    await tick();
-    expect(within(sheet).getByRole("heading", { name: "Sign in to get Still Pro" })).toBeTruthy();
-    expect(within(sheet).getByText(STRINGS.purchaseAuth.note)).toBeTruthy();
-    expect(within(sheet).queryByText(OPTIONAL)).toBeNull();
+    expect(within(sheet).queryByText(STRINGS.emailConsent.purchaseNotice)).toBeNull();
+    expect(within(sheet).getByLabelText("Email address")).toBeTruthy();
   });
 
   it("the code step keeps the purchase heading and shows the code field only (D5)", async () => {
@@ -89,8 +99,8 @@ describe("purchase sign-in copy (owner ruling P2-19)", () => {
     });
     await fireEvent.click(within(sheet).getByRole("button", { name: STRINGS.codeAuth.send }));
     expect(await within(sheet).findByLabelText(STRINGS.codeAuth.codeLabel)).toBeTruthy();
-    expect(within(sheet).getByRole("heading", { name: STRINGS.purchaseAuth.title })).toBeTruthy();
-    expect(within(sheet).queryByText(STRINGS.purchaseAuth.note)).toBeNull();
+    expect(within(sheet).getByRole("heading", { name: "Sign In to get Still Pro" })).toBeTruthy();
+    expect(within(sheet).queryByText("Sign in first to keep Still Pro with your account.")).toBeNull();
     expect(within(sheet).queryByText(OPTIONAL)).toBeNull();
   });
 });
@@ -118,6 +128,8 @@ describe("restore sign-in copy (owner ruling C, 22 Oct 2026)", () => {
     expect(within(sheet).getByRole("heading", { name: "Sign in to restore Still Pro" })).toBeTruthy();
     expect(within(sheet).getByText("Sign in with the account you bought Still Pro with.")).toBeTruthy();
     expect(within(sheet).getByText(STRINGS.restoreAuth.prompt)).toBeTruthy();
+    // The restore sign-in keeps its separate step, so its email step carries no notice (#613 C).
+    expect(within(sheet).queryByText(STRINGS.emailConsent.purchaseNotice)).toBeNull();
     expect(within(sheet).queryByText(OPTIONAL)).toBeNull();
     expect(within(sheet).queryByText(STRINGS.purchaseAuth.title)).toBeNull();
   });
@@ -147,7 +159,7 @@ describe("settings-sync sign-in keeps its own copy", () => {
     }
     expect(within(sheet).getByRole("heading", { name: "Sign in for settings sync" })).toBeTruthy();
     expect(within(sheet).getByText(STRINGS.auth.prompt)).toBeTruthy();
-    expect(within(sheet).queryByText(STRINGS.purchaseAuth.note)).toBeNull();
+    expect(within(sheet).queryByText(STRINGS.emailConsent.purchaseNotice)).toBeNull();
   });
 
   it("a purchase sheet that was closed does not colour the next sync sign-in", async () => {
@@ -159,7 +171,7 @@ describe("settings-sync sign-in keeps its own copy", () => {
     await tick();
     const sheet = screen.getByRole("dialog");
     expect(within(sheet).getByRole("heading", { name: STRINGS.auth.title })).toBeTruthy();
-    expect(within(sheet).queryByText(STRINGS.purchaseAuth.note)).toBeNull();
+    expect(within(sheet).queryByText(STRINGS.emailConsent.purchaseNotice)).toBeNull();
   });
 
   it("a code entry restored after the page closed keeps a purchase purpose", async () => {

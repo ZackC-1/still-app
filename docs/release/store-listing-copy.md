@@ -395,7 +395,10 @@ mismatch):
   in the sign-in sheet (settings page, popup or first-run page). Declined, no code is requested and
   the sheet says “Sign in needs permission to send your email address. Your settings stay on this
   device.” Firefox’s grant is read again before every later send (Resend, Verify), and usage
-  analytics never attaches the email without it. Still’s own email-consent step stays before it.
+  analytics never attaches the email without it. Still’s own email notice comes first: a separate
+  step before the email field for the settings-sync and Restore sign-ins, and, for the sign-in
+  from Get Still Pro, a notice on the email step between the field and Send code, where the click
+  on Send code is the agreement (#613).
 - **Purchase data:** anything that references a purchase or checkout needs the grant: starting a
   checkout, completing a stored one (it sends the checkout’s operation id) and purchase analytics,
   including Restore’s events (a “restored” outcome reveals Still Pro ownership). Firefox asks when

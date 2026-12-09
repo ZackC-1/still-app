@@ -1110,3 +1110,104 @@ describe("the browser Still Pro flow", () => {
     expect(h.states.length).toBe(published);
   });
 });
+
+// #613 D: what the Chrome and Firefox price step reads from the flow (accountChecked, knownAnswer)
+// and how a Settings card rebuilt while the step shows resumes (the re-review of d023803d).
+describe("the price step's view of the flow (#613 D)", () => {
+  it("an account switch is unchecked until its own re-check lands, even a failed one", async () => {
+    const h = harness();
+    h.observe("none", null); await settle();
+    h.controller.recheckAccess.mockRejectedValueOnce(new Error("offline"));
+    h.observe("verify"); // the sign-in: the background marks the new account's evidence unknown
+    expect(h.state.accountChecked).toBe(false);
+    await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
+    expect(h.state.accountChecked).toBe(true);
+    expect(h.state.knownAnswer).toBe(false);
+    h.flow.stop();
+  });
+
+  it("a rebuilt card's flow re-checks the account on resume, so a failed check resolves instead of staying busy", async () => {
+    const h = harness();
+    h.controller.recheckAccess.mockRejectedValueOnce(new Error("reconcile failed"));
+    // A new flow's first observation is not an account change: nothing re-checks by itself.
+    h.observe("verify"); await settle();
+    expect(h.controller.recheckAccess).not.toHaveBeenCalled();
+    expect(h.state.accountChecked).toBe(false);
+    h.flow.resume(); await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
+    expect(h.state.accountChecked).toBe(true);
+    expect(h.state.knownAnswer).toBe(false);
+    // Already checked: a second resume asks nothing more.
+    h.flow.resume(); await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
+    h.flow.stop();
+  });
+
+  it("a rebuilt card resumes waiting for a checkout this account has open, until the buyer returns", async () => {
+    const record = { value: { startedAt: 999_000, tabId: 7 } as CheckoutPendingLike | null };
+    const h = harness({ record });
+    h.observe("none"); await settle();
+    h.flow.resume(); await settle();
+    expect(h.state.purchase).toBe("waiting");
+    expect(h.checkout.createCheckout).not.toHaveBeenCalled();
+    // Back without paying: the re-check on return ends the wait.
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    expect(h.state.purchase).toBe("idle");
+    h.flow.stop();
+  });
+
+  it("with no checkout open, a rebuilt card resumes idle", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.resume(); await settle();
+    expect(h.state.purchase).toBe("idle");
+    h.flow.stop();
+  });
+
+  it("a card torn down while its checkout tab opens (same account) keeps the tab and records it", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    let opened!: (tab: number) => void;
+    h.checkout.openCheckoutTab.mockImplementationOnce(() => new Promise<number>(resolve => { opened = resolve; }));
+    h.flow.buy(); await settle();
+    expect(h.record.value).toMatchObject({ startedAt: expect.any(Number) });
+    h.flow.stop(); // the card is rebuilt
+    h.open.add(7); opened(7); await settle();
+    expect(h.tabs.close).not.toHaveBeenCalled();
+    expect(h.record.value).toMatchObject({ tabId: 7 });
+    expect(h.tabs.remember).toHaveBeenCalledWith(expect.objectContaining({ tabId: 7 }));
+  });
+
+  it("an account switch while the tab opens still closes it", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    let opened!: (tab: number) => void;
+    h.checkout.openCheckoutTab.mockImplementationOnce(() => new Promise<number>(resolve => { opened = resolve; }));
+    h.flow.buy(); await settle();
+    h.observe("none", OTHER); await settle();
+    h.open.add(7); opened(7); await settle();
+    expect(h.tabs.close).toHaveBeenCalledWith(7);
+    h.flow.stop();
+  });
+
+  it("a visible page past its renewal allowance holds no known answer it is checking; shown again, it does", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    expect(h.state.knownAnswer).toBe(true);
+    for (let i = 0; i < KEEP_ALIVE_LIMIT; i++) {
+      h.observe("verify"); await settle(); // the known none lapses; the renewal confirms it
+      h.observe("none"); await settle();
+    }
+    const asked = h.controller.recheckAccess.mock.calls.length;
+    h.observe("verify"); await settle();
+    // No renewal ran: Still is no longer checking, so the price step closes (verify again).
+    expect(h.controller.recheckAccess.mock.calls.length).toBe(asked);
+    expect(h.state.renewing).toBe(false);
+    expect(h.state.knownAnswer).toBe(false);
+    // The person focuses the page: the allowance starts again and the renewal runs.
+    h.page.focus(); await settle();
+    expect(h.controller.recheckAccess.mock.calls.length).toBeGreaterThan(asked);
+    h.flow.stop();
+  });
+});

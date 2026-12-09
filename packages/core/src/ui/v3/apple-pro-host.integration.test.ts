@@ -494,6 +494,34 @@ describe("Apple settings to real native Pro screen integration", () => {
   });
 });
 
+// #613 "verify only" (owner comment 16: "can this deep link to step 2 of the iphone purchase
+// flow?"): Safari's Get Still Pro opens still://pro (pinned on the Safari side in ext-safari's
+// app-handoff and safari-v3-handoff tests, iPhone and Mac); here the app takes that route straight
+// to the Still Pro screen, step 2, with the price inside Get Still Pro and nothing bought yet.
+describe("still://pro, the Safari Get Still Pro hand-off, opens the Still Pro screen", () => {
+  it.each([
+    ["iPhone", { ok: true, platform: "ios", extensionStatus: "enabled", enableLocation: "settingsAppSafariExtensionPage" }],
+    ["Mac", { ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings" }],
+  ] satisfies [string, SafariSetupObservation][])("%s", async (_name, observation) => {
+    const f = await compose({ observeSetup: async () => observation });
+    expect(screen.queryByRole("heading", { name: "Still Pro", level: 1 })).toBeNull();
+    f.setRoute(70);
+    window.dispatchEvent(new Event("still:route"));
+    await waitFor(() => expect(f.acknowledgments).toContain(70));
+    expect(await screen.findByRole("heading", { name: "Still Pro", level: 1 })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Close" })).toBeVisible();
+    const buy = await waitFor(() => {
+      const found = screen
+        .getAllByRole("button", { name: "Get Still Pro" })
+        .find((button) => button.classList.contains("pro-buy"));
+      expect(found).toBeDefined();
+      return found!;
+    });
+    expect(buy).toHaveAccessibleDescription("€9.99 · Lifetime access");
+    expect(f.purchase).not.toHaveBeenCalled();
+  });
+});
+
 describe("a conclusive no-purchase Restore (App Review's fresh account)", () => {
   it("the Settings card's Restore says no purchase was found, never verify again", async () => {
     const f = await compose();
@@ -1193,6 +1221,7 @@ describe("mounted Apple known account removal", () => {
 // ISS-0071 (owner decision, option B; ADR 0005): signed out, Get Still Pro opens the app's
 // email-code sign-in first, with one added line and "Buy without an account" under it.
 describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () => {
+  // #613 B2 (purchase review board, 8 Dec 2026): the purchase note is gone.
   const NOTE = "Sign in first to keep Still Pro with your account.";
   const SKIP = "Buy without an account";
   async function enterCode(address: string) {
@@ -1213,12 +1242,26 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     const f = await openBuy();
     const sheet = await screen.findByRole("dialog");
     // ISS-0085 (owner, 19 Oct): the purchase-opened sheet has its own heading and prompt.
-    expect(within(sheet).getByRole("heading", { name: "Sign in to get Still Pro" })).toBeVisible();
+    expect(within(sheet).getByRole("heading", { name: "Sign In to get Still Pro" })).toBeVisible();
     expect(within(sheet).getByText("Enter your email to get a 6\u2011digit sign-in code.")).toBeVisible();
     expect(within(sheet).queryByText(STRINGS.auth.prompt)).toBeNull();
-    expect(within(sheet).getByText(NOTE)).toBeVisible();
+    expect(within(sheet).queryByText(NOTE)).toBeNull();
     expect(within(sheet).getByRole("button", { name: SKIP })).toBeVisible();
     expect(within(sheet).getByRole("textbox", { name: STRINGS.auth.emailLabel })).toBeVisible();
+    // The Apple apps never show the browsers' notice (#613 C), and the email step's order is
+    // heading, prompt, label, field, Send code, Buy without an account, Cancel (#613 B6).
+    expect(within(sheet).queryByText(/^By sending the code you agree/)).toBeNull();
+    expect(
+      [...sheet.querySelectorAll("h2, p, label, input, button")].map((el) => el.textContent?.trim() || el.tagName),
+    ).toEqual([
+      "Sign In to get Still Pro",
+      "Enter your email to get a 6\u2011digit sign-in code.",
+      STRINGS.auth.emailLabel,
+      "INPUT",
+      STRINGS.codeAuth.send,
+      SKIP,
+      STRINGS.auth.cancel,
+    ]);
     expect(f.purchase).not.toHaveBeenCalled();
   });
   it("the purchase sign-in keeps its heading when the app is relaunched at the code step (ISS-0123)", async () => {
@@ -1236,7 +1279,7 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     cleanup();
     const again = await compose({ codeAuth: true });
     again.controller.rehydrateCodeEntry(restoredCodeEntry(JSON.stringify(saved), false)!);
-    const restored = await screen.findByRole("dialog", { name: "Sign in to get Still Pro" });
+    const restored = await screen.findByRole("dialog", { name: "Sign In to get Still Pro" });
     expect(within(restored).getByRole("textbox", { name: STRINGS.codeAuth.codeLabel })).toBeVisible();
     expect(within(restored).queryByText(STRINGS.auth.title)).toBeNull();
     expect(within(restored).queryByText(/Sign-in is optional/)).toBeNull();
