@@ -1,0 +1,166 @@
+# Settings for the software factory, a tool that runs coding jobs on this repository.
+# It holds facts about this repository and no logic. Each key is explained in the
+# factory's own docs (docs/app-settings.md in the factory folder).
+schema_version: 1
+app: still-app
+repo: ZackC-1/still-app
+base_branch: main
+
+# The rule files agents follow here. CLAUDE.md imports AGENTS.md.
+instructions:
+  - AGENTS.md
+  - CLAUDE.md
+read_first:
+  - STRATEGY.md
+  - docs/README.md
+  - docs/PRODUCT.md
+  - docs/ARCHITECTURE.md
+  - CONCEPTS.md
+# CONTEXT.md is only a pointer to this file.
+glossary: CONCEPTS.md
+decisions:
+  dir: docs/adr
+  product_truths:
+    file: AGENTS.md
+    section: Product truths that must remain consistent
+plans_dir: docs/plans
+solutions_dir: docs/solutions
+design:
+  file: design.md
+  references:
+    - "docs/design/Still v3.1 redesign"
+
+memory:
+  tool: claude-mem
+  projects:
+    - still-app
+
+checks:
+  lint: pnpm lint
+  typecheck: pnpm typecheck
+  # Running every package's tests at once makes a Safari test time out on a
+  # laptop, so the local form runs one package at a time.
+  test:
+    local: pnpm -r --workspace-concurrency=1 --if-present test
+    ci: pnpm test
+  build: pnpm build
+  e2e: pnpm exec playwright test --project=fixtures
+required_ci_checks:
+  - "lint · typecheck · unit · build"
+  - "Playwright on fixtures"
+  - "Supabase Edge Functions (Deno)"
+
+# Areas that always count as high risk. High risk does not stop a job. It makes
+# the job check more.
+high_risk:
+  - key: browser-permissions
+    why: A permission change alters what the extension can see in the browser and needs a new store review.
+    paths:
+      - packages/ext-chromium/wxt.config.ts
+      - packages/ext-safari/wxt.config.ts
+      - packages/ext-*/public/**
+      - packages/ext-chromium/lib/navigation-dnr.ts
+      - packages/ext-chromium/lib/__tests__/firefox-manifest.test.ts
+      - apps/apple/Still/**/*.entitlements
+      - apps/apple/Still/**/Info.plist
+    topics:
+      - host permission
+      - browser permission
+      - manifest
+      - entitlement
+  - key: purchase-and-sign-in-gating
+    why: Free blocking must never sit behind a purchase or a sign-in.
+    paths:
+      - packages/core/src/entitlement/**
+      - packages/core/src/ui/v3/apple-pro-host*
+      - "**/AppleProBuyButton*"
+      - packages/core/src/ui/components/SignInSheet*
+      - packages/core/src/ui/account-status.ts
+      - packages/core/src/ui/email*.ts
+      - packages/core/src/ui/pending-code-entry.ts
+      - "packages/ext-chromium/lib/{purchase-wiring,browser-pro,pro-navigation,checkout-availability,still-pro-price,access-context,auth-storage,product-policy-runtime}.ts"
+      - packages/ext-chromium/lib/session-*.ts
+      - apps/apple/StillKit/**
+      - "supabase/functions/{review-signin,link-apple-access,verify-apple-access,reconcile-entitlement}/**"
+      - supabase/functions/product-policy*/**
+    topics:
+      - paywall
+      - sign-in
+      - entitlement
+      - Still Pro
+  - key: payments
+    why: These files charge real money or record purchases.
+    paths:
+      - "supabase/functions/{create-web-checkout,complete-web-checkout,stripe-webhook,revenuecat-webhook,analytics-purchase,analytics-apple-purchase}/**"
+      - supabase/functions/qa-sandbox-*/**
+      - docs/purchase/**
+      - apps/apple/Still/Still.storekit
+      - scripts/backend/product-policy.mjs
+    topics:
+      - payment
+      - checkout
+      - refund
+      - price
+      - Stripe
+      - RevenueCat
+  - key: store-releases
+    why: Release tooling ships to every user, and store submissions stay with the owner.
+    paths:
+      - scripts/release/**
+      - apps/apple/scripts/**
+      - .github/workflows/release-chrome.yml
+      - version.json
+      - docs/release/**
+    topics:
+      - App Store
+      - Chrome Web Store
+      - Firefox Add-ons
+      - store listing
+      - release
+  - key: production-supabase
+    why: Database changes and server functions reach production data.
+    paths:
+      - supabase/migrations/**
+      - supabase/functions/**
+      - supabase/config.toml
+      - scripts/backend/deploy/**
+      - scripts/backend/sql/**
+      - scripts/backend/*.sh
+      - .github/workflows/supabase-*.yml
+    topics:
+      - migration
+      - production database
+      - Supabase
+  - key: analytics-and-privacy
+    why: A new analytics event needs a privacy review and updated store declarations.
+    paths:
+      - packages/core/src/analytics/**
+    topics:
+      - analytics
+      - tracking
+      - telemetry
+  - key: native-bridge-and-sync
+    why: The Apple bridge and sync are covered by recorded decisions and are hard to undo.
+    paths:
+      - packages/core/src/native/**
+      - packages/core/src/sync/**
+    topics:
+      - sync
+      - native bridge
+  - key: ci-and-ownership
+    why: These files decide what is checked before a merge and who must approve it.
+    paths:
+      - .github/workflows/**
+      - .github/CODEOWNERS
+  - key: public-website-and-admin
+    why: The website is public and the owner's admin tool is published only with the owner's approval.
+    paths:
+      - docs/*.html
+      - scripts/website/**
+      - apps/owner-admin/**
+
+# Git worktrees for this repository live here.
+worktree_root: .claude/worktrees
+# Merging deploys nothing: the website publishes from another branch, and store
+# releases and production Supabase are manual. So there is no live site to check.
+live_site: null
