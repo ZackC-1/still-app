@@ -158,8 +158,10 @@ describe("#613 E and G (owner, 8 Dec): the signed-in Settings sync card and popu
       "color: var(--ink);",
     ])
       expect(row).toContain(declaration);
+    // Both popups draw the row through the one shared sync box (#629).
+    expect(source("PopupSyncBox.svelte")).toMatch(/<p class="sync-row-account account-line">/);
     for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"])
-      expect(source(file)).toMatch(/<p class="sync-row-account account-line">/);
+      expect(source(file)).toContain("<PopupSyncBox ");
   });
 
   it("every colour is a token defined for light and for dark", () => {
