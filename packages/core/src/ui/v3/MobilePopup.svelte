@@ -84,12 +84,8 @@
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
   let stillPro = $derived(stillProTag(proAccessVerdict(access), account));
-  let appActionReady = $derived(
-    host === "safari" && Boolean(onSeePro) && knownMissing,
-  );
-  let browserActionReady = $derived(
-    host === "firefox" && Boolean(onSeePro) && knownMissing,
-  );
+  // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
+  let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
   let invitationReady = $derived(
     invitation?.identity.surface ===
       (host === "safari" ? "safari" : "firefox-android") &&
@@ -101,7 +97,7 @@
   // Get Still Pro and the feature locks open the full offer (Firefox's Settings page or the Still
   // app); the popup never starts a payment itself (ISS-0032).
   function openPro() {
-    if (appActionReady || browserActionReady) onSeePro?.();
+    if (proDestinationReady) onSeePro?.();
   }
   // Safari actions hand off to the Still app unless the host says otherwise.
   let handoff = $derived(appHandoff ?? host === "safari");
@@ -112,7 +108,7 @@
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   let proCardShown = $derived(
-    (appActionReady || browserActionReady) && proOfferReady && popupClear,
+    proDestinationReady && proOfferReady && popupClear,
   );
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
@@ -255,9 +251,7 @@
                         onFeatureChange(row.id, next);
                     }}
                     host={host === "safari" ? "safari" : "browser"}
-                    onLock={appActionReady || browserActionReady
-                      ? openPro
-                      : undefined}
+                    onLock={proDestinationReady ? openPro : undefined}
                   />
                 {/each}
               </div>
