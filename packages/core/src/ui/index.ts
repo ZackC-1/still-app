@@ -23,6 +23,7 @@ export type {
   UiAnalytics,
   UsageSharingState,
   SignInPurpose,
+  SignInPriceStep,
 } from "./controller.svelte.js";
 export {
   RESEND_COOLDOWN_MS,

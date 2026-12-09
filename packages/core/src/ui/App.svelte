@@ -924,7 +924,9 @@
     </footer>
   {/if}
 
-  {#if c.signInOpen && (c.popupState === "signed-out" || c.popupState === "pro-no-account")}
+  <!-- The price step (#613 D) keeps the same panel mounted after a purchase sign-in completes:
+       only the Chrome and Firefox Settings card offers one, so popups never show it. -->
+  {#if (c.signInOpen && (c.popupState === "signed-out" || c.popupState === "pro-no-account")) || c.priceStep}
     <SignInSheet controller={c} onDismiss={() => c.dismissSignIn()} />
   {/if}
 
