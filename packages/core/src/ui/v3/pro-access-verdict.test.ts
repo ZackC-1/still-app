@@ -8,6 +8,7 @@ import { ACCESS_BENEFITS, initialAccessSnapshot } from "../../entitlement/access
 import {
   PRO_ACCESS_VERDICTS,
   appleProOwnership,
+  createProOfferLatch,
   browserProOwnership,
   proAccessChecking,
   proAccessHolds,
@@ -116,6 +117,23 @@ describe("proAccessVerdict", () => {
   });
 });
 
+// One placement of Pro row states per verdict (filled with unsupported), for the latch rows below.
+const REPRESENTATIVE: Record<ProAccessVerdict, AccessState[]> = {
+  purchased: ["purchased"],
+  purchased_checking: ["purchased", "checking"],
+  purchased_verify: ["purchased", "verification_required"],
+  purchased_checking_verify: ["purchased", "checking", "verification_required"],
+  protected: ["protected"],
+  protected_checking: ["protected", "checking"],
+  protected_verify: ["protected", "verification_required"],
+  protected_checking_verify: ["protected", "checking", "verification_required"],
+  checking: ["checking"],
+  verify: ["verification_required"],
+  checking_verify: ["checking", "verification_required"],
+  known_missing: ["locked"],
+  unavailable: [],
+};
+
 describe("every mapping, every verdict", () => {
   type Row = {
     browser: BrowserProOwnership;
@@ -124,23 +142,24 @@ describe("every mapping, every verdict", () => {
     checkingLine: boolean;
     knownMissing: boolean;
     tagged: boolean;
+    endsLatch: boolean;
   };
   const T = true;
   const F = false;
   const EXPECTED: Record<ProAccessVerdict, Row> = {
-    purchased: { browser: "owned", apple: "owned", holds: [F, F], checkingLine: F, knownMissing: F, tagged: T },
-    purchased_checking: { browser: "owned", apple: "checking", holds: [T, F], checkingLine: F, knownMissing: F, tagged: F },
-    purchased_verify: { browser: "owned", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F },
-    purchased_checking_verify: { browser: "owned", apple: "checking", holds: [T, T], checkingLine: F, knownMissing: F, tagged: F },
-    protected: { browser: "hidden", apple: "owned", holds: [F, F], checkingLine: F, knownMissing: F, tagged: F },
-    protected_checking: { browser: "hidden", apple: "checking", holds: [T, F], checkingLine: F, knownMissing: F, tagged: F },
-    protected_verify: { browser: "hidden", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F },
-    protected_checking_verify: { browser: "hidden", apple: "checking", holds: [T, T], checkingLine: F, knownMissing: F, tagged: F },
-    checking: { browser: "checking", apple: "checking", holds: [T, F], checkingLine: T, knownMissing: F, tagged: F },
-    verify: { browser: "verify", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F },
-    checking_verify: { browser: "verify", apple: "checking", holds: [T, T], checkingLine: T, knownMissing: F, tagged: F },
-    known_missing: { browser: "none", apple: "none", holds: [F, F], checkingLine: F, knownMissing: T, tagged: F },
-    unavailable: { browser: "hidden", apple: "verify", holds: [F, F], checkingLine: F, knownMissing: F, tagged: F },
+    purchased: { browser: "owned", apple: "owned", holds: [F, F], checkingLine: F, knownMissing: F, tagged: T, endsLatch: T },
+    purchased_checking: { browser: "owned", apple: "checking", holds: [T, F], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    purchased_verify: { browser: "owned", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    purchased_checking_verify: { browser: "owned", apple: "checking", holds: [T, T], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    protected: { browser: "hidden", apple: "owned", holds: [F, F], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    protected_checking: { browser: "hidden", apple: "checking", holds: [T, F], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    protected_verify: { browser: "hidden", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    protected_checking_verify: { browser: "hidden", apple: "checking", holds: [T, T], checkingLine: F, knownMissing: F, tagged: F, endsLatch: T },
+    checking: { browser: "checking", apple: "checking", holds: [T, F], checkingLine: T, knownMissing: F, tagged: F, endsLatch: F },
+    verify: { browser: "verify", apple: "verify", holds: [F, T], checkingLine: F, knownMissing: F, tagged: F, endsLatch: F },
+    checking_verify: { browser: "verify", apple: "checking", holds: [T, T], checkingLine: T, knownMissing: F, tagged: F, endsLatch: F },
+    known_missing: { browser: "none", apple: "none", holds: [F, F], checkingLine: F, knownMissing: T, tagged: F, endsLatch: F },
+    unavailable: { browser: "hidden", apple: "verify", holds: [F, F], checkingLine: F, knownMissing: F, tagged: F, endsLatch: F },
   };
 
   it("the expectation table covers exactly the verdicts", () => {
@@ -160,6 +179,28 @@ describe("every mapping, every verdict", () => {
     expect(stillProTag(verdict, { holdsPro: true })).toBe(row.tagged ? "account" : undefined);
     expect(stillProTag(verdict, { holdsPro: false })).toBe(row.tagged ? "device" : undefined);
     expect(stillProTag(verdict, undefined)).toBe(row.tagged ? "device" : undefined);
+    // The latch is private to createProOfferLatch: latch on a conclusive lock, show this verdict,
+    // then a hold. A verdict that ends the latch leaves the hold drawn as it is (the same object);
+    // one that does not keeps drawing the held rows locked.
+    const latch = createProOfferLatch();
+    latch(snapshot("locked"));
+    const shown = snapshot("unsupported", REPRESENTATIVE[verdict]);
+    expect(proAccessVerdict(shown)).toBe(verdict);
+    latch(shown);
+    const held = snapshot("checking");
+    const drawn = latch(held);
+    if (row.endsLatch) expect(drawn).toBe(held);
+    else expect(PRO.every((id) => drawn.states[id] === "locked")).toBe(true);
+  });
+
+  it("the latch returns the very object it was given when it changes nothing", () => {
+    const latch = createProOfferLatch();
+    const locked = snapshot("locked");
+    expect(latch(locked)).toBe(locked);
+    const mixed = snapshot("locked", ["unsupported", "free"]);
+    expect(latch(mixed)).toBe(mixed);
+    const owned = snapshot("unsupported", ["purchased", "verification_required"]);
+    expect(latch(owned)).toBe(owned);
   });
 });
 

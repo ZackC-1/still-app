@@ -42,10 +42,10 @@ doubt removed the offer, and nothing brought it back until the popup was reopene
 
 - Presentation latch (`createProOfferLatch` in `packages/core/src/ui/v3/pro-access-verdict.ts`):
   once a view has seen Pro access conclusively locked, a later `checking` / `verification_required`
-  hold is drawn as `locked`. Any purchased or protected Pro row ends it at once. A locked row has no switch,
-  so the latch can never make a Pro row usable. Popups (navigation only) and the Safari hand-off
-  card use it. On the Chrome/Firefox settings page only the rows use it, and Buy still reads the
-  real snapshot, so nothing asks for money while Still is unsure.
+  hold is drawn as `locked`. Any purchased or protected Pro row ends it at once. A locked row has no
+  switch, so the latch can never make a Pro row usable. Popups (navigation only) and the Safari
+  hand-off card use it. On the Chrome/Firefox settings page only the rows use it, and Buy still
+  reads the real snapshot, so nothing asks for money while Still is unsure.
 - The latch resets when the shown account changes (sign-in, sign-out, switch), because another
   account is a new answer, not a re-check.
 - Popup readiness: a live "yes" holds for the popup's life (checkout re-checks on its own). "No

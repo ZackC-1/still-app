@@ -56,7 +56,6 @@ export const RECONNECT_GRACE_MS = 15_000;
  * these delays (the first requests often fail). They start within RECONNECT_GRACE_MS. */
 export const RECONNECT_RETRY_MS: readonly number[] = Object.freeze([1_000, 3_000, 6_000]);
 
-
 export interface BrowserProRuntime {
   sendMessage(message: unknown): Promise<unknown>;
 }

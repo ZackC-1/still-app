@@ -84,7 +84,6 @@
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
   let stillPro = $derived(stillProTag(proAccessVerdict(access), account));
-  // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
   let invitationReady = $derived(
     invitation?.identity.surface ===

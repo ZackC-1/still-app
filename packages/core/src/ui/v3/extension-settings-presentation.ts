@@ -49,10 +49,10 @@ export interface SyncCardProps {
    * and the card says "You have Still Pro. Sign in to keep Still Pro with your account." */
   invitation?: { onAccept?: () => void; onDismiss?: () => void };
   /**
-   * ISS-0073: set only while Still Pro is verified as purchased (`stillProTag` of the real access
-   * and account). Signed out, the heading row carries the tag; signed in, the address row does, at
-   * its right edge (#613 E). "account" reads "Still Pro User", "device" reads "Still Pro on this
-   * device" (ISS-0105).
+   * ISS-0073: set only while Still Pro is verified as purchased (`stillProTag` of the real
+   * access's verdict and the account). Signed out, the heading row carries the tag; signed in,
+   * the address row does, at its right edge (#613 E). "account" reads "Still Pro User",
+   * "device" reads "Still Pro on this device" (ISS-0105).
    */
   stillPro?: StillProTagKind;
 }
