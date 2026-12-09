@@ -13,6 +13,10 @@ import XCTest
 /// - offer read and customer-record read (store SDK, one network round trip each): 250, assumed typical;
 /// - identity check: 0 (an in-memory flag; the logOut repair runs only for a stale identity);
 /// - latest-transaction read, worst case: 3000, its bound.
+///
+/// Those store SDK values are the COLD-CACHE upper bound: every SDK read is a network trip. In the
+/// usual WARM-CACHE case the SDK already holds the offer (fetched when the Still Pro screen opened,
+/// so 0) and serves the customer record from its own cache (10, within 0 to 20).
 final class ApplePurchaseWaitModelTests: XCTestCase {
   enum Step: String { case receipt, offer, identity, receipt2, identity2, storeOwnership, offer2, latestTransaction, serverSalesCheck }
 
@@ -71,7 +75,7 @@ final class ApplePurchaseWaitModelTests: XCTestCase {
       ("slow sales check (538 ms)", slowSales, 1438, 788, 788),
       ("latest-transaction read at its 3 s bound", worstTransaction, 4065, 3215, 3215),
     ]
-    print("#611 MODELLED wait from tap to purchase call (ms): case | before | after, cold tap | after, warmed")
+    print("#611 MODELLED wait from tap to purchase call (ms), cold SDK cache upper bound unless noted: case | before | after, cold tap | after, warmed")
     for row in rows {
       let before = total(old, row.1), cold = total(newCold, row.1), warm = total(newWarm, row.1)
       print("#611 MODELLED \(row.0) | \(before) | \(cold) | \(warm)")
@@ -80,6 +84,14 @@ final class ApplePurchaseWaitModelTests: XCTestCase {
       XCTAssertEqual(warm, row.warm, row.0)
       XCTAssertLessThan(cold, before)
       XCTAssertLessThanOrEqual(warm, cold)
+    }
+    // Warm SDK cache: offer 0, customer record 10 (and 20, the top of the cached range).
+    for (record, expected) in [(10, (375, 265, 265)), (20, (385, 265, 265))] {
+      var warmCache = Latency(); warmCache.offer = 0; warmCache.storeOwnership = record
+      let before = total(old, warmCache), cold = total(newCold, warmCache), warm = total(newWarm, warmCache)
+      print("#611 MODELLED warm SDK cache (offer 0, customer record \(record)) | \(before) | \(cold) | \(warm)")
+      XCTAssertEqual(before, expected.0); XCTAssertEqual(cold, expected.1); XCTAssertEqual(warm, expected.2)
+      XCTAssertLessThan(cold, before)
     }
     // A slow customer-record read is what the warm-up removes from the tap.
     var slowRecord = Latency(); slowRecord.storeOwnership = 800
