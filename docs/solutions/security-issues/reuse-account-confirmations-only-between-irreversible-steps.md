@@ -1,5 +1,5 @@
 ---
-title: Reuse a request's account confirmation only between irreversible steps, and confirm live before each one
+title: Reuse a request's account confirmation only before steps that write nothing durable, and confirm live before every write that grants or cannot be undone
 category: security-issues
 track: knowledge
 problem_type: security_issue
@@ -29,14 +29,27 @@ confirmation before creation fails. The account is left with a claimed operation
 session. Every retry then runs the read-only discovery, finds nothing, records `recovery_required`,
 and the account's one open checkout can never complete.
 
+A security review then found a second gap in the same design. The existing-purchase check
+(`reconcileScopedAccess`) had been handed the reused checks, so its `commit_access_observation`
+write and the `already_entitled` (409) answer rested only on the confirmation at the start of the
+request.
+
 ## What works
 
-- Confirm live before every step that cannot be undone. For a new checkout that is four confirmations:
-  start, before the one-way claim, immediately before the provider create, and after the create
-  (before the address is returned).
-- Between those, reuse the confirmation this same request made a moment earlier. Keep the memo in the
-  request's closure (`validUntil`), never across requests. A failed confirmation sets it to 0, so every
-  later check in the request fails too.
+- Confirm live before every write that records rights, answers about them, or cannot be undone. For a
+  new checkout that is six confirmations:
+  1. at the start;
+  2. inside the existing-purchase check, before it commits the observation;
+  3. inside that check again, before it confirms the observation (this is what backs a 409);
+  4. before the one-way claim (the check ends with a database write after its last confirmation, so
+     this one cannot reuse it);
+  5. immediately before the provider create;
+  6. after the create, before the address is returned.
+- Reuse is allowed only for the two checks before steps that grant nothing: before preparing the
+  operation and before starting the observation. Keep the memo in the request's closure
+  (`validUntil`), never across requests. A failed confirmation sets it to 0, so every later check in
+  the request fails too.
+- A live check may reuse an earlier one only if no external call happened in between.
 - Keep the non-auth gate (the sales or membership check, `runtime.canGrant`) running at every check.
 - Leave the completion and recovery routes alone. They have their own guards and are not on the wait
   the customer sees.
@@ -56,7 +69,10 @@ and the account's one open checkout can never complete.
 ## Verification
 
 `production-checkout-runtime.test.ts` composes the real production runtime against a fake network and
-database. It counts calls (4 confirmations, 1 or 2 provider calls, 9 database calls) and signs the
-account out after each number of confirmations. It proves that no claim is made without a live
-confirmation, no session is created after the pre-create confirmation fails, and no address is
-returned after the post-create confirmation fails.
+database. It counts calls (6 confirmations instead of 8, 1 or 2 provider calls instead of 4, 9 database
+calls) and signs the account out after each number of confirmations. It proves:
+
+- an owner revoked inside the existing-purchase check gets no recorded right, no 409 and no claim;
+- no claim is made without a live confirmation;
+- no session is created after the pre-create confirmation fails;
+- no address is returned after the post-create confirmation fails.
