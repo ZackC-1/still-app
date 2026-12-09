@@ -25,7 +25,7 @@ pnpm install --frozen-lockfile
 pnpm exec playwright install chromium
 pnpm lint
 pnpm typecheck
-pnpm test
+pnpm -r --workspace-concurrency=1 --if-present test
 pnpm build
 pnpm exec playwright test --project=fixtures
 ```

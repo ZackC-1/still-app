@@ -18,7 +18,7 @@ The [initial connection checklist](archive/pre-2.0-reference-refresh/docs/CONNEC
 | Chrome Web Store / Firefox AMO | Desktop extension distribution | Existing listings; Firefox requires complete reproducible sources paired to the uploaded artifact. |
 | PostHog | Product analytics under [ADR 0004](adr/0004-first-party-usage-analytics.md): events from every surface, account email attached server-side, deletion with the account | Public project key per build; server-only personal key for deletion. See the [analytics runbook](release/posthog-analytics.md). |
 
-Still's runtime does not use Mem0. Mem0 is shared developer memory under
+Still's runtime does not use claude-mem. claude-mem is local developer memory under
 [docs/MEMORY.md](MEMORY.md), separate from user accounts and the application backend.
 No Sentry integration is established merely because an example variable exists.
 

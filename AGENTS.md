@@ -17,10 +17,11 @@ Compound Engineering brain.
 5. Inspect `git status --short --branch`. Preserve unrelated changes and never assume an uncommitted
    file is disposable.
 
-6. Follow [`docs/MEMORY.md`](docs/MEMORY.md): retrieve relevant Still Mem0 context before
-   substantive work and save privacy-safe decisions, verified outcomes and handoffs at checkpoints.
-   Codex and Claude Code share `user_id: still-app` and `app_id: still-app`; shared searches must
-   not filter by writing agent. The owner has authorized this project-memory workflow.
+6. Follow [`docs/MEMORY.md`](docs/MEMORY.md): claude-mem is the only memory tool for this
+   repository ([ADR 0007](docs/adr/0007-claude-mem-is-the-agent-memory-tool.md)). Use the Still
+   context it loads at session start and search it before substantive work. It records the session
+   on its own, so keep credentials, customer data and private account details out of the session.
+   Do not read from or write to Mem0 or any other memory service here.
 
 The complete shared-brain workflow is documented in
 [`docs/SHARED-BRAIN.md`](docs/SHARED-BRAIN.md).
@@ -51,8 +52,9 @@ needed. Do not delegate repository exploration to a subagent, chain `codegraph_s
 results. After writing code, allow for the index watcher's short debounce before querying changed
 symbols again.
 
-If `.codegraph/` is absent, stop and ask: "I notice this project doesn't have CodeGraph initialized.
-Want me to run `codegraph init -i` to build the index?"
+If `.codegraph/` is missing, build it automatically before starting: run `codegraph init -i` from
+the top of the working tree, wait for it to finish, then continue. A Git worktree needs its own
+index. If indexing fails, say so in one line and use `rg` and direct file reads for that task.
 
 ## Compound Engineering loop
 
@@ -80,9 +82,9 @@ perform the read-first check and capture reusable learning after non-trivial wor
 
 ## Durable brain contract
 
-Repository files are the authoritative source of shared memory. Mem0 adds cross-session retrieval
-of concise project context under the [Still memory protocol](docs/MEMORY.md); it does not replace
-repository evidence or capture raw chat transcripts.
+Repository files are the authoritative source of shared memory. claude-mem adds cross-session
+retrieval of project context under the [Still memory protocol](docs/MEMORY.md); it does not replace
+repository evidence.
 
 - `STRATEGY.md` records durable product direction and outcome priorities.
 - `CONCEPTS.md` records the project's shared domain vocabulary — the agreed names for entities,
@@ -154,10 +156,15 @@ Run checks proportional to the change. The normal repository gates are:
 ```bash
 pnpm lint
 pnpm typecheck
-pnpm test
+pnpm -r --workspace-concurrency=1 --if-present test
 pnpm build
 pnpm exec playwright test --project=fixtures
 ```
+
+Run the package tests one package at a time on a development machine. `pnpm test` starts every
+package at once, and the popup tests that mount real UI then exceed their 5-second limit on a busy
+machine and fail without a defect. CI still runs `pnpm test`, which also covers the repository-level
+`node --test` suites.
 
 Apple changes also require the relevant StillKit/Xcode checks and the human-gated device procedures
 in `docs/release/`. Supabase changes require the relevant Deno checks, tests, migration review, and

@@ -122,7 +122,8 @@ do not rebuild pending store artifacts.
 
 ## Verification surfaces
 
-- TypeScript packages: `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`.
+- TypeScript packages: `pnpm lint`, `pnpm typecheck`,
+  `pnpm -r --workspace-concurrency=1 --if-present test`, `pnpm build`.
 - Supabase functions: Deno lint, check, and tests under `supabase/functions`.
 - Extension behavior: Playwright fixture tests against recorded YouTube, Instagram, Facebook, and TikTok pages.
 - Apple logic: StillKit unit tests plus Xcode build/sign/device validation in the release runbook.
