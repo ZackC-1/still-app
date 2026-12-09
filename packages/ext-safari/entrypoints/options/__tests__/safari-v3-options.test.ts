@@ -6,7 +6,7 @@ vi.mock("@still/shared-types", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@still/shared-types")>()),
   PAID_TIER_ENABLED: false,
 }));
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { unmount } from "svelte";
 import { requireModernSettings } from "@still/core/storage";
 import { SettingsCache } from "@still/core/storage";
@@ -257,9 +257,10 @@ describe("Safari V3 settings page", () => {
     await open("atomic", true);
     await waitFor(() => expect(screen.getByText("person@example.invalid")).toBeTruthy());
     for (const name of ["Sign out", "Delete account", "Sign in"]) expect(screen.queryByRole("button", { name })).toBeNull();
-    // The synced line carries the app's reported time, as on the popup and the app itself.
+    // The synced status carries the app's reported time, as on the popup and the app itself; it
+    // sits on the card's heading row (#613 E).
     const time = await waitFor(() => {
-      const found = document.querySelector<HTMLTimeElement>('[data-still-card="sync"] .status-line time');
+      const found = document.querySelector<HTMLTimeElement>('[data-still-card="sync"] .offer-head > .sync-head-status time');
       expect(found).not.toBeNull();
       return found!;
     });
@@ -301,6 +302,26 @@ describe("Safari V3 settings page", () => {
     expect(screen.getAllByRole("button", { name: /^.+\. Included in Still Pro\./ })).toEqual(locks);
     expect(text.length - text.replaceAll("Still Pro", "").length).toBe(locks.length * "Still Pro".length);
     expect(screen.queryByRole("button", { name: /Get Still Pro/ })).toBeNull();
+  });
+
+  it("Contact support opens the mail app with exactly the support address; no address is printed (#613 F)", async () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    // jsdom cannot follow a mailto navigation, so the page's location is a recording stand-in.
+    const location = { href: "safari-web-extension://synthetic/options.html" };
+    await open("atomic", true);
+    await waitFor(() => expect(screen.getByText("person@example.invalid")).toBeTruthy());
+    vi.stubGlobal("location", location);
+    const help = screen.getByRole("region", { name: "Help" });
+    expect(within(help).queryByText("support@stillapp.fit")).toBeNull();
+    // The Apple app owns the account: the links box has no Sign out or Delete account here.
+    expect([...within(help).getAllByRole("button")].map((b) => b.textContent!.trim())).toEqual([
+      "Setup guide",
+      "Privacy policy",
+      "Contact support",
+    ]);
+    await fireEvent.click(within(help).getByRole("button", { name: "Contact support" }));
+    expect(location.href).toBe("mailto:support@stillapp.fit");
+    expect(opened).not.toHaveBeenCalled();
   });
 });
 

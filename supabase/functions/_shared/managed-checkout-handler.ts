@@ -7,6 +7,7 @@ import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, Purchas
 import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
 import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
+import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
 
 export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedCheckoutProcessingDeps, "operations"> {
   readonly accounts: ConfirmedAppleAccountPort;
@@ -68,24 +69,77 @@ const statusResponse = (operation: PurchaseOperation, extra: Record<string,unkno
 });
 const unavailable = () => jsonResponse(502,{ error: "checkout_unavailable" });
 
-export function handleManagedCheckout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean): Promise<Response> {
+// Fixed step names for the create-web-checkout timing line (checkout-timing.ts).
+const OPERATION_STEPS = { prepare: "db.prepare", read: "db.read", claimCreation: "db.claim", bindSession: "db.bind", recordStatus: "db.status" } as const;
+const BILLING_STEPS = { createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
+const RIGHTS_STEPS = { begin: "access.begin", commit: "access.commit", confirm: "access.confirm", removals: "access.removals" } as const;
+
+function timedRuntime(runtime: ManagedCheckoutRequestDeps, timer: StepTimer): ManagedCheckoutRequestDeps {
+  const access = runtime.access && { ...runtime.access,
+    rights: timedPort(timer, runtime.access.rights, RIGHTS_STEPS),
+    provider: timedPort(timer, runtime.access.provider, { getRights: "access.rights_lookup" }),
+    ...(runtime.access.apple ? { apple: timedPort(timer, runtime.access.apple, { refresh: "access.apple_refresh" }) } : {}) };
+  return { ...runtime,
+    accounts: timedPort(timer, runtime.accounts, { confirmed: "auth.confirm" }),
+    limiter: timedPort(timer, runtime.limiter, { consume: "db.rate_limit" }),
+    operationStore: (admission, analytics) => timedPort(timer, runtime.operationStore(admission, analytics), OPERATION_STEPS),
+    billing: timedPort(timer, runtime.billing, BILLING_STEPS),
+    canGrant: holder => timer.time("sales_gate", () => runtime.canGrant(holder)),
+    ...(access ? { access } : {}) };
+}
+
+// Whether this function instance has served any request yet, a warm-up OPTIONS included.
+const thisInstance = { served: false };
+
+export async function handleManagedCheckout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean,
+  instance: { served: boolean } = thisInstance): Promise<Response> {
+  const firstRequest = !instance.served;
+  instance.served = true;
+  // The completion route is unchanged; create-web-checkout logs one timing line per request.
+  if (complete || req.method !== "POST") return checkout(req, runtime, complete);
+  const timer = createStepTimer(firstRequest);
+  let status = 500;
+  try {
+    const response = await checkout(req, timedRuntime(runtime, timer), complete, timer);
+    status = response.status;
+    return response;
+  } finally { console.log(JSON.stringify(timer.summary(status))); }
+}
+
+function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: boolean, timer?: StepTimer): Promise<Response> {
+  const gateStarted = timer?.now();
+  const step = <T>(name: string, run: () => Promise<T>) => timer ? timer.time(name, run) : run();
   return withAuthenticatedUser(req,runtime,async holder => {
+    // The shared gate's token verification (a key fetch on a cold instance) is its own step.
+    if (timer && gateStarted !== undefined) timer.record("auth.jwt", gateStarted);
     const limited = await enforceRateLimit(runtime.limiter,"checkout",holder,req,CHECKOUT_RATE);
     if (limited) return limited;
     const input = await body(req,complete,runtime.environment);
     if (!input) return jsonResponse(400,{ error: "invalid_checkout_request" });
     const deps = { ...runtime,operations: runtime.operationStore(input.admission,input.analytics) };
     const bearer = req.headers.get("Authorization")!.slice(7);
+    // validUntil is this request's own record of its latest live account confirmation. A failed
+    // confirmation sets it to 0, so every later check in the same request also fails.
     let validUntil = 0;
     const authorize = async () => { validUntil = await authorized(bearer,holder,deps) ?? 0; return validUntil > Date.now(); };
     const isCurrent = () => validUntil > Date.now();
     const canGrant = async () => await authorize() && await runtime.canGrant(holder) && isCurrent();
+    // A NEW checkout confirms the account live six times: here at the start; inside the
+    // existing-purchase check, before it records what it observed and again before it confirms that
+    // observation (so an already_entitled refusal rests on a live confirmation); before the one-way
+    // creation claim, which is never released (a claim left without a payment session would leave the
+    // account's one open checkout unrecoverable); immediately before the payment session is created;
+    // and after it is created, before its address is returned (in processManagedCheckout). Only the
+    // two checks before preparing the operation and before starting the existing-purchase check reuse
+    // the confirmation this same request made a moment earlier; nothing is shared across requests.
+    // The sales gate itself still runs every time.
+    const canGrantEarlier = async () => isCurrent() && await runtime.canGrant(holder) && isCurrent();
     if (!await authorize()) return jsonResponse(403,{ error: "confirmed_account_required" });
     try {
       let operation = input.operation ? await deps.operations.read(input.operation,holder) : null;
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
-        if (complete || !await canGrant()) return jsonResponse(403,{ error: runtime.admissionError });
+        if (complete || !await canGrantEarlier()) return jsonResponse(403,{ error: runtime.admissionError });
         operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash);
       }
       if (!scoped(operation,holder,deps)) return unavailable();
@@ -94,20 +148,26 @@ export function handleManagedCheckout(req: Request, runtime: ManagedCheckoutRequ
       if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
       else if (operation.creation_started_at) recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at));
       else {
-        if (complete || !await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
+        if (complete || !await canGrantEarlier()) return await authorize() ? statusResponse(operation) : unavailable();
         // Refuse a known current account purchase before a NEW payment handoff. An unknown
         // first-customer RC lookup cannot prove absence and supplies no grant, but is not a
         // blanket first-purchase prohibition. The one-open operation still fences retries.
         if (deps.access) {
           const observation = await deps.access.rights.begin(holder,deps.environment);
-          const existing = await (await reconcileScopedAccess(holder,deps.access,observation,{}, { authorize,canGrant })).json();
+          // Live checks: the observation is committed and an already_entitled answer given only on a
+          // confirmation made inside this check. Its lookups run together, so it is timed as one step.
+          const access = deps.access;
+          const existing = await (await step("access.check", () => reconcileScopedAccess(holder,access,observation,{}, { authorize,canGrant }))).json();
           if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
         }
+        // Live confirmation before the one-way claim. The check above ends with a database write after
+        // its last confirmation, so this one cannot reuse it.
         if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
         const claim = await deps.operations.claimCreation(operation.operation_id,holder,deps.configurationHash);
         operation = claim.operation;
         if (!scoped(operation,holder,deps)) return unavailable();
         if (claim.claimed) {
+          // Live confirmation immediately before the payment session is created.
           if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
           recovery = await deps.billing.createCheckout(identity(operation),Date.parse(operation.creation_started_at!));
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);

@@ -7,7 +7,6 @@
   import SettingsSiteList from "./SettingsSiteList.svelte";
   import SyncCard from "./SyncCard.svelte";
   import { stillProTag } from "./presentation.js";
-  import { SUPPORT_EMAIL } from "../config.js";
   import NativeProOfferCard from "./NativeProOfferCard.svelte";
   import RestoreStatusCard from "./RestoreStatusCard.svelte";
   import AccountLinkCard from "./AccountLinkCard.svelte";
@@ -303,7 +302,6 @@
           confirmed: sync.account.confirmed,
           status: sync.account.status,
           lastSyncedAt: sync.account.lastSyncedAt,
-          onSignOut: sync.account.onSignOut,
         }
       : undefined}
   />
@@ -353,12 +351,13 @@
         ? requestRestoreAction
         : undefined}
     />{/if}
-  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. Delete account lives
-    here as a plain link since 19 Oct (owner: no need to highlight it), not in the sync card.
-    "Safari setup" (ISS-0075, owner 19 Oct) opens the app's own "Turn on Still in Safari" sheet.
-    Two columns since 21 Oct (owner): Setup guide, Safari setup and Delete account on the left;
-    Privacy policy, then Contact support with its address, on the right. Delete account comes last
-    in the markup so it stays last in Tab order; the data attributes place each cell. -->
+  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. "Safari setup" (ISS-0075,
+    owner 19 Oct) opens the app's own "Turn on Still in Safari" sheet. Two columns, in reading and
+    Tab order (#613 F, owner 8 Dec): Setup guide and Privacy policy; Safari setup and Contact
+    support; then, signed in, Sign out and Delete account. Sign out moved here from the sync card;
+    Delete account keeps the right column even without Sign out, so the data attributes place each
+    cell. Contact support opens the mail app with the support address filled in, so the address is
+    no longer printed under it. -->
   <section class="card card-stack help" aria-label="Help">
     <button
       type="button"
@@ -367,6 +366,14 @@
       data-help-row="1"
       disabled={!help.onGuide}
       onclick={help.onGuide}>Setup guide</button
+    >
+    <button
+      type="button"
+      class="link"
+      data-help-column="right"
+      data-help-row="1"
+      disabled={!help.onPrivacy}
+      onclick={help.onPrivacy}>Privacy policy</button
     >
     <button
       type="button"
@@ -380,23 +387,21 @@
       type="button"
       class="link"
       data-help-column="right"
-      data-help-row="1"
-      disabled={!help.onPrivacy}
-      onclick={help.onPrivacy}>Privacy policy</button
+      data-help-row="2"
+      disabled={!help.onSupport}
+      onclick={help.onSupport}>Contact support</button
     >
-    <div class="help-contact" data-help-column="right" data-help-row="2">
-      <button
-        type="button"
-        class="link"
-        disabled={!help.onSupport}
-        onclick={help.onSupport}>Contact support</button
-      >
-      <p class="muted sync-row-sub support-address">{SUPPORT_EMAIL}</p>
-    </div>
-    {#if validDeleteAccount(sync.account)}<button
+    {#if sync.account?.onSignOut}<button
         type="button"
         class="link"
         data-help-column="left"
+        data-help-row="3"
+        onclick={sync.account.onSignOut}>Sign out</button
+      >{/if}
+    {#if validDeleteAccount(sync.account)}<button
+        type="button"
+        class="link"
+        data-help-column="right"
         data-help-row="3"
         onclick={openDelete}>Delete account</button
       >{/if}

@@ -4,6 +4,7 @@
   import Glyph from "./Glyph.svelte";
   import { DATA_PERMISSION_COPY } from "../data-permission.js";
   import StaticProControlList from "./StaticProControlList.svelte";
+  import AppleProBuyButton from "./AppleProBuyButton.svelte";
   import "./design/styles.css";
 
   let props: PurchaseViewProps = $props();
@@ -195,12 +196,18 @@
     </div>
     <div class="ob-main" style="justify-content:flex-start;gap:16px;">
       <h1>Still Pro</h1>
-      <p class="lede">
-        More control over Instagram, Facebook and YouTube. One-time purchase.
-        Lifetime access. No subscription.
-      </p>
+      <!-- The Apple apps (#613 A1, A3; owner, 8 Dec 2026): no intro paragraph, so the list card
+        follows the heading, and each list heading is the site's logo, then "{Site} Blocking". -->
+      {#if props.host !== "apple"}<p class="lede">
+          More control over Instagram, Facebook and YouTube. One-time purchase.
+          Lifetime access. No subscription.
+        </p>{/if}
       <section class="card card-stack">
-        <StaticProControlList controls={props.controls} gap={10} />
+        <StaticProControlList
+          controls={props.controls}
+          gap={10}
+          logos={props.host === "apple"}
+        />
       </section>
       {#if props.purchase.state === "failed"}{@render status(
           // Only a Buy the store never started may say nothing was charged (ISS-0070).
@@ -283,6 +290,12 @@
                 ? "Waiting for Apple…"
                 : "Waiting for checkout…"}</button
             >
+          {:else if props.host === "apple"}
+            <AppleProBuyButton
+              price={props.offer?.price}
+              disabled={!canAcquire || !actionAvailable}
+              onclick={acquire}
+            />
           {:else}
             <button
               type="button"

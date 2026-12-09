@@ -1,11 +1,21 @@
 <script lang="ts">
+  import { serviceIconSrc } from "./service-icons.js";
   let {
     controls,
     gap = 6,
+    logos = false,
   }: {
     controls: readonly { site: string; label: string }[];
     gap?: 6 | 10;
+    /** The Apple apps' Still Pro screen (#613 A3): each heading is the site's logo, then
+     * "{Site} Blocking". Off, the heading stays "{Site} Blocking Options" (the Chrome and Firefox
+     * Settings card). */
+    logos?: boolean;
   } = $props();
+  const icon = (site: string): string | undefined =>
+    Object.hasOwn(serviceIconSrc, site.toLowerCase())
+      ? serviceIconSrc[site.toLowerCase() as keyof typeof serviceIconSrc]
+      : undefined;
   const SITE_ORDER = ["Instagram", "Facebook", "YouTube", "TikTok"];
   let groups = $derived.by(() => {
     const result: [string, string[]][] = [];
@@ -27,7 +37,12 @@
 <div style={`display:flex;flex-direction:column;gap:${gap}px;`}>
   {#each groups as [site, items] (site)}
     <div>
-      <p class="offer-site">{site} Blocking Options</p>
+      {#if logos}
+        <!-- prettier-ignore -->
+        <p class="offer-site with-logo">{#if icon(site)}<img src={icon(site)} alt="" />{/if}{site} Blocking</p>
+      {:else}
+        <p class="offer-site">{site} Blocking Options</p>
+      {/if}
       <ul class="offer-list">
         {#each items as item, index (index)}<li>{item}</li>{/each}
       </ul>

@@ -15,12 +15,14 @@ import {
   createExtensionSession,
   readBackendRouteProfile,
   backendRouteEnvironmentMatches,
+  backendRoutes,
   type ExtensionSession,
 } from "@still/core/sync";
 import { AUTH_STORAGE_KEY, clearExtensionAuthStorage, createAuthStorage, persistedAuthAbsent, readAccessSession } from "../lib/auth-storage.js";
 import { createOriginalInstallStore, ensureOriginalInstall, parseOriginalInstall } from "../lib/original-install.js";
 import { createIdentityStore, createSessionStores } from "../lib/session-stores.js";
 import { createSessionWithCheckoutAvailability } from "../lib/checkout-availability.js";
+import { createCheckoutWarmup } from "../lib/checkout-warmup.js";
 import { firefoxDataGranted, type FirefoxDataCollectionApi } from "../lib/data-permission.js";
 import { gateAccountAnalytics, guardFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
 import {
@@ -754,7 +756,9 @@ function createSessionSpine(
         getSession: () => client.auth.getSession(),
         currentSettingsSession: () => port.currentSettingsSession(),
         persistedAuthAbsent,
-      }).catch(() => undefined)) === null)
+      }).catch(() => undefined)) === null,
+      // #612: Chrome wakes the checkout function with an unsigned OPTIONS request; Firefox never does.
+      import.meta.env.FIREFOX ? undefined : createCheckoutWarmup(`${config.url.replace(/\/$/, "")}/functions/v1/${backendRoutes(routeProfile).createCheckout}`))
     : createExtensionSession)({
     auth,
     backend,

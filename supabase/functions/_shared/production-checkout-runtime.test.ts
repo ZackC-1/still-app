@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "@std/assert";
 import { readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
-import type { ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
+import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 import type { PurchaseOperation, PurchaseOperationStatus, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { authenticatedClaims, signHs256 } from "./jwt.ts";
 
@@ -287,4 +287,268 @@ Deno.test("switch redeployment refreshes a warmed checkout attribution gate in b
   const disabled=await compose(); assert(disabled);
   assertEquals((await probe(disabled)).rpc,"production_claim_checkout_creation");
   assertEquals(disabled.configurationHash,enabled.configurationHash,"optional analytics does not change functional payment binding");
+});
+
+// #612: the composed production runtime with fake SQL and a fake network, counting every account
+// confirmation, provider call and database call one new checkout makes.
+type Composed = { runtime: ManagedCheckoutRequestDeps; counts: { auth: number; stripe: number; posts: number; revenuecat: number; sql: number };
+  rpcCalls: string[]; logs: string[]; forgetOperation: () => void; committed: number[] };
+async function withComposed(options: { owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
+  lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
+  const values = await configurationInputs(); const originalFetch = globalThis.fetch, originalLog = console.log;
+  const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
+  const pause = () => options.lookupDelayMs ? new Promise(resolve => setTimeout(resolve,options.lookupDelayMs)) : Promise.resolve();
+  let operation: PurchaseOperation<"production"> | null = null;
+  const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
+    const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? ""; rpcCalls.push(rpc); counts.sql++;
+    if (rpc === "consume_rate_limit") return Promise.resolve([{ wait:0 }]);
+    if (rpc === "production_prepare_checkout_operation" || rpc === "production_claim_checkout_creation") {
+      // Stands in for production_checkout_admission: an unlisted surface/build is refused in SQL.
+      if (options.salesRefused) return Promise.reject(Object.assign(new Error("sales admission refused"),{ code:"P0001" }));
+    }
+    if (rpc === "production_prepare_checkout_operation") {
+      operation ??= { operation_id:parameters[0] as string,holder:parameters[1] as string,environment:"production",configuration_hash:parameters[2] as string,
+        stripe_session_id:null,status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
+      return Promise.resolve([{ result:{ ...operation } }]);
+    }
+    if (rpc === "production_claim_checkout_creation") {
+      assert(operation); const claimed = operation.creation_started_at === null;
+      operation = { ...operation,creation_started_at:operation.creation_started_at ?? now() };
+      return Promise.resolve([{ result:{ operation:{ ...operation },claimed } }]);
+    }
+    if (rpc === "production_bind_checkout_session") {
+      assert(operation); operation = { ...operation,stripe_session_id:parameters[2] as string,status:"session_bound" }; return Promise.resolve([{ result:{ ...operation } }]);
+    }
+    if (rpc === "production_read_checkout_operation") return Promise.resolve([{ result:operation ? { ...operation } : null }]);
+    if (rpc === "production_record_checkout_status") {
+      assert(operation); operation = { ...operation,status:parameters[2] as PurchaseOperationStatus }; return Promise.resolve([{ result:{ ...operation } }]);
+    }
+    if (rpc === "begin_access_observation") return Promise.resolve([{ token:FOREIGN }]);
+    if (rpc === "read_linked_apple_transactions") return pause().then(() => [{ result:[] }]);
+    if (rpc === "commit_access_observation") {
+      committed.push((parameters[3] as unknown[]).length);
+      const hasRights = (parameters[3] as unknown[]).length > 0, time = Date.now();
+      const rights = hasRights ? [{ right:OP,holder:HOLDER,revision:1,verified_at:time }] : [];
+      return Promise.resolve([{ result:{ status:"committed",rights,observed_rights:rights,revocations:[],issuer_time:time } }]);
+    }
+    if (rpc === "confirm_access_observation") return Promise.resolve([{ confirmed:true }]);
+    throw new Error("Unexpected production RPC");
+  },{ json:(value: unknown) => value }) as unknown as ReturnType<NonNullable<Parameters<typeof readProductionCheckoutRuntime>[1]>>;
+  const items = () => (options.lineItems ?? (value => value))({ object:"list",has_more:false,data:[{ object:"item",quantity:1,currency:"usd",amount_subtotal:999,amount_total:999,
+    price:{ object:"price",id:"price_synthetic",currency:"usd",livemode:true,type:"one_time",recurring:null,unit_amount:999,
+      product:{ object:"product",id:"prod_synthetic",livemode:true } } }] });
+  globalThis.fetch = (input,init) => {
+    const url = String(input), respond = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value),{ headers:{"content-type":"application/json"} }));
+    if (url === `${URL}/auth/v1/user`) {
+      counts.auth++;
+      // A sign-out (or account change) after the given number of confirmations: Auth stops confirming.
+      const confirmed = counts.auth <= (options.confirmations ?? Infinity);
+      return confirmed ? respond({ id:HOLDER,is_anonymous:false,email_confirmed_at:now() }) : Promise.resolve(new Response("{}",{ status:401 }));
+    }
+    if (url.startsWith("https://api.stripe.com")) {
+      counts.stripe++;
+      if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      assert(operation);
+      const session = { object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:HOLDER,
+        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",url:CHECKOUT };
+      if (init?.method === "POST") { counts.posts++; return respond({ ...session,line_items:items() }); }
+      if (url.includes("/line_items?")) return respond(items());
+      return respond(session);
+    }
+    counts.revenuecat++;
+    const lookup = () => {
+    const entitlement = { object:"entitlement",id:"entl_synthetic",state:"active",project_id:"proj_synthetic",lookup_key:"still_pro_v3" };
+    if (url.includes("/entitlements/entl_synthetic?expand=product")) {
+      return respond({ ...entitlement,products:{ object:"list",next_page:null,items:[{ object:"product",id:"product_rc",state:"active",app_id:"app_live",store_identifier:"price_synthetic",type:"one_time",one_time:{ is_consumable:null } }] } });
+    }
+    assert(url.startsWith(`https://api.revenuecat.com/v2/projects/proj_synthetic/customers/${HOLDER}/purchases?environment=production`));
+    return respond({ object:"list",next_page:null,items:options.owned ? [{ object:"purchase",id:"purchase_synthetic",customer_id:HOLDER,environment:"production",
+      product_id:"product_rc",store:"stripe",status:"owned",ownership:"purchased",purchased_at:Date.now(),revenue_in_usd:{ currency:"USD",gross:9.99 },
+      entitlements:{ object:"list",next_page:null,items:[entitlement] } }] : [] });
+    };
+    return pause().then(lookup);
+  };
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+  try {
+    const runtime = await readProductionCheckoutRuntime(name => values[name],() => sql); assert(runtime);
+    await run({ runtime,counts,rpcCalls,logs,committed,forgetOperation: () => { operation = null; } });
+  } finally { globalThis.fetch = originalFetch; console.log = originalLog; }
+}
+const reset = (c: Composed) => { for (const key of Object.keys(c.counts) as (keyof Composed["counts"])[]) c.counts[key] = 0; c.rpcCalls.length = 0; c.logs.length = 0; };
+
+Deno.test("#612 a new checkout makes 6 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
+  await withComposed({},async c => {
+    const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+    assertEquals(first.checkout_url,CHECKOUT);
+    assertEquals(c.counts,{ auth:6,stripe:2,posts:1,revenuecat:1,sql:9 });
+    assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation","begin_access_observation","read_linked_apple_transactions",
+      "commit_access_observation","confirm_access_observation","production_claim_checkout_creation","production_bind_checkout_session","production_claim_checkout_creation"]);
+  });
+  // A second new checkout served by the same warm instance reuses the provider account check.
+  await withComposed({},async c => {
+    await handleProductionCheckout(await request(),c.runtime,false);
+    c.forgetOperation(); reset(c);
+    assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
+    assertEquals(c.counts,{ auth:6,stripe:1,posts:1,revenuecat:1,sql:9 });
+  });
+});
+
+// The SQL admission itself (production_checkout_admission refusing an unlisted surface or build) is
+// proven against a real database in supabase/tests/production_purchase_operations_test.ts.
+Deno.test("#612 a refused prepare (sales admission) returns 502 before any claim or provider call", async () => {
+  await withComposed({ salesRefused:true },async c => {
+    const response = await handleProductionCheckout(await request({ access_schema:1,surface:"chrome_desktop",build:"9.9.9" }),c.runtime,false);
+    assertEquals(response.status,502);
+    assertEquals([c.counts.stripe,c.counts.posts],[0,0]);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+  });
+});
+
+Deno.test("#612 an account that already owns Still Pro is refused before a new payment handoff", async () => {
+  await withComposed({ owned:true },async c => {
+    const response = await handleProductionCheckout(await request(),c.runtime,false);
+    assertEquals(response.status,409);
+    assertEquals((await response.json()).error,"already_entitled");
+    assertEquals([c.counts.stripe,c.counts.posts],[0,0]);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+  });
+});
+
+Deno.test("#612 a sign-out or account change at any point stops the checkout at the next kept confirmation", async () => {
+  // confirmations = how many live confirmations succeed before Auth stops confirming the account.
+  // Live confirmations: 1 start, 2 before the existing-purchase check commits, 3 before it confirms,
+  // 4 before the one-way claim, 5 immediately before the payment session is created, 6 after it is
+  // created and before its address is returned.
+  for (const [confirmations,status,claims,posts] of [[0,403,0,0],[1,502,0,0],[2,502,0,0],[3,502,0,0],[4,502,1,0],[5,502,1,1]] as const) {
+    await withComposed({ confirmations },async c => {
+      const response = await handleProductionCheckout(await request(),c.runtime,false);
+      assertEquals(response.status,status,`after ${confirmations}`);
+      assertEquals("checkout_url" in await response.json(),false,`after ${confirmations}`);
+      assertEquals(c.rpcCalls.filter(rpc => rpc === "production_claim_checkout_creation").length,claims,`after ${confirmations}`);
+      assertEquals(c.counts.posts,posts,`after ${confirmations}`);
+    });
+  }
+  await withComposed({ confirmations:6 },async c => {
+    assertEquals((await (await handleProductionCheckout(await request(),c.runtime,false)).json()).checkout_url,CHECKOUT);
+  });
+});
+
+Deno.test("#612 an owner signed out during the existing-purchase check: nothing recorded, no already_entitled, no claim", async () => {
+  // Revoked after the start check: the check's live confirmation before its commit fails, so no
+  // right is recorded (the shared check still commits an empty observation, which grants nothing).
+  await withComposed({ owned:true,confirmations:1 },async c => {
+    const response = await handleProductionCheckout(await request(),c.runtime,false);
+    assertEquals(response.status,502);
+    assertEquals(c.committed.every(count => count === 0),true);
+    assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.counts.posts,0);
+  });
+  // Revoked after the commit: the live confirmation before confirming the observation fails, so the
+  // owner gets no already_entitled answer and still no claim.
+  await withComposed({ owned:true,confirmations:2 },async c => {
+    const response = await handleProductionCheckout(await request(),c.runtime,false);
+    assertEquals(response.status,502);
+    assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.counts.posts,0);
+  });
+  await withComposed({ owned:true,confirmations:3 },async c => {
+    assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,409);
+  });
+});
+
+Deno.test("#612 one open checkout per account: a retry resumes the same operation and never creates a second session", async () => {
+  await withComposed({},async c => {
+    const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+    const retry = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+    assertEquals(retry.operation_id,first.operation_id);
+    assertEquals(retry.checkout_url,CHECKOUT);
+    assertEquals(c.counts.posts,1);
+  });
+});
+
+Deno.test("#612 the returned session is verified as Still's own product and price from the create reply", async () => {
+  const line = (items: Record<string,unknown>) => (items.data as Record<string,unknown>[])[0]!;
+  const price = (items: Record<string,unknown>) => line(items).price as Record<string,unknown>;
+  for (const patch of [
+    (items: Record<string,unknown>) => ({ ...items,data:[{ ...line(items),price:{ ...price(items),id:"price_other" } }] }),
+    (items: Record<string,unknown>) => ({ ...items,data:[{ ...line(items),price:{ ...price(items),product:{ object:"product",id:"prod_other",livemode:true } } }] }),
+    (items: Record<string,unknown>) => ({ ...items,data:[{ ...line(items),price:{ ...price(items),unit_amount:1 } }] }),
+    (items: Record<string,unknown>) => ({ ...items,data:[line(items),line(items)] }),
+  ]) {
+    await withComposed({ lineItems:patch },async c => {
+      const result = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+      assertEquals("checkout_url" in result,false);
+      assertEquals(result.status,"recovery_required");
+      assertEquals(c.counts.posts,1);
+    });
+  }
+});
+
+Deno.test("#612 create-web-checkout logs one timing line of step names and milliseconds, and nothing identifying", async () => {
+  await withComposed({},async c => {
+    const token = (await request()).headers.get("Authorization")!.slice(7);
+    const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+    const lines = c.logs.filter(line => line.includes("checkout_timing"));
+    assertEquals(lines.length,1);
+    const summary = JSON.parse(lines[0]!);
+    assertEquals(Object.keys(summary).sort(),["event","first_request","inner","status","steps","total_ms"]);
+    assertEquals([summary.event,summary.status,typeof summary.total_ms,typeof summary.first_request],["checkout_timing",200,"number","boolean"]);
+    // Four top-level confirmations; the two inside the existing-purchase check are listed as inner.
+    assertEquals([summary.steps["auth.confirm"].n,summary.inner["auth.confirm"].n],[4,2]);
+    assertEquals([summary.steps["auth.jwt"].n,summary.steps["access.check"].n,summary.steps["provider.create"].n],[1,1,1]);
+    for (const part of [summary.steps,summary.inner] as Record<string,{ n: number; ms: number }>[]) {
+      for (const [step,total] of Object.entries(part)) {
+        assert(/^[a-z_]+(?:\.[a-z_]+)?$/.test(step),step);
+        assertEquals(Object.keys(total).sort(),["ms","n"]);
+      }
+    }
+    for (const secret of [HOLDER,first.operation_id,SESSION,CHECKOUT,token,"acct_synthetic","price_synthetic","prod_synthetic"]) {
+      assertEquals(lines[0]!.includes(secret),false);
+    }
+    // The completion route is unchanged and adds no timing line.
+    c.logs.length = 0;
+    await handleProductionCheckout(await request({ access_schema:1,...ADMISSION,operation_id:first.operation_id }),c.runtime,true);
+    assertEquals(c.logs.some(line => line.includes("checkout_timing")),false);
+  });
+});
+
+Deno.test("#612 an unsigned OPTIONS warm-up is answered at once, before auth, rate limit, database or providers", async () => {
+  await withComposed({},async c => {
+    const response = await handleProductionCheckout(new Request(URL,{ method:"OPTIONS" }),c.runtime,false);
+    assertEquals(response.status,204);
+    assertEquals(response.headers.get("access-control-allow-origin") !== null,true);
+    assertEquals(c.counts,{ auth:0,stripe:0,posts:0,revenuecat:0,sql:0 });
+    assertEquals(c.rpcCalls.includes("consume_rate_limit"),false);
+    assertEquals(c.logs.length,0);
+  });
+});
+
+Deno.test("#612 lookups run together are counted once: top-level steps never add up to more than total_ms", async () => {
+  await withComposed({ lookupDelayMs:40 },async c => {
+    await handleProductionCheckout(await request(),c.runtime,false);
+    const summary = JSON.parse(c.logs.find(line => line.includes("checkout_timing"))!);
+    const steps = Object.values(summary.steps as Record<string,{ ms: number }>).reduce((sum,step) => sum + step.ms,0);
+    assert(steps <= summary.total_ms,`${steps} > ${summary.total_ms}`);
+    // The two 40 ms lookups overlap: each is listed as inner, inside the one access.check step.
+    assert(summary.inner["access.rights_lookup"].ms >= 39 && summary.inner["access.apple_refresh"].ms >= 39);
+    assert(summary.steps["access.check"].ms < summary.inner["access.rights_lookup"].ms + summary.inner["access.apple_refresh"].ms);
+    assertEquals(summary.steps["access.rights_lookup"],undefined);
+  });
+});
+
+Deno.test("#612 the timing line says whether a request is the instance's first, a warm-up OPTIONS included", async () => {
+  await withComposed({},async c => {
+    const firstLines = async (warm: boolean) => {
+      const instance = { served: false }; // A fresh function instance.
+      if (warm) assertEquals((await handleManagedCheckout(new Request(URL,{ method:"OPTIONS" }),c.runtime,false,instance)).status,204);
+      for (let i = 0; i < 2; i++) { c.forgetOperation(); await handleManagedCheckout(await request(),c.runtime,false,instance); }
+      const flags = c.logs.filter(line => line.includes("checkout_timing")).map(line => JSON.parse(line).first_request);
+      c.logs.length = 0;
+      return flags;
+    };
+    assertEquals(await firstLines(false),[true,false]);
+    assertEquals(await firstLines(true),[false,false]);
+  });
 });

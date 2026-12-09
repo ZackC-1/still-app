@@ -85,6 +85,8 @@ export function createSessionWithCheckoutAvailability(
    * error reads the same. Absent, a signed-out page is never offered Buy.
    */
   conclusivelySignedOut: () => Promise<boolean> = async () => false,
+  /** Chrome only (lib/checkout-warmup.ts): wakes the checkout function while a signed-in card asks. */
+  warmCheckout?: () => void,
 ): ExtensionSession {
   const operation = deps.stores.checkoutOperation;
   const pending = deps.stores.checkoutPending;
@@ -122,9 +124,11 @@ export function createSessionWithCheckoutAvailability(
       // this route has a sales allowance at all; no policy request is made for that page, so a
       // remote sales-off switch is only seen after sign-in, when the signed-in answer (and
       // createCheckout itself) asks the fresh allowance. An unknown account state is "no".
-      async () => (await session.getState()).userId !== null
-        ? (await salesAllowed()) === true
-        : (await conclusivelySignedOut()) === true,
+      async () => {
+        if ((await session.getState()).userId === null) return (await conclusivelySignedOut()) === true;
+        warmCheckout?.();
+        return (await salesAllowed()) === true;
+      },
       host.runtime.id,
       host.runtime.getURL(""),
     ));

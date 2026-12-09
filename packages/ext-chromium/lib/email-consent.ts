@@ -11,6 +11,13 @@ import type { EmailConsent } from "@still/core/ui/email-consent";
 //   * Firefox wants an explicit, affirmative opt-in before anything is collected at all.
 //
 // Neither applies to the Safari build, whose popup has no sign-in path to begin with.
+//
+// Where it is shown depends on what opened the sign-in (#613 C, owner, 8 Dec 2026): the
+// settings-sync and Restore sign-ins keep a separate step before the email field (Chrome's
+// disclosure, Firefox's opt-in tick box); the purchase sign-in from Get Still Pro shows its notice
+// on the email step itself, between the field and Send code, and the click on Send code is the
+// agreement. Nothing is sent before that click, and Firefox still asks for its own data permission
+// inside it.
 
 /** Pure branch so tests can cover both targets without WXT's build-time flag replacement. */
 export function pickEmailConsent(isFirefox: boolean): EmailConsent {

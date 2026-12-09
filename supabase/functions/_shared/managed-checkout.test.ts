@@ -22,8 +22,9 @@ function fixture(options: { paid?: boolean; refund?: boolean; patch?: (kind: str
     calls.push({ url: target, init });
     const product = apply("product", { object: "product", id: CONFIG.productId, livemode: true });
     const price = apply("price", { object: "price", id: CONFIG.priceId, currency: "usd", unit_amount: 999, type: "one_time", recurring: null, livemode: true, product });
+    const items = { object: "list", has_more: false, data: [{ object: "item", quantity: 1, currency: "usd", amount_subtotal: 999, amount_total: 1087, price }] };
     const payload = target.endsWith("/account") ? apply("account", { object: "account", id: CONFIG.stripeAccountId }) :
-      target.includes("/line_items?") ? { object: "list", has_more: false, data: [{ object: "item", quantity: 1, currency: "usd", amount_subtotal: 999, amount_total: 1087, price }] } :
+      target.includes("/line_items?") ? items : init.method === "POST" ? { ...apply("session", session), line_items: items } :
       target.includes("/payment_intents/") ? apply("intent", { object: "payment_intent", id: "pi_Fixture", livemode: true, currency: "usd", amount: 1087, status: "succeeded", latest_charge: "ch_Fixture" }) :
       target.includes("/charges/") ? apply("charge", { object: "charge", id: "ch_Fixture", livemode: true, currency: "usd", amount: 1087, status: "succeeded", paid: true,
         payment_intent: "pi_Fixture", amount_refunded: options.refund ? 1087 : 0, refunded: options.refund ?? false }) :
@@ -44,6 +45,9 @@ Deno.test("production creates the fixed managed offer and keeps a separate idemp
   assertEquals(body.get("client_reference_id"), OP.holderId);
   assertEquals(new Headers(create.init.headers).get("Idempotency-Key"), `still-production-managed-${OP.operationId}`);
   assertEquals(new Headers(create.init.headers).get("Authorization"), `Bearer ${CONFIG.stripeSecretKey}`);
+  assertEquals(body.getAll("expand[]"), ["line_items", "line_items.data.price.product"]);
+  // Account check and create only: the reply's expanded line items replace both read-backs (#612).
+  assertEquals(calls.map(call => call.init.method ?? "GET"), ["GET", "POST"]);
 });
 
 Deno.test("environment and credential mode must agree before any request", () => {
@@ -140,4 +144,37 @@ Deno.test("refund readback refuses a charge that did not settle in usd", async (
     const wrong = fixture({ paid: true, refund: true, patch: (name, value) => name === "charge" ? { ...adaptive(name, value), currency } : value });
     assertEquals(await wrong.client.readChargeRefund("ch_Fixture"), { status: "unknown" }, String(currency));
   }
+});
+
+Deno.test("a successful account check is reused for ten minutes by one instance; a failed one never is", async () => {
+  let now = 0, account = "acct_Other";
+  const calls: string[] = [];
+  const session = { object: "checkout.session", id: ID, livemode: true, mode: "payment", managed_payments: { enabled: true },
+    client_reference_id: OP.holderId, metadata: { operation_id: OP.operationId }, currency: "usd", amount_subtotal: 999, amount_total: 1087,
+    status: "open", payment_status: "unpaid", url: `https://checkout.stripe.com/c/pay/${ID}` };
+  const lines = { object: "list", has_more: false, data: [{ object: "item", quantity: 1, currency: "usd", amount_subtotal: 999, amount_total: 1087,
+    price: { object: "price", id: CONFIG.priceId, currency: "usd", unit_amount: 999, type: "one_time", recurring: null, livemode: true,
+      product: { object: "product", id: CONFIG.productId, livemode: true } } }] };
+  const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
+    const target = String(url); calls.push(target);
+    const payload = target.endsWith("/account") ? { object: "account", id: account } : target.includes("/line_items?") ? lines :
+      init.method === "POST" ? { ...session, line_items: lines } : session;
+    return Promise.resolve(new Response(JSON.stringify(payload)));
+  }) as typeof fetch;
+  const client = new ManagedCheckout(CONFIG, fetcher, 8000, () => now);
+  const accountReads = () => calls.filter(url => url.endsWith("/account")).length;
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "unavailable" });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "unavailable" });
+  assertEquals(accountReads(), 2); // A failed check is never remembered.
+  account = CONFIG.stripeAccountId;
+  assertEquals((await client.createCheckout(OP, Date.now())).status, "created");
+  now = 10 * 60_000 - 1;
+  assertEquals((await client.recoverCheckout(OP, ID)).status, "created");
+  assertEquals((await client.createCheckout(OP, Date.now())).status, "created");
+  assertEquals(accountReads(), 3); // Reused inside the window, by creation and recovery alike.
+  now = 10 * 60_000 + 1;
+  account = "acct_Other";
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "unavailable" });
+  assertEquals(accountReads(), 4); // Looked again after the window, and a mismatch is refused.
+  assertEquals(new ManagedCheckout(CONFIG, fetcher) instanceof ManagedCheckout, true); // Default clock.
 });
