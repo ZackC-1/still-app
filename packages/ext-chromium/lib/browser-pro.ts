@@ -272,14 +272,15 @@ export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
 });
 
 /**
- * The card's host flow. Re-checks (the scoped reconcile plus a fresh access read, shared with the
- * page-open check) run when an account signs in here, when the page is shown or focused again, on
- * Restore, after a checkout that the server says is already owned, and to renew a visible "known
- * none", before it lapses or once it has gone stale. When that renewal cannot reach the server
- * (the browser offline or just back online) the known none is kept and renewed once it is back.
- * Buy asks the background's existing createCheckout, which opens the hosted checkout; the
- * purchase completes on the next re-check (normally when this page is shown again). A result that
- * arrives after the account changed, or after `stop`, is dropped.
+ * The Settings page's Still Pro flow (one per options page since #625). Re-checks (the scoped
+ * reconcile plus a fresh access read, shared with the page-open check) run when an account signs in
+ * here, when the page is shown or focused again, on Restore, after a checkout that the server says
+ * is already owned, and to renew a visible "known none", before it lapses or once it has gone
+ * stale. When that renewal cannot reach the server (the browser offline or just back online) the
+ * known none is kept and renewed once it is back. Buy asks the background's existing
+ * createCheckout, which opens the hosted checkout; the purchase completes on the next re-check
+ * (normally when this page is shown again). A result that arrives after the account changed, or
+ * after `stop`, is dropped.
  */
 export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserProState) => void) {
   const now = deps.now ?? (() => Date.now());

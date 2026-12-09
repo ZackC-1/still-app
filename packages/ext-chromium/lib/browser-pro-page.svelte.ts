@@ -101,6 +101,7 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
 
   function attach(): void {
     if (attached || stopped) return;
+    attached = true;
     if (options.flow) {
       const started = createBrowserPro({ ...options.flow, controller }, (next) => {
         flowState = next;
@@ -123,7 +124,6 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
       };
       controller.priceStepPort = port;
     }
-    attached = true;
     // Page-lived effects: attach() runs during the card's setup, where a plain $effect would
     // belong to the card and stop at its first remount.
     stopEffects = $effect.root(() => {
