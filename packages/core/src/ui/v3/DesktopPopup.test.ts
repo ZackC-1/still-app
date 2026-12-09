@@ -683,78 +683,27 @@ describe("controlled D01 presentation", () => {
   });
 });
 
-const VARIANTS = [
-  ["Chrome or Firefox popup", false],
-  ["Safari popup on the Mac", true],
-] as const;
-async function variantProps(appHandoff: boolean) {
-  const { props } = await fixture("locked");
-  props.appHandoff = appHandoff;
-  return props;
-}
-function renderVariant(_appHandoff: boolean, props: Awaited<ReturnType<typeof variantProps>>) {
-  return render(DesktopPopup, { props });
-}
-
-describe("#613 G (owner, 8 Dec): the signed-in sync box matches the Settings sync card", () => {
-  const ADDRESS = "person@still.test";
-  const box = () => screen.getByRole("heading", { name: "Settings sync" }).closest("section")!;
-  const headingRow = () => screen.getByRole("heading", { name: "Settings sync" }).parentElement!;
-
-  it.each(VARIANTS)("%s, success: the check and Synced · {time} on the heading row; the address row is 14px ink", async (_name, variant) => {
-    const time = Date.now();
-    const props = await variantProps(variant);
-    props.account = { address: ADDRESS, lastSyncedAt: time, status: { tone: "success", text: "Synced" } };
-    renderVariant(variant, props);
-    const status = within(headingRow()).getByRole("status");
-    expect(status).toHaveClass("sync-head-status");
-    expect(headingRow().lastElementChild).toBe(status);
-    expect(status.querySelector("svg")!.getAttribute("width")).toBe("16");
-    expect(status.querySelector(".sr-only")!.textContent!.trim()).toBe("Last synced");
-    expect(status.querySelector("time")!.dateTime).toBe(new Date(time).toISOString());
-    const address = within(box()).getByText(ADDRESS).parentElement!;
-    expect(address).toHaveClass("sync-row-account", "account-line");
-    expect(address).not.toHaveClass("muted", "sync-row-sub");
-    expect(headingRow().nextElementSibling).toBe(address);
-    // The separate status line under the address is gone for success.
-    expect(box().querySelector(".status-line")).toBeNull();
-  });
-
-  it.each(VARIANTS)("%s, in progress: the 14px spinner and Syncing alone on the heading row", async (_name, variant) => {
-    const props = await variantProps(variant);
-    props.account = { address: ADDRESS, lastSyncedAt: Date.now(), status: { tone: "pending", text: "Syncing" } };
-    renderVariant(variant, props);
-    const status = within(headingRow()).getByRole("status");
-    expect(status.dataset.tone).toBe("pending");
-    expect(status.textContent!.trim()).toBe("Syncing");
-    expect(status.querySelector("svg")!.getAttribute("width")).toBe("14");
-    expect(status.querySelector("time")).toBeNull();
-    expect(box().querySelector(".status-line")).toBeNull();
-  });
-
-  it.each(VARIANTS)("%s, failed: the line with Try again stays under the address", async (_name, variant) => {
-    const retry = vi.fn();
-    const props = await variantProps(variant);
-    props.account = {
-      address: ADDRESS,
-      lastSyncedAt: Date.now(),
-      status: { tone: "failed", text: "Sync didn’t finish. Settings are saved on this device.", retry },
-    };
-    renderVariant(variant, props);
-    expect(within(headingRow()).queryByRole("status")).toBeNull();
-    const failed = within(box()).getByRole("alert");
-    expect(failed).toHaveClass("status-line");
-    const address = within(box()).getByText(ADDRESS);
-    expect(address.compareDocumentPosition(failed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await fireEvent.click(within(failed).getByRole("button", { name: "Try again" }));
-    expect(retry).toHaveBeenCalledOnce();
-  });
-
-  it.each(VARIANTS)("%s, signed out: no heading-row status and the sync line unchanged", async (_name, variant) => {
-    const props = await variantProps(variant);
-    props.account = undefined;
-    renderVariant(variant, props);
-    expect(within(headingRow()).queryByRole("status")).toBeNull();
-    expect(within(box()).getByText("Sync settings across devices and browsers. Free.")).toHaveClass("muted", "sync-row-sub");
+describe("Settings sync box on each desktop host", () => {
+  it.each([
+    ["Chrome", { browser: "Chrome" }, false],
+    ["Firefox", { browser: "Firefox" }, false],
+    ["Safari on the Mac", { browser: "Chrome", appHandoff: true }, true],
+  ] as const)("%s mounts the shared sync box with its own handoff and tag", async (_name, host, handoff) => {
+    const { props } = await fixture("purchased");
+    Object.assign(props, host);
+    const view = render(DesktopPopup, { props });
+    const box = () => screen.getByRole("heading", { name: "Settings sync" }).closest("section")!;
+    expect(box()).toHaveClass("card", "card-stack");
+    expect(within(box()).getByText("Still Pro on this device")).toBeInTheDocument();
+    const signIn = within(box()).getByRole("button", { name: /^Sign in/ });
+    if (handoff) expect(signIn).toHaveAccessibleDescription("Opens the Still app");
+    else expect(signIn).not.toHaveAccessibleDescription();
+    // The popup still passes stillProTag(access, account) for the account it shows.
+    await view.rerender({
+      ...props,
+      account: { address: "person@still.test", holdsPro: true, status: { tone: "success", text: "Synced" } },
+    });
+    expect(within(box()).getByText("Still Pro User")).toBeInTheDocument();
+    expect(within(box()).queryByRole("button", { name: /^Sign in/ })).toBeNull();
   });
 });

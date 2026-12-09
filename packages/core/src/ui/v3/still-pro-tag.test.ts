@@ -3,6 +3,8 @@
 // (owner, 19 Oct); signed in it sits at the right edge of the address row on every surface (#613 E
 // and G, owner 8 Dec: the heading row carries the sync status instead). Only verified purchased ownership
 // shows it, on every popup and on the shared sync card (browser Settings and the Apple app).
+// The popups' tag placement is tested once in PopupSyncBox.test.ts (#629), the box both popups
+// render; this file keeps the shared sync card, the Apple app and the stillProTag mapping.
 // ISS-0105 (owner, 21 Oct, option B): the tag reads "Still Pro User" only when the signed-in
 // account itself holds Still Pro; a device that holds Still Pro while signed out, or while signed
 // in to an account that does not hold it (including one linked to another account), reads
@@ -18,13 +20,10 @@ import {
   type AccessState,
   type BenefitAccessSnapshot,
 } from "@still/shared-types";
-import DesktopPopup from "./DesktopPopup.svelte";
-import MobilePopup from "./MobilePopup.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
 import AppleSettings from "./AppleSettings.svelte";
 import { fixture as popupFixture } from "./DesktopPopup.fixtures.js";
 import { fixture as settingsFixture } from "./ExtensionSettings.test-fixtures.js";
-import type { MobilePopupProps } from "./mobile-presentation.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import {
   ADDRESS,
@@ -33,7 +32,6 @@ import {
   syncCard,
   expectTagBesideAddress,
   expectTagOnHeading,
-  expectTagBesideSignIn,
   expectTagAloneOnAddressRow,
   expectNoTag,
 } from "./still-pro-tag.fixtures.js";
@@ -88,116 +86,6 @@ describe("stillProTag", () => {
     expect(stillProTag(props.access, {})).toBe("device");
     expect(stillProTag(props.access, { holdsPro: false })).toBe("device");
     expect(stillProTag(props.access, { holdsPro: true })).toBe("account");
-  });
-});
-
-describe.each([
-  ["Chrome or Firefox desktop popup", false],
-  ["Safari popup on the Mac", true],
-] as const)("%s", (_name, appHandoff) => {
-  it("shows Still Pro User beside the account address when the account holds Still Pro", async () => {
-    const { props } = await popupFixture("purchased");
-    props.appHandoff = appHandoff;
-    props.account = {
-      address: ADDRESS,
-      holdsPro: true,
-      status: { tone: "success", text: "Synced with your account." },
-    };
-    render(DesktopPopup, { props });
-    expectTagBesideAddress(ACCOUNT_TAG);
-  });
-
-  it("shows Still Pro on this device when only the device holds Still Pro (ISS-0105)", async () => {
-    const { props } = await popupFixture("purchased");
-    props.appHandoff = appHandoff;
-    props.account = {
-      address: ADDRESS,
-      status: { tone: "success", text: "Synced with your account." },
-    };
-    const view = render(DesktopPopup, { props });
-    expectTagBesideAddress(DEVICE_TAG);
-    props.account = { ...props.account, holdsPro: false };
-    await view.rerender(props);
-    expectTagBesideAddress(DEVICE_TAG);
-  });
-
-  it("shows Still Pro beside Sign in when signed out and purchased", async () => {
-    const { props } = await popupFixture("purchased");
-    props.appHandoff = appHandoff;
-    render(DesktopPopup, { props });
-    expectTagBesideSignIn(appHandoff);
-  });
-
-  it.each(NOT_PURCHASED)("shows no tag while %s", async (_s, state, first) => {
-    const { props } = await popupFixture("locked");
-    props.appHandoff = appHandoff;
-    props.access = withPro(props.access, state, first);
-    props.account = { address: ADDRESS };
-    const view = render(DesktopPopup, { props });
-    expectNoTag();
-    props.account = undefined;
-    await view.rerender(props);
-    expectNoTag();
-  });
-});
-
-async function mobileProps(
-  host: MobilePopupProps["host"],
-  state: AccessState,
-): Promise<MobilePopupProps> {
-  const { props } = await popupFixture(state);
-  return {
-    settings: props.settings,
-    access: props.access,
-    host,
-    privacyUrl: props.privacyUrl,
-    onGlobalChange: vi.fn(),
-    onServiceChange: vi.fn(),
-    onFeatureChange: vi.fn(),
-    onSettings: vi.fn(),
-    onSignIn: vi.fn(),
-  };
-}
-
-describe.each([
-  ["Safari on iPhone popup", "safari"],
-  ["Firefox for Android popup", "firefox"],
-] as const)("%s", (_name, host) => {
-  it("shows Still Pro User beside the account address when the account holds Still Pro", async () => {
-    const props = await mobileProps(host, "purchased");
-    props.account = {
-      address: ADDRESS,
-      holdsPro: true,
-      status: { tone: "success", text: "Synced with your account." },
-    };
-    render(MobilePopup, { props });
-    expectTagBesideAddress(ACCOUNT_TAG);
-  });
-
-  it("shows Still Pro on this device when only the device holds Still Pro (ISS-0105)", async () => {
-    const props = await mobileProps(host, "purchased");
-    props.account = {
-      address: ADDRESS,
-      status: { tone: "success", text: "Synced with your account." },
-    };
-    render(MobilePopup, { props });
-    expectTagBesideAddress(DEVICE_TAG);
-  });
-
-  it("shows Still Pro beside Sign in when signed out and purchased", async () => {
-    render(MobilePopup, { props: await mobileProps(host, "purchased") });
-    expectTagBesideSignIn(host === "safari");
-  });
-
-  it.each(NOT_PURCHASED)("shows no tag while %s", async (_s, state, first) => {
-    const props = await mobileProps(host, "locked");
-    props.access = withPro(props.access, state, first);
-    props.account = { address: ADDRESS };
-    const view = render(MobilePopup, { props });
-    expectNoTag();
-    props.account = undefined;
-    await view.rerender(props);
-    expectNoTag();
   });
 });
 
@@ -310,27 +198,5 @@ describe("signed in with no address: the tag still sits on the address row (#613
     props.sync = { account: { address: "", confirmed: true, holdsPro: true, status: SYNCED } };
     render(AppleSettings, { props });
     expectTagAloneOnAddressRow(ACCOUNT_TAG);
-  });
-
-  it.each([false, true])("desktop popup (Safari Mac = %s)", async (appHandoff) => {
-    const { props } = await popupFixture("purchased");
-    props.appHandoff = appHandoff;
-    props.account = { holdsPro: true, status: SYNCED };
-    render(DesktopPopup, { props });
-    expectTagAloneOnAddressRow(ACCOUNT_TAG);
-  });
-
-  it.each(["safari", "firefox"] as const)("mobile popup (%s)", async (host) => {
-    const props = await mobileProps(host, "purchased");
-    props.account = { status: SYNCED };
-    render(MobilePopup, { props });
-    expectTagAloneOnAddressRow(DEVICE_TAG);
-  });
-
-  it("no tag and no address: no empty address row", async () => {
-    const { props } = await popupFixture("locked");
-    props.account = { status: SYNCED };
-    render(DesktopPopup, { props });
-    expect(syncCard().querySelector(".account-line")).toBeNull();
   });
 });
