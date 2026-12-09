@@ -125,11 +125,6 @@ const AUDIT_LINES: [string, string, AuditScreen[]][] = [
   ["Helps improve Still.", "usage switch line", [...SETTINGS, "d14-extension-first-run", "system-gallery"]],
   ["Delete shared data from all your devices", "shared-data link matches its dialog", ["d03-extension-settings", "system-gallery"]],
   ["6\u2011digit sign-in code", "both sign-in prompts", ["d18-d20-d24-d25-purchase-and-restore", "system-gallery"]],
-  // Only the unmounted PurchaseSignInSheet that D18 frames 09 and 22 draw still says these. The
-  // shipped panel reads "Sign In to get Still Pro" with no note since the purchase review board
-  // (#613 B1, B2), which the board cases (board613.ts) capture; no system-gallery frame shows them.
-  ["Sign in to get Still Pro", "legacy purchase sign-in sheet title (unmounted PurchaseSignInSheet)", ["d18-d20-d24-d25-purchase-and-restore"]],
-  ["Sign in first to keep Still Pro", "legacy purchase sign-in sheet note (unmounted PurchaseSignInSheet)", ["d18-d20-d24-d25-purchase-and-restore"]],
   ["Checkout was canceled.", "US spelling", ["system-gallery"]],
   ["Still is on", "first-run heading without a full stop", ["d14-extension-first-run"]],
   ["One step to finish setup", "first-run heading without a full stop", ["d14-extension-first-run"]],
