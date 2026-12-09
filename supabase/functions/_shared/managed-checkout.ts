@@ -24,6 +24,12 @@ type CheckoutMode = typeof MODES[CheckoutEnvironment];
 // Initial dispatch stays inside the timestamp window used for later GET-only discovery.
 // This is not a replay permit: only the winner of the persisted one-way claim may create.
 const MAX_CREATION_CLAIM_AGE_MS = 120_000;
+// A successful provider account check is reused by this function instance for 10 minutes (#612).
+// The secret key and expected account ID are frozen when the instance boots and a key belongs to one
+// account for its whole life, so the answer cannot change while the instance runs; a revoked key
+// fails the provider call that follows on its own. The bound only makes a long-lived instance look
+// again now and then. A failed or unreadable check is never remembered.
+const ACCOUNT_CHECK_REUSE_MS = 10 * 60_000;
 
 export interface ManagedCheckoutConfig {
   readonly environment: CheckoutEnvironment;
@@ -127,8 +133,10 @@ export class ManagedCheckout {
   private readonly config: Readonly<ManagedCheckoutConfig>;
   private readonly timeoutMs: number;
   private readonly mode: CheckoutMode;
+  private accountConfirmedUntil = Number.NEGATIVE_INFINITY;
 
-  constructor(config: ManagedCheckoutConfig, private readonly fetcher: typeof fetch = fetch, timeoutMs = 8000) {
+  constructor(config: ManagedCheckoutConfig, private readonly fetcher: typeof fetch = fetch, timeoutMs = 8000,
+    private readonly clock: () => number = () => performance.now()) {
     if ((config.environment !== "sandbox" && config.environment !== "production") ||
       !MODES[config.environment].key.test(config.stripeSecretKey) ||
       !/^price_[A-Za-z0-9]{1,200}$/.test(config.priceId) ||
@@ -215,8 +223,11 @@ export class ManagedCheckout {
   }
 
   private async accountMatches(deadline?: number): Promise<boolean> {
+    if (this.clock() < this.accountConfirmedUntil) return true;
     const account = object(await this.request("https://api.stripe.com/v1/account", { headers: this.stripeHeaders() }, false, deadline));
-    return account?.object === "account" && account.id === this.config.stripeAccountId;
+    const matches = account?.object === "account" && account.id === this.config.stripeAccountId;
+    if (matches) this.accountConfirmedUntil = this.clock() + ACCOUNT_CHECK_REUSE_MS;
+    return matches;
   }
 
   private recovery(row: JsonObject): CheckoutRecovery {
@@ -334,6 +345,11 @@ export class ManagedCheckout {
       "metadata[operation_id]": frozen.operationId,
       success_url: this.config.successUrl, cancel_url: this.config.cancelUrl,
     });
+    // The create reply carries the Session's line items with their Price and product, so the new
+    // Session is verified from this one reply instead of two read-backs (#612). Recovery of an
+    // existing Session still reads it back (readSession).
+    body.append("expand[]", "line_items");
+    body.append("expand[]", "line_items.data.price.product");
     const created = session(await this.request(STRIPE, { method: "POST", headers: {
       ...this.stripeHeaders(), "Content-Type": "application/x-www-form-urlencoded",
       "Idempotency-Key": `${this.mode.idempotency}${frozen.operationId}`,
@@ -341,12 +357,14 @@ export class ManagedCheckout {
     // Once POST is dispatched, rejection/timeout cannot prove Stripe did not create
     // a Session. Keep the operation claimed, including its verified ID when known.
     if (!created) return { status: "unknown" };
-    const row = await this.readSession(frozen, created.id as string, true);
-    if (!row) return { status: "unknown", sessionId: created.id as string };
+    // Same strict line-item check as a read-back: exactly Still's one Price and product at the fixed
+    // amount. Only a reply that omits the expanded list falls back to one line-item read.
+    const items = object(created.line_items) ? created.line_items : await this.lineItems(created.id as string);
     // Retain a verified provider ID after a lost POST acknowledgement. The caller
     // persists it on the same frozen operation; recovery never authorizes access,
     // releases an unknown operation or chooses a fresh idempotency key.
-    return this.recovery(row);
+    if (!lineItems(items, this.config, created)) return { status: "unknown", sessionId: created.id as string };
+    return this.recovery(created);
   }
 
   // A successful import is only a tracking acknowledgement. The caller must independently
