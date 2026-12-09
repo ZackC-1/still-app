@@ -58,6 +58,16 @@ is absent, refuses unknown addresses indistinguishably from unconfigured ones, a
 this path. It is expected to be retired once the review that needs it concludes; leaving it live past
 that is a standing risk, not a convenience.
 
+### QA sandbox
+The paid test lane for purchase and access flows, isolated by its own functions, tables and writer
+role but hosted inside the production backend project and database.
+*Avoid:* staging, test environment (as if separate from production)
+
+Isolation here is by role and table, not by project. Anything run in the sandbox (a test checkout,
+a sign-in, a sandbox deploy) writes to the production database and goes through the same protected
+production deploy process. So the sandbox is not a place to try something when production writes are
+ruled out. Purchase-path changes are then measured locally instead.
+
 ## Implementation vocabulary
 
 A **supported surface** above describes where the product works. A **Surface** in rule-set data
