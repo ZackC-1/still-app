@@ -1,7 +1,9 @@
 ---
 title: Verify a checkout server change without live payments or production writes
-date: 2026-12-09
+date: 2026-12-08
 category: conventions
+track: knowledge
+status: active
 module: supabase/functions/_shared (managed checkout), release process
 problem_type: workflow_issue
 component: payments
@@ -25,13 +27,13 @@ data change except the sales list. Three assumptions failed along the way:
   sandbox tables run inside the production Supabase project and database. The "Supabase production
   deploy" workflow deploys them (`qa-sandbox-functions`), and the sandbox checkout route is
   `qa-sandbox-create-web-checkout` (`scripts/backend/deploy/qa-function-bundles.mjs`). A test-mode
-  checkout there writes production rows and sign-in sessions. The owner was first told the sandbox
-  "would not touch production data", and that had to be withdrawn.
+  checkout there writes production rows and sign-in sessions, so it is not an option when production
+  writes are ruled out, however isolated the sandbox's roles and tables are.
 - **The protected deploy cannot apply an unmerged branch.** Its apply job requires
   `github.ref == 'refs/heads/main'` (`.github/workflows/supabase-production-deploy.yml`). So an
   "after" number from any hosted environment only exists after merge.
 - **A shared-function deploy reaches every released client at once.** `purchase-functions`
-  redeploys the whole sealed set. Old extensions (3.0.0, 3.0.1) and old Apple apps keep calling it
+  redeploys every route whose bundle changed, and a `_shared` change usually changes most of them. Old extensions (3.0.0, 3.0.1) and old Apple apps keep calling it
   with their own request and response expectations.
 
 ## Guidance
@@ -47,7 +49,7 @@ data change except the sales list. Three assumptions failed along the way:
      to the modelled totals, labelled "modelled".
    - #618 went from 8 to 6 confirmations and from 4 to 2 provider calls; about 2.6 s became 1.7 to
      1.9 s.
-2. **Add a per-step timing line that holds names and milliseconds only**, so real numbers appear
+2. **Add a per-step timing line that holds step names, counts and milliseconds only** (no identifiers), so real numbers appear
    after deploy without any test checkout. For #618 it is the create-web-checkout summary line.
 3. **Check every released client before applying the deploy.** For each build commit of a shipped
    package, read its checkout client code (`git show <sha>:packages/core/src/sync/profile.ts` and the
@@ -67,7 +69,7 @@ data change except the sales list. Three assumptions failed along the way:
    same `data.price.product` expansion already ran in production on the line-item read, which stays
    as the fallback.
 5. **Deploy plan-only first, then apply, and compare the two plans** (same revision, same function
-   bundle hashes, no secrets) before approving. Afterwards smoke-test without an account: an unsigned
+   bundle hashes, no secret values changed) before approving. Afterwards smoke-test without an account: an unsigned
    `OPTIONS` should return 204, and a `POST` with no account should return 401.
 
 ## Why This Matters
