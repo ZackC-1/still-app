@@ -212,7 +212,9 @@ export const QA_SANDBOX_CUTOFF = Object.freeze({
  * version missing here has every Buy refused before any charge. That happened to 3.0.1 on
  * 3 December 2026. Append each new version before its packages are submitted and keep the earlier
  * ones, because people stay on old versions for weeks. `scripts/release/release.test.mjs` fails any
- * `version.json` that is not listed here; `scripts/release/sales-admission.mjs` checks the live policy.
+ * `version.json` that is not listed here, any committed paid `version.json` it no longer admits, and
+ * any entry an earlier commit listed that is gone; `scripts/release/sales-admission.mjs` checks the
+ * live policy.
  */
 export const PRODUCTION_SALES_BUILDS = Object.freeze(
   [
@@ -224,6 +226,10 @@ export const PRODUCTION_SALES_BUILDS = Object.freeze(
     ["firefox_desktop", "3.0.1"],
     ["apple_mobile_host", "3.0.1"],
     ["apple_macos_host", "3.0.1"],
+    ["chrome_desktop", "3.1.0"],
+    ["firefox_desktop", "3.1.0"],
+    ["apple_mobile_host", "3.1.0"],
+    ["apple_macos_host", "3.1.0"],
   ].map(([surface, build]) => Object.freeze({ surface, build })),
 );
 export const PRODUCTION_SALES_TEMPLATES = Object.freeze(
@@ -260,6 +266,8 @@ const productionSalesPolicy = (mode, files) =>
     // Chrome and Firefox 3.0.0 (RC3, c3b1b7e3) and the iPhone and Mac apps 3.0 (12) (e9aa57e8).
     // 3.0.1 was added on 8 December 2026 from version.json at 647ba03b (Chrome and Firefox 3.0.1,
     // the iPhone and Mac apps 3.0.1 (16)).
+    // 3.1.0 was added on 8 December 2026 with its version.json change (Chrome and Firefox 3.1.0,
+    // the iPhone and Mac apps 3.1.0 (17)).
     provisional: Object.freeze([]),
     effect:
       mode === "on"
@@ -446,7 +454,7 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: "scripts/backend/deploy/operations/production-sales-policy-off.sql",
       sha256:
-        "735c9198680b918e8560d8d2685a13c76a3b90ec4d5ae9e552f538962994de70",
+        "6c6ffd25ebe18982ed2c1cfd1996486959889ee1c68f9f5bb2f44c3b3e921d21",
     },
     verification: {
       path: "scripts/backend/deploy/operations/production-sales-policy-off.verify.sql",
@@ -458,7 +466,7 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: "scripts/backend/deploy/operations/production-sales-policy-on.sql",
       sha256:
-        "710b0de9ade87edf6a19d41f8b785b4676349b0149130e8f65f398967960664a",
+        "070fd21552de084dd6ee3b1a74393cce71f5725825b29719f0137b28ab560f22",
     },
     verification: {
       path: "scripts/backend/deploy/operations/production-sales-policy-on.verify.sql",
