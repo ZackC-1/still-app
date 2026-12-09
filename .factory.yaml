@@ -35,16 +35,29 @@ memory:
   projects:
     - still-app
 
+# The factory runs these in this order after every build, the same order as the
+# first required GitHub check. Each one is also run by that check.
 checks:
+  website: pnpm build:website && pnpm test:website
   lint: pnpm lint
   typecheck: pnpm typecheck
+  registry: node scripts/registry/generate.mjs --check && pnpm --filter @still/core exec vitest run src/storage/__tests__/registry-swift-parity.test.ts
   # Running every package's tests at once makes a Safari test time out on a
   # laptop, so the local form runs one package at a time.
   test:
     local: pnpm -r --workspace-concurrency=1 --if-present test
     ci: pnpm test
+    timeout_minutes: 15
+  # The second half of `pnpm test` on GitHub: the visual harness's own tests.
+  harness: node --test tests/visual/run.test.mjs tests/visual/real/inputs.test.mjs tests/visual/real/frames.test.mjs tests/visual/app/gallery-coverage.test.mjs tests/visual/reference/capture.test.mjs scripts/qa/paid-tier-extension.test.mjs
+  # Builds both browser packages twice, so it is the slowest: about 4 minutes.
+  release:
+    local: pnpm test:release
+    timeout_minutes: 15
   build: pnpm build
-  e2e: pnpm exec playwright test --project=fixtures
+  e2e:
+    local: pnpm exec playwright test --project=fixtures
+    timeout_minutes: 30
 required_ci_checks:
   - "lint · typecheck · unit · build"
   - "Playwright on fixtures"
@@ -164,3 +177,34 @@ worktree_root: .claude/worktrees
 # Merging deploys nothing: the website publishes from another branch, and store
 # releases and production Supabase are manual. So there is no live site to check.
 live_site: null
+
+# Run once in a job's new working copy, before the build.
+setup:
+  - run: pnpm install --frozen-lockfile
+    timeout_minutes: 15
+# Variables that must never reach a build or a check, even if the shell has them.
+forbidden_env:
+  - SUPABASE_DB_URL
+  - SUPABASE_SERVICE_ROLE_KEY
+  - SUPABASE_JWT_SECRET
+  - SUPABASE_ACCESS_TOKEN
+  - ENTITLEMENT_WRITER_DB_URL
+  - SETTINGS_WRITER_DB_URL
+  - PRODUCT_POLICY_ADMIN_DB_URL
+  - ANALYTICS_ERASER_DB_URL
+  - REVENUECAT_SECRET_API_KEY
+  - APP_STORE_SERVER_PRIVATE_KEY
+  - RULE_SET_SIGNING_PRIVATE_KEY
+  - ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64
+  - RESEND_API_KEY
+  - POSTHOG_PERSONAL_API_KEY
+pull_request:
+  template: .github/pull_request_template.md
+  issue_link: "Closes #{number}"
+# Each job leaves a short record and the plan it ran here, on its own branch.
+job_history_dir: docs/factory-jobs
+# Where a failed check leaves evidence. Copied into the job's records.
+artifacts:
+  failure_dirs:
+    - test-results
+    - playwright-report
