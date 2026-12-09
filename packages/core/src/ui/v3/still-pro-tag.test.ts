@@ -38,6 +38,7 @@ import {
   expectNoTag,
 } from "./still-pro-tag.fixtures.js";
 import { proPurchased } from "./presentation.js";
+import { stillProTag } from "./presentation.js";
 
 function withPro(
   access: BenefitAccessSnapshot,
@@ -70,6 +71,23 @@ describe("proPurchased", () => {
     );
     for (const [, state, first] of NOT_PURCHASED)
       expect(proPurchased(withPro(props.access, state, first))).toBe(false);
+  });
+});
+
+describe("stillProTag", () => {
+  it("gives no tag for any access short of verified purchased ownership, signed in or out", async () => {
+    const { props } = await popupFixture("locked");
+    for (const [, state, first] of NOT_PURCHASED)
+      for (const account of [undefined, {}, { holdsPro: true }])
+        expect(stillProTag(withPro(props.access, state, first), account)).toBeUndefined();
+  });
+
+  it("gives the device tag when purchased, and the account tag only when the account holds Still Pro", async () => {
+    const { props } = await popupFixture("purchased");
+    expect(stillProTag(props.access, undefined)).toBe("device");
+    expect(stillProTag(props.access, {})).toBe("device");
+    expect(stillProTag(props.access, { holdsPro: false })).toBe("device");
+    expect(stillProTag(props.access, { holdsPro: true })).toBe("account");
   });
 });
 
