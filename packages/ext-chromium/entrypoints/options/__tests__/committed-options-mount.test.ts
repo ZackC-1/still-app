@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/svelte";
 import { DEFAULT_SETTINGS } from "@still/shared-types";
 import {
@@ -351,6 +352,30 @@ describe("real options help and local disclosure memory", () => {
       expect(
         screen.getByRole("button", { name: "Contact support" }),
       ).toBeTruthy();
+    },
+  );
+
+  it.each([false, true])(
+    "Contact support opens the mail app with exactly the support address, and prints no address (#613 F; Firefox=%s)",
+    async (firefox) => {
+      await installBrowser();
+      vi.stubEnv("VITE_SUPABASE_URL", "");
+      vi.stubEnv("VITE_SUPABASE_ANON_KEY", "");
+      vi.stubEnv("FIREFOX", firefox ? "true" : "");
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      // jsdom cannot follow a mailto navigation, so the page's location is a recording stand-in.
+      const location = { href: "chrome-extension://synthetic/options.html" };
+      vi.stubGlobal("location", location);
+      render(OptionsApp);
+      // The loaded V3 Settings page's Help links (the loading fallback has no "Help" region).
+      const help = await waitFor(() => screen.getByRole("region", { name: "Help" }));
+      const support = within(help).getByRole("button", { name: "Contact support" });
+      const config = await import("../../../../core/src/ui/config.js");
+      expect(screen.queryByText(config.SUPPORT_EMAIL)).toBeNull();
+      await fireEvent.click(support);
+      expect(location.href).toBe("mailto:support@stillapp.fit");
+      expect(location.href).toBe(`mailto:${config.SUPPORT_EMAIL}`);
+      expect(open).not.toHaveBeenCalled();
     },
   );
 });

@@ -295,3 +295,87 @@ describe("native Still Pro card sign-in to restore", () => {
     }
   });
 });
+
+// #613 H (owner, 8 Dec 2026: "remove the restore purchase option. that can remain on the next
+// screen"): no Restore purchase beside Get Still Pro, in the card's ready branch only (idle or
+// waiting). Every other state keeps it exactly as before, since their wording points at it.
+describe("native Still Pro card: Restore purchase is hidden only beside Get Still Pro", () => {
+  const restore = () => screen.queryByRole("button", { name: "Restore purchase" });
+
+  it.each([
+    ["idle", "Get Still Pro"],
+    ["pending", "Waiting for Apple…"],
+  ] as const)("ready, %s: heading, the button and the terms line, no Restore purchase", (state, label) => {
+    const view = render(NativeProOfferCard, {
+      props: native({ state, offer: { price: "fixture native offer", priceNote: "One-time purchase. Lifetime access." } }),
+    });
+    const section = view.container.querySelector("section")!;
+    expect(screen.getByRole("button", { name: label })).toBeVisible();
+    expect(restore()).toBeNull();
+    expect(section.querySelectorAll("button")).toHaveLength(1);
+    expect(
+      [...section.children].map((child) => child.textContent!.trim()).filter(Boolean),
+    ).toEqual(["Still Pro", label, "One-time purchase. Lifetime access."]);
+    view.unmount();
+  });
+
+  it.each([
+    ["checking", { ownership: "checking" }, false],
+    ["checking (held access)", { accessHeld: true, accessChecking: true }, false],
+    ["verify (ownership)", { ownership: "verify" }, true],
+    ["verify (held access)", { accessHeld: true, accessVerify: true }, true],
+    ["failed check", { ownership: "failed" }, true],
+    ["purchase needs verifying", { verificationRequired: true }, true],
+    ["purchase needs verifying, while ready", { verificationRequired: true, state: "idle" }, true],
+    ["purchase not confirmed", { state: "failed" }, true],
+    ["purchase not confirmed, nothing charged", { state: "failed", notCharged: true }, true],
+    ["can’t be bought here yet (no channel)", { channel: "unavailable" }, true],
+    ["can’t be bought here yet (blank price)", { offer: { price: " " } }, true],
+    ["can’t be bought here yet (no Buy)", { onBuy: undefined }, true],
+    ["purchase succeeded", { state: "success" }, true],
+  ] as const)("%s: keeps Restore purchase", (_name, overrides, enabled) => {
+    const view = render(NativeProOfferCard, { props: native(overrides) });
+    expect(buy()).toBeNull();
+    const link = screen.getByRole("button", { name: "Restore purchase" });
+    expect(link).toHaveClass("link");
+    if (enabled) expect(link).toBeEnabled();
+    view.unmount();
+  });
+
+  it("owned and sign in to restore keep their own cards with no Restore purchase, as before", () => {
+    const owned = render(NativeProOfferCard, { props: native({ ownership: "owned" }) });
+    expect(restore()).toBeNull();
+    owned.unmount();
+    const signIn = render(NativeProOfferCard, { props: native({ onSignInToRestore: vi.fn() }) });
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeVisible();
+    expect(restore()).toBeNull();
+    signIn.unmount();
+  });
+
+  it("returns as soon as the card leaves the ready branch", async () => {
+    const props = native();
+    const view = render(NativeProOfferCard, { props });
+    expect(restore()).toBeNull();
+    await view.rerender({ ...props, state: "failed" });
+    expect(restore()).toBeEnabled();
+    await view.rerender({ ...props, state: "idle" });
+    expect(restore()).toBeNull();
+    view.unmount();
+  });
+
+  it("the Chrome and Firefox Settings card does not change: it keeps Restore purchase", () => {
+    const view = render(ProOfferCard, {
+      props: {
+        ownership: "none",
+        channel: "ready",
+        offer: { price: "fixture browser offer" },
+        confirmedAccount: true,
+        knownMissing: false,
+        onBuy: vi.fn(),
+        onRestore: vi.fn(),
+      },
+    });
+    expect(screen.getByRole("button", { name: "Restore purchase" })).toBeVisible();
+    view.unmount();
+  });
+});

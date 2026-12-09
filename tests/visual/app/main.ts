@@ -1,6 +1,6 @@
 import { mount, tick } from "svelte";
 import Frame from "./Frame.svelte";
-import { SCREENS, OUT_OF_SCOPE } from "./cases/index.js";
+import { BOARDS, SCREENS, OUT_OF_SCOPE } from "./cases/index.js";
 
 declare const __STILL_DESIGN_PACKAGE__: string;
 declare global {
@@ -14,6 +14,13 @@ declare global {
 const params = new URL(location.href).searchParams;
 const cases = SCREENS.flatMap((screen) =>
   screen.cases.map((c) => ({ ...c, page: screen.page })),
+);
+const boardCases = BOARDS.flatMap((board) =>
+  board.cases.map((c) => ({
+    ...c,
+    page: c.page ?? board.page,
+    boardName: board.board,
+  })),
 );
 
 window.__visualRegistry = {
@@ -33,6 +40,7 @@ window.__visualRegistry = {
     ),
   ),
   outOfScope: OUT_OF_SCOPE,
+  board: boardCases.map(({ render: _render, frame: _frame, ...meta }) => meta),
 };
 
 /**
@@ -74,7 +82,9 @@ async function chromeStyles(page: string) {
 }
 
 async function run(id: string) {
-  const c = cases.find((entry) => entry.id === id);
+  const c =
+    cases.find((entry) => entry.id === id) ??
+    boardCases.find((entry) => entry.id === id);
   if (!c) throw new Error(`unknown case ${id}`);
   await chromeStyles(c.page);
   const { component, props } = await c.render();

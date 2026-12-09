@@ -79,6 +79,29 @@ export type DeleteFlow = "idle" | "confirming" | "deleting" | "error";
  * app's "Link Still Pro to your account", or anything else (settings sync). */
 export type SignInPurpose = "sync" | "purchase" | "restore" | "link";
 
+/** How long a price step on show waits for its host to offer it again after the host withdrew it
+ * (the Settings card can be rebuilt while its settings are read again, as after a sign-in pulls
+ * synced settings) before it closes. Matches the settings-read bound (SETTINGS_READ_BOUND_MS). */
+export const PRICE_STEP_REOFFER_MS = 8_000;
+
+/**
+ * Chrome and Firefox Settings only (#613 D): the step the sign-in panel turns into when a purchase
+ * sign-in completes in it, so one more click opens checkout. The browser Settings card supplies it
+ * (InformationalProSettings); no other host offers one, so every other sign-in closes on success.
+ * Core never knows a price: `price` is the browser build's formatted configured web price.
+ */
+export interface SignInPriceStep {
+  /** The amount alone (for example "$9.99"), or undefined when no price is configured. */
+  readonly price?: string;
+  /** "checking": Still is still checking the account's access or whether sales are open (button
+   * disabled and busy); "ready": the card's own buy conditions hold; "waiting": checkout is
+   * opening or open in its tab. */
+  readonly status: "checking" | "ready" | "waiting";
+  /** The existing buy path. Called synchronously inside the click: Firefox asks for its purchase
+   * permission only from a user action, and the checkout tab opens from it. */
+  buy(): void;
+}
+
 /** How long the quieter-web success payoff stays before auto-dismissing the paywall
  * (U3/R6): long enough to read one line, short enough that the unlock itself — the rows switching
  * on behind the sheet — is the star. */
@@ -312,7 +335,16 @@ export class UiController {
   settings = $state<StillSettings>(DEFAULT_SETTINGS);
 
   // Sync + connectivity — the entrypoint updates these from SyncService events.
-  userId = $state<string | null>(null);
+  #userId = $state<string | null>(null);
+  get userId(): string | null {
+    return this.#userId;
+  }
+  set userId(next: string | null) {
+    // A sign-out or another account (from any path, another tab included) closes a price step
+    // opened for the previous account at once, even while its card is being rebuilt (#613 D).
+    if (next !== this.#userId && this.priceStepFor !== null && next !== this.priceStepFor) this.closePriceStep();
+    this.#userId = next;
+  }
   accountEmail = $state<string | null>(null);
   // Async teardown can advance the epoch after signed-out fields have already rendered.
   // Hosts must replace callbacks fenced to the old epoch even when those fields stay equal.
@@ -373,6 +405,15 @@ export class UiController {
    * settings-sync sign-in. Set on each open,
    * so a closed purchase sheet never colours a later sync sign-in. */
   signInPurpose = $state<SignInPurpose>("sync");
+  /** The price step on show in the sign-in panel (#613 D), or null. Set only when a purchase
+   * sign-in completes on a page whose host offered one; closing it never reports an abandoned
+   * sign-in, because the sign-in completed. */
+  priceStep = $state.raw<SignInPriceStep | null>(null);
+  /** The account the price step opened for: a sign-out or another account closes it. */
+  priceStepFor = $state<string | null>(null);
+  /** What the host would show after a purchase sign-in (offerPriceStep), not yet on show. */
+  #priceStepOffer: SignInPriceStep | null = null;
+  #priceStepReofferTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set once this run of the sign-in flow has satisfied the surface's email-consent rule. Held in
    * memory rather than persisted: leaving the flow starts it again from the disclosure, which is
    * the conservative reading of "before the email is collected", and it costs one tap. */
@@ -449,7 +490,7 @@ export class UiController {
   private readonly now: () => number;
   /** When the current code was requested — drives the resend countdown and expiry detection. */
   private codeRequestedAt: number | null = null;
-  /** Bumped by any deliberate exit from the sign-in flow (dismiss / use-a-different-email). An
+  /** Bumped by any deliberate exit from the sign-in flow (dismiss). An
    * async auth call captures it before its await and bails if it changed — so a request/verify the
    * user abandoned mid-flight can't still persist a pendingOtp record or silently sign them in (F6,
    * mirrors pollReconcile's post-await re-check). */
@@ -503,6 +544,8 @@ export class UiController {
    * controller when it unmounts; safe to call more than once. */
   dispose(): void {
     for (const stop of this.teardowns.splice(0)) stop();
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
   }
 
   // ── "Share usage data" ───────────────────────────────────────────────────────────────────────
@@ -743,9 +786,17 @@ export class UiController {
     return this.host.emailConsent ?? "none";
   }
 
-  /** Whether the sheet must show its consent step before offering the email field. */
+  /** Whether the sheet must show its separate consent step before offering the email field. A
+   * purchase sign-in on Chrome and Firefox has none (#613 C): its notice sits on the email step and
+   * the click on Send code is the agreement. Settings sync and Restore keep the separate step. */
   get needsEmailConsent(): boolean {
-    return this.emailConsent !== "none" && !this.emailConsentGiven;
+    return this.emailConsent !== "none" && !this.emailConsentGiven && !this.emailNoticeOnEmailStep;
+  }
+
+  /** Chrome and Firefox purchase sign-in (#613 C): the store-required notice is drawn on the email
+   * step, between the field and Send code, instead of on a separate step. */
+  get emailNoticeOnEmailStep(): boolean {
+    return this.emailConsent !== "none" && this.signInPurpose === "purchase";
   }
 
   /** The host learned that the email permission was withdrawn (Firefox's add-on manager) and the
@@ -779,7 +830,8 @@ export class UiController {
   }
 
   /** The consent step's one affirmative action. The sheet only enables it once the surface's own
-   * requirement is met, which on Firefox means an explicit yes rather than merely reading. */
+   * requirement is met, which on Firefox means an explicit yes rather than merely reading. On a
+   * purchase sign-in the sheet calls it from the click on Send code, beside the notice. */
   acceptEmailConsent(): void {
     this.emailConsentGiven = true;
   }
@@ -854,7 +906,48 @@ export class UiController {
     this.signInOpen = true;
   }
 
+  /** Chrome and Firefox Settings (#613 D): the price step this page shows after a purchase sign-in
+   * completes in its panel, or null to offer none. Only the browser Settings card offers one. */
+  offerPriceStep(step: SignInPriceStep | null): void {
+    this.#priceStepOffer = step;
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
+    if (this.priceStep === null) return;
+    // The step on show belongs to the panel's one price-step slot, not to one copy of the card: a
+    // card rebuilt while it shows (its settings read again) takes the step over, and a withdrawn
+    // one holds it, busy and inert, until the card comes back, closing only if it does not.
+    if (step !== null) {
+      this.priceStep = step;
+      return;
+    }
+    const shown = this.priceStep;
+    this.priceStep = { ...(shown.price ? { price: shown.price } : {}), status: "checking", buy: () => {} };
+    this.#priceStepReofferTimer = setTimeout(() => {
+      this.#priceStepReofferTimer = null;
+      if (this.#priceStepOffer === null && this.priceStep !== null) this.closePriceStep();
+    }, PRICE_STEP_REOFFER_MS);
+  }
+
+  /** The host that offered `step` is going away: withdraw it, unless another copy of the card has
+   * already offered its own (a rebuilt card may mount before the old one is torn down). */
+  withdrawPriceStep(step: SignInPriceStep): void {
+    if (this.#priceStepOffer === step) this.offerPriceStep(null);
+  }
+
+  /** Close the price step: Cancel, Escape, the dimmed area, or a state in which the Settings card
+   * would not offer the purchase. The sign-in completed, so no sign_in_abandoned. */
+  closePriceStep(): void {
+    if (this.#priceStepReofferTimer !== null) clearTimeout(this.#priceStepReofferTimer);
+    this.#priceStepReofferTimer = null;
+    this.priceStep = null;
+    this.priceStepFor = null;
+  }
+
   dismissSignIn(): void {
+    if (this.priceStep !== null) {
+      this.closePriceStep();
+      return;
+    }
     if (this.signInOpen) this.track("sign_in_abandoned", { stage: this.inCodeFlow ? "code" : "email" });
     this.authFlowGeneration += 1; // cancel any in-flight send/verify/resend continuation (F6)
     this.signInOpen = false;
@@ -1189,8 +1282,9 @@ export class UiController {
     // The store's own requirement, enforced here and not only in the sheet. On a surface that has
     // to disclose or ask before an email address is collected, no address may leave this device
     // until that step is satisfied, whoever is calling. The sheet does not render an email field
-    // before then, so this covers a programmatic caller rather than a person.
-    if (this.needsEmailConsent) return;
+    // before then, so this covers a programmatic caller rather than a person. A purchase sign-in's
+    // notice is satisfied only by the click on Send code beside it (the sheet records it there).
+    if (this.emailConsent !== "none" && !this.emailConsentGiven) return;
     if (
       !this.auth ||
       this.authFlow === "sending" ||
@@ -1290,7 +1384,7 @@ export class UiController {
       if (this.authFlowGeneration !== gen) return;
     }
     const outcome = await this.auth.verifyCode(email, code);
-    // Abandoned mid-verify (Not now / use-a-different-email): drop the result — a cancelled verify
+    // Abandoned mid-verify (Not now or Cancel): drop the result — a cancelled verify
     // must not silently sign the user in (F6).
     if (this.authFlowGeneration !== gen) return;
     if (outcome.kind === "verified") {
@@ -1309,9 +1403,18 @@ export class UiController {
       this.track("signed_in", {});
       this.clearCodeFlow();
       this.authFlow = "idle";
+      const continueToPaywall = this.purchaseIntent;
+      // Chrome and Firefox Settings (#613 D): a purchase sign-in turns the same panel into the
+      // price step, in this same update, so the panel never closes and reopens. Restore and sync
+      // sign-ins close on success as before.
+      const priceStep =
+        this.signInPurpose === "purchase" && !continueToPaywall ? this.#priceStepOffer : null;
+      if (priceStep !== null) {
+        this.priceStep = priceStep;
+        this.priceStepFor = outcome.userId;
+      }
       this.signInOpen = false;
       this.persistence?.setPendingOtp(null);
-      const continueToPaywall = this.purchaseIntent;
       this.setPurchaseIntent(false);
       // An already-Pro account signing in through an upgrade surface must not land on a buy
       // sheet. Hosts that reconcile entitlement inside the awaited verifyCode (the Apple host's
@@ -1386,16 +1489,6 @@ export class UiController {
     } finally {
       this.resendInFlight = false;
     }
-  }
-
-  /** The "use a different email" escape (R1): back to the email field. Clears the pending OTP but
-   * keeps any purchase intent — the user is still mid-unlock, just fixing a typo'd address. */
-  useDifferentEmail(): void {
-    this.authFlowGeneration += 1; // cancel any in-flight verify/resend continuation (F6)
-    this.clearCodeFlow();
-    this.authFlow = "idle";
-    this.authError = null;
-    this.persistence?.setPendingOtp(null);
   }
 
   /** Host rehydration input (AE2): called on mount with the persisted pendingOtp so reopening the
@@ -1592,6 +1685,7 @@ export class UiController {
     this.accountDeletion = null;
     this.sharedDataSending = false;
     this.emailConsentGiven = false;
+    this.closePriceStep();
     this.paywallOpen = false;
     this.successScreen = "none";
     this.purchaseFlow = "idle";

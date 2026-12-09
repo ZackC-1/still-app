@@ -559,6 +559,10 @@ final class WebBridgeRouter {
         reply(nil, "still: invalid offering request"); return
       }
       guard MonetizationConfig.paidTierEnabled else { reply(Self.json(["offer": NSNull()]), nil); return }
+      // #611: the Still Pro screen asks for the offer when it opens (and again at the tap), so warm
+      // the read-only "already has Still Pro" check alongside and the tap finds it ready. It never
+      // changes the store identity and never delays this reply.
+      purchases.warmPurchaseChecks()
       Task {
         let offer = await self.purchases.lifetimeOffering()
         reply(Self.json(["offer": offer?.payload as Any? ?? NSNull()]), nil)
@@ -615,6 +619,8 @@ final class WebBridgeRouter {
           // conclusively reports absence only after an actual successful AppStore.sync. Never RC
           // transfer. The reply's receipt is the same product's, so a historical purchase alone
           // reads exactly like no purchase, and a conclusive none is a conclusive nothing-found.
+          // #611: a Restore may change what this device owns; no warmed purchase read survives it.
+          self.purchases.forgetWarmedPurchaseChecks()
           let checked = await self.proRestore.run()
           await self.refreshReceiptStamp()
           let read = await self.purchases.sellableReceiptRead { self.commitVerifiedRevocation($0) }

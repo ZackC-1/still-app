@@ -2420,6 +2420,32 @@ describe("Apple purchase outcomes after Apple's sheet (ISS-0134, ISS-0136)", () 
     await settle();
     expect(host.props([]).purchase).toEqual({ state: "idle" });
   });
+  it("Get Still Pro shows its waiting state the instant it is tapped and keeps it until native answers (#611)", async () => {
+    // Every pre-purchase step is held open: the access read, the fresh offer read and the native
+    // purchase (whose answer comes only after Apple's sheet). The waiting state must be there
+    // synchronously on the tap, before any of them, and stay through each until the answer.
+    const { host, deps, settle } = await harness();
+    let finishRead: (value: BenefitAccessSnapshot) => void = () => {};
+    let finishOffer: (value: NativeLifetimeOffering) => void = () => {};
+    let finishPurchase: (value: NativeProResult) => void = () => {};
+    vi.mocked(deps.readAccess).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    vi.mocked(deps.bridge.proOffering).mockImplementationOnce(() => new Promise(resolve => { finishOffer = resolve; }));
+    vi.mocked(deps.bridge.purchasePro).mockImplementationOnce(() => new Promise(resolve => { finishPurchase = resolve; }));
+    host.props([]).native.onBuy?.();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishRead(access("locked"));
+    await settle();
+    expect(deps.bridge.proOffering).toHaveBeenCalled();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishOffer(offer);
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishPurchase(owned);
+    await vi.waitFor(() => expect(host.props([]).purchase.state).toBe("success"));
+  });
   it.each([
     { settles: "cancelled" as const, purchase: { state: "idle" }, verified: 0, events: ["purchase_started", "purchase_cancelled"] },
     { settles: "purchased" as const, purchase: { state: "success", confirmed: true }, verified: 1, events: ["purchase_started", "purchase_completed"] },
