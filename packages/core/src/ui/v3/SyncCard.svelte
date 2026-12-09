@@ -25,11 +25,11 @@
     caution: "clock",
   } as const;
   // Signed in (#613 E): plain success or in progress sits on the heading row; the Still Pro tag
-  // sits at the right of the address row. Without an address the tag keeps the heading row.
+  // sits at the right of the address row, which then holds the tag alone if there is no address.
   let headStatus = $derived(
     account && onHeadingRow(account.status) ? account.status : undefined,
   );
-  let tagOnAddress = $derived(Boolean(account?.address));
+  let tagOnAddress = $derived(Boolean(account));
   let shared = $derived(account?.sharedData);
   let sharedOutcome = $derived(
     shared && shared.withdrawal !== "none"
@@ -59,9 +59,9 @@
       />{/if}
   </div>
   {#if account}
-    {#if account.address}<p class="synced account-line">
-        <span class="account-address">{account.address}</span
-        >{#if stillPro}<StillProTag kind={stillPro} />{/if}
+    {#if account.address || stillPro}<p class="synced account-line">
+        {#if account.address}<span class="account-address">{account.address}</span
+          >{/if}{#if stillPro}<StillProTag kind={stillPro} />{/if}
       </p>{/if}
     <!-- A failed status, or one with a detail line or an action, stays under the address. -->
     {#if account.status && !headStatus}

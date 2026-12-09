@@ -348,3 +348,65 @@ describe.each(["ios", "mac"] as const)("Apple app sync card (%s)", (platform) =>
     expectNoTag();
   });
 });
+
+/** #613 E and G (review follow-up): signed in with no address, the address row still carries the
+ * tag alone at its right edge, and the heading row keeps only the heading and the sync status. */
+function expectTagAloneOnAddressRow(text: string) {
+  const card = syncCard();
+  const tag = within(card).getByText(text);
+  expectTagTone(tag, text);
+  const row = tag.parentElement!;
+  expect(row).toHaveClass("account-line");
+  expect([...row.children]).toEqual([tag]);
+  const heading = within(card).getByRole("heading", { name: "Settings sync" });
+  expect(heading.parentElement).not.toContainElement(tag);
+  expect(heading.parentElement!.nextElementSibling).toBe(row);
+  const status = within(heading.parentElement!).getByRole("status");
+  expect(status).toHaveClass("sync-head-status");
+}
+
+describe("signed in with no address: the tag still sits on the address row (#613 E and G)", () => {
+  const SYNCED = { tone: "success" as const, text: "Synced" };
+
+  it.each([
+    ["account", ACCOUNT_TAG, true],
+    ["device", DEVICE_TAG, false],
+  ] as const)("browser Settings sync card, %s", async (_k, text, holdsPro) => {
+    const { props } = await settingsFixture("purchased");
+    props.pro = { ownership: "owned", channel: "ready" };
+    props.sync = { account: { confirmed: false, holdsPro, status: SYNCED } };
+    render(ExtensionSettings, { props });
+    expectTagAloneOnAddressRow(text);
+  });
+
+  it.each(["ios", "mac"] as const)("Apple app sync card (%s), an empty address", async (platform) => {
+    const props = await appleProps("purchased");
+    props.platform = platform;
+    // The native contract always sends a string; an empty one is the no-address case here.
+    props.sync = { account: { address: "", confirmed: true, holdsPro: true, status: SYNCED } };
+    render(AppleSettings, { props });
+    expectTagAloneOnAddressRow(ACCOUNT_TAG);
+  });
+
+  it.each([false, true])("desktop popup (Safari Mac = %s)", async (appHandoff) => {
+    const { props } = await popupFixture("purchased");
+    props.appHandoff = appHandoff;
+    props.account = { holdsPro: true, status: SYNCED };
+    render(DesktopPopup, { props });
+    expectTagAloneOnAddressRow(ACCOUNT_TAG);
+  });
+
+  it.each(["safari", "firefox"] as const)("mobile popup (%s)", async (host) => {
+    const props = await mobileProps(host, "purchased");
+    props.account = { status: SYNCED };
+    render(MobilePopup, { props });
+    expectTagAloneOnAddressRow(DEVICE_TAG);
+  });
+
+  it("no tag and no address: no empty address row", async () => {
+    const { props } = await popupFixture("locked");
+    props.account = { status: SYNCED };
+    render(DesktopPopup, { props });
+    expect(syncCard().querySelector(".account-line")).toBeNull();
+  });
+});
