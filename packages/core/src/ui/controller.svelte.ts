@@ -335,7 +335,16 @@ export class UiController {
   settings = $state<StillSettings>(DEFAULT_SETTINGS);
 
   // Sync + connectivity — the entrypoint updates these from SyncService events.
-  userId = $state<string | null>(null);
+  #userId = $state<string | null>(null);
+  get userId(): string | null {
+    return this.#userId;
+  }
+  set userId(next: string | null) {
+    // A sign-out or another account (from any path, another tab included) closes a price step
+    // opened for the previous account at once, even while its card is being rebuilt (#613 D).
+    if (next !== this.#userId && this.priceStepFor !== null && next !== this.priceStepFor) this.closePriceStep();
+    this.#userId = next;
+  }
   accountEmail = $state<string | null>(null);
   // Async teardown can advance the epoch after signed-out fields have already rendered.
   // Hosts must replace callbacks fenced to the old epoch even when those fields stay equal.

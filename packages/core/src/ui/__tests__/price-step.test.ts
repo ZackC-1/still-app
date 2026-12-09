@@ -245,6 +245,39 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     }
   });
 
+  // Re-review P3a: an account change from any path (another tab included) closes the step at
+  // once, even while it is held for a card being rebuilt.
+  it.each([
+    ["another account", "user-2"],
+    ["a sign-out seen from another tab", null],
+  ] as const)("while held for a rebuilt card, %s closes it at once", async (_name, next) => {
+    const { c } = setup();
+    const offered = step();
+    c.offerPriceStep(offered);
+    await signInThroughPanel(c, "purchase");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      c.withdrawPriceStep(offered);
+      await tick();
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+      c.userId = next;
+      await tick();
+      expect(c.priceStep).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the same account seen again leaves the step alone", async () => {
+    const { c } = setup();
+    c.offerPriceStep(step());
+    await signInThroughPanel(c, "purchase");
+    c.userId = "user-1";
+    await tick();
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+  });
+
   // The race review's P3b: focus went to the heading while the button was disabled; when it is
   // enabled, focus moves to it, unless the person moved focus elsewhere meanwhile.
   it("checking → ready moves focus from the heading to Get Still Pro, once", async () => {

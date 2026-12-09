@@ -331,9 +331,11 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     state = { ...state, ...next };
     publish(state);
   }
-  /** Publish whether a known answer is held, after knownNone or knownOwned changed. */
+  /** Publish whether a known answer is held and can still be renewed, after knownNone,
+   * knownOwned or the renewal allowance changed. A visible page past its allowance renews nothing
+   * until it is shown or focused again, so its held answer is no longer one Still is checking. */
   function syncKnown(): void {
-    const held = knownNone || knownOwned;
+    const held = (knownNone || knownOwned) && !(visible() && keepAliveCount >= KEEP_ALIVE_LIMIT);
     if (state.knownAnswer !== held) set({ knownAnswer: held });
   }
   const visible = () => page.visibilityState === "visible";
@@ -393,7 +395,10 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   function renew(again = false): void {
     const expected: ProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
     if (stopped || renewFlight || expected === null || seen?.userId == null || seen.ownership !== "verify") return;
-    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) return;
+    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) {
+      syncKnown();
+      return;
+    }
     keepAliveCount += 1;
     renewFlight = true;
     const ticket = generation;
@@ -427,6 +432,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   /** The person showed or focused the page: the renewal allowance starts again. */
   function engage(): void {
     keepAliveCount = 0;
+    syncKnown();
     if (checkoutReturn === "away") {
       checkoutReturn = "none";
       // Returning to Settings proves no payment outcome. Only canonical verification can do so.
@@ -584,7 +590,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
         }
         return;
       }
-      if (!ours || !live()) {
+      // Stopped with the account unchanged (the Settings card was rebuilt while the tab opened):
+      // the tab is kept and recorded, so the rebuilt card resumes waiting for it (#613 D).
+      if (!ours || ticket !== generation) {
         // While the tab opened, a sign-out or account switch purged the record, or another
         // settings page replaced it: this tab must not outlive its account or go unrecorded.
         await tabs.close(tab);
@@ -716,6 +724,23 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     },
     buy(): void {
       void buy();
+    },
+    /**
+     * A Settings card rebuilt while the price step shows (#613 D) starts a new flow, and its first
+     * observation is not an account change: re-check the account if this flow has not (the check
+     * is shared with any already in flight), and resume waiting for a checkout this account
+     * already has open (the shared pending record), rather than offering Get Still Pro again.
+     */
+    resume(): void {
+      if (stopped || seen?.userId == null) return;
+      const ticket = generation;
+      if (!state.accountChecked) void recheck();
+      void pendingStore.read().then((existing) => {
+        if (stopped || ticket !== generation || state.purchase !== "idle") return;
+        if (typeof existing?.startedAt !== "number") return;
+        checkoutReturn = visible() ? "owed" : "away";
+        set({ purchase: "waiting" });
+      });
     },
     /** The failed state's "Try again": ask the background again, then Buy if it still may. */
     retry(): void {

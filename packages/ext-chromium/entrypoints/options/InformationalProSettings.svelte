@@ -126,7 +126,12 @@
     const controller = deps?.controller;
     if (!flow || !controller?.offerPriceStep) return;
     // Once per mount: the offer reads the step on show, which must not make this effect re-run.
-    untrack(() => controller.offerPriceStep?.(priceStep));
+    untrack(() => {
+      controller.offerPriceStep?.(priceStep);
+      // This card was rebuilt while the step showed and has just taken it over: check the account
+      // and resume a checkout it already has open.
+      if (controller.priceStep === priceStep) flow.resume();
+    });
     return () => untrack(() => controller.withdrawPriceStep?.(priceStep));
   });
   $effect(() => {
