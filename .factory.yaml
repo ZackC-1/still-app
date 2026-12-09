@@ -78,7 +78,7 @@ high_risk:
       - packages/core/src/ui/account-status.ts
       - packages/core/src/ui/email*.ts
       - packages/core/src/ui/pending-code-entry.ts
-      - "packages/ext-chromium/lib/{purchase-wiring,browser-pro,pro-navigation,checkout-availability,still-pro-price,access-context,auth-storage,product-policy-runtime}.ts"
+      - "packages/ext-chromium/lib/{purchase-wiring,browser-pro,browser-pro-page.svelte,browser-offer-verdict,pro-navigation,checkout-availability,still-pro-price,access-context,auth-storage,product-policy-runtime}.ts"
       - packages/ext-chromium/lib/session-*.ts
       - apps/apple/StillKit/**
       - "supabase/functions/{review-signin,link-apple-access,verify-apple-access,reconcile-entitlement}/**"

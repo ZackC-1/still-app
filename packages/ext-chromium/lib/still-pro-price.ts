@@ -1,8 +1,8 @@
 // The Chrome/Firefox Still Pro card's price line (owner, 21 Oct 2026): "$9.99 · one-time" under
 // Get Still Pro. Browser builds only, never shared core: no web price may reach an Apple-target
 // bundle (3.1.3 anti-steering; see LEGACY_WEB_DISPLAY_PRICE in purchase-wiring.ts). Only the paid
-// settings card (InformationalProSettings, loaded in paid-tier builds) reads it, for its own line
-// and for the price step it hands the sign-in panel (#613 D).
+// Settings page's page-lived Pro flow (browser-pro-page.svelte.ts, loaded in paid-tier builds)
+// reads it, for the card's line and for the price step it hands the sign-in panel (#613 D).
 
 /** The reviewed sales offer ids (shared-types' SALES_OFFERS). Restated here, not imported: only the
  * remote policy's evaluator and runtime may import its grammar (a dormancy test in core pins that);
