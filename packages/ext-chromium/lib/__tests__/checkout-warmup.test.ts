@@ -43,9 +43,17 @@ describe("checkout warm-up (#612)", () => {
   });
 
   it("background.ts gives the warm-up to Chrome only, aimed at the profile's checkout route", () => {
+    // Structure, not formatting. The built bundles are checked too: Chrome carries the request and no
+    // Firefox script does (tests/playwright/checkout-warmup-build.spec.ts).
     const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-    const background = readFileSync(join(root, "entrypoints", "background.ts"), "utf8");
-    expect(background).toMatch(/import\.meta\.env\.FIREFOX \? undefined : createCheckoutWarmup\(`\$\{config\.url\.replace\(\/\\\/\$\/, ""\)\}\/functions\/v1\/\$\{backendRoutes\(routeProfile\)\.createCheckout\}`\)/);
+    const background = readFileSync(join(root, "entrypoints", "background.ts"), "utf8").replace(/\s+/g, "");
     expect(background.match(/createCheckoutWarmup\(/g)).toHaveLength(1);
+    // The only call is the non-Firefox arm of a FIREFOX conditional...
+    expect(background).toContain("import.meta.env.FIREFOX?undefined:createCheckoutWarmup(");
+    // ...passed to the availability factory, and aimed at the route profile's checkout function.
+    const call = background.slice(background.indexOf("createCheckoutWarmup("));
+    expect(call.slice(0, call.indexOf(")):createExtensionSession"))).toMatch(/^createCheckoutWarmup\(`\$\{config\.url[^`]*\}\/functions\/v1\/\$\{backendRoutes\(routeProfile\)\.createCheckout\}`$/);
+    const factory = background.slice(background.indexOf("createSessionWithCheckoutAvailability(deps,"), background.indexOf(":createExtensionSession)"));
+    expect(factory).toContain("createCheckoutWarmup(");
   });
 });
