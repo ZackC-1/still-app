@@ -1,6 +1,7 @@
 // ISS-0073: after a Still Pro purchase the popups drop the Still Pro card, so the sync card's
-// account row carries one small boxed "Still Pro" tag instead (on the Settings page and in the
-// Apple app it sits on the heading row since the owner's 19 Oct review). Only verified purchased ownership
+// account row carries one small boxed "Still Pro" tag instead. Signed out it sits on the heading row
+// (owner, 19 Oct); signed in it sits at the right edge of the address row on every surface (#613 E
+// and G, owner 8 Dec: the heading row carries the sync status instead). Only verified purchased ownership
 // shows it, on every popup and on the shared sync card (browser Settings and the Apple app).
 // ISS-0105 (owner, 21 Oct, option B): the tag reads "Still Pro User" only when the signed-in
 // account itself holds Still Pro; a device that holds Still Pro while signed out, or while signed
@@ -51,10 +52,24 @@ function syncCard() {
   return card as HTMLElement;
 }
 
+/** Signed in (#613 E and G, owner 8 Dec): the tag closes the address row, after the address, and
+ * the heading row carries no tag. Exactly one of the two wordings shows. */
 function expectTagBesideAddress(text = ACCOUNT_TAG) {
-  // Since the owner's 19 Oct review every surface carries the tag on the heading row.
-  expectTagOnHeading(text);
-  expect(within(syncCard()).getByText(ADDRESS)).toBeVisible();
+  const card = syncCard();
+  const other = text === ACCOUNT_TAG ? DEVICE_TAG : ACCOUNT_TAG;
+  expect(within(card).queryByText(other)).toBeNull();
+  const tag = within(card).getByText(text);
+  expectTagTone(tag, text);
+  expect(tag).toBeVisible();
+  const address = within(card).getByText(ADDRESS);
+  expect(address).toBeVisible();
+  const row = address.parentElement!;
+  expect(row).toHaveClass("account-line");
+  expect(tag.parentElement).toBe(row);
+  expect(row.lastElementChild).toBe(tag);
+  expect(address.nextElementSibling).toBe(tag);
+  const heading = within(card).getByRole("heading", { name: "Settings sync" });
+  expect(heading.parentElement).not.toContainElement(tag);
 }
 
 /** Popups, signed out holding Still Pro (owner, 21 Oct): "Settings sync" stays on one line; the tag
@@ -93,8 +108,8 @@ function expectTagTone(tag: HTMLElement, text: string) {
   else expect(tag).not.toHaveClass("success");
 }
 
-/** The shared sync card (browser Settings, Apple app) carries the tag on its heading row (owner,
- * 19 Oct), whether signed in or out. Exactly one of the two wordings shows. */
+/** Signed out, the shared sync card (browser Settings, Apple app) and the Chrome and Firefox popups
+ * carry the tag on the heading row (owner, 19 Oct). Exactly one of the two wordings shows. */
 function expectTagOnHeading(text: string) {
   const card = syncCard();
   const other = text === ACCOUNT_TAG ? DEVICE_TAG : ACCOUNT_TAG;
@@ -252,8 +267,7 @@ describe("browser Settings sync card", () => {
     props.pro = { ownership: "owned", channel: "ready" };
     props.sync = { account: { address: ADDRESS, confirmed: true, holdsPro: true } };
     render(ExtensionSettings, { props });
-    expectTagOnHeading(ACCOUNT_TAG);
-    expect(within(syncCard()).getByText(ADDRESS)).toBeVisible();
+    expectTagBesideAddress(ACCOUNT_TAG);
   });
 
   it("shows Still Pro on this device when the signed-in account does not hold it (ISS-0105)", async () => {
@@ -261,8 +275,7 @@ describe("browser Settings sync card", () => {
     props.pro = { ownership: "owned", channel: "ready" };
     props.sync = { account: { address: ADDRESS, confirmed: true } };
     render(ExtensionSettings, { props });
-    expectTagOnHeading(DEVICE_TAG);
-    expect(within(syncCard()).getByText(ADDRESS)).toBeVisible();
+    expectTagBesideAddress(DEVICE_TAG);
   });
 
   it("shows Still Pro on this device beside Sign in when signed out and purchased", async () => {
@@ -304,8 +317,7 @@ describe.each(["ios", "mac"] as const)("Apple app sync card (%s)", (platform) =>
     props.platform = platform;
     props.sync = { account: { address: ADDRESS, confirmed: true, holdsPro: true } };
     render(AppleSettings, { props });
-    expectTagOnHeading(ACCOUNT_TAG);
-    expect(within(syncCard()).getByText(ADDRESS)).toBeVisible();
+    expectTagBesideAddress(ACCOUNT_TAG);
   });
 
   it("shows Still Pro on this device when the device's purchase is not this account's (ISS-0105)", async () => {
@@ -313,8 +325,7 @@ describe.each(["ios", "mac"] as const)("Apple app sync card (%s)", (platform) =>
     props.platform = platform;
     props.sync = { account: { address: ADDRESS, confirmed: true, holdsPro: false } };
     render(AppleSettings, { props });
-    expectTagOnHeading(DEVICE_TAG);
-    expect(within(syncCard()).getByText(ADDRESS)).toBeVisible();
+    expectTagBesideAddress(DEVICE_TAG);
   });
 
   it("shows Still Pro on this device beside Sign in when signed out and purchased (Apple local proof)", async () => {

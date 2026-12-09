@@ -19,14 +19,16 @@ export interface SyncCardProps {
     /** Actual caller-confirmed session; an address alone is not checkout authority. */
     confirmed: boolean;
     /** ISS-0105: true only when this account itself holds Still Pro. Absent or false, a purchased
-     * Still Pro is this device's, and the heading tag reads "Still Pro on this device". */
+     * Still Pro is this device's, and the tag reads "Still Pro on this device". */
     holdsPro?: boolean;
     status?: OperationStatus;
     /** Last successful cloud exchange, shown beside the status as on the popups ("Synced · Today
      * at 2:10 PM"). The Apple app and the browser Settings page supply it; absent, the status line
      * is unchanged. */
     lastSyncedAt?: number | null;
+    /** Drawn as "Sign out" in the Settings page's Help links (#613 F), never in the sync card. */
     onSignOut?: () => void;
+    /** Drawn as "Delete account" in the Help links, after its confirmation, never in the card. */
     onDeleteAccount?: () => void;
     /** Account-wide "Delete shared data on all devices" (owner decisions 60, 61, 74). Supplied only
      * where the build offers it (per-device identities wired); absent, nothing renders. */
@@ -47,8 +49,9 @@ export interface SyncCardProps {
   invitation?: { onAccept?: () => void; onDismiss?: () => void };
   /**
    * ISS-0073: set only while Still Pro is verified as purchased (`stillProTag` of the real access
-   * and account). The heading row then carries the tag: "account" reads "Still Pro User", "device"
-   * reads "Still Pro on this device" (ISS-0105).
+   * and account). Signed out, the heading row carries the tag; signed in, the address row does, at
+   * its right edge (#613 E). "account" reads "Still Pro User", "device" reads "Still Pro on this
+   * device" (ISS-0105).
    */
   stillPro?: StillProTagKind;
 }

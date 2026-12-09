@@ -62,21 +62,115 @@ describe("Help card and site expanders, canvas measurements (owner rulings B1 an
     // Toward a 44px target, but never past half the 10px row gap: no link covers its neighbour.
     expect(hit).toContain("inset-block: max(calc(-1 * var(--hit-reach, 22px)), min(0px, calc((var(--tap-target) - 100%) / -2)));");
     expect(line(".card-stack.help")).toContain("--hit-reach: 5px;");
-    // The address paints above Contact support's hit area, so a click selects it (ISS-0112).
-    expect(line(".help-contact > .sync-row-sub")).toContain("position: relative;");
   });
 
-  it("puts the support address 2px under Contact support, at the card's line height", () => {
-    expect(line(".help-contact")).toContain("gap: 2px;");
-    const address = line(".help-contact > .sync-row-sub");
-    expect(address).toContain("line-height: 1.4;");
-    expect(address).not.toContain("padding");
+  it("holds only links, 14px each, with no support address under Contact support (#613 F)", async () => {
+    expect(line(".card-stack.help .link")).toContain("font-size: calc(14px * var(--text-scale, 1));");
+    expect(css).not.toMatch(/\.help-contact/);
+    const { props } = await settingsFixture("locked");
+    props.sync = {
+      account: { address: "person@still.test", confirmed: true, identity: "a", revision: 1, onSignOut: vi.fn(), onDeleteAccount: vi.fn() },
+    };
+    const view = render(ExtensionSettings, { props });
+    const help = screen.getByRole("region", { name: "Help" });
+    expect([...help.children].map((cell) => `${cell.tagName}.${cell.className}`)).toEqual(
+      Array(5).fill("BUTTON.link"),
+    );
+    view.unmount();
   });
 
   it("draws every site expander's chevron at 14px", () => {
     const chevron = line(".service-row .chevron");
     expect(chevron).toContain("inline-size: 14px;");
     expect(chevron).toContain("block-size: 14px;");
+  });
+});
+
+describe("#613 E and G (owner, 8 Dec): the signed-in Settings sync card and popup sync box", () => {
+  const css = source("design/tokens/components.css");
+  const line = (selector: string) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^${escaped} \\{([^}]*)\\}`, "m").exec(css)?.[1] ?? "";
+  };
+
+  it("heading row: flex, wrap, baseline, space-between, 4px 12px; the heading 15px semibold", () => {
+    const head = line(".offer-head");
+    for (const declaration of [
+      "display: flex;",
+      "flex-wrap: wrap;",
+      "align-items: baseline;",
+      "justify-content: space-between;",
+      "gap: var(--space-1) var(--space-3);",
+    ])
+      expect(head).toContain(declaration);
+    for (const title of [".card-title", ".sync-row-title"]) {
+      expect(line(title)).toContain("font-size: calc(15px * var(--text-scale, 1));");
+      expect(line(title)).toContain("font-weight: 600;");
+    }
+  });
+
+  it("status on the heading row: 13px, inline-flex, centred, 6px; success ink with a success-green check", () => {
+    const status = line(".sync-head-status");
+    for (const declaration of [
+      "display: inline-flex;",
+      "align-items: center;",
+      "gap: 6px;",
+      "font-size: calc(13px * var(--text-scale, 1));",
+      "color: var(--ink);",
+    ])
+      expect(status).toContain(declaration);
+    expect(line(".sync-head-status > .glyph")).toContain("color: var(--status-success);");
+    // The time after "Synced ·" is SyncSummary's muted span: the secondary ink.
+    expect(line(".muted")).toContain("color: var(--ink-secondary);");
+  });
+
+  it("in progress: the spinner and the words are all the secondary ink, and the spinner turns", () => {
+    expect(line('.sync-head-status[data-tone="pending"], .sync-head-status[data-tone="pending"] > .glyph')).toContain(
+      "color: var(--ink-secondary);",
+    );
+    expect(line('.sync-head-status[data-tone="pending"] > .glyph')).toContain("animation: still-spin 900ms linear infinite;");
+    expect(css).toMatch(/prefers-reduced-motion[\s\S]*\.sync-head-status\[data-tone="pending"\] > \.glyph \{ animation: none; \}/);
+  });
+
+  it("the card's address row: 16px, weight 500, the ink, wrapping anywhere, the tag pushed right", () => {
+    expect(line(".card-stack.sync .account-line")).toContain("font-size: calc(16px * var(--text-scale, 1));");
+    expect(line(".synced")).toContain("font-weight: 500;");
+    expect(line(".synced")).toContain("color: var(--ink);");
+    expect(line(".account-line")).toContain("gap: var(--space-1) var(--space-2);");
+    expect(line(".account-line")).toContain("align-items: center;");
+    expect(line(".account-line")).toContain("flex-wrap: wrap;");
+    expect(line(".account-line > .account-address")).toContain("overflow-wrap: anywhere;");
+    expect(line(".account-line > .still-pro-tag")).toContain("margin-inline-start: auto;");
+  });
+
+  it("the card keeps 12px 16px padding and a 12px gap", () => {
+    expect(line(".card-stack")).toContain("gap: var(--sync-gap, var(--space-3));");
+    expect(line(".card-stack")).toContain("padding: var(--sync-padding, var(--space-4));");
+    expect(line(".card-stack.sync")).toContain("padding-block: var(--space-3);");
+  });
+
+  it("the popup's address row: 2px above, 14px, weight 500, the ink (was 13px secondary)", () => {
+    const row = line(".sync-row-account");
+    for (const declaration of [
+      "margin: 2px 0 0;",
+      "font-size: calc(14px * var(--text-scale, 1));",
+      "font-weight: 500;",
+      "color: var(--ink);",
+    ])
+      expect(row).toContain(declaration);
+    for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"])
+      expect(source(file)).toMatch(/<p class="sync-row-account account-line">/);
+  });
+
+  it("every colour is a token defined for light and for dark", () => {
+    const colors = source("design/tokens/colors.css");
+    const light = colors.slice(0, colors.indexOf("@media (prefers-color-scheme: dark)"));
+    const dark = colors.slice(colors.indexOf("@media (prefers-color-scheme: dark)"));
+    for (const token of ["--ink", "--ink-secondary", "--success"]) {
+      expect(light).toMatch(new RegExp(`${token}: #[0-9a-f]{6};`));
+      expect(dark).toMatch(new RegExp(`${token}: #[0-9a-f]{6};`));
+    }
+    expect(colors).toContain("--status-success: var(--success);");
   });
 });
 

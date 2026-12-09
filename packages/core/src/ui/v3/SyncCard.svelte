@@ -3,6 +3,7 @@
   import Glyph from "./Glyph.svelte";
   import SyncSummary from "./SyncSummary.svelte";
   import StillProTag from "./StillProTag.svelte";
+  import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";
   import {
     SHARED_DATA_COPY,
     WITHDRAWAL_OUTCOMES,
@@ -23,6 +24,12 @@
     failed: "alert",
     caution: "clock",
   } as const;
+  // Signed in (#613 E): plain success or in progress sits on the heading row; the Still Pro tag
+  // sits at the right of the address row. Without an address the tag keeps the heading row.
+  let headStatus = $derived(
+    account && onHeadingRow(account.status) ? account.status : undefined,
+  );
+  let tagOnAddress = $derived(Boolean(account?.address));
   let shared = $derived(account?.sharedData);
   let sharedOutcome = $derived(
     shared && shared.withdrawal !== "none"
@@ -39,17 +46,25 @@
 <!-- data-still-card: the Apple app's still://sync link scrolls to this card (apple-sync-route). -->
 <section class="card card-stack sync" data-still-card="sync">
   <!-- The same heading as the Still Pro and Share usage data cards (owner, 12 Oct). -->
-  <!-- The Still Pro tag sits on the heading row, right-aligned, in the success green (owner,
-    19 Oct): the one signal on this screen that the person has Still Pro. -->
+  <!-- Signed out, the Still Pro tag sits on the heading row, right-aligned (owner, 19 Oct): the one
+    signal on this screen that the person has Still Pro. Signed in (#613 E, owner 8 Dec), the
+    heading row carries the sync status on the right, and the tag moves to the address row. -->
   <div class="offer-head">
     <h2 class="card-title">Settings sync</h2>
-    {#if stillPro}<StillProTag kind={stillPro} />{/if}
+    {#if stillPro && !tagOnAddress}<StillProTag kind={stillPro} />{/if}
+    {#if headStatus}<SyncHeadStatus
+        tone={headStatus.tone}
+        text={headStatus.text}
+        lastSyncedAt={account?.lastSyncedAt}
+      />{/if}
   </div>
   {#if account}
     {#if account.address}<p class="synced account-line">
-        <span class="account-address">{account.address}</span>
+        <span class="account-address">{account.address}</span
+        >{#if stillPro}<StillProTag kind={stillPro} />{/if}
       </p>{/if}
-    {#if account.status}
+    <!-- A failed status, or one with a detail line or an action, stays under the address. -->
+    {#if account.status && !headStatus}
       <div
         class="status-line"
         data-tone={account.status.tone}
@@ -82,25 +97,7 @@
         </div>
       </div>
     {/if}
-    {#if account.onSignOut || account.onDeleteAccount}
-      <!-- No divider or extra space above Sign out (owner, 21 Oct); the popup's row keeps its own. -->
-      <div class="sync-account">
-        {#if account.onSignOut}
-          <button
-            type="button"
-            class="link"
-            disabled={!account.onSignOut}
-            onclick={account.onSignOut}>Sign out</button
-          >{/if}
-        {#if account.onDeleteAccount}
-          <button
-            type="button"
-            class="link danger"
-            disabled={!account.onDeleteAccount}
-            onclick={account.onDeleteAccount}>Delete account</button
-          >{/if}
-      </div>
-    {/if}
+    <!-- Sign out and Delete account live in the Help card's links (#613 F, owner 8 Dec). -->
     {#if shared}
       <div class="card-stack" data-shared-data>
         {#if sharedOffered}

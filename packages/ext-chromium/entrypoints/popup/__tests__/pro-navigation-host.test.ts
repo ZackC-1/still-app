@@ -127,7 +127,7 @@ describe("live popup/App/browser Pro navigation", () => {
 
     account.pendingUpload = true;
     document.dispatchEvent(new Event("visibilitychange"));
-    await screen.findByText("Syncing your settings.");
+    await screen.findByText("Syncing");
     expect(screen.getByRole("region", { name: "Still Pro" })).toBe(card);
     expect(within(card).getByRole("button", { name: "Get Still Pro" }).hasAttribute("disabled")).toBe(false);
 

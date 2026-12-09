@@ -20,6 +20,7 @@
   import FeatureRow from "./FeatureRow.svelte";
   import Glyph from "./Glyph.svelte";
   import StillProTag from "./StillProTag.svelte";
+  import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";
   import SyncSummary from "./SyncSummary.svelte";
   import "./design/styles.css";
 
@@ -88,6 +89,10 @@
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
   let stillPro = $derived(stillProTag(access, account));
+  /** Signed in, a plain success or in-progress status sits on the heading row (#613 G). */
+  let headStatus = $derived(
+    account && onHeadingRow(account.status) ? account.status : undefined,
+  );
   let appActionReady = $derived(
     host === "safari" && Boolean(onSeePro) && knownMissing,
   );
@@ -278,15 +283,23 @@
   <section class="card card-stack">
     <div class="sync-row" class:pro-signed-out={tagAboveSignIn}>
       <div class="sync-row-text">
-        <!-- The Still Pro tag sits on the heading row, right-aligned (owner, 19 Oct). In Safari,
-          signed out, it moves to the right column, directly above Sign in and level with the
-          heading, so the heading stays on one line (owner, 21 Oct; the pro-signed-out grid). -->
+        <!-- Signed out, the Still Pro tag sits on the heading row, right-aligned (owner, 19 Oct).
+          In Safari, signed out, it moves to the right column, directly above Sign in and level
+          with the heading, so the heading stays on one line (owner, 21 Oct; the pro-signed-out
+          grid). Signed in, the box matches the Settings sync card (#613 G, owner 8 Dec): the sync
+          status on the heading row, and the tag at the right edge of the address row. -->
         <div class="offer-head">
           <h2 class="sync-row-title">Settings sync</h2>
-          {#if stillPro && !tagAboveSignIn}<StillProTag kind={stillPro} />{/if}
+          {#if stillPro && !tagAboveSignIn && !account?.address}<StillProTag kind={stillPro} />{/if}
+          {#if headStatus}<SyncHeadStatus
+              tone={headStatus.tone}
+              text={headStatus.text}
+              lastSyncedAt={account?.lastSyncedAt}
+            />{/if}
         </div>
-        {#if account?.address}<p class="muted sync-row-sub account-line">
-            <span class="account-address">{account.address}</span>
+        {#if account?.address}<p class="sync-row-account account-line">
+            <span class="account-address">{account.address}</span
+            >{#if stillPro}<StillProTag kind={stillPro} />{/if}
           </p>{:else if !account}<p class="muted sync-row-sub">
             Sync settings across devices and browsers. Free.
           </p>{/if}
@@ -305,7 +318,8 @@
         </p>{/if}
         </div>{/if}
     </div>
-    {#if account?.status}
+    <!-- The failed line, with Try again, stays under the address (#613 G). -->
+    {#if account?.status && !headStatus}
       <div
         class="status-line"
         data-tone={account.status.tone}

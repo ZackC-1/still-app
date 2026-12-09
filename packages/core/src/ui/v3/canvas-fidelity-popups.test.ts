@@ -178,3 +178,32 @@ describe("canvas: the popup footer (R2)", () => {
     expect(footer).toContain("padding-inline: var(--space-4);");
   });
 });
+
+// Issue #613 G (owner, 8 Dec 2026, comment 20: "edit this container to match the iphone and mac
+// containers"): signed in, every popup's sync box takes the Settings sync card's heading row.
+describe("canvas: the popup's signed-in sync box (#613 G)", () => {
+  it("puts the status on the heading row with the card's rhythm: wrap, baseline, 4px 12px", () => {
+    expect(rule(".offer-head")).toContain("align-items: baseline;");
+    expect(rule(".offer-head")).toContain("justify-content: space-between;");
+    expect(rule(".offer-head")).toContain("gap: var(--space-1) var(--space-3);");
+    const status = rule(".sync-head-status");
+    expect(status).toContain("font-size: calc(13px * var(--text-scale, 1));");
+    expect(status).toContain("gap: 6px;");
+    for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"]) {
+      const text = source(file);
+      // Both popups share one heading-row status and drop the separate line for it.
+      expect(text).toContain('import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";');
+      expect(text).toContain("{#if account?.status && !headStatus}");
+    }
+  });
+
+  it("draws the address row 2px down at 14px, weight 500, the ink, wrapping with 4px 8px, the tag at its right edge", () => {
+    const row = rule(".sync-row-account");
+    expect(row).toContain("margin: 2px 0 0;");
+    expect(row).toContain("font-size: calc(14px * var(--text-scale, 1));");
+    expect(row).toContain("font-weight: 500;");
+    expect(row).toContain("color: var(--ink);");
+    expect(rule(".account-line")).toContain("display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2);");
+    expect(rule(".account-line > .still-pro-tag")).toContain("margin-inline-start: auto;");
+  });
+});
