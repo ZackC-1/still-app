@@ -1078,9 +1078,13 @@ describe("the browser Still Pro flow", () => {
   });
 
   it("shares no module with the free-period Restore wrapper (that would change shipped V3 chunks)", () => {
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "browser-pro.ts"), "utf8");
-    const imports = source.split("\n").filter(line => /^\s*(import|export)\b.*from\s+"/.test(line) || /^\s*}\s*from\s+"/.test(line));
-    expect(imports.join("\n")).not.toMatch(/browser-settings-restore|settings-restore/);
+    // The paid Settings chunk's own modules: the flow, the page-lived flow and its pure verdict.
+    for (const file of ["browser-pro.ts", "browser-pro-page.svelte.ts", "browser-offer-verdict.ts"]) {
+      const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", file), "utf8");
+      const imports = source.split("\n").filter(line => /^\s*(import|export)\b.*from\s+"/.test(line) || /^\s*}\s*from\s+"/.test(line));
+      expect(imports.length, file).toBeGreaterThan(0);
+      expect(imports.join("\n"), file).not.toMatch(/browser-settings-restore|settings-restore/);
+    }
   });
 
   it("stop removes the page listener and ignores later results", async () => {
@@ -1095,7 +1099,8 @@ describe("the browser Still Pro flow", () => {
 });
 
 // #613 D: what the Chrome and Firefox price step reads from the flow (accountChecked, knownAnswer)
-// and how a Settings card rebuilt while the step shows resumes (the re-review of d023803d).
+// and what a flow stopped while its checkout tab opens keeps. Since #625 one flow lives for the
+// whole options page, so a rebuilt card starts no flow of its own.
 describe("the price step's view of the flow (#613 D)", () => {
   it("an account switch is unchecked until its own re-check lands, even a failed one", async () => {
     const h = harness();
@@ -1107,44 +1112,6 @@ describe("the price step's view of the flow (#613 D)", () => {
     expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
     expect(h.state.accountChecked).toBe(true);
     expect(h.state.knownAnswer).toBe(false);
-    h.flow.stop();
-  });
-
-  it("a rebuilt card's flow re-checks the account on resume, so a failed check resolves instead of staying busy", async () => {
-    const h = harness();
-    h.controller.recheckAccess.mockRejectedValueOnce(new Error("reconcile failed"));
-    // A new flow's first observation is not an account change: nothing re-checks by itself.
-    h.observe("verify"); await settle();
-    expect(h.controller.recheckAccess).not.toHaveBeenCalled();
-    expect(h.state.accountChecked).toBe(false);
-    h.flow.resume(); await settle();
-    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
-    expect(h.state.accountChecked).toBe(true);
-    expect(h.state.knownAnswer).toBe(false);
-    // Already checked: a second resume asks nothing more.
-    h.flow.resume(); await settle();
-    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
-    h.flow.stop();
-  });
-
-  it("a rebuilt card resumes waiting for a checkout this account has open, until the buyer returns", async () => {
-    const record = { value: { startedAt: 999_000, tabId: 7 } as CheckoutPendingLike | null };
-    const h = harness({ record });
-    h.observe("none"); await settle();
-    h.flow.resume(); await settle();
-    expect(h.state.purchase).toBe("waiting");
-    expect(h.checkout.createCheckout).not.toHaveBeenCalled();
-    // Back without paying: the re-check on return ends the wait.
-    h.page.show("hidden"); h.page.show("visible"); await settle();
-    expect(h.state.purchase).toBe("idle");
-    h.flow.stop();
-  });
-
-  it("with no checkout open, a rebuilt card resumes idle", async () => {
-    const h = harness();
-    h.observe("none"); await settle();
-    h.flow.resume(); await settle();
-    expect(h.state.purchase).toBe("idle");
     h.flow.stop();
   });
 
