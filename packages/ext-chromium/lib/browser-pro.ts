@@ -195,7 +195,7 @@ export type BrowserProController = Pick<
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
 > &
   // The price step the card hands the sign-in panel (#613 D); the flow below never uses it.
-  Partial<Pick<UiController, "offerPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
+  Partial<Pick<UiController, "offerPriceStep" | "withdrawPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
@@ -250,6 +250,19 @@ export interface BrowserProState {
    * online (ISS-0090). A known owned answer is never held this way.
    */
   readonly offlineNone: boolean;
+  /**
+   * A re-check for the current account has finished since it signed in here (or the page opened).
+   * Right after a sign-in the background marks the account's evidence unknown until its own
+   * reconcile lands, so access briefly reads "verify again"; until this is true that is Still
+   * still checking, not a lapse (the price step after a purchase sign-in, #613 D).
+   */
+  readonly accountChecked: boolean;
+  /**
+   * A known answer for this account (none or owned) is held: a "verify again" now is that answer
+   * going stale, which a re-check renews (immediately when visible, else when the page is shown
+   * again). False once a renewal ran and did not confirm it.
+   */
+  readonly knownAnswer: boolean;
 }
 
 export interface BrowserProObservation {
@@ -264,6 +277,8 @@ export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
   restore: undefined,
   renewing: false,
   offlineNone: false,
+  accountChecked: false,
+  knownAnswer: false,
 });
 
 /**
@@ -315,6 +330,13 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (stopped) return;
     state = { ...state, ...next };
     publish(state);
+  }
+  /** Publish whether a known answer is held and can still be renewed, after knownNone,
+   * knownOwned or the renewal allowance changed. A visible page past its allowance renews nothing
+   * until it is shown or focused again, so its held answer is no longer one Still is checking. */
+  function syncKnown(): void {
+    const held = (knownNone || knownOwned) && !(visible() && keepAliveCount >= KEEP_ALIVE_LIMIT);
+    if (state.knownAnswer !== held) set({ knownAnswer: held });
   }
   const visible = () => page.visibilityState === "visible";
   const current = (): BrowserProState => state;
@@ -373,7 +395,10 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   function renew(again = false): void {
     const expected: ProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
     if (stopped || renewFlight || expected === null || seen?.userId == null || seen.ownership !== "verify") return;
-    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) return;
+    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) {
+      syncKnown();
+      return;
+    }
     keepAliveCount += 1;
     renewFlight = true;
     const ticket = generation;
@@ -400,12 +425,14 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       // Not confirmed: the stale answer is not renewed and the card says "verify again".
       if (!confirmed(result)) { knownNone = false; knownOwned = false; }
       set({ renewing: false, offlineNone: false });
+      syncKnown();
     })();
   }
 
   /** The person showed or focused the page: the renewal allowance starts again. */
   function engage(): void {
     keepAliveCount = 0;
+    syncKnown();
     if (checkoutReturn === "away") {
       checkoutReturn = "none";
       // Returning to Settings proves no payment outcome. Only canonical verification can do so.
@@ -431,6 +458,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       result = null;
     }
     if (stopped || ticket !== generation) return null;
+    if (!state.accountChecked) set({ accountChecked: true });
     // Back from the checkout tab: the purchase either shows through the access observation or
     // Buy is offered again (a second create resumes the same server-held checkout). A failed
     // check ends the wait too, so the card is not left pending.
@@ -562,7 +590,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
         }
         return;
       }
-      if (!ours || !live()) {
+      // Stopped with the account unchanged (the Settings card was rebuilt while the tab opened):
+      // the tab is kept and recorded, so the rebuilt card resumes waiting for it (#613 D).
+      if (!ours || ticket !== generation) {
         // While the tab opened, a sign-out or account switch purged the record, or another
         // settings page replaced it: this tab must not outlive its account or go unrecorded.
         await tabs.close(tab);
@@ -662,6 +692,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
           purchase: "idle",
           renewing: false,
           offlineNone: false,
+          // Nothing is known about the new account until its own re-check lands.
+          accountChecked: deps.controller.recheckAccess === undefined,
+          knownAnswer: false,
           // A declined Get Still Pro belonged to the previous account (or none).
           ...(state.restore?.state === "permission" ? { restore: undefined } : {}),
         });
@@ -676,6 +709,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       else if (next.ownership === "none") knownNone = true;
       if (next.userId === null || next.ownership === "none" || next.ownership === "hidden") knownOwned = false;
       else if (next.ownership === "owned") knownOwned = true;
+      syncKnown();
       if (next.ownership !== "verify" && state.offlineNone) set({ offlineNone: false });
       if (next.ownership === "verify") renew();
       if (next.ownership === "none" && next.userId !== null) {
@@ -690,6 +724,23 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     },
     buy(): void {
       void buy();
+    },
+    /**
+     * A Settings card rebuilt while the price step shows (#613 D) starts a new flow, and its first
+     * observation is not an account change: re-check the account if this flow has not (the check
+     * is shared with any already in flight), and resume waiting for a checkout this account
+     * already has open (the shared pending record), rather than offering Get Still Pro again.
+     */
+    resume(): void {
+      if (stopped || seen?.userId == null) return;
+      const ticket = generation;
+      if (!state.accountChecked) void recheck();
+      void pendingStore.read().then((existing) => {
+        if (stopped || ticket !== generation || state.purchase !== "idle") return;
+        if (typeof existing?.startedAt !== "number") return;
+        checkoutReturn = visible() ? "owed" : "away";
+        set({ purchase: "waiting" });
+      });
     },
     /** The failed state's "Try again": ask the background again, then Buy if it still may. */
     retry(): void {

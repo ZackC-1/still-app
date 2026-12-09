@@ -9,7 +9,13 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { tick } from "svelte";
 import { DEFAULT_SETTINGS } from "@still/shared-types";
 import App from "../App.svelte";
-import { UiController, type SignInPriceStep, type SignInPurpose, type UiAnalytics } from "../controller.svelte.js";
+import {
+  PRICE_STEP_REOFFER_MS,
+  UiController,
+  type SignInPriceStep,
+  type SignInPurpose,
+  type UiAnalytics,
+} from "../controller.svelte.js";
 import type { EmailConsent } from "../email-consent.js";
 import { STRINGS } from "../strings.js";
 import { SettingsCache } from "../../storage/cache.js";
@@ -166,7 +172,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("a sign-out closes it, and withdrawing the offer closes it", async () => {
+  it("a sign-out closes it", async () => {
     const { c } = setup();
     c.offerPriceStep(step());
     await signInThroughPanel(c, "purchase");
@@ -175,13 +181,161 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     await tick();
     expect(c.priceStep).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  // The race review's residual risk: the Settings card can be rebuilt while it shows (its settings
+  // read again, as when a sign-in pulls synced settings). The step belongs to the panel's one slot,
+  // not to one copy of the card.
+  it("a card rebuilt while the step shows takes it over, in the same panel, without moving focus", async () => {
+    const { c } = setup();
+    const first = step();
+    c.offerPriceStep(first);
+    const dialog = await signInThroughPanel(c, "purchase");
+    const focused = document.activeElement;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // The old copy goes away first: the step holds, busy and inert.
+      c.withdrawPriceStep(first);
+      await tick();
+      const held = dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+      expect(held.disabled).toBe(true);
+      expect(held.getAttribute("aria-busy")).toBe("true");
+      expect(dialog.querySelector(".price-amount")?.textContent).toBe("$9.99");
+      fireEvent.click(held);
+      expect(first.buy).not.toHaveBeenCalled();
+      // The rebuilt copy offers its own step and takes the panel over.
+      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS - 1);
+      const second = step();
+      c.offerPriceStep(second);
+      await tick();
+      expect(c.priceStep).toBe(second);
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS);
+      await tick();
+      expect(c.priceStep).toBe(second);
+      expect(document.activeElement).toBe(focused);
+      fireEvent.click(dialog.querySelector<HTMLButtonElement>("button.price-buy")!);
+      expect(second.buy).toHaveBeenCalledTimes(1);
+      // A copy that already lost the slot cannot withdraw the new one.
+      c.withdrawPriceStep(first);
+      expect(c.priceStep).toBe(second);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a withdrawn step that no card offers again closes after the re-offer wait", async () => {
+    const { c, events } = setup();
+    const offered = step();
+    c.offerPriceStep(offered);
+    await signInThroughPanel(c, "purchase");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      c.withdrawPriceStep(offered);
+      await tick();
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS);
+      await tick();
+      expect(c.priceStep).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(events).not.toContain("sign_in_abandoned");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Re-review P3a: an account change from any path (another tab included) closes the step at
+  // once, even while it is held for a card being rebuilt.
+  it.each([
+    ["another account", "user-2"],
+    ["a sign-out seen from another tab", null],
+  ] as const)("while held for a rebuilt card, %s closes it at once", async (_name, next) => {
+    const { c } = setup();
+    const offered = step();
+    c.offerPriceStep(offered);
+    await signInThroughPanel(c, "purchase");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      c.withdrawPriceStep(offered);
+      await tick();
+      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+      c.userId = next;
+      await tick();
+      expect(c.priceStep).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the same account seen again leaves the step alone", async () => {
+    const { c } = setup();
     c.offerPriceStep(step());
     await signInThroughPanel(c, "purchase");
-    expect(c.priceStep).not.toBeNull();
-    c.offerPriceStep(null);
+    c.userId = "user-1";
     await tick();
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+  });
+
+  // The race review's P3b: focus went to the heading while the button was disabled; when it is
+  // enabled, focus moves to it, unless the person moved focus elsewhere meanwhile.
+  it("checking → ready moves focus from the heading to Get Still Pro, once", async () => {
+    const { c } = setup();
+    const checking = step({ status: "checking" });
+    c.offerPriceStep(checking);
+    const dialog = await signInThroughPanel(c, "purchase");
+    const heading = within(dialog).getByRole("heading", { name: "Get Still Pro" });
+    expect(document.activeElement).toBe(heading);
+    c.priceStep = { ...checking, status: "ready" };
+    await tick();
+    const buy = dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
+    expect(document.activeElement).toBe(buy);
+  });
+
+  it("checking → ready leaves focus where the person put it", async () => {
+    const { c } = setup();
+    const checking = step({ status: "checking" });
+    c.offerPriceStep(checking);
+    const dialog = await signInThroughPanel(c, "purchase");
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    c.priceStep = { ...checking, status: "ready" };
+    await tick();
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  // The race review's P3c: after a reload at the code step, the Settings card (a lazily loaded
+  // chunk) offers its step only once it has loaded. A code verified before that closes the panel
+  // as before (the buyer is signed in and uses the card's own Get Still Pro); once offered, it works.
+  it("a restored purchase code entry verified before the card offers a step closes as before", async () => {
+    const { c, events } = setup();
+    c.rehydrateCodeEntry({ email: "buyer@still.test", requestedAt: Date.now(), purpose: "purchase" });
+    await tick();
+    const dialog = screen.getByRole("dialog", { name: "Sign In to get Still Pro" });
+    await fireEvent.input(within(dialog).getByLabelText(STRINGS.codeAuth.codeLabel), { target: { value: "123456" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: STRINGS.codeAuth.verify }));
+    await tick(); await tick();
+    expect(c.userId).toBe("user-1");
     expect(c.priceStep).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
+    // The card arriving later shows nothing unasked.
+    c.offerPriceStep(step());
+    await tick();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(events).not.toContain("sign_in_abandoned");
+  });
+
+  it("a restored purchase code entry verified after the card offers a step continues to it", async () => {
+    const { c } = setup();
+    c.rehydrateCodeEntry({ email: "buyer@still.test", requestedAt: Date.now(), purpose: "purchase" });
+    c.offerPriceStep(step());
+    await tick();
+    const dialog = screen.getByRole("dialog", { name: "Sign In to get Still Pro" });
+    await fireEvent.input(within(dialog).getByLabelText(STRINGS.codeAuth.codeLabel), { target: { value: "123456" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: STRINGS.codeAuth.verify }));
+    await tick(); await tick();
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
   });
 
   it("a cancelled purchase sign-in leaves no price step behind for a later one", async () => {

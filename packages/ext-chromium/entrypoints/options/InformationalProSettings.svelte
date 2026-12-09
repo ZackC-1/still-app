@@ -14,7 +14,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import type { SignInPriceStep } from "@still/core/ui";
   import ExtensionSettings from "@still/core/ui/v3/ExtensionSettings.svelte";
   import type { ExtensionSettingsProps } from "@still/core/ui/v3/extension-settings-presentation";
@@ -99,8 +99,14 @@
     // Checkout failed, or Firefox's purchase permission was declined: the card says why.
     if (flowState.purchase === "failed" || flowState.restore?.state === "permission") return "closed";
     if (flowState.restore?.state === "checking" || flowState.restore?.state === "verify") return "checking";
-    // Access needs verifying (a quiet renewal is still checking), or Still can't check offline.
-    if (ownership === "verify") return flowState.renewing ? "checking" : "closed";
+    // "Verify again" is Still still checking while the new account's first re-check is running
+    // (the background marks its evidence unknown until its reconcile lands), while a renewal runs,
+    // or while a known answer is held for one (a page left hidden renews when shown again). It
+    // closes only once a check ran and access still needs verifying, or Still can't check offline.
+    if (ownership === "verify") {
+      if (flowState.offlineNone) return "closed";
+      return flowState.renewing || flowState.knownAnswer || !flowState.accountChecked ? "checking" : "closed";
+    }
     if (ownership === "checking" || flowState.channel === "unknown" || flowState.channel === "checking")
       return "checking";
     // Sales unavailable, or offline.
@@ -119,24 +125,40 @@
   $effect(() => {
     const controller = deps?.controller;
     if (!flow || !controller?.offerPriceStep) return;
-    controller.offerPriceStep(priceStep);
-    return () => controller.offerPriceStep?.(null);
+    // Once per mount: the offer reads the step on show, which must not make this effect re-run.
+    untrack(() => {
+      controller.offerPriceStep?.(priceStep);
+      // This card was rebuilt while the step showed and has just taken it over: check the account
+      // and resume a checkout it already has open.
+      if (controller.priceStep === priceStep) flow.resume();
+    });
+    return () => untrack(() => controller.withdrawPriceStep?.(priceStep));
   });
   $effect(() => {
     if (deps?.controller.priceStep === priceStep && priceStepState === "closed")
       deps.controller.closePriceStep?.();
   });
-  // On close, focus returns to this card's Get Still Pro (when the card still offers it).
+  // On close, focus returns to this card's Get Still Pro; when the card does not offer it (waiting
+  // for checkout, an error, or Still Pro owned), to the Still Pro card itself, else the page's
+  // first heading, never the page's body.
   let priceStepShown = false;
   $effect(() => {
     const shown = deps?.controller.priceStep === priceStep;
-    if (priceStepShown && !shown)
-      void tick().then(() => {
-        const buy = hostRoot?.querySelector<HTMLButtonElement>('section[aria-label="Still Pro"] button.primary');
-        if (buy && !buy.disabled) buy.focus();
-      });
+    if (priceStepShown && !shown) void tick().then(focusAfterPriceStep);
     priceStepShown = shown;
   });
+  function focusAfterPriceStep(): void {
+    const card = hostRoot?.querySelector<HTMLElement>('section[aria-label="Still Pro"]');
+    const buy = card?.querySelector<HTMLButtonElement>("button.primary");
+    if (buy && !buy.disabled) {
+      buy.focus();
+      return;
+    }
+    const target = card ?? hostRoot?.querySelector<HTMLElement>("h1, h2");
+    if (!target) return;
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
 
   // Signed in, Restore is the scoped re-check; signed out it needs the normal sign-in first.
   let onRestore = $derived(
