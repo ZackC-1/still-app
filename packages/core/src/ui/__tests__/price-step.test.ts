@@ -1,0 +1,198 @@
+// #613 D (purchase review board, 8 Dec 2026): on the Chrome and Firefox Settings page, a purchase
+// sign-in that completes in the panel turns the same panel into the price step, so one click opens
+// checkout. Only a host that offers a price step gets one (the browser Settings card); every other
+// sign-in closes on success as before. The browser-side state table (which status the button has,
+// and when the panel closes) is pinned against the real options page in ext-chromium's
+// browser-pro-host.test.ts; this suite pins the shared panel and the controller.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { tick } from "svelte";
+import { DEFAULT_SETTINGS } from "@still/shared-types";
+import App from "../App.svelte";
+import { UiController, type SignInPriceStep, type SignInPurpose, type UiAnalytics } from "../controller.svelte.js";
+import type { EmailConsent } from "../email-consent.js";
+import { STRINGS } from "../strings.js";
+import { SettingsCache } from "../../storage/cache.js";
+import { InMemoryStorageAdapter } from "../../storage/adapter.js";
+import { codeAuth } from "./support/controller-fixtures.js";
+
+afterEach(cleanup);
+
+function setup(emailConsent: EmailConsent = "disclosure") {
+  const initial = { ...DEFAULT_SETTINGS, updatedAt: 1 };
+  const cache = new SettingsCache(new InMemoryStorageAdapter(initial), { initial, now: () => Date.now() });
+  const events: string[] = [];
+  const analytics: UiAnalytics = {
+    track: (name) => { events.push(name); },
+    identify: () => {},
+    reset: () => {},
+  };
+  const auth = codeAuth();
+  const c = new UiController({ cache, host: { canPurchase: false, emailConsent }, auth, analytics });
+  render(App, { props: { controller: c } });
+  return { c, events, auth };
+}
+
+function step(over: Partial<SignInPriceStep> = {}): SignInPriceStep & { buy: ReturnType<typeof vi.fn> } {
+  return { price: "$9.99", status: "ready", buy: vi.fn(), ...over } as SignInPriceStep & { buy: ReturnType<typeof vi.fn> };
+}
+
+async function signInThroughPanel(c: UiController, purpose: SignInPurpose) {
+  c.openSignIn(purpose);
+  await tick();
+  if (c.needsEmailConsent) {
+    // Settings sync and Restore keep their separate notice step (#613 C).
+    await fireEvent.click(screen.getByRole("button", { name: STRINGS.emailConsent.proceed }));
+  }
+  const dialog = screen.getByRole("dialog");
+  await fireEvent.input(within(dialog).getByLabelText(STRINGS.auth.emailLabel), { target: { value: "buyer@still.test" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: STRINGS.codeAuth.send }));
+  const code = await within(dialog).findByLabelText(STRINGS.codeAuth.codeLabel);
+  await fireEvent.input(code, { target: { value: "123456" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: STRINGS.codeAuth.verify }));
+  await tick();
+  await tick();
+  return dialog;
+}
+
+describe("the price step in the sign-in panel (#613 D)", () => {
+  it("a purchase sign-in turns the same panel into the price step: heading, price row, button, note, Cancel", async () => {
+    const { c } = setup();
+    const offered = step();
+    c.offerPriceStep(offered);
+    const dialog = await signInThroughPanel(c, "purchase");
+    expect(c.userId).toBe("user-1");
+    // The same panel element: the content swapped, the panel never closed and reopened.
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
+    expect(c.priceStep).toBe(offered);
+    expect(c.priceStepFor).toBe("user-1");
+    expect(dialog.querySelector(".price-row")?.textContent?.replace(/\s+/g, " ").trim())
+      .toBe("$9.99 One-time payment · Lifetime access");
+    expect(dialog.querySelector(".price-amount")?.textContent).toBe("$9.99");
+    expect(dialog.querySelector(".price-terms")?.textContent).toBe("One-time payment · Lifetime access");
+    expect(within(dialog).getByText("Checkout opens in a new tab.")).toBeTruthy();
+    // Rows in order: grip, heading, price row, Get Still Pro, the note, Cancel.
+    expect([...dialog.children].map((el) => el.className.split(" ").find((name) => !name.startsWith("svelte-")) ?? el.tagName))
+      .toEqual(["grip", "H2", "price-row", "primary", "price-note", "dismiss"]);
+    const buy = within(dialog).getByRole("button", { name: "Get Still Pro" }) as HTMLButtonElement;
+    expect(buy.disabled).toBe(false);
+    expect(buy.getAttribute("aria-busy")).toBeNull();
+    // Focus moves into the step: the button, since it is enabled.
+    expect(document.activeElement).toBe(buy);
+    expect(within(dialog).queryByLabelText(STRINGS.auth.emailLabel)).toBeNull();
+  });
+
+  it("Get Still Pro calls the buy path synchronously inside the click", async () => {
+    const { c } = setup();
+    const offered = step();
+    c.offerPriceStep(offered);
+    const dialog = await signInThroughPanel(c, "purchase");
+    const buy = within(dialog).getByRole("button", { name: "Get Still Pro" });
+    // fireEvent.click dispatches synchronously: the call has happened before anything is awaited,
+    // which is what lets Firefox prompt and the checkout tab open from the user action.
+    fireEvent.click(buy);
+    expect(offered.buy).toHaveBeenCalledTimes(1);
+  });
+
+  it("while Still is checking: same words, disabled and busy, focus on the heading; waiting: Waiting for checkout…", async () => {
+    const { c } = setup();
+    const checking = step({ status: "checking" });
+    c.offerPriceStep(checking);
+    const dialog = await signInThroughPanel(c, "purchase");
+    const button = () => dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
+    expect(button().textContent?.trim()).toBe("Get Still Pro");
+    expect(button().disabled).toBe(true);
+    expect(button().getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(within(dialog).getByRole("heading", { name: "Get Still Pro" }));
+    fireEvent.click(button());
+    expect(checking.buy).not.toHaveBeenCalled();
+    c.priceStep = { ...checking, status: "waiting" };
+    await tick();
+    expect(button().textContent?.trim()).toBe("Waiting for checkout…");
+    expect(button().disabled).toBe(true);
+    expect(button().getAttribute("aria-busy")).toBe("true");
+    // Rows 2, 3, 5 and 6 stay.
+    expect(dialog.querySelector(".price-row")).toBeTruthy();
+    expect(within(dialog).getByText("Checkout opens in a new tab.")).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeTruthy();
+    fireEvent.click(button());
+    expect(checking.buy).not.toHaveBeenCalled();
+    // Back without paying: the button is enabled again.
+    c.priceStep = { ...checking, status: "ready" };
+    await tick();
+    expect(button().textContent?.trim()).toBe("Get Still Pro");
+    expect(button().disabled).toBe(false);
+  });
+
+  it("with no configured price the row shows the terms alone", async () => {
+    const { c } = setup();
+    c.offerPriceStep(step({ price: undefined }));
+    const dialog = await signInThroughPanel(c, "purchase");
+    expect(dialog.querySelector(".price-amount")).toBeNull();
+    expect(dialog.querySelector(".price-row")?.textContent?.trim()).toBe("One-time payment · Lifetime access");
+  });
+
+  it.each([
+    ["Cancel", (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))],
+    ["Escape", () => fireEvent.keyDown(window, { key: "Escape" })],
+    ["the dimmed area", () => fireEvent.click(screen.getByRole("button", { name: STRINGS.auth.dismissLabel }))],
+  ] as const)("%s closes the price step, keeps the account signed in and reports no abandoned sign-in", async (_name, close) => {
+    const { c, events } = setup();
+    c.offerPriceStep(step());
+    const dialog = await signInThroughPanel(c, "purchase");
+    expect(events).toContain("signed_in");
+    await close(dialog);
+    await tick();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(c.priceStep).toBeNull();
+    expect(c.userId).toBe("user-1");
+    expect(events).not.toContain("sign_in_abandoned");
+  });
+
+  it.each(["sync", "restore"] as const)("a %s sign-in closes on success as before, even where a price step is offered", async (purpose) => {
+    const { c } = setup();
+    c.offerPriceStep(step());
+    await signInThroughPanel(c, purpose);
+    expect(c.userId).toBe("user-1");
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a purchase sign-in on a host that offers no price step closes on success as before", async () => {
+    const { c } = setup("none");
+    await signInThroughPanel(c, "purchase");
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a sign-out closes it, and withdrawing the offer closes it", async () => {
+    const { c } = setup();
+    c.offerPriceStep(step());
+    await signInThroughPanel(c, "purchase");
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+    await c.signOut();
+    await tick();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    c.offerPriceStep(step());
+    await signInThroughPanel(c, "purchase");
+    expect(c.priceStep).not.toBeNull();
+    c.offerPriceStep(null);
+    await tick();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a cancelled purchase sign-in leaves no price step behind for a later one", async () => {
+    const { c, events } = setup();
+    c.offerPriceStep(step());
+    c.openSignIn("purchase");
+    await tick();
+    c.dismissSignIn();
+    await tick();
+    expect(events).toContain("sign_in_abandoned");
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});

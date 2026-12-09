@@ -193,7 +193,9 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
 export type BrowserProController = Pick<
   UiController,
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
->;
+> &
+  // The price step the card hands the sign-in panel (#613 D); the flow below never uses it.
+  Partial<Pick<UiController, "offerPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;

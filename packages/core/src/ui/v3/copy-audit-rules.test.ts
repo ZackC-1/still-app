@@ -178,15 +178,16 @@ describe("“6‑digit” stays on one line (ISS-0124)", () => {
     expect(named.length).toBeGreaterThanOrEqual(5);
     for (const line of named) expect(line).toContain("6\u2011digit");
     expect(STRINGS.codeAuth.codeLabel).toBe("6\u2011digit code");
-    expect(STRINGS.codeAuth.prompt).toBe("Check your email for a 6\u2011digit sign-in code.");
+    expect(STRINGS.codeAuth.sentPrompt).toBe("Enter the 6\u2011digit code sent to");
     expect(APPLE_PURCHASE_SIGN_IN_COPY.prompt).toBe("Enter your email to get a 6\u2011digit sign-in code.");
   });
 });
 
 describe("the sign-in sheet says what opened it (ISS-0123, owner ruling P2-19)", () => {
   it("the purchase sign-in: title and line, and no claim that sign-in is optional", () => {
-    expect(STRINGS.purchaseAuth.title).toBe("Sign in to get Still Pro");
-    expect(STRINGS.purchaseAuth.note).toBe("Sign in first to keep Still Pro with your account.");
+    // #613 B1 and B2 (purchase review board, 8 Dec 2026): a capital I, and no added note.
+    expect(STRINGS.purchaseAuth.title).toBe("Sign In to get Still Pro");
+    expect("note" in STRINGS.purchaseAuth).toBe(false);
     expect(Object.values(STRINGS.purchaseAuth).join(" ")).not.toMatch(/optional/i);
   });
 
@@ -200,7 +201,12 @@ describe("the sign-in sheet says what opened it (ISS-0123, owner ruling P2-19)",
     expect(STRINGS.emailConsent.purchaseBody).toBe(
       "Still uses your email address to send a 6\u2011digit sign-in code, keep Still Pro with your account and sync your settings across devices. Still does not collect your browsing history.",
     );
-    expect(STRINGS.emailConsent.purchaseOptInTitle).toBe("Share your email to get Still Pro?");
+    // #613 C: the purchase sign-in has no separate step, so no opt-in title of its own; its notice
+    // sits on the email step. Restore keeps its step and these words.
+    expect("purchaseOptInTitle" in STRINGS.emailConsent).toBe(false);
+    expect(STRINGS.emailConsent.purchaseNotice).toBe(
+      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+    );
     expect(STRINGS.emailConsent.purchaseAgree).toBe(
       "I agree to share my email for sign-in, Still Pro and settings sync.",
     );
@@ -209,9 +215,8 @@ describe("the sign-in sheet says what opened it (ISS-0123, owner ruling P2-19)",
 
   it("the Apple purchase sheet keeps the same words and its Buy without an account", () => {
     expect(APPLE_PURCHASE_SIGN_IN_COPY).toEqual({
-      title: "Sign in to get Still Pro",
+      title: "Sign In to get Still Pro",
       prompt: "Enter your email to get a 6\u2011digit sign-in code.",
-      note: "Sign in first to keep Still Pro with your account.",
       skip: "Buy without an account",
     });
   });

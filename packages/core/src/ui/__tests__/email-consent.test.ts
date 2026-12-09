@@ -134,6 +134,65 @@ describe("the email-consent step", () => {
     c.dismissSignIn(); // stop the resend cooldown ticker
   });
 
+  // #613 C: Get Still Pro on Chrome and Firefox has no separate step; the notice sits on the email
+  // step and the click on Send code is the agreement. Nothing is sent before that click.
+  it.each(["disclosure", "opt-in"] as const)("%s purchase sign-in: nothing is sent before the click on Send code", async (consent) => {
+    const requestCode = vi.fn(() => Promise.resolve({ kind: "sent" } as const));
+    const ask = vi.fn(() => Promise.resolve(true));
+    const initial = { ...DEFAULT_SETTINGS, updatedAt: 1 };
+    const cache = new SettingsCache(new InMemoryStorageAdapter(initial), { initial, now: () => Date.now() });
+    const c = new UiController({
+      cache,
+      host: { canPurchase: false, emailConsent: consent, dataPermission: { ask, granted: vi.fn(async () => true) } },
+      auth: codeCapableAuth({ requestCode }),
+    });
+    render(App, { props: { controller: c } });
+    c.openSignIn("purchase");
+    await tick();
+    expect(c.needsEmailConsent).toBe(false);
+    expect(screen.getByText(STRINGS.emailConsent.purchaseNotice)).toBeTruthy();
+    // The field exists, but typing sends nothing, and a programmatic caller is still refused: the
+    // agreement is the click beside the notice.
+    await fireEvent.input(emailField()!, { target: { value: "someone@example.com" } });
+    await c.signIn("someone@example.com");
+    expect(requestCode).not.toHaveBeenCalled();
+    expect(ask).not.toHaveBeenCalled();
+    // The click: Firefox's data permission is asked synchronously inside it, then the code is sent.
+    fireEvent.click(screen.getByRole("button", { name: STRINGS.codeAuth.send }));
+    expect(ask).toHaveBeenCalledWith("email");
+    await vi.waitFor(() => expect(requestCode).toHaveBeenCalledWith("someone@example.com"));
+    c.dismissSignIn(); // stop the resend cooldown ticker
+  });
+
+  it("purchase sign-in on Firefox: a declined data permission sends nothing and shows its line", async () => {
+    const requestCode = vi.fn(() => Promise.resolve({ kind: "sent" } as const));
+    const initial = { ...DEFAULT_SETTINGS, updatedAt: 1 };
+    const cache = new SettingsCache(new InMemoryStorageAdapter(initial), { initial, now: () => Date.now() });
+    const c = new UiController({
+      cache,
+      host: {
+        canPurchase: false,
+        emailConsent: "opt-in",
+        dataPermission: { ask: vi.fn(async () => false), granted: vi.fn(async () => false) },
+      },
+      auth: codeCapableAuth({ requestCode }),
+    });
+    render(App, { props: { controller: c } });
+    c.openSignIn("purchase");
+    await tick();
+    await fireEvent.input(emailField()!, { target: { value: "someone@example.com" } });
+    await fireEvent.click(screen.getByRole("button", { name: STRINGS.codeAuth.send }));
+    expect(
+      await screen.findByText(
+        "Sign in needs permission to send your email address. Your settings stay on this device.",
+      ),
+    ).toBeTruthy();
+    expect(requestCode).not.toHaveBeenCalled();
+    // Still on the email step with its notice.
+    expect(screen.getByText(STRINGS.emailConsent.purchaseNotice)).toBeTruthy();
+    expect(emailField()).toBeTruthy();
+  });
+
   it("a rehydrated code entry does not ask again: an address was already given, with consent", async () => {
     const c = controller("opt-in");
     c.rehydrateCodeEntry({ email: "a@b.com", requestedAt: Date.now() });
