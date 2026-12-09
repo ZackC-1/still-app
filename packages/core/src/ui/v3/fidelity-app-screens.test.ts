@@ -199,3 +199,102 @@ describe("status actions: Try again is a plain 13px link", () => {
     expect(css).not.toMatch(/font-weight/);
   });
 });
+
+// #613 A (review board, 8 Dec 2026): the iPhone and Mac apps' Still Pro screen. The button and the
+// headings draw only tokens, so light and dark both follow the token blocks pinned last below.
+// Computed values in WebKit, light and dark, are measured in app-webview-v3-bundle.spec.ts.
+describe("P-ProScreen: Get Still Pro carries the price and the term (#613 A2)", () => {
+  it("the button box: full width, 54px, 9px 16px padding, a centred column 1px apart, Still Blue, the control radius", () => {
+    const css = components();
+    const box = rule(css, ".primary.block.pro-buy");
+    for (const declaration of [
+      "display: flex;",
+      "flex-direction: column;",
+      "align-items: center;",
+      "justify-content: center;",
+      "gap: 1px;",
+      "min-block-size: 54px;",
+      "padding: 9px var(--space-4);",
+    ])
+      expect(box).toContain(declaration);
+    // Full width, Still Blue and the 16px control radius come from the shared primary block rules.
+    expect(rule(css, ".primary.block, .secondary.block")).toContain("inline-size: 100%;");
+    expect(rule(css, ".primary")).toContain("background: var(--still-blue);");
+    expect(source("design/tokens/components.css")).toMatch(
+      /^\.primary, \.secondary, \.danger-solid \{\n {2}border-radius: var\(--radius-control\);/m,
+    );
+    expect(source("design/tokens/spacing.css")).toContain("--radius-control: 16px;");
+  });
+
+  it("line 1 is 16px semibold on-blue; line 2 is 13px medium in the secondary on-blue", () => {
+    const css = components();
+    const title = rule(css, ".pro-buy .pro-buy-title");
+    expect(title).toContain("font-size: calc(16px * var(--text-scale, 1));");
+    expect(title).toContain("font-weight: 600;");
+    expect(title).toContain("color: var(--on-blue);");
+    const term = rule(css, ".pro-buy .pro-buy-term");
+    expect(term).toContain("font-size: calc(13px * var(--text-scale, 1));");
+    expect(term).toContain("font-weight: 500;");
+    expect(term).toContain("color: var(--on-blue-secondary);");
+  });
+
+  it("the Still Pro screen draws the Apple button with those classes", () => {
+    expect(source("PurchaseView.svelte")).toMatch(/\{:else if props\.host === "apple"\}\s*<AppleProBuyButton/);
+    const button = source("AppleProBuyButton.svelte");
+    expect(button).toContain('class="primary block pro-buy"');
+    expect(button).toContain('<span class="pro-buy-title">Get Still Pro</span');
+    expect(button).toContain('<span class="pro-buy-term" id={termId}>{term}</span>');
+    expect(button).toContain("`${price} · Lifetime access`");
+  });
+});
+
+describe("P-ProScreen: list headings are the site's logo, then {Site} Blocking (#613 A3)", () => {
+  it("a flex row centred, 8px apart, 4px above and 6px below, 14px semibold ink", () => {
+    const heading = rule(components(), ".offer-site.with-logo");
+    for (const declaration of [
+      "display: flex;",
+      "align-items: center;",
+      "gap: var(--space-2);",
+      "margin: var(--space-1) 0 6px;",
+      "font-size: calc(14px * var(--text-scale, 1));",
+      "font-weight: 600;",
+      "color: var(--ink);",
+    ])
+      expect(heading).toContain(declaration);
+    expect(source("design/tokens/spacing.css")).toMatch(/--space-1: 4px;[\s\S]*--space-2: 8px;/);
+  });
+
+  it("the logo is 22px square and never shrinks", () => {
+    const logo = rule(components(), ".offer-site.with-logo img");
+    expect(logo).toContain("display: block;");
+    expect(logo).toContain("flex: none;");
+    expect(logo).toContain("inline-size: 22px;");
+    expect(logo).toContain("block-size: 22px;");
+  });
+
+  it("the Chrome and Firefox Settings card's plain heading keeps its 12px secondary ink", () => {
+    const plain = rule(components(), ".offer-site");
+    expect(plain).toContain("font-size: calc(12px * var(--text-scale, 1));");
+    expect(plain).toContain("color: var(--ink-secondary);");
+    expect(source("ProOfferCard.svelte")).toContain("<StaticProControlList {controls} />");
+  });
+});
+
+describe("P-ProScreen: the tokens it draws are defined in light and dark", () => {
+  const css = source("design/tokens/colors.css");
+  // Light :root, dark media block, [data-theme="light"], [data-theme="dark"], in file order.
+  const blocks = css
+    .split(/\n(?=:root \{|@media|\[data-theme)/)
+    .filter((block) => /--on-blue-secondary:/.test(block));
+  const value = (block: string, token: string) =>
+    block.match(new RegExp(`\\n\\s*${token}: ([^;]+);`))?.[1];
+
+  it.each(["--still-blue", "--on-blue", "--on-blue-secondary", "--ink"])("%s", (token) => {
+    expect(blocks).toHaveLength(4);
+    const [light, dark, forcedLight, forcedDark] = blocks.map((block) => value(block, token));
+    expect(light).toBeTruthy();
+    expect(dark).toBeTruthy();
+    expect(forcedLight).toBe(light);
+    expect(forcedDark).toBe(dark);
+  });
+});

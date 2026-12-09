@@ -362,6 +362,14 @@ describe("purchase view wording per host", () => {
     ).toBeInTheDocument();
   });
 
+  it("Apple: no intro paragraph; the terms are the button's own line (#613 A1, A2)", () => {
+    render(PurchaseView, { props: { ...apple, restore: undefined } as PurchaseViewProps });
+    expect(screen.queryByText(/More control over|No subscription/)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Get Still Pro" }).querySelector(".pro-buy-term")!.textContent,
+    ).toBe("verified fixture \u00b7 Lifetime access");
+  });
+
   it("browser: account wording and the Still settings back link", () => {
     render(PurchaseView, { props: browser });
     expect(screen.getByText("No Still Pro purchase was found for this account.")).toBeInTheDocument();
