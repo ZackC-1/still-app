@@ -4,12 +4,13 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { generateKeyPairSync } from "node:crypto";
 import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
-import { assertBuildHistory, bumpBuild, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
+import { assertBuildHistory, bumpBuild, committedRevisions, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
 import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
-import { assertProductionSells, describeMissing, liveSalesProblems, missingSalesAdmissions, onlyOption, requiredSalesBuilds, SALES_SURFACES } from "./sales-admission.mjs";
+import { assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, SALES_SURFACES, templateBuilds } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -198,6 +199,105 @@ test("every command that builds a store package asks production first and refuse
   await assertProductionSells(versions, serve(requiredSalesBuilds(versions)));
   await assert.rejects(assertProductionSells(versions, serve([])), /Production cannot sell this version yet: revision 2 does not admit chrome_desktop 3\.0\.1/);
   await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), /could not be read/);
+});
+
+// ---- every version that ever shipped paid stays able to sell ----
+
+// Committed revisions of version.json that declared the paid tier on but never shipped as a paid
+// release, by full hash. 357b2705 turned the paid tier on for the 3.0 line one commit before
+// 1f3cf7cf set the 3.0 version strings, the same day; its 2.1.1 / 2.1.0 never reached a store
+// with the paid tier on (every 2.x store build is free). Add to this only with that evidence.
+const UNSOLD_PAID_REVISIONS = Object.freeze(["357b27051b90d6d91730c3a26c8221f89c737f6b"]);
+// Entries removed from the sales list deliberately (it holds at most 32), as { surface, build }.
+// Name an entry here in the same reviewed change that drops it; nothing else may disappear.
+const RETIRED_SALES_BUILDS = Object.freeze([]);
+const SALES_SQL = ["on", "off"].map((mode) => `scripts/backend/deploy/operations/production-sales-policy-${mode}.sql`);
+
+// The owner's rule (8 December 2026): production accepts purchases from the latest released version
+// and from every earlier one. A revision whose paidTier is true may have been packaged and shipped,
+// and its people keep it for weeks, so its versions must still be listed. Fails on a shallow clone.
+test("every committed version.json that declared the paid tier is still admitted on every surface", () => {
+  const history = committedRevisions("version.json").map(({ hash, text }) => ({ hash, versions: parseVersions(text) }));
+  assert.ok(history.length >= 10, "the version.json history looks truncated");
+  for (const hash of UNSOLD_PAID_REVISIONS)
+    assert.ok(history.some((revision) => revision.hash === hash), `${hash} is not a committed revision of version.json`);
+  const gaps = historicalSalesGaps(history, [...PRODUCTION_SALES_BUILDS, ...RETIRED_SALES_BUILDS], UNSOLD_PAID_REVISIONS);
+  assert.deepEqual(gaps, [], gaps.map(({ hash, missing }) => `${hash.slice(0, 8)} declares ${describeMissing(missing)}, which the sales list does not admit`).join("; "));
+});
+
+test("no entry ever committed to the production sales list has been dropped", () => {
+  const previous = SALES_SQL.flatMap((path) => committedRevisions(path).map(({ hash, text }) => ({ hash, builds: templateBuilds(text) })));
+  assert.ok(previous.length >= 4, "the sales policy history looks truncated");
+  const removed = removedSalesBuilds(previous, PRODUCTION_SALES_BUILDS, RETIRED_SALES_BUILDS);
+  assert.deepEqual(removed, [], removed.map(({ hash, surface, build }) => `${surface} ${build} (listed at ${hash.slice(0, 8)}) was removed`).join("; "));
+  // The working copy's templates are the ones the deploy tests pin to PRODUCTION_SALES_BUILDS.
+  for (const path of SALES_SQL) assert.deepEqual(templateBuilds(readFileSync(join(ROOT, path), "utf8")), PRODUCTION_SALES_BUILDS);
+});
+
+test("the history checks catch an unlisted paid version and a dropped entry, and honor only named exceptions", () => {
+  const v = (extension, apple, paidTier) => ({ extension, apple, appleBuild: 1, paidTier });
+  const launch = [["chrome_desktop", "3.0.0"], ["firefox_desktop", "3.0.0"], ["apple_mobile_host", "3.0"], ["apple_macos_host", "3.0"]].map(([surface, build]) => ({ surface, build }));
+  // The 3 December 2026 state: 3.0.1 committed with the paid tier on while the list held only launch.
+  const history = [{ hash: "free", versions: v("2.1.1", "2.1.0", false) }, { hash: "launch", versions: v("3.0.0", "3.0", true) }, { hash: "bump", versions: v("3.0.1", "3.0.1", true) }];
+  assert.deepEqual(historicalSalesGaps(history, launch), [{ hash: "bump", missing: requiredSalesBuilds(history[2].versions) }]);
+  assert.deepEqual(historicalSalesGaps(history, launch, ["bump"]), []);
+  // A version later superseded still counts: dropping 3.0 from the list fails on the launch revision.
+  assert.deepEqual(historicalSalesGaps(history, [...launch.slice(0, 2), ...requiredSalesBuilds(history[2].versions)]).map(({ hash }) => hash), ["launch"]);
+  // The real history at 647ba03b (3.0.1) against the list as it stood before #609.
+  const real = committedRevisions("version.json").map(({ hash, text }) => ({ hash, versions: parseVersions(text) }));
+  const at3_0_1 = real.slice(0, real.findIndex(({ hash }) => hash.startsWith("647ba03b")) + 1);
+  assert.deepEqual(historicalSalesGaps(at3_0_1, launch, UNSOLD_PAID_REVISIONS).map(({ hash }) => hash.slice(0, 8)), ["647ba03b"]);
+
+  const listed = [{ hash: "a", builds: launch }, { hash: "b", builds: [...launch, { surface: "chrome_desktop", build: "3.0.1" }] }];
+  assert.deepEqual(removedSalesBuilds(listed, launch), [{ hash: "b", surface: "chrome_desktop", build: "3.0.1" }]);
+  assert.deepEqual(removedSalesBuilds(listed, launch.slice(1)), [{ hash: "a", surface: "chrome_desktop", build: "3.0.0" }, { hash: "b", surface: "chrome_desktop", build: "3.0.1" }]);
+  assert.deepEqual(removedSalesBuilds(listed, launch.slice(1), [{ surface: "chrome_desktop", build: "3.0.0" }, { surface: "chrome_desktop", build: "3.0.1" }]), []);
+  assert.deepEqual(removedSalesBuilds(listed, listed[1].builds), []);
+  assert.throws(() => templateBuilds("select 1;"), /no v_template/);
+  assert.deepEqual(templateBuilds(`v_template constant jsonb := '${JSON.stringify({ builds: launch })}';`), launch);
+});
+
+test("the live check of every listed version reports the revision and every gap in one read", async () => {
+  const listed = PRODUCTION_SALES_BUILDS;
+  const calls = [];
+  const serve = (status, json) => async (url, init) => {
+    calls.push({ url: String(url), init });
+    return { status, json: async () => json };
+  };
+  const body = { schema: 1, environment: "production", revision: 3, salesEnabled: true, builds: listed };
+  assert.deepEqual(await liveListedReport("https://project.example", listed, serve(200, body)), { revision: 3, problems: [] });
+  assert.equal(calls.length, 1, "one public read covers the whole list");
+  assert.equal(calls[0].url, "https://project.example/functions/v1/product-policy");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { namespace: "sales", environment: "production" });
+  assert.deepEqual(Object.keys(calls[0].init.headers), ["Content-Type"], "no key, token or identifier is sent");
+  // A list merged but not applied: production still serves the older revision.
+  const older = listed.filter(({ build }) => build !== "3.1.0");
+  assert.deepEqual(await liveListedReport("https://project.example", listed, serve(200, { ...body, revision: 2, builds: older })),
+    { revision: 2, problems: ["revision 2 does not admit chrome_desktop 3.1.0, firefox_desktop 3.1.0, apple_mobile_host 3.1.0, apple_macos_host 3.1.0"] });
+  // An entry production lost is caught however old it is.
+  assert.deepEqual((await liveListedReport("https://project.example", listed, serve(200, { ...body, builds: listed.slice(1) }))).problems, ["revision 3 does not admit chrome_desktop 3.0.0"]);
+  assert.deepEqual(await liveListedReport("https://project.example", listed, serve(200, { ...body, salesEnabled: false })), { revision: 3, problems: ["sales are off at revision 3"] });
+  assert.deepEqual(await liveListedReport("https://project.example", listed, serve(503, body)), { revision: null, problems: ["the policy function answered 503"] });
+  assert.deepEqual(await liveListedReport("https://project.example", listed, async () => { throw new Error("offline"); }), { revision: null, problems: ["the policy function could not be read"] });
+  const before = calls.length;
+  assert.deepEqual((await liveListedReport("https://project.example", [], serve(200, body))).problems, ["the reviewed sales list is empty"]);
+  assert.equal((await liveListedReport("http://project.example", listed, serve(200, body))).problems.length, 1);
+  assert.equal(calls.length, before, "an empty list or a refused origin is never contacted");
+  // The command line: a stubbed fetch through the real entry point, and a refused mix of options.
+  const script = fileURLToPath(new URL("./sales-admission.mjs", import.meta.url));
+  const stub = join(mkdtempSync(join(tmpdir(), "still-sales-")), "stub.mjs");
+  try {
+    for (const [builds, status, out] of [[listed, 0, /production admits all \d+ listed versions at revision 3/], [older, 1, /does not admit chrome_desktop 3\.1\.0[^]*the live sales revision is 3/]]) {
+      writeFileSync(stub, `globalThis.fetch = async () => ({ status: 200, json: async () => (${JSON.stringify({ ...body, builds })}) });\n`);
+      const run = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed"], { encoding: "utf8" });
+      assert.equal(run.status, status, run.stderr);
+      assert.match(run.stdout + run.stderr, out);
+    }
+    const mixed = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed", "--only", "chrome_desktop=3.1.0"], { encoding: "utf8" });
+    assert.equal(mixed.status, 2);
+  } finally {
+    rmSync(dirname(stub), { recursive: true, force: true });
+  }
 });
 
 // ---- the build counter only goes up ----

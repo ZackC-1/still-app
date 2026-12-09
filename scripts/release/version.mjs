@@ -93,6 +93,16 @@ export function isShallow(root = ROOT) {
 }
 
 /**
+ * Every committed revision of one tracked file reachable from HEAD, oldest first, as { hash, text }.
+ * Throws on a shallow clone: a truncated history would make any check over it pass vacuously.
+ */
+export function committedRevisions(path, root = ROOT) {
+  if (isShallow(root)) throw new Error(`this is a shallow clone, so the history of ${path} cannot be checked; fetch full history (git fetch --unshallow, or fetch-depth: 0 in CI)`);
+  return gitText(root, ["log", "--format=%H", "--reverse", "--", path]).split("\n").filter(Boolean)
+    .map((hash) => ({ hash, text: gitText(root, ["show", `${hash}:${path}`]) }));
+}
+
+/**
  * The build counter must never fall: not between any two committed revisions of version.json, not
  * below main when origin/main is known, not below the working copy's last commit. Throws when the
  * history cannot be trusted (a shallow clone), so a truncated CI checkout fails loudly instead of
@@ -102,8 +112,8 @@ export function assertBuildHistory(root = ROOT) {
   if (isShallow(root)) throw new Error("this is a shallow clone, so the build-counter history cannot be checked; fetch full history (git fetch --unshallow, or fetch-depth: 0 in CI)");
   const read = (ref) => JSON.parse(gitText(root, ["show", `${ref}:version.json`])).appleBuild;
   let previous = 0;
-  for (const hash of gitText(root, ["log", "--format=%H", "--reverse", "--", "version.json"]).split("\n").filter(Boolean)) {
-    const value = read(hash);
+  for (const { hash, text } of committedRevisions("version.json", root)) {
+    const value = JSON.parse(text).appleBuild;
     if (value < previous) throw new Error(`appleBuild fell from ${previous} to ${value} at ${hash}`);
     previous = value;
   }
