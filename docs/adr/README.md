@@ -17,3 +17,5 @@ link both records and preserve the earlier rationale. Entitlement decisions desc
 infrastructure; [current strategy](../../STRATEGY.md) keeps this release free.
 
 [0006. Safari popup settings sync](0006-safari-popup-settings-sync.md) records the native account boundary for popup-driven sync.
+
+[0007. claude-mem is the agent memory tool](0007-claude-mem-is-the-agent-memory-tool.md) records the developer-tooling memory boundary; it does not touch the shipped product.
