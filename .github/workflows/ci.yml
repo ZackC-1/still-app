@@ -4,8 +4,10 @@ name: CI
 # Supabase, Apple, and store portal steps are human-gated in docs/CONNECTIONS.md.
 
 on:
+  # Pushes to work branches run nothing; their pull request runs the checks once, on the branch
+  # combined with main (main requires an up-to-date branch, so that is exactly what merges).
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
   pull_request:
     branches: [main, "feat/**"]
 
