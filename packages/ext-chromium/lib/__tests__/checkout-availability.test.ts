@@ -249,6 +249,25 @@ describe("createSessionWithCheckoutAvailability", () => {
     expect(canCreateCheckout).not.toHaveBeenCalled();
   });
 
+  it("#612: a signed-in card's question wakes the checkout function alongside the sales check; a signed-out one does not", async () => {
+    let releaseSales: (value: boolean) => void = () => {};
+    const canCreateCheckout = vi.fn(() => new Promise<boolean>((resolve) => { releaseSales = resolve; }));
+    const deps = { canCreateCheckout, stores: stores() } as unknown as ExtensionSessionDeps;
+    const warm = vi.fn();
+    const signedIn = chromeHost();
+    createSessionWithCheckoutAvailability(deps, signedIn.host, () => session("11111111-1111-4111-8111-111111111111"), async () => false, warm);
+    const answer = ask(signedIn.listeners[0]!, REQUEST);
+    await vi.waitFor(() => expect(canCreateCheckout).toHaveBeenCalledOnce());
+    expect(warm).toHaveBeenCalledOnce(); // Before the sales check answers, not after.
+    releaseSales(true);
+    expect((await answer).response).toBe(true);
+
+    const signedOut = chromeHost();
+    createSessionWithCheckoutAvailability(deps, signedOut.host, () => session(null), async () => true, warm);
+    expect((await ask(signedOut.listeners[0]!, REQUEST)).response).toBe(true);
+    expect(warm).toHaveBeenCalledOnce();
+  });
+
   it("a route without a sales allowance registers nothing", () => {
     const h = chromeHost();
     createSessionWithCheckoutAvailability({ stores: stores() } as unknown as ExtensionSessionDeps, h.host, () => session("x"));
