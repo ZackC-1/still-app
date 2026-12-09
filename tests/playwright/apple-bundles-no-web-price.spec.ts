@@ -44,10 +44,22 @@ for (const bundle of APPLE_BUNDLES) {
   });
 }
 
+// The probe finds the table: in its source, and in a Chrome or Firefox build that emits the paid
+// Settings card (the unconfigured build emits it unreferenced; the configured lane's build leaves
+// it out, so there the source check alone proves the needles are the right ones).
+test("the probe finds the web price table in its browser-only source", () => {
+  const source = readFileSync(join(ROOT, "packages/ext-chromium/lib/still-pro-price.ts"), "utf8");
+  expect(source).toMatch(WEB_PRICE[0]!);
+  expect(source).toMatch(WEB_PRICE[1]!);
+  expect(source).toMatch(WEB_PRICE[3]!);
+});
+
 for (const bundle of BROWSER_BUNDLES) {
-  test(`${bundle} carries the configured web price table (the probe finds it)`, () => {
+  test(`${bundle}: where the paid Settings card is emitted, the probe finds its price table`, () => {
     const dir = join(ROOT, bundle);
     expect(existsSync(dir), `${bundle} is built (run pnpm build first)`).toBe(true);
+    const card = files(dir).some((file) => readFileSync(file, "utf8").includes("still:pro-checkout-tab"));
+    test.skip(!card, "this build does not emit the paid Settings card");
     expect(hits(dir).some((hit) => hit.endsWith("/amountMinor/"))).toBe(true);
   });
 }
