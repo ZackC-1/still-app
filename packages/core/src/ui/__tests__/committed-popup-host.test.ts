@@ -391,16 +391,21 @@ describe("actual desktop presentation on the maintained authority", () => {
     expect(status.querySelector("time")?.textContent).toBe(`${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
     state.controller.pendingUpload = true;
     await tick();
-    expect(status.textContent).toContain(STRINGS.sync.syncing);
-    // A space separates the visible label from the time ("Last synced Dec 31", not "Last syncedDec 31").
-    expect(status.textContent!.replace(/\s+/g, " ")).toContain(`${STRINGS.sync.lastSynced} ${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
-    expect(status.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
+    // #613 G: in progress, the heading row says "Syncing" beside the spinner, with no time.
+    const syncing = screen.getByText(STRINGS.sync.syncing).closest('[role="status"]')!;
+    expect(syncing).toHaveClass("sync-head-status");
+    expect(syncing.textContent!.trim()).toBe(STRINGS.sync.syncing);
+    expect(document.querySelector("time")).toBeNull();
     expect(screen.queryByText(STRINGS.sync.synced)).toBeNull();
     state.controller.cloudReachable = false;
     await tick();
-    expect(status.getAttribute("role")).toBe("alert");
-    expect(within(status as HTMLElement).getByRole("button", { name: "Try again" })).toBeEnabled();
-    expect(status.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
+    // The failed line, under the address, keeps Try again and the labelled time.
+    const failed = screen.getByRole("alert");
+    expect(failed).toHaveClass("status-line");
+    expect(within(failed).getByRole("button", { name: "Try again" })).toBeEnabled();
+    // A space separates the visible label from the time ("Last synced Dec 31", not "Last syncedDec 31").
+    expect(failed.textContent!.replace(/\s+/g, " ")).toContain(`${STRINGS.sync.lastSynced} ${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
+    expect(failed.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
     state.controller.lastSyncedAt = null;
     await tick();
     expect(document.querySelector("time")).toBeNull();

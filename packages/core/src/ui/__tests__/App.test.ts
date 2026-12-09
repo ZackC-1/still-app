@@ -794,7 +794,7 @@ describe("account identity and sync status", () => {
     expect(screen.getByText("Synced")).toBeTruthy();
     c.pendingUpload = true;
     await tick();
-    expect(screen.getByText("Syncing your settings.")).toBeTruthy();
+    expect(screen.getByText("Syncing")).toBeTruthy();
     expect(screen.queryByText("Synced")).toBeNull();
     c.cloudReachable = false;
     await tick();

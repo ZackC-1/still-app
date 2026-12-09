@@ -125,8 +125,11 @@ const AUDIT_LINES: [string, string, AuditScreen[]][] = [
   ["Helps improve Still.", "usage switch line", [...SETTINGS, "d14-extension-first-run", "system-gallery"]],
   ["Delete shared data from all your devices", "shared-data link matches its dialog", ["d03-extension-settings", "system-gallery"]],
   ["6\u2011digit sign-in code", "both sign-in prompts", ["d18-d20-d24-d25-purchase-and-restore", "system-gallery"]],
-  ["Sign in to get Still Pro", "purchase sign-in sheet title", ["d18-d20-d24-d25-purchase-and-restore", "system-gallery"]],
-  ["Sign in first to keep Still Pro", "purchase sign-in sheet note", ["d18-d20-d24-d25-purchase-and-restore", "system-gallery"]],
+  // Only the unmounted PurchaseSignInSheet that D18 frames 09 and 22 draw still says these. The
+  // shipped panel reads "Sign In to get Still Pro" with no note since the purchase review board
+  // (#613 B1, B2), which the board cases (board613.ts) capture; no system-gallery frame shows them.
+  ["Sign in to get Still Pro", "legacy purchase sign-in sheet title (unmounted PurchaseSignInSheet)", ["d18-d20-d24-d25-purchase-and-restore"]],
+  ["Sign in first to keep Still Pro", "legacy purchase sign-in sheet note (unmounted PurchaseSignInSheet)", ["d18-d20-d24-d25-purchase-and-restore"]],
   ["Checkout was canceled.", "US spelling", ["system-gallery"]],
   ["Still is on", "first-run heading without a full stop", ["d14-extension-first-run"]],
   ["One step to finish setup", "first-run heading without a full stop", ["d14-extension-first-run"]],
@@ -191,4 +194,46 @@ export function copyAuditFor(screen: string): Deviation[] {
       selector,
     })),
   ];
+}
+
+/**
+ * The Still Pro purchase flow review board (#613, owner review of 8 Dec 2026). The references
+ * predate it. Each region is the implementation element the board changed, plus whatever it moves,
+ * and matches only where that change shows (a frame without it measures 0 px), so a difference
+ * elsewhere is never labelled as the board's. index.ts attaches them to the screens that can show
+ * them; the board's new screens (price step, the shipped sign-in panel) are board cases.
+ */
+const BOARD_613_REGIONS: [string, string, AuditScreen[]][] = [
+  [
+    ".ob-main:has(.offer-site.with-logo)",
+    "#613 A: Apple Still Pro screen without the intro, logo headings ({Site} Blocking) and the price inside Get Still Pro",
+    ["d18-d20-d24-d25-purchase-and-restore"],
+  ],
+  [
+    '[data-still-card="sync"]:has(.account-address), [data-still-card="sync"]:has(.account-address) ~ *',
+    "#613 E: signed-in sync card (status on the heading row, Still Pro tag on the address row, Sign out moved to Help); later cards move",
+    [...SETTINGS, "system-gallery"],
+  ],
+  [
+    ".card-stack.help, .card-stack.help ~ *",
+    "#613 F: Help links without the plain support address, with Sign out and Delete account; later cards move",
+    [...SETTINGS, "system-gallery"],
+  ],
+  [
+    ".card:has(.sync-row .account-address), .card:has(.sync-row .account-address) ~ *",
+    "#613 G, I: signed-in popup sync box matches the Settings card (status on the heading row, \"Syncing\"); later content moves",
+    [...POPUPS, "system-gallery"],
+  ],
+  [
+    'section[aria-label="Still Pro"]:has(.primary), section[aria-label="Still Pro"]:has(.primary) ~ *',
+    "#613 H: Apple Settings Still Pro card without Restore purchase beside Get Still Pro; later cards move",
+    ["d04-apple-app-settings"],
+  ],
+];
+
+/** The #613 board regions that apply to one screen's frames. */
+export function board613For(screen: string): Deviation[] {
+  return BOARD_613_REGIONS.filter(([, , screens]) =>
+    (screens as string[]).includes(screen),
+  ).map(([selector, reason]) => ({ reason, selector }));
 }

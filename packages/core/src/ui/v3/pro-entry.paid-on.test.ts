@@ -17,6 +17,7 @@ import {
   DESKTOP_LAYOUT_ONLY_PRO,
   phoneLayoutFeatures,
 } from "../../entitlement/access-policy.js";
+import { STRINGS } from "../strings.js";
 import DesktopPopup from "./DesktopPopup.svelte";
 import MobilePopup from "./MobilePopup.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
@@ -198,7 +199,7 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
 
   it("locked while settings sync is pending: the Pro offer remains visible", async () => {
     await mountPopup(surface, "locked", {
-      account: { address: "person@still.test", status: { tone: "pending", text: "Syncing your settings." } },
+      account: { address: "person@still.test", status: { tone: "pending", text: STRINGS.sync.syncing } },
     });
     expect(proCard()).not.toBeNull();
     expect(screen.getByRole("button", { name: "Get Still Pro" })).toBeVisible();

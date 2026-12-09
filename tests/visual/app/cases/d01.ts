@@ -1,6 +1,7 @@
 // D01 desktop popup: ui_kits/still-app/desktop-popup.html + DesktopPopup.babel.
 import DesktopPopup from "../../../../packages/core/src/ui/v3/DesktopPopup.svelte";
 import type { DesktopPopupProps } from "../../../../packages/core/src/ui/v3/presentation.js";
+import { STRINGS } from "../../../../packages/core/src/ui/strings.js";
 import type { ServiceId } from "@still/shared-types";
 import {
   accessAll,
@@ -132,7 +133,8 @@ const cases: VisualCase[] = [
       settings: settingsFor({ values: { fb_stories: true } }),
       account: {
         address: "sam@example.com",
-        status: { tone: "pending", text: "Syncing your settings…" },
+        // The host's in-progress status since the purchase review board: "Syncing" (#613 I).
+        status: { tone: "pending", text: STRINGS.sync.syncing },
       },
     }),
   },

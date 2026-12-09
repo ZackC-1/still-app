@@ -1,7 +1,8 @@
 // The Chrome/Firefox Still Pro card's price line (owner, 21 Oct 2026): "$9.99 · one-time" under
 // Get Still Pro. Browser builds only, never shared core: no web price may reach an Apple-target
 // bundle (3.1.3 anti-steering; see LEGACY_WEB_DISPLAY_PRICE in purchase-wiring.ts). Only the paid
-// settings card (InformationalProSettings, loaded in paid-tier builds) reads it.
+// settings card (InformationalProSettings, loaded in paid-tier builds) reads it, for its own line
+// and for the price step it hands the sign-in panel (#613 D).
 
 /** The reviewed sales offer ids (shared-types' SALES_OFFERS). Restated here, not imported: only the
  * remote policy's evaluator and runtime may import its grammar (a dormancy test in core pins that);
@@ -32,25 +33,41 @@ export const STILL_PRO_WEB_OFFER_PRICES: Readonly<Record<SalesOffer, OfferPrice 
 });
 
 /**
- * The one formatting rule for the card's price line: "$9.99 · one-time" (a spaced U+00B7 middle
- * dot). Undefined for anything that is not a usable price, so the card shows nothing rather than a
- * placeholder or a wrong number.
+ * The amount alone, "$9.99", for the Chrome and Firefox price step after a purchase sign-in (#613
+ * D). Undefined for anything that is not a usable price, so the step shows its terms alone rather
+ * than a placeholder or a wrong number. The card's line below is built on it.
  */
-export function formatOneTimePrice(price: OfferPrice | null | undefined): string | undefined {
+export function formatPriceAmount(price: OfferPrice | null | undefined): string | undefined {
   if (!price || !/^[A-Z]{3}$/.test(price.currency)) return undefined;
   const { amountMinor } = price;
   if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) return undefined;
   try {
-    const amount = new Intl.NumberFormat("en-US", {
+    return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: price.currency,
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(amountMinor / 100);
-    return `${amount} · one-time`;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The one formatting rule for the card's price line: "$9.99 · one-time" (a spaced U+00B7 middle
+ * dot). Undefined for anything that is not a usable price, so the card shows nothing rather than a
+ * placeholder or a wrong number.
+ */
+export function formatOneTimePrice(price: OfferPrice | null | undefined): string | undefined {
+  const amount = formatPriceAmount(price);
+  return amount === undefined ? undefined : `${amount} · one-time`;
+}
+
+function configuredPrice(
+  offer: SalesOffer,
+  prices: Readonly<Partial<Record<SalesOffer, OfferPrice | null>>>,
+): OfferPrice | null | undefined {
+  return Object.prototype.hasOwnProperty.call(prices, offer) ? prices[offer] : undefined;
 }
 
 /** The price line for a reviewed sales offer, or undefined when its price is not configured. */
@@ -58,5 +75,14 @@ export function stillProPriceLine(
   offer: SalesOffer = "still-pro-v3",
   prices: Readonly<Partial<Record<SalesOffer, OfferPrice | null>>> = STILL_PRO_WEB_OFFER_PRICES,
 ): string | undefined {
-  return Object.prototype.hasOwnProperty.call(prices, offer) ? formatOneTimePrice(prices[offer]) : undefined;
+  return formatOneTimePrice(configuredPrice(offer, prices));
+}
+
+/** The price step's amount for a reviewed sales offer, from the same table, or undefined when its
+ * price is not configured. */
+export function stillProPriceAmount(
+  offer: SalesOffer = "still-pro-v3",
+  prices: Readonly<Partial<Record<SalesOffer, OfferPrice | null>>> = STILL_PRO_WEB_OFFER_PRICES,
+): string | undefined {
+  return formatPriceAmount(configuredPrice(offer, prices));
 }
