@@ -6,7 +6,7 @@
   import Toggle from "./Toggle.svelte";
   import SettingsSiteList from "./SettingsSiteList.svelte";
   import SyncCard from "./SyncCard.svelte";
-  import { stillProTag } from "./presentation.js";
+  import { proAccessHolds, proAccessVerdict, stillProTag } from "./pro-access-verdict.js";
   import NativeProOfferCard from "./NativeProOfferCard.svelte";
   import RestoreStatusCard from "./RestoreStatusCard.svelte";
   import AccountLinkCard from "./AccountLinkCard.svelte";
@@ -128,33 +128,12 @@
         (!features || features.includes(row.id)),
     ).map((row) => row.id),
   );
-  let accessChecking = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "checking",
-    ),
-  );
-  let accessVerify = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" && access.states[row.id] === "verification_required",
-    ),
-  );
+  let verdict = $derived(proAccessVerdict(access));
+  let holds = $derived(proAccessHolds(verdict));
+  let accessChecking = $derived(holds.checking);
+  let accessVerify = $derived(holds.verify);
   let accessHeld = $derived(accessChecking || accessVerify);
-  let knownMissing = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "locked",
-    ) &&
-      !FEATURE_REGISTRY.some(
-        (row) =>
-          row.tier === "pro" &&
-          [
-            "checking",
-            "verification_required",
-            "purchased",
-            "protected",
-          ].includes(access.states[row.id]),
-      ),
-  );
+  let knownMissing = $derived(verdict === "known_missing");
   let restoreHeld = $derived(
     restore?.state === "checking" ||
       restore?.state === "verify" ||
@@ -290,7 +269,7 @@
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and sync status, beside the
     Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->
   <SyncCard
-    stillPro={stillProTag(access, sync.account)}
+    stillPro={stillProTag(verdict, sync.account)}
     onSignIn={sync.onSignIn}
     invitation={showInvitation && !linkInvitation?.signedIn
       ? { onAccept: linkInvitation?.onLink, onDismiss: linkInvitation?.onDismiss }
