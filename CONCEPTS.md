@@ -98,6 +98,10 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   shares purchase authority with Safari. See [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-server.md)
   for receipt/server authority and [purchase identifiers](docs/monetization-design.md#purchase-identifiers)
   for the separate V3 and historical catalog. Neither is a requirement for free blocking or sync.
+- **Pro access verdict** (`core/ui/v3/pro-access-verdict.ts`): the one display reading of the twelve
+  Still Pro rows of an access snapshot. Surfaces read it only through its named mappings and never
+  re-read the rows. Display only: it grants nothing, and commands still validate against the
+  snapshot (ADR 0003).
 - **Apple session orchestrator** (`core/sync/apple-session.ts`) — the tested auth/purchase/
   entitlement spine of the WKWebView app: sign-in exchange, double-charge + offline guards,
   pending-vs-authority purchase states, restore, Ask-to-Buy recheck, teardown parity. The

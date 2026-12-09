@@ -40,9 +40,9 @@ doubt removed the offer, and nothing brought it back until the popup was reopene
 
 ## Solution
 
-- Presentation latch (`createProOfferLatch` in `packages/core/src/ui/v3/presentation.ts`): once a
-  view has seen Pro access conclusively locked, a later `checking` / `verification_required` hold is
-  drawn as `locked`. Any purchased or protected Pro row ends it at once. A locked row has no switch,
+- Presentation latch (`createProOfferLatch` in `packages/core/src/ui/v3/pro-access-verdict.ts`):
+  once a view has seen Pro access conclusively locked, a later `checking` / `verification_required`
+  hold is drawn as `locked`. Any purchased or protected Pro row ends it at once. A locked row has no switch,
   so the latch can never make a Pro row usable. Popups (navigation only) and the Safari hand-off
   card use it. On the Chrome/Firefox settings page only the rows use it, and Buy still reads the
   real snapshot, so nothing asks for money while Still is unsure.
@@ -62,7 +62,8 @@ doubt removed the offer, and nothing brought it back until the popup was reopene
 - Display-only stickiness is fine for navigation entries. Purchase entries must keep reading the
   real snapshot.
 - An ownership signal is the opposite case. The sync card's "Still Pro" tag (ISS-0073) reads the
-  real snapshot through `proPurchased`, never the latch, and stays hidden during a hold or for
-  `protected` alone, so it never claims Still Pro that has not been verified as purchased.
+  real snapshot's verdict (`proAccessVerdict(access) === "purchased"`), never the latch, and stays
+  hidden during a hold or for `protected` alone, so it never claims Still Pro that has not been
+  verified as purchased.
 - A "yes" that only enables navigation does not need to be re-asked on every state change. Re-ask
   only until the first yes.
