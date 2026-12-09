@@ -194,8 +194,12 @@ describe("canvas: the popup's signed-in sync box (#613 G)", () => {
     const box = source("PopupSyncBox.svelte");
     expect(box).toContain('import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";');
     expect(box).toContain("{#if account?.status && !headStatus}");
-    // No style block of its own (a tag opening a line; its header comment names the rule).
-    expect(box).not.toMatch(/^\s*<style[\s>]/m);
+    // No style block and no stylesheet import of its own: the popups load the global stylesheet,
+    // and either would change the built CSS. Comments are stripped first, because the box's header
+    // comment names the rule.
+    const code = box.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    expect(code).not.toContain("<style");
+    expect(code).not.toContain("styles.css");
     for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"]) {
       const text = source(file);
       expect(text).toContain('import PopupSyncBox from "./PopupSyncBox.svelte";');
