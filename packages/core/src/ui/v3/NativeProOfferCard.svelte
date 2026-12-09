@@ -50,11 +50,15 @@
   let restoreReady = $derived(
     Boolean(onRestore) && !restoreHeld && state !== "pending",
   );
+  // The card is showing Get Still Pro (its ready branch, idle or waiting): the branches above it
+  // in the markup (verification, checking, sign in to restore) are not showing.
+  let buyShown = $derived(ready && !verificationRequired && !signInToRestore);
 </script>
 
 <section class="card card-stack" aria-label="Still Pro">
-  <!-- The app card is heading, "One-time purchase. Lifetime access.", Get Still Pro and Restore
-    purchase (owner, 12 Oct 2026, ISS-0029 item 11): no device line or refund note. No Still Pro
+  <!-- The app card is heading, Get Still Pro and "One-time purchase. Lifetime access." (owner,
+    12 Oct 2026, ISS-0029 item 11; Restore purchase left it on 8 Dec, #613 H): no device line or
+    refund note. No Still Pro
     surface states a number of extras (owner rule, 12 Oct 2026). -->
   <!-- Mirrors ProOfferCard: verify and failed ownership or a failed purchase show their own
     state, never the spinner. A residual held access counts as checking unless verify is held. -->
@@ -192,7 +196,10 @@
       </div>
     {/if}
   {/if}
-  {#if ownership !== "owned" && !signInToRestore}<button
+  <!-- #613 H (owner, 8 Dec 2026: "remove the restore purchase option. that can remain on the next
+    screen"): no Restore purchase beside Get Still Pro. Every other state keeps it, as their
+    wording points at it; the Still Pro screen keeps it in every state it has it. -->
+  {#if ownership !== "owned" && !signInToRestore && !buyShown}<button
       type="button"
       class="link"
       disabled={!restoreReady}

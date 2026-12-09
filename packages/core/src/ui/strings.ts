@@ -184,11 +184,22 @@ export const STRINGS = {
 
   // The sign-in sheet when Get Still Pro opened it (owner copy ruling P2-19, 22 Oct 2026): it says
   // what it is for. It never says sign-in is optional: a browser has no way to buy without an
-  // account. The Apple apps add "Buy without an account" under it (apple-pro-host.ts).
+  // account. The Apple apps add "Buy without an account" under it (apple-pro-host.ts). The
+  // purchase review board (#613, 8 Dec 2026): a capital I in "In" on both steps, and no added note.
   purchaseAuth: {
-    title: "Sign in to get Still Pro",
+    title: "Sign In to get Still Pro",
     prompt: `Enter your email to get a ${SIX_DIGIT} sign-in code.`,
-    note: "Sign in first to keep Still Pro with your account.",
+  },
+
+  // Chrome and Firefox: the step after a purchase sign-in completes in the same panel (#613 D).
+  // The amount itself is never here: the browser build formats the configured web price and passes
+  // it in (packages/ext-chromium/lib/still-pro-price.ts), so no price reaches an Apple bundle.
+  priceStep: {
+    title: "Get Still Pro",
+    terms: "One-time payment · Lifetime access",
+    buy: "Get Still Pro",
+    waiting: "Waiting for checkout…",
+    note: "Checkout opens in a new tab.",
   },
 
   // The sign-in sheet when Restore purchase opened it signed out (owner ruling C, 22 Oct 2026). As
@@ -218,15 +229,19 @@ export const STRINGS = {
     optInTitle: "Share your email for settings sync?",
     body: `Still uses your email address to send a ${SIX_DIGIT} sign-in code and sync your settings across devices. Still does not collect your browsing history.`,
     agree: "I agree to share my email for sign-in and settings sync.",
-    // The same step when Get Still Pro or Restore purchase opened the sheet (ISS-0123, owner
-    // rulings A and B): the email also keeps Still Pro with the account, so the step says so.
-    // Signing in still syncs settings, so that stays too. The disclosure title fits every purpose.
-    purchaseOptInTitle: "Share your email to get Still Pro?",
+    // The same step when Restore purchase opened the sheet (ISS-0123, owner rulings A and B): the
+    // email also keeps Still Pro with the account, so the step says so. Signing in still syncs
+    // settings, so that stays too. The disclosure title fits every purpose.
     restoreOptInTitle: "Share your email to restore Still Pro?",
     purchaseBody: `Still uses your email address to send a ${SIX_DIGIT} sign-in code, keep Still Pro with your account and sync your settings across devices. Still does not collect your browsing history.`,
     purchaseAgree: "I agree to share my email for sign-in, Still Pro and settings sync.",
     proceed: "Continue",
     notNow: "Not now",
+    // Get Still Pro opened the sheet (#613 C, owner, 8 Dec 2026): no separate step. This notice
+    // sits on the email step between the field and Send code, always visible, and the click on
+    // Send code is the agreement. Nothing is sent before that click.
+    purchaseNotice:
+      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
   },
 
   // Email-OTP code entry (plan U2/R1) — the extension popup can't receive a magic-link redirect,
@@ -236,8 +251,8 @@ export const STRINGS = {
   // strings stay only for the currently-unwired signIn() path.
   codeAuth: {
     send: "Send code",
-    prompt: `Check your email for a ${SIX_DIGIT} sign-in code.`,
-    sentTo: "Sent to",
+    // One line on the code step (#613 B3): the sheet appends " {address}.".
+    sentPrompt: `Enter the ${SIX_DIGIT} code sent to`,
     codeLabel: `${SIX_DIGIT} code`,
     verify: "Verify code",
     verifying: "Checking…",
@@ -258,7 +273,6 @@ export const STRINGS = {
     verifyBlocked: "Too many tries. You can enter the code again in", // sheet appends "… 42s."
     resend: "Send a new code",
     resendWait: "Send a new code in", // the sheet appends the live countdown, e.g. "… in 42s"
-    differentEmail: "Use a different email",
   },
 
   // The settings-sync card. It is the only thing an account changes, so it says so plainly and
@@ -271,7 +285,8 @@ export const STRINGS = {
     // rather than advertising an account (the host app carries the invitation instead).
     deviceOnly: "Settings are saved on this device.",
     pending: "Getting Still ready.",
-    syncing: "Syncing your settings.",
+    // Owner (8 Dec, #613 I): one word, no stop, beside the spinner on the heading row.
+    syncing: "Syncing",
     // Owner (19 Oct): one word; the time after it says when ("Synced · Today at 2:10 PM").
     synced: "Synced",
     checking: "Checking sync…",

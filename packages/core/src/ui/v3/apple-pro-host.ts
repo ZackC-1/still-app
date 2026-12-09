@@ -87,10 +87,11 @@ export interface AppleProHostDeps {
     write(value: string): void;
   };
 }
-/** The two lines the sign-in sheet adds when Get Still Pro opened it (ISS-0071, option B). */
+/** The words the sign-in sheet uses when Get Still Pro opened it (ISS-0071, option B). */
 export const APPLE_PURCHASE_SIGN_IN_COPY = {
   // Owner (19 Oct, ISS-0085; wording P2-19, 22 Oct): the purchase-opened sheet says what it is
-  // for, in the same words as the browsers' (STRINGS.purchaseAuth). The sync-opened sheet keeps
+  // for, in the same words as the browsers' (STRINGS.purchaseAuth: "Sign In to get Still Pro" and
+  // no added note since the purchase review board, #613 B1 and B2). The sync-opened sheet keeps
   // STRINGS.auth. Only the Apple apps can buy without an account.
   ...STRINGS.purchaseAuth,
   skip: "Buy without an account",
