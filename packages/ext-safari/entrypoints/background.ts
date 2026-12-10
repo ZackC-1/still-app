@@ -102,7 +102,10 @@ export default defineBackground(() => {
     (import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true" &&
       import.meta.env.VITE_SUPABASE_URL &&
       import.meta.env.VITE_SUPABASE_ANON_KEY)
-      ? defaultOnSafariAnalytics((message) => browser.runtime.sendNativeMessage(NATIVE_APP, message))
+      ? {
+          ...defaultOnSafariAnalytics((message) => browser.runtime.sendNativeMessage(NATIVE_APP, message)),
+          reportPlan: PAID_TIER_ENABLED,
+        }
       : {}),
   });
   browser.runtime.onInstalled.addListener((details) => analytics.onInstalled(details));

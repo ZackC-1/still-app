@@ -16,6 +16,10 @@ Portal state changes; verify it directly before acting. Never put keys in this f
 | Supabase `analytics-identify` | the signed-in account's email onto its person, and `account_created` once per new account | Called only while sharing is on |
 | Supabase `delete-user` | deletes the account's person and events | Always, with the account |
 
+After a V3 update, a Safari device can keep using Still before the host app first opens and records
+the V3 sharing permission. That usage is absent from Safari analytics until the app opens. Allow
+for that undercount when comparing Safari activity before and after a release.
+
 In V3 the switch's subtext reads "Helps to improve Still. Never shares the websites, pages or videos
 you visit." (ADR 0004, 2026-10-12). It must stay true to the closed event schema.
 
@@ -155,7 +159,8 @@ App Store Connect → App Privacy → Purchases → Purchase History to include 
 **App Functionality**. Keep **Linked to you: Yes**, **Tracking: No**, and no browsing-history category.
 The two canonical events use the current permitted per-device analytics identity; anonymous history
 is not merged into a later signed-in subject. The Apple app manifest declares both purposes; the
-Safari extension does not emit these purchase events and retains its existing data types.
+Safari extension does not emit these purchase events. Its manifest declares Purchase History for
+Analytics because its usage events can carry the device's confirmed plan.
 
 Confirm the final archive's privacy report and publish the matching `docs/privacy.html` notice before
 activation. Check [the label table](store-listing-copy.md#4-apple--app-privacy-the-label) and
@@ -198,6 +203,15 @@ different surfaces, so label every insight with the definition it uses.
   their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
+- **Still Pro interest.** `locked_switch_tapped {site, switch, where}` records an available lock
+  tap on a Still control. `paywall_viewed {trigger: locked_switch, site, switch, where}` also fires
+  when that tap opens a separate offer screen: the browser popup, Safari popup or Settings, and
+  the Mac app. Browser Settings and the iPhone app scroll to the card on a lock tap. Get Still Pro
+  taps report `paywall_viewed {trigger: upgrade_button, where}` once, before any sign-in or handoff.
+  The browser Settings card's `settings_card` impression remains separate, and Mac dismissals
+  carry the trigger from the corresponding opening.
+- **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
+  or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
 - **Browser checkout.** `checkout_returned` reports `success` when a Settings page returns from
   a checkout it opened and Still confirms ownership and the paid result for that exact checkout.
   Other returns are `unknown`. `purchase_completed {purchase_origin: web, product: still-pro-v3}`
@@ -207,8 +221,14 @@ different surfaces, so label every insight with the definition it uses.
   Firefox needs its optional financial and payment information grant to send either success
   signal. The server's `purchase_recorded` remains the verified sales record.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
-  24 hours, unique persons. `sign_in_abandoned` only fires when someone presses the sheet's close
+  24 hours. Group device funnels by `$device_id`. Signing in changes the analytics identity,
+  so a person-based funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
+  to distinguish the routes. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.
+- **Device plan.** `plan` reflects confirmed access when an event is queued: `pro` for purchased
+  access, `grandfathered` for legacy protection and `free` for confirmed missing access. It is
+  omitted while access is checking, unavailable or otherwise inconclusive. Firefox omits it
+  without the optional financial and payment information grant, regardless of the plan.
 - **New accounts.** `account_created` is sent by the server once per account created since the 2.1
   launch, when the account first shares usage. Break it down by the person's first store. It counts
   only people who share usage.
@@ -435,6 +455,8 @@ The [acquisition dashboard](https://us.posthog.com/project/624923/dashboard/2447
 ### Refreshing aggregate reports
 
 Use the Still listing in each publisher dashboard. Export daily Apple **Total Downloads → By Device** from App Store Connect, **Installs** from Chrome Web Store, and **Downloaded by Date** from Firefox Add-ons. Keep original files and normalized archives outside Git. Use a new output filename each time. The previous normalized archive retains history outside the new export window.
+
+The import reads the `Installs` column of Chrome's total daily installs CSV. It counts new and returning installs. The imported date is timestamped at UTC midnight, while the app records first runs at the time they happen. Different day boundaries and returning installs, including installs that browser sync may trigger on other devices, could explain some of the gap. Confirm the contribution of each with the original exports before drawing a conclusion.
 
 ```sh
 python3 scripts/analytics/store-downloads.py \

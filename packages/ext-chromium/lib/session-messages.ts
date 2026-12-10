@@ -89,11 +89,11 @@ export const SESSION_PROTOCOL = {
     { kind: "unavailable" },
   ),
   claimCheckoutCompletion: defineSessionCapability(
-    (session, payload: { readonly operationId: string; readonly startedAt: number; readonly returned: boolean }) =>
-      session.claimCheckoutCompletion?.(payload.operationId, payload.startedAt, payload.returned) ?? Promise.resolve(false),
+    (session, payload: { readonly operationId: string; readonly startedAt: number; readonly returned: boolean; readonly permissionOrigin: string }) =>
+      session.claimCheckoutCompletion?.(payload.operationId, payload.startedAt, payload.returned, payload.permissionOrigin) ?? Promise.resolve(false),
     false,
     (message) => typeof message.operationId === "string" && Number.isFinite(message.startedAt) &&
-      typeof message.returned === "boolean",
+      typeof message.returned === "boolean" && typeof message.permissionOrigin === "string",
   ),
   setPendingOtp: defineSessionCapability(
     async (

@@ -29,7 +29,7 @@ import { gateAccountAnalytics, guardFirefoxDataFetch, watchFirefoxAccountEmail, 
 import {
   createSessionMessageRouter,
 } from "../lib/session-messages.js";
-import { buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
+import { analyticsPlanForAccess, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
 import { createBackgroundAnalytics, storageKeyValue } from "../lib/analytics.js";
 import { createDefaultOnBackgroundAnalytics, prepareBrowserCheckoutMeasurement } from "../lib/default-on-analytics.js";
 import {
@@ -337,6 +337,11 @@ export default defineBackground(() => {
         host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
       },
       envelope: buildChannelEnvelope(import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL),
+      ...(PAID_TIER_ENABLED && import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true"
+        ? {
+            plan: async () => analyticsPlanForAccess(await entitlements.observeBenefits()),
+          }
+        : {}),
       appVersion: browser.runtime.getManifest().version,
       local: storageKeyValue(chrome.storage.local),
       queue: createIndexedDbKeyValue(),
@@ -439,7 +444,10 @@ export default defineBackground(() => {
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
     spine.setPurchaseAnalytics(capture);
-    spine.setCheckoutMeasurement(scope => prepareBrowserCheckoutMeasurement(analytics, scope));
+    spine.setCheckoutAnalytics({
+      permissionOrigin: async () => (await analytics.client.observeCheckoutMeasurement())?.permission.origin ?? null,
+      prepare: scope => prepareBrowserCheckoutMeasurement(analytics, scope),
+    });
     reportPurchaseAnalytics = purchaseAnalyticsReporter({ capture, prepare: spine.preparePurchaseAnalytics });
   }
   chrome.runtime.onMessage.addListener(analytics.listener);
@@ -650,7 +658,7 @@ function createSessionSpine(
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
   accessEvidenceDeadline: () => number | null;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
-  setCheckoutMeasurement: (report: ExtensionSessionDeps["prepareCheckoutMeasurement"]) => void;
+  setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
 } | null {
   const config = settingsRuntime.supabase;
@@ -662,7 +670,7 @@ function createSessionSpine(
   if (routeProfile === "shared-hosted-sandbox" && !settingsRuntime.modernCloud) return null;
 
   let capturePurchaseAnalytics: () => Promise<PurchaseAnalyticsContext | null> = () => Promise.resolve(null);
-  let checkoutMeasurementPreparation: ExtensionSessionDeps["prepareCheckoutMeasurement"];
+  let checkoutAnalytics: ExtensionSessionDeps["checkoutAnalytics"];
   const paymentFetch = PAID_TIER_ENABLED && routeProfile === "production"
     ? withCheckoutAnalytics(fetch, `${config.url.replace(/\/$/, "")}/functions/v1/create-web-checkout`, () => capturePurchaseAnalytics()) : fetch;
   // Firefox: the email address (as personal data) and purchase data leave only with their optional
@@ -772,7 +780,10 @@ function createSessionSpine(
     // Firefox: completing a stored checkout sends its operation id, so it waits for the purchase
     // grant; the reconcile itself never does (lib/firefox-data-guard.ts).
     ...(import.meta.env.FIREFOX ? { mayCompleteCheckout: () => firefoxDataGranted(firefoxPermissions, "purchase") } : {}),
-    prepareCheckoutMeasurement: PAID_TIER_ENABLED ? scope => checkoutMeasurementPreparation?.(scope) ?? Promise.resolve(undefined) : undefined,
+    checkoutAnalytics: PAID_TIER_ENABLED ? {
+      permissionOrigin: () => checkoutAnalytics?.permissionOrigin() ?? Promise.resolve(null),
+      prepare: scope => checkoutAnalytics?.prepare(scope) ?? Promise.resolve(undefined),
+    } : undefined,
     canCreateCheckout: PAID_TIER_ENABLED ? async () => {
       const surface = await checkoutSurface;
       if (!surface) return false;
@@ -808,7 +819,7 @@ function createSessionSpine(
     : created;
   return { session, client,
     setPurchaseAnalytics: capture => { capturePurchaseAnalytics = capture; },
-    setCheckoutMeasurement: report => { checkoutMeasurementPreparation = report; },
+    setCheckoutAnalytics: measurement => { checkoutAnalytics = measurement; },
     preparePurchaseAnalytics: async () => {
       if (routeProfile !== "production") return null;
       const { data, error } = await client.auth.getSession();

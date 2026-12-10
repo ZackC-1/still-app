@@ -1,6 +1,6 @@
 import { ChromeStorageAdapter, SettingsCache, type StoredSettingsRecord } from "@still/core/storage";
 import { ChromeEntitlementAdapter, EntitlementCache, packagedAccessContext, type AccessPlatform } from "@still/core/entitlement";
-import { committedToggleReporter, UiController, type CommittedPopupBinding, type CommittedPopupToggle } from "@still/core/ui";
+import { committedToggleReporter, proInterestReporter, UiController, type CommittedPopupBinding, type CommittedPopupToggle, type ProInterestReporter } from "@still/core/ui";
 import { watchAccountStatus } from "@still/core/ui/account-status";
 import { createDesktopPopupBinding } from "@still/core/ui/v3/desktop-popup-binding";
 import { readAccountStatus } from "./account-status.js";
@@ -26,6 +26,7 @@ export interface SafariV3Composition {
   readonly binding: CommittedPopupBinding;
   /** Existing usage events for a really committed switch; nothing for a refused or failed one. */
   report(toggle: CommittedPopupToggle): void;
+  proInterest: ProInterestReporter;
   /** The existing `opened` event, sent by the caller after a successful mount. */
   opened(): void;
   /** Resolves once the first settings read settled, either way. Until then a hold is "checking". */
@@ -140,6 +141,7 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
     controller,
     binding,
     report: committedToggleReporter(analytics, where),
+    proInterest: proInterestReporter(analytics, where),
     opened() {
       requestSync();
       analytics.track("opened", { where });

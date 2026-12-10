@@ -88,7 +88,7 @@ export const EVENT_SCHEMA = {
     step: ["app_opened", "extension_enabled"],
   },
   setup_completed: {},
-  sign_in_opened: {},
+  sign_in_opened: { purpose: ["sync", "purchase", "restore", "link"] },
   code_requested: {},
   code_failed: {
     reason: ["wrong", "expired", "rate_limited", "network"],
@@ -132,6 +132,10 @@ export const EVENT_SCHEMA = {
       "facebook.sponsored",
     ],
     enabled: "boolean",
+    where: ["popup", "options", "app"],
+  },
+  site_section_opened: {
+    site: ["youtube", "instagram", "facebook"],
     where: ["popup", "options", "app"],
   },
   locked_switch_tapped: {
@@ -306,6 +310,7 @@ export function serverIdentifyFor<T>(envelope: { readonly build_channel?: string
   return envelope?.build_channel === "test" ? undefined : identifyOnServer;
 }
 export const ANALYTICS_PLANS = ["free", "pro", "grandfathered"] as const;
+export type AnalyticsPlan = (typeof ANALYTICS_PLANS)[number];
 
 /** Server canonical sales/account creation and independently consented website events cannot
  * borrow app permission or identity. Their actual producers remain separate integration gates. */

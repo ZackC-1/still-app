@@ -328,6 +328,16 @@ const tiktokSample = <T>(read: () => Promise<T>, fallback: T) => read().catch(()
 const tiktokUrl = (tab: Tab) => tiktokSample(() => tab.url(), "");
 const tiktokText = (tab: Tab) =>
   tiktokSample(() => tab.evaluate<string>("document.body?.innerText ?? ''"), "");
+const tiktokFeedAfterDecision = (tab: Tab) => tiktokSample(
+  () => tab.evaluate<boolean>(`(() => {
+    if (location.href !== "https://www.tiktok.com/foryou" || !window.stillTestTiktokHoldReleased) return false;
+    const feed = document.querySelector("#tiktok-feed");
+    if (!feed) return false;
+    const style = getComputedStyle(feed);
+    return style.display !== "none" && style.visibility !== "hidden" && feed.getClientRects().length > 0;
+  })()`),
+  false,
+);
 async function tiktokClick(tab: Tab, scope: string, name: string): Promise<void> {
   await tab.evaluate(`(() => {
     const button = [...document.querySelectorAll(${JSON.stringify(`${scope} button`)})]
@@ -363,8 +373,23 @@ test("tiktok: Open TikTok this time allows only this tab after the confirmation"
   );
   const tab = await firefox.openTab("https://www.tiktok.com/foryou");
   const other = await firefox.openTab("about:blank");
+  let preload: string | undefined;
   try {
     await expectTiktokBlockedPage(tab);
+    // The fixture can be drawn before Still loads its rules. Observe the actual hold
+    // from document start so the stability assertion begins after Still releases it.
+    ({ script: preload } = await firefox.bidi.send("script.addPreloadScript", {
+      functionDeclaration: `() => {
+        if (location.hostname !== "www.tiktok.com") return;
+        const observer = new MutationObserver((records) => {
+          if (!records.some(({ removedNodes }) =>
+            Array.from(removedNodes).some((node) => node.id === "still-tiktok-hold"))) return;
+          window.stillTestTiktokHoldReleased = true;
+          observer.disconnect();
+        });
+        observer.observe(document, { childList: true, subtree: true });
+      }`,
+    }));
     const open = "main.blocked .blocked-actions";
     await tab.waitFor(
       "Open TikTok this time to be enabled",
@@ -385,19 +410,16 @@ test("tiktok: Open TikTok this time allows only this tab after the confirmation"
     await tiktokClick(tab, '[role="dialog"]', "Open TikTok this time");
     await tab.waitFor("the reload step", () => tiktokText(tab), (text) => text.includes("Reload this page to open TikTok."));
     await tiktokClick(tab, open, "Reload page");
-    await tab.waitFor("TikTok in this tab", () => tiktokUrl(tab), (url) => url === "https://www.tiktok.com/foryou");
-    await tab.waitForVisible("#tiktok-feed", true);
-    await tab.holdsFor("this tab stays on TikTok", async () =>
-      (await tiktokUrl(tab)) === "https://www.tiktok.com/foryou" && (await tab.isVisible("#tiktok-feed")),
-    );
+    await tab.waitFor("the TikTok feed after Still releases the page", () => tiktokFeedAfterDecision(tab), Boolean);
+    await tab.holdsFor("this tab stays on TikTok", () => tiktokFeedAfterDecision(tab));
     // A second tab is still closed.
     await other.goto("https://www.tiktok.com/foryou");
     await expectTiktokBlockedPage(other);
     // The first tab keeps its pass until it is closed: it can open TikTok again.
     await tab.goto("https://www.tiktok.com/foryou");
-    await tab.waitFor("TikTok again in this tab", () => tiktokUrl(tab), (url) => url === "https://www.tiktok.com/foryou");
-    await tab.waitForVisible("#tiktok-feed", true);
+    await tab.waitFor("the TikTok feed after reopening the allowed tab", () => tiktokFeedAfterDecision(tab), Boolean);
   } finally {
+    if (preload) await firefox.bidi.send("script.removePreloadScript", { script: preload });
     await other.close();
     await tab.close();
   }

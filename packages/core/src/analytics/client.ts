@@ -9,6 +9,7 @@ import {
   ANALYTICS_OS,
   ANALYTICS_BUILD_CHANNELS,
   ANALYTICS_PLANS,
+  type AnalyticsPlan,
   type AnalyticsEventName,
   type AnalyticsEventProps,
   type AnalyticsDevice,
@@ -101,9 +102,12 @@ export interface AnalyticsClientDeps {
     readonly os?: (typeof ANALYTICS_OS)[number];
     readonly build_channel?: (typeof ANALYTICS_BUILD_CHANNELS)[number];
     readonly rule_version?: string;
-    readonly plan?: (typeof ANALYTICS_PLANS)[number];
   };
-  /** Firefox checks its usage and purchase grants together immediately before delivery. */
+  /** Confirmed device plan now. A background host may wait for its bounded authority read.
+   * Unknown access omits the property. */
+  readonly plan?: (accountId: string | null | undefined) =>
+    AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
+  /** Firefox checks usage and purchase grants together for plans and paid checkout results. */
   readonly purchaseDataAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
@@ -475,12 +479,13 @@ export class AnalyticsClient {
         !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission))) return false;
       const identity = await this.identity();
       const state = await this.read();
+      const plan = this.deps.plan && state ? await this.eventPlan(state) : undefined;
       if (!identity || !state || !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission)) ||
         state.accountGeneration !== originalScope.accountGeneration || state.userId !== originalScope.subject ||
         state.accountRef !== originalScope.account || (state.userId === null ? state.anonIndex : null) !== originalScope.anonIndex) return false;
       return await this.post([{ ...receipt, permission: observation.permission,
         accountGeneration: state.accountGeneration,
-        properties: { ...receipt.properties, ...this.envelope(state, identity), signed_in: state.userId !== null },
+        properties: { ...receipt.properties, ...this.envelope(state, identity, plan), signed_in: state.userId !== null },
       }], observation.stamp.epoch, true) === "done";
     });
   }
@@ -1027,6 +1032,15 @@ export class AnalyticsClient {
     const permission = await this.readPermission();
     return permission ? { stamp, permission } : null;
   }
+
+  /** Collect checkout proof only under the current usage origin and any separate purchase grant. */
+  async observeCheckoutMeasurement(): Promise<AnalyticsObservation | null> {
+    if (!this.enabled) return null;
+    const observation = await this.observe();
+    if (!observation || (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant()))) return null;
+    return this.revive(observation);
+  }
+
   async observationCurrent(
     observation: Awaited<ReturnType<AnalyticsClient["captureObservation"]>>,
   ): Promise<boolean> {
@@ -1612,6 +1626,7 @@ export class AnalyticsClient {
   private envelope(
     state: ClientState,
     identity: AnalyticsIdentity,
+    plan?: AnalyticsPlan,
   ): Record<string, unknown> {
     const { surface, appVersion } = this.deps;
     return {
@@ -1629,9 +1644,7 @@ export class AnalyticsClient {
         ? { build_channel: this.deps.envelope.build_channel }
         : {}),
       ...(isVersion(this.deps.envelope?.rule_version) ? { rule_version: this.deps.envelope!.rule_version } : {}),
-      ...(this.deps.envelope?.plan && ANALYTICS_PLANS.includes(this.deps.envelope.plan)
-        ? { plan: this.deps.envelope.plan }
-        : {}),
+      ...(plan !== undefined && ANALYTICS_PLANS.includes(plan) ? { plan } : {}),
     };
   }
 
@@ -1647,20 +1660,14 @@ export class AnalyticsClient {
     const identity = await this.identity();
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
-    if (
-      !state ||
-      !this.isCurrent(requested) ||
-      !(await this.allowed(permission))
-    )
-      return;
+    if (!state || !this.isCurrent(requested)) return;
+    const plan = this.deps.plan ? await this.eventPlan(state) : undefined;
     const scope = options.checkoutScope;
     if (scope && (!this.confirmed || state.accountRef?.toLowerCase() !== scope.accountId.toLowerCase() ||
         !(await scope.current().catch(() => false)) ||
-        !this.isCurrent(requested) || !(await this.allowed(permission)))) return;
-    const { distinct_id: distinctId, ...common } = this.envelope(
-      state,
-      identity,
-    );
+        (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())))) return;
+    if (!this.isCurrent(requested) || !(await this.allowed(permission)) || !this.isCurrent(requested)) return;
+    const { distinct_id: distinctId, ...common } = this.envelope(state, identity, plan);
     const timestamp = this.timestamp(options);
     const queued = await this.push({
       event: name,
@@ -1672,6 +1679,28 @@ export class AnalyticsClient {
         : { ...props, ...common },
     }, options);
     return queued ? timestamp : undefined;
+  }
+
+  private async eventPlan(state: ClientState): Promise<AnalyticsPlan | undefined> {
+    // Capture once, before any host read. Undefined is an unconfirmed account, not signed out.
+    const account = this.heldAccount ?? (this.confirmed &&
+      (state.userId === null || state.accountRef !== null) ? state.accountRef : undefined);
+    try {
+      if (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())) return;
+      const plan = await this.deps.plan?.(account);
+      if (plan !== undefined && this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())) return;
+      return plan;
+    } catch {
+      // Access is unknown if its observation failed.
+    }
+  }
+
+  private async checkPurchaseDataGrant(): Promise<boolean> {
+    try {
+      return (await this.deps.purchaseDataAllowed?.()) === true;
+    } catch {
+      return false;
+    }
   }
 
   private scheduleFlush(): void {
@@ -1763,19 +1792,30 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
-    if (this.deps.purchaseDataAllowed && outbound.some(carriesCheckoutResult)) {
-      const permitted = !this.checkoutDataDropOwed && await this.deps.purchaseDataAllowed().catch(() => false);
+    const hasCheckoutResult = outbound.some(carriesCheckoutResult);
+    const hasPlan = outbound.some((event) => event.properties.plan !== undefined);
+    if (this.deps.purchaseDataAllowed && (hasCheckoutResult || hasPlan)) {
+      // One final Firefox read covers both usage and purchase data. Retrying an owed checkout
+      // downgrade also keeps this batch free of purchase data while the queue is repaired.
+      const permitted = !(hasCheckoutResult && this.checkoutDataDropOwed) &&
+        await this.checkPurchaseDataGrant();
       if (epoch !== this.epoch) return "retry";
       if (!permitted) {
-        this.checkoutDataDropOwed = true;
-        const queued = await this.loadQueue();
-        if (!queued || epoch !== this.epoch ||
-            !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
-        const persisted = await this.loadQueue();
-        if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
-        this.checkoutDataDropOwed = false;
-        outbound = withoutCheckoutResults(outbound);
-        if (!outbound.length) return "done";
+        if (hasCheckoutResult) {
+          this.checkoutDataDropOwed = true;
+          const queued = await this.loadQueue();
+          if (!queued || epoch !== this.epoch ||
+              !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
+          const persisted = await this.loadQueue();
+          if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
+          this.checkoutDataDropOwed = false;
+          outbound = withoutCheckoutResults(outbound);
+          if (!outbound.length) return "done";
+        }
+        if (hasPlan) {
+          outbound = outbound.map(({ properties: { plan: _plan, ...properties }, ...event }) =>
+            ({ ...event, properties }));
+        }
         if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
       }
     }

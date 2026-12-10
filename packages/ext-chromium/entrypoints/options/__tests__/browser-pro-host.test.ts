@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { unmount } from "svelte";
 import { FEATURE_REGISTRY, type AccessState, type BenefitAccessSnapshot } from "@still/shared-types";
 import { initialAccessSnapshot, ACCESS_BENEFITS } from "@still/core/entitlement";
+import { CONSENT_KEY, USAGE_PERMISSION_VERSION, type AnalyticsPermission } from "@still/core/analytics";
 import { browser, flush } from "../../../../core/src/ui/__tests__/committed-popup-host.fixtures.js";
 
 // The paid-tier browser Still Pro card over the actual options page, controller, App and
@@ -26,6 +27,7 @@ vi.mock("svelte", async original => {
 import OptionsApp from "../OptionsApp.svelte";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
 const CHECKOUT_URL = "https://checkout.fixture.invalid/session";
 
 beforeAll(async () => {
@@ -70,6 +72,17 @@ interface Fixture {
 
 async function host(options: Fixture = {}) {
   const f = await browser();
+  await chrome.storage.local.set({
+    [CONSENT_KEY]: {
+      schemaVersion: 1,
+      state: "granted",
+      origin: PERMISSION_ORIGIN,
+      version: USAGE_PERMISSION_VERSION,
+      generation: 1,
+      provider: { anonymousId: "44444444-4444-4444-8444-444444444444", deviceId: "55555555-5555-4555-8555-555555555555" },
+      purposes: { usage: true, email: true, ai: true },
+    } satisfies AnalyticsPermission,
+  });
   let snapshot = access(options.before ?? "verification_required");
   let after = options.after ?? "locked";
   let outcome = options.outcome ?? "not-entitled";
@@ -102,7 +115,8 @@ async function host(options: Fixture = {}) {
           if (outcome === "entitled") pending = null;
           return outcome;
         case "claimCheckoutCompletion":
-          if (measured || !options.paidOperation || message.operationId !== options.paidOperation || outcome !== "entitled")
+          if (measured || !options.paidOperation || message.operationId !== options.paidOperation ||
+              message.permissionOrigin !== PERMISSION_ORIGIN || outcome !== "entitled")
             return false;
           measured = true;
           if (message.returned === true) messages.push({
@@ -274,7 +288,7 @@ describe("paid-tier browser Still Pro card", () => {
     ]));
     expect(f.pending).toBeNull();
     expect(f.messages.find((message) => message.action === "claimCheckoutCompletion"))
-      .toMatchObject({ operationId, startedAt: expect.any(Number), returned: true });
+      .toMatchObject({ operationId, startedAt: expect.any(Number), returned: true, permissionOrigin: PERMISSION_ORIGIN });
     expect(JSON.stringify(results())).not.toContain(operationId);
     visibility("hidden");
     visibility("visible");

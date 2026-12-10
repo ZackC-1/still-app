@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, type FeatureId } from "@still/shared-types";
   import { DESKTOP_LAYOUT_ONLY_PRO } from "../../entitlement/access-policy.js";
   import { onDestroy } from "svelte";
   import type { AppleSettingsProps } from "./apple-settings-presentation.js";
@@ -23,6 +23,7 @@
     onServiceChange,
     onFeatureChange,
     sectionMemory,
+    proInterest,
     services,
     features,
     labels,
@@ -167,10 +168,10 @@
       sync.account?.status?.tone !== "failed",
   );
   let proSection: HTMLDivElement | undefined = $state();
-  function revealPro() {
+  function revealPro(_opener: HTMLElement, feature: FeatureId) {
     if (!proActionReady) return;
     if (platform === "mac") {
-      pro?.onBuy?.();
+      pro?.onBuy?.(feature);
       return;
     }
     const card = proSection?.querySelector<HTMLElement>(
@@ -260,6 +261,7 @@
     {onServiceChange}
     {onFeatureChange}
     {sectionMemory}
+    {proInterest}
     {services}
     {labels}
     features={supportedRows}

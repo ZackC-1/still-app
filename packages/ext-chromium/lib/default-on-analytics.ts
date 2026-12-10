@@ -7,6 +7,7 @@ import {
   versionedNotice,
   type ExtensionAnalyticsHost,
 } from "@still/core/analytics";
+import type { CheckoutAnalyticsScope } from "@still/core/sync";
 import { isExtensionPageSender } from "./session-messages.js";
 import { isFirefoxAndroid, type RuntimePlatform } from "./runtime-platform.js";
 import { firefoxDataGranted, type FirefoxDataCollectionApi } from "./data-permission.js";
@@ -41,15 +42,15 @@ const firefoxData = () => chrome.permissions as unknown as DataCollectionPermiss
 /** Prepare the privileged claim under the original permission after the worker's startup fence. */
 export async function prepareBrowserCheckoutMeasurement(
   host: ExtensionAnalyticsHost,
-  scope: { accountId: string; current: () => Promise<boolean>; returned: boolean },
-): Promise<(() => Promise<void>) | undefined> {
+  scope: CheckoutAnalyticsScope,
+): Promise<(() => Promise<void>) | "retire" | undefined> {
   const { client } = host;
-  const observed = client.observe();
+  const observed = client.observeCheckoutMeasurement();
   await host.waitForStartupAccount();
+  const observation = await client.revive(await observed);
+  if (!observation || observation.permission.origin !== scope.permissionOrigin) return "retire";
   if (!client.accountConfirmed || !await scope.current() ||
       (await client.accountInForce())?.toLowerCase() !== scope.accountId.toLowerCase()) return;
-  const observation = await client.revive(await observed);
-  if (!observation) return;
   const options = { observation, checkoutScope: scope };
   return async () => {
     if (scope.returned) await client.track("checkout_returned", { outcome: "success" }, options);
@@ -94,6 +95,7 @@ export function createDefaultOnBackgroundAnalytics(
     },
     config: deps.config,
     envelope: deps.envelope,
+    plan: deps.plan,
     purchaseDataAllowed: deps.isFirefox
       ? () => firefoxDataGranted(firefoxData, "purchase", { requireUsage: true })
       : undefined,

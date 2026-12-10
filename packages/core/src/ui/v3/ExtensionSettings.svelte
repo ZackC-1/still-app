@@ -39,6 +39,7 @@
     sync,
     pro,
     proHandoff,
+    proInterest,
     restore,
     onRestore,
     link,
@@ -252,6 +253,7 @@
     {features}
     {labels}
     {unsupportedText}
+    {proInterest}
     onProAction={proActionReady
       ? revealPro
       : handoffReady
@@ -306,7 +308,13 @@
     </div>
   {/if}
   {#if handoffReady}
-    <PopupProCard onOpen={openHandoff} appHandoff />
+    <PopupProCard
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openHandoff();
+      }}
+      appHandoff
+    />
   {:else if handoffChecking}
     <PopupProCard checking />
   {/if}

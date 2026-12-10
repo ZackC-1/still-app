@@ -129,11 +129,12 @@ export interface PersistedSlot<T> {
   set(value: T | null): Promise<void>;
 }
 
-/** The browser's latest unconsumed paid checkout proof, scoped to its live account session. */
+/** The browser's latest unconsumed paid checkout proof under its account session and sharing origin. */
 export interface CheckoutMeasurementRecord {
   readonly operationId: string;
   readonly accountId: string;
   readonly sessionId: string;
+  readonly permissionOrigin: string;
 }
 
 export interface CheckoutMeasurementStore {
@@ -141,6 +142,13 @@ export interface CheckoutMeasurementStore {
   wasReported(operationId: string): Promise<boolean>;
   /** Record the start timestamp without retaining the account/session, and clear the proof atomically. */
   consume(operationId: string, startedAt: number): Promise<void>;
+}
+
+export interface CheckoutAnalyticsScope {
+  readonly accountId: string;
+  readonly permissionOrigin: string;
+  readonly current: () => Promise<boolean>;
+  readonly returned: boolean;
 }
 
 export interface ExtensionSessionStores {
@@ -188,12 +196,11 @@ export interface ExtensionSessionDeps {
    * status, which sends no purchase data; the stored operation waits for a later completion.
    * Absent (every other host): always. */
   readonly mayCompleteCheckout?: () => Promise<boolean>;
-  /** Prepare analytics under the exact account/session before consuming the proof. */
-  readonly prepareCheckoutMeasurement?: (scope: {
-    accountId: string;
-    current: () => Promise<boolean>;
-    returned: boolean;
-  }) => Promise<(() => Promise<void>) | undefined>;
+  /** Analytics proof is optional and has its own queue, separate from purchase recovery. */
+  readonly checkoutAnalytics?: {
+    permissionOrigin(): Promise<string | null>;
+    prepare(scope: CheckoutAnalyticsScope): Promise<(() => Promise<void>) | "retire" | undefined>;
+  };
   /** Best-effort chrome.tabs.remove: teardown closes a recorded checkout tab — an open
    * pay.rev.cat tab still carries the previous identity. */
   readonly closeTab: (tabId: number) => Promise<void>;
@@ -264,7 +271,7 @@ export interface ExtensionSession {
    * "restore" IS a fresh authenticated reconcile — Web Billing has no store-side restore. */
   restore(): Promise<SessionReconcileOutcome>;
   createCheckout(): Promise<WebCheckoutOutcome>;
-  claimCheckoutCompletion?(operationId: string, startedAt: number, returned: boolean): Promise<boolean>;
+  claimCheckoutCompletion?(operationId: string, startedAt: number, returned: boolean, permissionOrigin: string): Promise<boolean>;
   signOut(): Promise<SignOutSessionOutcome>;
   deleteAccount(): Promise<DeleteAccountSessionOutcome>;
   /** Response-aware sibling; the retained action keeps its historical string contract. */
@@ -320,6 +327,12 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
   const serializeCheckout = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = checkoutLifecycle.then(operation, operation);
     checkoutLifecycle = result.then(() => {}, () => {});
+    return result;
+  };
+  let checkoutMeasurements: Promise<void> = Promise.resolve();
+  const serializeMeasurement = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = checkoutMeasurements.then(operation, operation);
+    checkoutMeasurements = result.then(() => {}, () => {});
     return result;
   };
 
@@ -442,17 +455,20 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
             if (completion.kind === "auth-required") return "auth-required" as const;
             if (completion.kind !== "observed" || completion.operationId !== operation.operationId) return "unknown" as const;
             const measurement = stores.checkoutMeasurement;
-            if (completion.terminal && completion.accessObserved && measurement) {
+            const analytics = deps.checkoutAnalytics;
+            if (completion.terminal && completion.accessObserved && measurement && analytics) {
               // The exact managed operation reached this paid terminal state. An ordinary
-              // entitlement answer, a restore, and other terminal states supply no such proof.
-              await attempt(async () => {
-                if (await measurement.wasReported(operation.operationId) || !await current()) return;
+              // entitlement answer supplies no proof. Start the consent read at observation time,
+              // and let the optional analytics write finish off the purchase recovery path.
+              const origin = analytics.permissionOrigin().catch(() => null);
+              void serializeMeasurement(() => attempt(async () => {
+                const permissionOrigin = await origin;
+                if (!permissionOrigin || await measurement.wasReported(operation.operationId) || !await current()) return;
                 await measurement.pending.set({
-                  operationId: operation.operationId, accountId: userId, sessionId: session.sessionId,
+                  operationId: operation.operationId, accountId: userId, sessionId: session.sessionId, permissionOrigin,
                 });
                 if (!await current()) await measurement.pending.set(null);
-              });
-              if (!await current()) return "unknown" as const;
+              }));
             }
             if (completion.terminal) await stores.checkoutOperation!.set(null);
             if (!await current()) return "unknown" as const;
@@ -633,9 +649,10 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
 
     restore: runReconcile,
 
-    async claimCheckoutCompletion(operationId, startedAt, returned) {
+    async claimCheckoutCompletion(operationId, startedAt, returned, permissionOrigin) {
       const measurement = stores.checkoutMeasurement;
-      if (!measurement || !isAccessUUID(operationId) || !Number.isFinite(startedAt) ||
+      const analytics = deps.checkoutAnalytics;
+      if (!measurement || !analytics || !isAccessUUID(operationId) || !isAccessUUID(permissionOrigin) || !Number.isFinite(startedAt) ||
           startedAt <= 0 || !auth.currentSettingsSession) return false;
       const generation = generations.capture();
       try {
@@ -646,23 +663,31 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
           return accountStatusTeardowns === 0 && generations.isCurrent(generation) &&
             latest?.userId === session.userId && latest.sessionId === session.sessionId;
         };
-        const matches = async () => {
+        const matchingProof = async () => {
           const record = readCheckoutMeasurement(await measurement.pending.get());
           return record?.operationId === operationId && record.accountId === session.userId &&
-            record.sessionId === session.sessionId;
+            record.sessionId === session.sessionId ? record : null;
         };
-        const prepare = deps.prepareCheckoutMeasurement;
-        if (!await matches()) return false;
+        await checkoutMeasurements;
+        const proof = await matchingProof();
+        if (proof?.permissionOrigin !== permissionOrigin) return false;
         // Analytics startup must not hold the queue used by functional purchase work.
-        const report = await prepare?.({ accountId: session.userId, returned, current });
-        if (prepare && !report) return false;
-        const claimed = await serializeCheckout(async () => {
-          if (!await matches() || await measurement.wasReported(operationId) || !await current()) return false;
+        const report = await analytics.prepare({
+          accountId: session.userId, permissionOrigin: proof.permissionOrigin, returned, current,
+        });
+        if (!report) return false;
+        const claimed = await serializeMeasurement(async () => {
+          if ((await matchingProof())?.permissionOrigin !== proof.permissionOrigin ||
+              await measurement.wasReported(operationId) || !await current()) return false;
+          if (report === "retire") {
+            await measurement.pending.set(null);
+            return false;
+          }
           await measurement.consume(operationId, startedAt);
           return true;
         });
-        if (!claimed || !await current()) return false;
-        if (report) await attempt(report);
+        if (!claimed || report === "retire" || !await current()) return false;
+        await attempt(report);
         return true;
       } catch { return false; }
     },
@@ -861,8 +886,11 @@ function readCheckoutMeasurement(value: unknown): CheckoutMeasurementRecord | nu
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (!isAccessUUID(record.operationId) || !isAccessUUID(record.accountId) ||
-      typeof record.sessionId !== "string") return null;
-  return { operationId: record.operationId, accountId: record.accountId, sessionId: record.sessionId };
+      typeof record.sessionId !== "string" || !isAccessUUID(record.permissionOrigin)) return null;
+  return {
+    operationId: record.operationId, accountId: record.accountId, sessionId: record.sessionId,
+    permissionOrigin: record.permissionOrigin,
+  };
 }
 
 function parseCheckoutOperation(value: unknown): CheckoutOperationRecord | null {

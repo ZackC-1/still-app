@@ -50,6 +50,7 @@ export {
   type CheckoutPendingRecord,
   type CheckoutOperationRecord,
   type CheckoutMeasurementRecord,
+  type CheckoutAnalyticsScope,
   type SessionReconcileOutcome,
   type NudgeOutcome,
   type ResumeOutcome,

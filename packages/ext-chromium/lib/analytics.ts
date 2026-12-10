@@ -1,13 +1,17 @@
 import {
   ANALYTICS_MESSAGE_KIND,
+  CONSENT_KEY,
   createExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   createStoredConsent,
+  readAnalyticsPermission,
   resolveAnalyticsIdentity,
+  USAGE_PERMISSION_VERSION,
   type AnalyticsConfig,
   type AnalyticsKeyValue,
   type AnalyticsSend,
   type ExtensionAnalyticsHost,
+  type ExtensionAnalyticsHostDeps,
   type SubjectDeps,
 } from "@still/core/analytics";
 import type { UiAnalytics } from "@still/core/ui";
@@ -59,6 +63,7 @@ export interface BackgroundAnalyticsDeps {
   readonly config: AnalyticsConfig;
   /** Packaged context; QA builds label every event build_channel "test" (buildChannelEnvelope). */
   readonly envelope?: { readonly build_channel: "test" };
+  readonly plan?: ExtensionAnalyticsHostDeps["plan"];
   readonly appVersion: string;
   readonly local: AnalyticsKeyValue;
   /** Where the queue waits: IndexedDB private to the background, never seen by content scripts. */
@@ -150,6 +155,34 @@ export function createBackgroundAnalytics(
 
 const defaultSend: AnalyticsSend = (message) =>
   Promise.resolve(chrome.runtime.sendMessage({ kind: ANALYTICS_MESSAGE_KIND, ...message }));
+
+export interface CheckoutReturnObservation {
+  readonly permissionOrigin: string;
+  reportUnknown(): void;
+}
+
+/** Keep a return under the usage permission in force before rechecking access. */
+export async function observeCheckoutReturn(isFirefox: boolean, send: AnalyticsSend = defaultSend): Promise<CheckoutReturnObservation | null> {
+  try {
+    const [stored, browserGranted] = await Promise.all([
+      chrome.storage.local.get(CONSENT_KEY),
+      isFirefox ? dataPermissions().contains(FIREFOX_DATA) : true,
+    ]);
+    const permission = readAnalyticsPermission(stored[CONSENT_KEY]);
+    if (!browserGranted || permission?.state !== "granted" || permission.version !== USAGE_PERMISSION_VERSION) return null;
+    return {
+      permissionOrigin: permission.origin,
+      reportUnknown() {
+        void send({
+          action: "track", name: "checkout_returned", props: { outcome: "unknown" },
+          expectedPermissionOrigin: permission.origin,
+        }).catch(() => {});
+      },
+    };
+  } catch {
+    return null;
+  }
+}
 
 /** The popup/options side: messages to the background, and Firefox's prompt inside the tap. */
 export function createPageAnalytics(isFirefox: boolean, send: AnalyticsSend = defaultSend): UiAnalytics {

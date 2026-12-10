@@ -39,6 +39,7 @@ export interface AppAnalyticsDeps {
   readonly permission?: () => Promise<AnalyticsPermission | null>;
   readonly privacyPolicy?: AnalyticsPrivacyPolicy;
   readonly envelope?: AnalyticsClientDeps["envelope"];
+  readonly plan?: AnalyticsClientDeps["plan"];
   readonly commitPermission?: (enabled: boolean) => Promise<void>;
   /** Web view storage for the queue and markers (localStorage, or memory when refused). */
   readonly store: AnalyticsKeyValue;
@@ -161,6 +162,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
         permission: deps.permission,
         privacyPolicy: deps.privacyPolicy,
         envelope: deps.envelope,
+        plan: deps.plan,
         fetch: deps.fetch ?? ((...args) => fetch(...args)),
         now: deps.now ?? Date.now,
         uuid: deps.uuid ?? (() => crypto.randomUUID()),

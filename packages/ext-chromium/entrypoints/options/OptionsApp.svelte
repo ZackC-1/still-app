@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { App } from "@still/core/ui";
-  import { committedToggleReporter, createExtensionUiController } from "@still/core/ui";
+  import { committedToggleReporter, createExtensionUiController, proInterestReporter } from "@still/core/ui";
   import type {
     CommittedPopupBinding,
   } from "@still/core/ui";
@@ -18,7 +18,7 @@
   import { emailConsent } from "../../lib/email-consent.js";
   import { extensionNoticePermissions, extensionNoticeStorage, watchEmailPermissionNotice } from "../../lib/data-permission.js";
   import { surfaceGuidance } from "../../lib/surface-guidance.js";
-  import { createPageAnalytics } from "../../lib/analytics.js";
+  import { createPageAnalytics, observeCheckoutReturn } from "../../lib/analytics.js";
   import { modernSettingsRuntime } from "../../lib/modern-settings-runtime.js";
   import { observeDirectControls } from "@still/core/ui/v3/direct-control-observer";
   import { reportDirectControl } from "../../lib/invitation-client.js";
@@ -92,6 +92,7 @@
   let phone = $derived(settingsPhone(Boolean(import.meta.env.FIREFOX), platformAnswer));
   const onRestore = purchase ? restoreHandler(controller) : undefined;
   const onCommittedPopupToggle = committedToggleReporter(analytics, "options");
+  const proInterest = proInterestReporter(analytics, "options");
   // V3 builds load the settings page through a wrapper that adds the site access warning
   // (ISS-0037): InformationalProSettings in paid-tier builds, otherwise RestoreSettings with its
   // free-period "Restore purchase" link (owner decisions 62 and 73; bound only where the build has
@@ -118,8 +119,12 @@
               browserProPage ??= pages.createBrowserProPage({
                 controller,
                 access: committedPopupBinding,
+                proInterest,
                 ...(purchase
-                  ? { flow: { checkout: purchase.checkout, analytics, permission: purchase.dataPermission } }
+                  ? { flow: {
+                      checkout: purchase.checkout, analytics, permission: purchase.dataPermission,
+                      observeCheckoutReturn: () => observeCheckoutReturn(Boolean(import.meta.env.FIREFOX)),
+                    } }
                   : {}),
               });
             module.bindBrowserProPage(browserProPage);
@@ -181,6 +186,7 @@
           loadSettings,
           help,
           sectionMemory,
+          proInterest,
           features,
           phone,
           // The Still Pro value list waits for Firefox's device answer (ISS-0032).

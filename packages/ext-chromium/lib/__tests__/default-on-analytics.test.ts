@@ -15,7 +15,7 @@ import {
   withCheckoutAnalytics,
   type AnalyticsKeyValue,
 } from "@still/core/analytics";
-import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, type BackgroundAnalyticsDeps } from "../analytics.js";
+import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, observeCheckoutReturn, type BackgroundAnalyticsDeps } from "../analytics.js";
 import { createDefaultOnBackgroundAnalytics, prepareBrowserCheckoutMeasurement } from "../default-on-analytics.js";
 
 // A V3 build: the default-on basis is compiled in (core build-basis.ts reads the build flags).
@@ -49,6 +49,7 @@ function setup(
     local?: ReturnType<typeof memory>;
     issueSubject?: BackgroundAnalyticsDeps["issueSubject"];
     reportPurchases?: () => void;
+    plan?: BackgroundAnalyticsDeps["plan"];
     production?: boolean;
   } = {},
 ) {
@@ -74,6 +75,7 @@ function setup(
     uuid: () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
     issueSubject: over.issueSubject,
     reportPurchases: over.reportPurchases,
+    plan: over.plan,
   };
   const bg = factory(deps, RUNTIME_ID, ORIGIN);
   const send = (message: Record<string, unknown>) =>
@@ -247,20 +249,21 @@ it("a cold worker prepares its checkout claim after confirming the original acco
   const earlier = setup(createDefaultOnBackgroundAnalytics, { issueSubject });
   await earlier.send({ action: "identify", userId: account });
   expect(earlier.bg.client.accountConfirmed).toBe(true);
+  const permissionOrigin = earlier.permission()!.origin;
   const t = setup(createDefaultOnBackgroundAnalytics, { issueSubject, local: earlier.local });
   let answer!: (value: string) => void;
   t.bg.onStart(new Promise<string>((resolve) => { answer = resolve; }));
   try {
     const prepared = vi.fn();
     const pending = prepareBrowserCheckoutMeasurement(t.bg, {
-      accountId: account, returned: true, current: async () => true,
+      accountId: account, permissionOrigin, returned: true, current: async () => true,
     }).then(report => { prepared(); return report; });
     await t.settle();
     expect(prepared).not.toHaveBeenCalled();
     answer(account);
     const report = await pending;
     expect(report).toBeTypeOf("function");
-    await report?.();
+    if (typeof report === "function") await report();
     await t.bg.client.flush();
     expect(t.sent().slice(-2)).toEqual(["checkout_returned", "purchase_completed"]);
     expect(t.bodies()).toContain(subject);
@@ -269,6 +272,33 @@ it("a cold worker prepares its checkout claim after confirming the original acco
   } finally {
     t.bg.stop();
     earlier.bg.stop();
+  }
+});
+
+it("keeps an unknown return under the usage origin from before the access read", async () => {
+  const t = setup(createDefaultOnBackgroundAnalytics);
+  vi.stubGlobal("chrome", { storage: { local: { get: async (key: string) => ({ [key]: t.local.data[key] }) } } });
+  try {
+    t.bg.onStart(null);
+    await t.bg.flushWhenReady();
+    const previous = await observeCheckoutReturn(false, t.send);
+    expect(previous?.permissionOrigin).toBe(t.permission()?.origin);
+    await t.send({ action: "setSharing", enabled: false });
+    expect(await observeCheckoutReturn(false, t.send)).toBeNull();
+    await t.send({ action: "setSharing", enabled: true });
+    previous?.reportUnknown();
+    await t.settle();
+    await t.bg.flushWhenReady();
+    expect(t.sent()).not.toContain("checkout_returned");
+    const current = await observeCheckoutReturn(false, t.send);
+    current?.reportUnknown();
+    await t.settle();
+    await t.bg.flushWhenReady();
+    expect(t.sent()).toContain("checkout_returned");
+    expect(t.bodies()).toContain('"outcome":"unknown"');
+  } finally {
+    t.bg.stop();
+    vi.unstubAllGlobals();
   }
 });
 
@@ -291,6 +321,33 @@ describe("V3 Firefox: follows the optional technicalAndInteraction permission", 
       expect(t.sent()).toEqual(["checkout_returned"]);
       expect(t.bodies()).toContain('"outcome":"unknown"');
       expect(t.bodies()).not.toContain('"outcome":"success"');
+    } finally {
+      t.bg.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads the plan only inside analytics for a device with both Firefox grants", async () => {
+    const grants = ["technicalAndInteraction"];
+    const getAll = vi.fn(async () => ({ data_collection: [...grants] }));
+    const plan = vi.fn(() => "free" as const);
+    vi.stubGlobal("chrome", { permissions: { getAll } });
+    const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: true, plan });
+    try {
+      t.bg.onStart(null);
+      await t.bg.flushWhenReady();
+      expect(getAll).not.toHaveBeenCalled();
+
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.sent()).toContain("opened");
+      expect(plan).not.toHaveBeenCalled();
+      expect(t.bodies()).not.toContain('"plan"');
+
+      grants.push("financialAndPaymentInfo");
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.bodies()).toContain('"plan":"free"');
     } finally {
       t.bg.stop();
       vi.unstubAllGlobals();
