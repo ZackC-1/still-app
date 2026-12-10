@@ -1,5 +1,6 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { jsonResponse } from "./store.ts";
+import { refusingFence } from "./auth.ts";
 import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import type { ManagedCheckout, ChargeRefund } from "./managed-checkout.ts";
 import type { CheckoutEnvironment, PurchaseOperation } from "./purchase-operation-store.ts";
@@ -171,7 +172,7 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
       await checkout.billing.recoverUnknownCheckout(identity, Date.parse(operation.creation_started_at!));
     // Unknown outcomes keep their existing claim; hint IDs cannot bind unverified provider rows.
     if (recovery.sessionId !== hint.id) return reply(502);
-    const response = await processManagedCheckout(operation, recovery, checkout, { authorize: () => Promise.resolve(true), canGrant: () => Promise.resolve(false) });
+    const response = await processManagedCheckout(operation, recovery, checkout, refusingFence);
     if (!response.ok) return reply(502);
     const result = await response.json();
     return reply(result.status === "recovery_required" || recovery.status === "unknown" ? 502 : 200);
