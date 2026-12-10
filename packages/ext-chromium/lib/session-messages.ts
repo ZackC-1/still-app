@@ -201,6 +201,7 @@ export interface SessionMessageSender {
   readonly id?: string;
   readonly url?: string;
   readonly tab?: unknown;
+  readonly incognito?: boolean;
 }
 
 /** Popup/options pages (including embedded options) are privileged; page content scripts are not. */
@@ -226,6 +227,8 @@ export function createSessionMessageRouter(
 ): SessionMessageListener {
   return (message, sender, sendResponse) => {
     if (!isSessionRequest(message) || !isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (message.action === "claimCheckoutCompletion" && (sender.incognito === true ||
+        (typeof sender.tab === "object" && (sender.tab as { incognito?: boolean } | null)?.incognito === true))) return false;
     void dispatchSession(session, message).then(sendResponse).catch(() => {});
     return true;
   };

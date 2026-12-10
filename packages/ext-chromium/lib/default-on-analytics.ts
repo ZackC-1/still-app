@@ -5,7 +5,6 @@ import {
   createExtensionAnalyticsHost,
   resolveAnalyticsIdentity,
   versionedNotice,
-  type AnalyticsClient,
   type ExtensionAnalyticsHost,
 } from "@still/core/analytics";
 import { isExtensionPageSender } from "./session-messages.js";
@@ -39,16 +38,23 @@ interface DataCollectionPermissions {
 
 const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions & FirefoxDataCollectionApi;
 
-/** Called by the privileged claim, while its original functional account and session still bind. */
-export async function reportBrowserCheckout(
-  client: AnalyticsClient,
+/** Prepare the privileged claim under the original permission after the worker's startup fence. */
+export async function prepareBrowserCheckoutMeasurement(
+  host: ExtensionAnalyticsHost,
   scope: { accountId: string; current: () => Promise<boolean>; returned: boolean },
-): Promise<void> {
-  const observation = await client.captureObservation();
+): Promise<(() => Promise<void>) | undefined> {
+  const { client } = host;
+  const observed = client.observe();
+  await host.waitForStartupAccount();
+  if (!client.accountConfirmed || !await scope.current() ||
+      (await client.accountInForce())?.toLowerCase() !== scope.accountId.toLowerCase()) return;
+  const observation = await client.revive(await observed);
   if (!observation) return;
   const options = { observation, checkoutScope: scope };
-  if (scope.returned) await client.track("checkout_returned", { outcome: "success" }, options);
-  await client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, options);
+  return async () => {
+    if (scope.returned) await client.track("checkout_returned", { outcome: "success" }, options);
+    await client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, options);
+  };
 }
 
 export function createDefaultOnBackgroundAnalytics(

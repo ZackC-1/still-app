@@ -138,6 +138,8 @@ export interface ExtensionAnalyticsHost {
   onActivity(observation?: Observation): void;
   /** Terminal host teardown, including owned startup/send timers and pending authority. */
   stop(): void;
+  /** Wait for the existing bounded startup account check. */
+  waitForStartupAccount(): Promise<void>;
   /** Flush after the start's account check has settled (the alarm handler). */
   flushWhenReady(): Promise<void>;
   /** Identify the install, and once per account have the server attach the email. */
@@ -919,6 +921,7 @@ export function createExtensionAnalyticsHost(
         await requestFlushIfNeeded();
       })().catch(() => {});
     },
+    waitForStartupAccount: waitForStart,
     async flushWhenReady() {
       if (stopped) return;
       await waitForStart();

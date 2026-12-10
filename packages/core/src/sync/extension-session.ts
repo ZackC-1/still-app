@@ -188,12 +188,12 @@ export interface ExtensionSessionDeps {
    * status, which sends no purchase data; the stored operation waits for a later completion.
    * Absent (every other host): always. */
   readonly mayCompleteCheckout?: () => Promise<boolean>;
-  /** Admit this claimed outcome under the exact account/session. Never report authority to a page. */
-  readonly reportCheckoutMeasurement?: (scope: {
+  /** Prepare analytics under the exact account/session before consuming the proof. */
+  readonly prepareCheckoutMeasurement?: (scope: {
     accountId: string;
     current: () => Promise<boolean>;
     returned: boolean;
-  }) => Promise<void>;
+  }) => Promise<(() => Promise<void>) | undefined>;
   /** Best-effort chrome.tabs.remove: teardown closes a recorded checkout tab — an open
    * pay.rev.cat tab still carries the previous identity. */
   readonly closeTab: (tabId: number) => Promise<void>;
@@ -646,17 +646,23 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
           return accountStatusTeardowns === 0 && generations.isCurrent(generation) &&
             latest?.userId === session.userId && latest.sessionId === session.sessionId;
         };
-        const claimed = await serializeCheckout(async () => {
+        const matches = async () => {
           const record = readCheckoutMeasurement(await measurement.pending.get());
-          if (!record || record.operationId !== operationId || record.accountId !== session.userId ||
-              record.sessionId !== session.sessionId || await measurement.wasReported(operationId) ||
-              !await current()) return false;
+          return record?.operationId === operationId && record.accountId === session.userId &&
+            record.sessionId === session.sessionId;
+        };
+        const prepare = deps.prepareCheckoutMeasurement;
+        if (!await matches()) return false;
+        // Analytics startup must not hold the queue used by functional purchase work.
+        const report = await prepare?.({ accountId: session.userId, returned, current });
+        if (prepare && !report) return false;
+        const claimed = await serializeCheckout(async () => {
+          if (!await matches() || await measurement.wasReported(operationId) || !await current()) return false;
           await measurement.consume(operationId, startedAt);
           return true;
         });
         if (!claimed || !await current()) return false;
-        const report = deps.reportCheckoutMeasurement;
-        if (report) await attempt(() => report({ accountId: session.userId, returned, current }));
+        if (report) await attempt(report);
         return true;
       } catch { return false; }
     },

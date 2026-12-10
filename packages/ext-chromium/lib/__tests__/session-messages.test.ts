@@ -110,6 +110,16 @@ describe("session protocol registry", () => {
     expect(session.setCheckoutPending).toHaveBeenCalledWith({ startedAt: 1, tabId: 2 });
   });
 
+  it.each([{ incognito: true }, { tab: { incognito: true } }])(
+    "refuses checkout analytics claims from private extension pages (%j)", (privateSender) => {
+      const session = sessionStub();
+      const router = createSessionMessageRouter(session, "still", "chrome-extension://still/");
+      const request = requests.find(({ action }) => action === "claimCheckoutCompletion");
+      expect(router(request, { id: "still", url: "chrome-extension://still/options.html", ...privateSender }, vi.fn())).toBe(false);
+      expect(session.claimCheckoutCompletion).not.toHaveBeenCalled();
+    },
+  );
+
   it("returns each action's registry-owned unavailable answer without a session", async () => {
     const router = createSessionMessageRouter(null, "still", "chrome-extension://still/");
     for (const request of requests) {

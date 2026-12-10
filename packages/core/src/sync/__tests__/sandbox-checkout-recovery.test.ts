@@ -104,6 +104,28 @@ describe("scoped paid checkout measurement", () => {
     expect(await h.stores.checkoutMeasurement.pending.get()).toBeNull();
   });
 
+  it("keeps the paid proof until the worker can prepare analytics", async () => {
+    const preparing = deferred<(() => Promise<void>) | undefined>();
+    const entered = deferred<void>();
+    const report = vi.fn(async () => {});
+    const prepareCheckoutMeasurement = vi.fn().mockImplementationOnce(() => {
+      entered.resolve();
+      return preparing.promise;
+    }).mockResolvedValueOnce(report);
+    const h = harness({ accountId: accountA, operationId }, { prepareCheckoutMeasurement });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+    expect(await h.session.reconcile()).toBe("entitled");
+    const cold = h.session.claimCheckoutCompletion?.(operationId, 100, true);
+    await entered.promise;
+    expect(h.measured.has(operationId)).toBe(false);
+    preparing.resolve(undefined);
+    expect(await cold).toBe(false);
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, false)).toBe(true);
+    expect(h.measured.get(operationId)).toBe(100);
+    expect(report).toHaveBeenCalledOnce();
+  });
+
   it.each(["paid_verified", "imported", "closed_unpaid", "refunded"])(
     "an entitled account with a %s operation has no verified checkout outcome", async (status) => {
       const h = harness({ accountId: accountA, operationId });

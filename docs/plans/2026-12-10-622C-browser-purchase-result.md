@@ -21,12 +21,15 @@ server record remains the source for verified sales.
   session. Closed-unpaid, refunded and unrelated operations supply no completion proof.
 - The background claims the exact operation once under the existing checkout queue. Two pages
   reopening the same operation at different times cannot both report success in that browser
-  session. The worker admits both paid events under the matched account and session. A claim
+  session. The worker waits for its existing startup account check before claiming the proof,
+  and admits both paid events under the matched account and session. A claim
   clears the proof and retains the operation's start-time marker without account or session IDs.
   Sign-out, account deletion and account replacement also clear unclaimed proof.
 - An inconclusive return remains unknown. A later committed ownership observation or focus of
   an already-owned page can claim the same verified operation locally, without another checkout
-  check. Restore and pre-existing ownership supply no completion.
+  check. If existing reconciliation supplies no paid proof while the original page can claim it,
+  the return stays unknown and there is no completion event. Restore and pre-existing ownership
+  supply no completion.
 - Firefox checks its purchase grant at observation and delivery. Revocation drops completion
   and persists the downgrade of a queued successful return to unknown before trying delivery.
   A failed request cannot restore the withdrawn data when the grant returns.
@@ -35,6 +38,7 @@ server record remains the source for verified sales.
 
 Focused managed checkout and analytics delivery suites passed 166 tests. The browser Settings,
 message protocol and permission suites passed 262 tests. The worker analytics suite passed 52
-tests after the scoped admission regression was added. Typecheck passed. Workspace and browser
-gates are in progress. Device confirmation is an owner check.
+tests with scoped admission. The cold-start and private-window regressions passed in reruns of
+143 core and 61 browser tests. Lint and the root Node suites passed. Workspace and browser gates
+are in progress. Device confirmation is an owner check.
 Visual references are unavailable on this machine.

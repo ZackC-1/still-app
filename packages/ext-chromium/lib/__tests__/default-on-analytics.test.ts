@@ -16,7 +16,7 @@ import {
   type AnalyticsKeyValue,
 } from "@still/core/analytics";
 import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, type BackgroundAnalyticsDeps } from "../analytics.js";
-import { createDefaultOnBackgroundAnalytics, reportBrowserCheckout } from "../default-on-analytics.js";
+import { createDefaultOnBackgroundAnalytics, prepareBrowserCheckoutMeasurement } from "../default-on-analytics.js";
 
 // A V3 build: the default-on basis is compiled in (core build-basis.ts reads the build flags).
 vi.mock("../../../core/src/analytics/build-basis.js", () => ({ USAGE_ON_BY_DEFAULT_BUILD: true }));
@@ -240,19 +240,35 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
   });
 });
 
-it("a worker reports its claimed checkout only under the proved account", async () => {
-  const t = setup(createDefaultOnBackgroundAnalytics);
+it("a cold worker prepares its checkout claim after confirming the original account", async () => {
   const account = "11111111-1111-4111-8111-111111111111";
   const subject = "22222222-2222-4222-8222-222222222222";
+  const issueSubject = vi.fn(async () => ({ state: "active" as const, subject }));
+  const earlier = setup(createDefaultOnBackgroundAnalytics, { issueSubject });
+  await earlier.send({ action: "identify", userId: account });
+  expect(earlier.bg.client.accountConfirmed).toBe(true);
+  const t = setup(createDefaultOnBackgroundAnalytics, { issueSubject, local: earlier.local });
+  let answer!: (value: string) => void;
+  t.bg.onStart(new Promise<string>((resolve) => { answer = resolve; }));
   try {
-    await t.bg.client.confirm(subject, { accountId: account, quiet: true });
-    await reportBrowserCheckout(t.bg.client, { accountId: account, returned: true, current: async () => true });
+    const prepared = vi.fn();
+    const pending = prepareBrowserCheckoutMeasurement(t.bg, {
+      accountId: account, returned: true, current: async () => true,
+    }).then(report => { prepared(); return report; });
+    await t.settle();
+    expect(prepared).not.toHaveBeenCalled();
+    answer(account);
+    const report = await pending;
+    expect(report).toBeTypeOf("function");
+    await report?.();
     await t.bg.client.flush();
     expect(t.sent().slice(-2)).toEqual(["checkout_returned", "purchase_completed"]);
     expect(t.bodies()).toContain(subject);
     expect(t.bodies()).not.toContain(account);
+    expect(issueSubject).toHaveBeenCalledTimes(1);
   } finally {
     t.bg.stop();
+    earlier.bg.stop();
   }
 });
 
