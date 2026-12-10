@@ -9,8 +9,9 @@ import type { DataPermission } from "@still/core/ui/data-permission";
 
 // The Chrome and Firefox settings page's Still Pro card in paid-tier builds (owner decisions,
 // 10 October 2026): Buy without a price on this surface (the checkout page shows it), a working
-// Restore, and an access re-check whenever the page is shown. Imported only by the lazily loaded
-// InformationalProSettings wrapper, which only builds compiled with the paid tier on can load.
+// Restore, and an access re-check whenever the page is shown. Imported by the lazily loaded paid
+// Settings chunk (browser-pro-page.svelte.ts, the page-lived flow), which only builds compiled with
+// the paid tier on can load.
 //
 // Authority stays where it was: what the card shows as Still Pro comes from the committed access
 // observation (`access.states`), never from a reconcile's own answer. Free blocking, free sync and
@@ -184,9 +185,7 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
 export type BrowserProController = Pick<
   UiController,
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
-> &
-  // The price step the card hands the sign-in panel (#613 D); the flow below never uses it.
-  Partial<Pick<UiController, "offerPriceStep" | "withdrawPriceStep" | "closePriceStep" | "priceStep" | "priceStepFor">>;
+>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
@@ -273,14 +272,15 @@ export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
 });
 
 /**
- * The card's host flow. Re-checks (the scoped reconcile plus a fresh access read, shared with the
- * page-open check) run when an account signs in here, when the page is shown or focused again, on
- * Restore, after a checkout that the server says is already owned, and to renew a visible "known
- * none", before it lapses or once it has gone stale. When that renewal cannot reach the server
- * (the browser offline or just back online) the known none is kept and renewed once it is back.
- * Buy asks the background's existing createCheckout, which opens the hosted checkout; the
- * purchase completes on the next re-check (normally when this page is shown again). A result that
- * arrives after the account changed, or after `stop`, is dropped.
+ * The Settings page's Still Pro flow (one per options page since #625). Re-checks (the scoped
+ * reconcile plus a fresh access read, shared with the page-open check) run when an account signs in
+ * here, when the page is shown or focused again, on Restore, after a checkout that the server says
+ * is already owned, and to renew a visible "known none", before it lapses or once it has gone
+ * stale. When that renewal cannot reach the server (the browser offline or just back online) the
+ * known none is kept and renewed once it is back. Buy asks the background's existing
+ * createCheckout, which opens the hosted checkout; the purchase completes on the next re-check
+ * (normally when this page is shown again). A result that arrives after the account changed, or
+ * after `stop`, is dropped.
  */
 export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserProState) => void) {
   const now = deps.now ?? (() => Date.now());
@@ -581,8 +581,8 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
         }
         return;
       }
-      // Stopped with the account unchanged (the Settings card was rebuilt while the tab opened):
-      // the tab is kept and recorded, so the rebuilt card resumes waiting for it (#613 D).
+      // Stopped with the account unchanged (the page's view was destroyed while the tab opened):
+      // the tab is kept and recorded in the shared pending record (#613 D).
       if (!ours || ticket !== generation) {
         // While the tab opened, a sign-out or account switch purged the record, or another
         // settings page replaced it: this tab must not outlive its account or go unrecorded.
@@ -662,7 +662,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   networkTarget?.addEventListener("online", onOnline);
 
   return {
-    /** Feed every account and access change; the card calls this from its reactive effect. */
+    /** Feed every account and access change; the page calls this from its observe effect. */
     observe(next: BrowserProObservation): void {
       if (stopped) return;
       const previous = seen;
@@ -715,23 +715,6 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     },
     buy(): void {
       void buy();
-    },
-    /**
-     * A Settings card rebuilt while the price step shows (#613 D) starts a new flow, and its first
-     * observation is not an account change: re-check the account if this flow has not (the check
-     * is shared with any already in flight), and resume waiting for a checkout this account
-     * already has open (the shared pending record), rather than offering Get Still Pro again.
-     */
-    resume(): void {
-      if (stopped || seen?.userId == null) return;
-      const ticket = generation;
-      if (!state.accountChecked) void recheck();
-      void pendingStore.read().then((existing) => {
-        if (stopped || ticket !== generation || state.purchase !== "idle") return;
-        if (typeof existing?.startedAt !== "number") return;
-        checkoutReturn = visible() ? "owed" : "away";
-        set({ purchase: "waiting" });
-      });
     },
     /** The failed state's "Try again": ask the background again, then Buy if it still may. */
     retry(): void {

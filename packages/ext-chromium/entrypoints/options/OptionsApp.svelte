@@ -26,6 +26,7 @@
   import { runtimePlatformAnswerFor, type RuntimePlatform } from "../../lib/runtime-platform.js";
   import { settingsFeatures, settingsPhone } from "../../lib/settings-features.js";
   import { browser } from "wxt/browser";
+  import type { BrowserProPage } from "../../lib/browser-pro-page.svelte.js";
 
   let optionsRoot: HTMLElement;
   onMount(() => {
@@ -70,8 +71,17 @@
   // Firefox: a withdrawn email permission signed the account out of sync; say so (data-permission.ts).
   if (import.meta.env.FIREFOX)
     controller.addTeardown(watchEmailPermissionNotice(controller, extensionNoticeStorage(), extensionNoticePermissions()));
-  // This page owns its controller: stop the account poll when the page's view is destroyed.
-  onDestroy(() => controller.dispose());
+  // Paid-tier builds only: the page's one browser Pro flow (#625), created by the lazy paid
+  // Settings loader the first time it runs and kept across card remounts.
+  let browserProPage: BrowserProPage | undefined;
+  let destroyed = false;
+  // This page owns its controller and its browser Pro flow: stop them when the page's view is
+  // destroyed.
+  onDestroy(() => {
+    destroyed = true;
+    browserProPage?.stop();
+    controller.dispose();
+  });
   // Phone surfaces hide the switches that cannot act there (lib/settings-features.ts): drawn as
   // phone rows until Firefox's own answer says desktop, however late. Chromium draws every row.
   let platformAnswer = $state<RuntimePlatform | null>(null);
@@ -98,16 +108,23 @@
       import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true") &&
     PAID_TIER_ENABLED && settingsRuntime.atomicLocal
     ? () =>
-        import("./InformationalProSettings.svelte").then((module) => {
-          // Paid-tier builds only (this branch folds away otherwise): the Still Pro card's Buy,
-          // Restore and re-checks over this page's controller and the existing checkout seam.
-          module.bindBrowserPro(
-            purchase
-              ? { controller, checkout: purchase.checkout, analytics, permission: purchase.dataPermission }
-              : undefined,
-          );
-          return module;
-        })
+        Promise.all([import("./InformationalProSettings.svelte"), import("../../lib/browser-pro-page.svelte.js")])
+          .then(([module, pages]) => {
+            // Paid-tier builds only (this branch folds away otherwise): the Still Pro card's Buy,
+            // Restore and re-checks over this page's controller and the existing checkout seam,
+            // created once per page (a card remount reloads settings, never the flow). App loads
+            // settings only with a committed binding; a page destroyed meanwhile creates none.
+            if (!destroyed && committedPopupBinding)
+              browserProPage ??= pages.createBrowserProPage({
+                controller,
+                access: committedPopupBinding,
+                ...(purchase
+                  ? { flow: { checkout: purchase.checkout, analytics, permission: purchase.dataPermission } }
+                  : {}),
+              });
+            module.bindBrowserProPage(browserProPage);
+            return module;
+          })
     : v3Settings
     ? () =>
         import("./RestoreSettings.svelte").then((module) => {

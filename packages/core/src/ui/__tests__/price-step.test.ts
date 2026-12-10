@@ -1,16 +1,16 @@
 // #613 D (purchase review board, 8 Dec 2026): on the Chrome and Firefox Settings page, a purchase
 // sign-in that completes in the panel turns the same panel into the price step, so one click opens
-// checkout. Only a host that offers a price step gets one (the browser Settings card); every other
-// sign-in closes on success as before. The browser-side state table (which status the button has,
-// and when the panel closes) is pinned against the real options page in ext-chromium's
-// browser-pro-host.test.ts; this suite pins the shared panel and the controller.
+// checkout. Only a page that supplies a price-step port gets one (the browser options page's
+// page-lived Pro flow, #625); every other sign-in closes on success as before. The browser-side
+// state table (which status the button has, and when the panel closes) is the browser offer
+// verdict's table test in ext-chromium, and the real options page pins it in
+// browser-pro-host.test.ts; this suite pins the shared panel and the controller, with a fake port.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { DEFAULT_SETTINGS } from "@still/shared-types";
 import App from "../App.svelte";
 import {
-  PRICE_STEP_REOFFER_MS,
   UiController,
   type SignInPriceStep,
   type SignInPurpose,
@@ -21,6 +21,7 @@ import { STRINGS } from "../strings.js";
 import { SettingsCache } from "../../storage/cache.js";
 import { InMemoryStorageAdapter } from "../../storage/adapter.js";
 import { codeAuth } from "./support/controller-fixtures.js";
+import { fakePriceStepPort } from "./support/price-step-port.svelte.js";
 
 afterEach(cleanup);
 
@@ -65,7 +66,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("a purchase sign-in turns the same panel into the price step: heading, price row, button, note, Cancel", async () => {
     const { c } = setup();
     const offered = step();
-    c.offerPriceStep(offered);
+    c.priceStepPort = fakePriceStepPort(offered);
     const dialog = await signInThroughPanel(c, "purchase");
     expect(c.userId).toBe("user-1");
     // The same panel element: the content swapped, the panel never closed and reopened.
@@ -92,7 +93,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("Get Still Pro calls the buy path synchronously inside the click", async () => {
     const { c } = setup();
     const offered = step();
-    c.offerPriceStep(offered);
+    c.priceStepPort = fakePriceStepPort(offered);
     const dialog = await signInThroughPanel(c, "purchase");
     const buy = within(dialog).getByRole("button", { name: "Get Still Pro" });
     // fireEvent.click dispatches synchronously: the call has happened before anything is awaited,
@@ -104,7 +105,8 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("while Still is checking: same words, disabled and busy, focus on the heading; waiting: Waiting for checkout…", async () => {
     const { c } = setup();
     const checking = step({ status: "checking" });
-    c.offerPriceStep(checking);
+    const port = fakePriceStepPort(checking);
+    c.priceStepPort = port;
     const dialog = await signInThroughPanel(c, "purchase");
     const button = () => dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
     expect(button().textContent?.trim()).toBe("Get Still Pro");
@@ -113,7 +115,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     expect(document.activeElement).toBe(within(dialog).getByRole("heading", { name: "Get Still Pro" }));
     fireEvent.click(button());
     expect(checking.buy).not.toHaveBeenCalled();
-    c.priceStep = { ...checking, status: "waiting" };
+    port.set({ ...checking, status: "waiting" });
     await tick();
     expect(button().textContent?.trim()).toBe("Waiting for checkout…");
     expect(button().disabled).toBe(true);
@@ -125,7 +127,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     fireEvent.click(button());
     expect(checking.buy).not.toHaveBeenCalled();
     // Back without paying: the button is enabled again.
-    c.priceStep = { ...checking, status: "ready" };
+    port.set({ ...checking, status: "ready" });
     await tick();
     expect(button().textContent?.trim()).toBe("Get Still Pro");
     expect(button().disabled).toBe(false);
@@ -133,7 +135,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
 
   it("with no configured price the row shows the terms alone", async () => {
     const { c } = setup();
-    c.offerPriceStep(step({ price: undefined }));
+    c.priceStepPort = fakePriceStepPort(step({ price: undefined }));
     const dialog = await signInThroughPanel(c, "purchase");
     expect(dialog.querySelector(".price-amount")).toBeNull();
     expect(dialog.querySelector(".price-row")?.textContent?.trim()).toBe("One-time payment · Lifetime access");
@@ -145,7 +147,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     ["the dimmed area", () => fireEvent.click(screen.getByRole("button", { name: STRINGS.auth.dismissLabel }))],
   ] as const)("%s closes the price step, keeps the account signed in and reports no abandoned sign-in", async (_name, close) => {
     const { c, events } = setup();
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     const dialog = await signInThroughPanel(c, "purchase");
     expect(events).toContain("signed_in");
     await close(dialog);
@@ -158,7 +160,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
 
   it.each(["sync", "restore"] as const)("a %s sign-in closes on success as before, even where a price step is offered", async (purpose) => {
     const { c } = setup();
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     await signInThroughPanel(c, purpose);
     expect(c.userId).toBe("user-1");
     expect(c.priceStep).toBeNull();
@@ -172,9 +174,40 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("a purchase sign-in whose port offers no step right now closes on success as before", async () => {
+    const { c, events } = setup();
+    c.priceStepPort = fakePriceStepPort(null);
+    await signInThroughPanel(c, "purchase");
+    expect(c.userId).toBe("user-1");
+    expect(c.priceStepFor).toBeNull();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(events).not.toContain("sign_in_abandoned");
+  });
+
+  it("a step the port withdraws leaves the panel at once, and after closePriceStep it does not come back when the port offers one again", async () => {
+    const { c, events } = setup();
+    const port = fakePriceStepPort(step());
+    c.priceStepPort = port;
+    await signInThroughPanel(c, "purchase");
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+    port.set(null);
+    await tick();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The page's close effect makes the close stick.
+    c.closePriceStep();
+    port.set(step());
+    await tick();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(c.userId).toBe("user-1");
+    expect(events).not.toContain("sign_in_abandoned");
+  });
+
   it("a sign-out closes it", async () => {
     const { c } = setup();
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     await signInThroughPanel(c, "purchase");
     expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
     await c.signOut();
@@ -183,95 +216,24 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  // The race review's residual risk: the Settings card can be rebuilt while it shows (its settings
-  // read again, as when a sign-in pulls synced settings). The step belongs to the panel's one slot,
-  // not to one copy of the card.
-  it("a card rebuilt while the step shows takes it over, in the same panel, without moving focus", async () => {
-    const { c } = setup();
-    const first = step();
-    c.offerPriceStep(first);
-    const dialog = await signInThroughPanel(c, "purchase");
-    const focused = document.activeElement;
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      // The old copy goes away first: the step holds, busy and inert.
-      c.withdrawPriceStep(first);
-      await tick();
-      const held = dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
-      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
-      expect(held.disabled).toBe(true);
-      expect(held.getAttribute("aria-busy")).toBe("true");
-      expect(dialog.querySelector(".price-amount")?.textContent).toBe("$9.99");
-      fireEvent.click(held);
-      expect(first.buy).not.toHaveBeenCalled();
-      // The rebuilt copy offers its own step and takes the panel over.
-      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS - 1);
-      const second = step();
-      c.offerPriceStep(second);
-      await tick();
-      expect(c.priceStep).toBe(second);
-      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBe(dialog);
-      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS);
-      await tick();
-      expect(c.priceStep).toBe(second);
-      expect(document.activeElement).toBe(focused);
-      fireEvent.click(dialog.querySelector<HTMLButtonElement>("button.price-buy")!);
-      expect(second.buy).toHaveBeenCalledTimes(1);
-      // A copy that already lost the slot cannot withdraw the new one.
-      c.withdrawPriceStep(first);
-      expect(c.priceStep).toBe(second);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("a withdrawn step that no card offers again closes after the re-offer wait", async () => {
-    const { c, events } = setup();
-    const offered = step();
-    c.offerPriceStep(offered);
-    await signInThroughPanel(c, "purchase");
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      c.withdrawPriceStep(offered);
-      await tick();
-      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
-      vi.advanceTimersByTime(PRICE_STEP_REOFFER_MS);
-      await tick();
-      expect(c.priceStep).toBeNull();
-      expect(screen.queryByRole("dialog")).toBeNull();
-      expect(events).not.toContain("sign_in_abandoned");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  // Re-review P3a: an account change from any path (another tab included) closes the step at
-  // once, even while it is held for a card being rebuilt.
+  // Re-review P3a: an account change from any path (another tab included) closes the step at once.
   it.each([
     ["another account", "user-2"],
     ["a sign-out seen from another tab", null],
-  ] as const)("while held for a rebuilt card, %s closes it at once", async (_name, next) => {
+  ] as const)("%s closes it at once", async (_name, next) => {
     const { c } = setup();
-    const offered = step();
-    c.offerPriceStep(offered);
+    c.priceStepPort = fakePriceStepPort(step());
     await signInThroughPanel(c, "purchase");
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      c.withdrawPriceStep(offered);
-      await tick();
-      expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
-      c.userId = next;
-      await tick();
-      expect(c.priceStep).toBeNull();
-      expect(screen.queryByRole("dialog")).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(screen.getByRole("dialog", { name: "Get Still Pro" })).toBeTruthy();
+    c.userId = next;
+    await tick();
+    expect(c.priceStep).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("the same account seen again leaves the step alone", async () => {
     const { c } = setup();
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     await signInThroughPanel(c, "purchase");
     c.userId = "user-1";
     await tick();
@@ -283,11 +245,12 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("checking → ready moves focus from the heading to Get Still Pro, once", async () => {
     const { c } = setup();
     const checking = step({ status: "checking" });
-    c.offerPriceStep(checking);
+    const port = fakePriceStepPort(checking);
+    c.priceStepPort = port;
     const dialog = await signInThroughPanel(c, "purchase");
     const heading = within(dialog).getByRole("heading", { name: "Get Still Pro" });
     expect(document.activeElement).toBe(heading);
-    c.priceStep = { ...checking, status: "ready" };
+    port.set({ ...checking, status: "ready" });
     await tick();
     const buy = dialog.querySelector<HTMLButtonElement>("button.price-buy")!;
     expect(document.activeElement).toBe(buy);
@@ -296,11 +259,12 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("checking → ready leaves focus where the person put it", async () => {
     const { c } = setup();
     const checking = step({ status: "checking" });
-    c.offerPriceStep(checking);
+    const port = fakePriceStepPort(checking);
+    c.priceStepPort = port;
     const dialog = await signInThroughPanel(c, "purchase");
     const cancel = within(dialog).getByRole("button", { name: "Cancel" });
     cancel.focus();
-    c.priceStep = { ...checking, status: "ready" };
+    port.set({ ...checking, status: "ready" });
     await tick();
     expect(document.activeElement).toBe(cancel);
   });
@@ -320,7 +284,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
     expect(c.priceStep).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
     // The card arriving later shows nothing unasked.
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     await tick();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(events).not.toContain("sign_in_abandoned");
@@ -329,7 +293,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
   it("a restored purchase code entry verified after the card offers a step continues to it", async () => {
     const { c } = setup();
     c.rehydrateCodeEntry({ email: "buyer@still.test", requestedAt: Date.now(), purpose: "purchase" });
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     await tick();
     const dialog = screen.getByRole("dialog", { name: "Sign In to get Still Pro" });
     await fireEvent.input(within(dialog).getByLabelText(STRINGS.codeAuth.codeLabel), { target: { value: "123456" } });
@@ -340,7 +304,7 @@ describe("the price step in the sign-in panel (#613 D)", () => {
 
   it("a cancelled purchase sign-in leaves no price step behind for a later one", async () => {
     const { c, events } = setup();
-    c.offerPriceStep(step());
+    c.priceStepPort = fakePriceStepPort(step());
     c.openSignIn("purchase");
     await tick();
     c.dismissSignIn();

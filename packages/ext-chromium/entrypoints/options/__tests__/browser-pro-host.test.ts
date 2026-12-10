@@ -743,6 +743,13 @@ describe("the price step after a purchase sign-in (#613 D)", () => {
     await closed();
     await within(await region()).findByText("The purchase wasn’t confirmed.");
     expect(f.tabsCreate).not.toHaveBeenCalled();
+    // A close sticks (#625): Try again on the card opens checkout, and the price step stays closed
+    // while the page's flow waits for it.
+    f.set({ checkout: { kind: "checkout-url", url: CHECKOUT_URL } });
+    await fireEvent.click(within(await region()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(f.tabsCreate).toHaveBeenCalledWith({ url: CHECKOUT_URL }));
+    await flush();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it.each([

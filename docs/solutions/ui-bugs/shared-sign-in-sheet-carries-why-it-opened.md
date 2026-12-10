@@ -57,10 +57,12 @@ An ordinary hyphen-minus is a line-break opportunity, so "6-digit" may split at 
   (`UiController.emailNoticeOnEmailStep`; the notice sits between the email field and Send code,
   and the sheet records the agreement from that click, so `signIn` still refuses a programmatic
   caller), and a purchase sign-in that completes on the browser Settings page turns the same panel
-  into the price step (`offerPriceStep`, offered only by `InformationalProSettings`; App.svelte keeps
-  the sheet mounted while `priceStep` is set). Closing the price step goes through
-  `closePriceStep`, never `sign_in_abandoned`. Sync and Restore sign-ins keep the separate step and
-  close on success.
+  into the price step. Since #625 the step comes from the options page's page-lived Pro flow
+  (`lib/browser-pro-page.svelte.ts`), which sets the controller's `priceStepPort` once per page, so
+  a rebuilt Still Pro card no longer disturbs it; `priceStep` is a read of that port while
+  `priceStepFor` is set, and App.svelte keeps the sheet mounted while it is non-null. Closing the
+  price step goes through `closePriceStep`, never `sign_in_abandoned`. Sync and Restore sign-ins
+  keep the separate step and close on success.
 - Copy uses `SIX_DIGIT` (`"6‑digit"`, a non-breaking hyphen). Every bundled Inter (the web font,
   the design-system font and the Apple app's font) maps U+2011 to its `hyphennobreak` glyph, so no
   nowrap span is needed.
@@ -75,8 +77,11 @@ An ordinary hyphen-minus is a line-break opportunity, so "6-digit" may split at 
   `startUpgrade` and `reSignInFromCheckout` to `"purchase"`.
 - `browser-pro-host.test.ts`: the real options page, signed out, Get Still Pro shows "Sign In to
   get Still Pro" (with its notice, since #613) without the optional line (it failed before the
-  fix); reloaded at the code step, the sheet keeps that heading. Since #613 it also runs every row
-  of the price step's state table; `price-step-firefox-host.test.ts` covers the Firefox build.
+  fix); reloaded at the code step, the sheet keeps that heading. Since #613 it also runs the price
+  step on the real page; `price-step-firefox-host.test.ts` covers the Firefox build. Since #625 the
+  price step's state table is the browser offer verdict's table test
+  (`lib/__tests__/browser-offer-verdict.test.ts`), and `browser-pro-page.test.ts` pins one flow
+  and one port per page across card remounts.
 - `copy-audit-rules.test.ts` fails on a plain "6-digit" in any user-visible source (core UI, both
   extensions, the Apple web view and the owner page) and pins the Apple purchase copy.
 - `tests/playwright/sign-in-six-digit-nowrap.spec.ts` (configured lane) sweeps the Settings page

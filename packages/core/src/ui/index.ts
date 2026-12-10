@@ -24,6 +24,7 @@ export type {
   UsageSharingState,
   SignInPurpose,
   SignInPriceStep,
+  PriceStepPort,
 } from "./controller.svelte.js";
 export {
   RESEND_COOLDOWN_MS,

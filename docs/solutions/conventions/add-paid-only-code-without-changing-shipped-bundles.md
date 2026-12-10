@@ -63,8 +63,10 @@ new shared chunk. The shipped chunk and the entry that names it then change. The
 the browser Still Pro card imported the free-period Restore flow (`browser-settings-restore`). That
 changed `RestoreSettings` and the options entry in the V3 store-shaped build. Keep paid-only lazy
 chunks to modules that are either theirs alone or already in a chunk shared with the entry
-(`lib/__tests__/browser-pro.test.ts` pins this for the card). Before treating a difference as
-shipped behaviour, check which files reference a changed chunk.
+(`lib/__tests__/browser-pro.test.ts` pins this for the card). Since #625 the same test also pins
+the paid Settings chunk's two newer modules, the page-lived flow (`browser-pro-page.svelte.ts`) and
+its pure offer verdict (`browser-offer-verdict.ts`). Before treating a difference as shipped
+behaviour, check which files reference a changed chunk.
 
 ## Verification
 
