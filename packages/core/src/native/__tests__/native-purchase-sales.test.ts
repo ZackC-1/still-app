@@ -21,6 +21,8 @@ it.runIf(process.platform === "darwin")("native executor holds unknown/off sales
   const decision = readFileSync(join(root, "apps/apple/StillKit/Sources/StillKit/PurchaseDecision.swift"), "utf8");
   const boundary = readFileSync(join(root, "apps/apple/StillKit/Sources/StillKit/NativeSalesPurchaseBoundary.swift"), "utf8");
   const catalog = readFileSync(join(root, "apps/apple/StillKit/Sources/StillKit/ApplePurchaseCatalog.swift"), "utf8");
+  const warmupRules = readFileSync(join(root, "apps/apple/StillKit/Sources/StillKit/ApplePurchaseWarmup.swift"), "utf8");
+  const warmupCache = readFileSync(join(root, "apps/apple/StillKit/Sources/StillKit/ApplePurchaseWarmupCache.swift"), "utf8");
   const harness = `import Foundation
 import os
 struct NativeVerifiedAppleRevocation {}
@@ -77,6 +79,8 @@ final class Purchases {
 typealias CustomerInfo = Bool
 ${decision}
 ${boundary}
+${warmupRules}
+${warmupCache}
 @MainActor final class Executor {
   enum Outcome: Equatable { case purchased, cancelled, pending, unavailable, staleIdentity, refused, failed(String) }
   static let sdkRefusalCodes: [RevenueCat.ErrorCode] = [
@@ -89,6 +93,20 @@ ${boundary}
   var historicalOwned = false
   var policy: ProductPolicyRuntime?
   struct ReceiptRead { let status: ReceiptStatus; var conclusive = true }
+  struct PreparedPurchase {
+    let identity: StoreIdentityObservation
+    let preflightRead: ReceiptRead
+    let package: Package
+    let before: (Bool, String?)
+    let ticket: WarmupTicket
+    let timer: PurchaseStepTimer
+  }
+  lazy var warmup = ApplePurchaseWarmupCache(readIdentity: { nil }, readOwnership: { nil }, clock: PurchaseClock.nowNs)
+  func storeIdentity() -> StoreIdentityObservation? { warmup.identity() }
+  func forgetWarmedPurchaseChecks() { warmup.forget() }
+  static func monotonicNs() -> UInt64 { PurchaseClock.nowNs() }
+  static func logTiming(_ timer: inout PurchaseStepTimer, _ stop: PurchaseTimingStop) {}
+  static func preChargeTransaction() async -> (Bool, String?) { (true, nil) }
   var lastReceiptRead = ReceiptRead(status: .noSignal)
   func refreshReceiptStatus(onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptStatus {
     lastReceiptRead = ReceiptRead(status: receiptOwned || historicalOwned ? .entitled : .noSignal)
