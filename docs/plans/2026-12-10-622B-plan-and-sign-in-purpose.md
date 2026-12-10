@@ -36,8 +36,9 @@ that cross account replacement or a new session for the same account.
 The Firefox permission boundary and background analytics suites passed all 107 tests after
 moving the grant check into the analytics factory. Typecheck, lint, the root Node suites, the
 default build and Safari extension manifest lint passed. The low-worker core suite passed
-6,435 tests and reproduced only the existing macOS native purchase harness failure. Remaining
-package and browser verification is required before merge. Existing App Store and Chrome
+6,435 tests and reproduced only the existing macOS native purchase harness failure tracked by
+#628. The final noncore run passed the owner tools, app webview, Chromium and Safari package
+suites. Browser verification is required before merge. Existing App Store and Chrome
 declarations already list the applicable category. Firefox's optional purchase-data entry covers
 the plan. Confirm store forms and publish the privacy page before release. Event delivery on
 physical devices is owner verification. Visual references are unavailable on this machine.
