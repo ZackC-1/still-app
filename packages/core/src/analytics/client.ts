@@ -9,6 +9,7 @@ import {
   ANALYTICS_OS,
   ANALYTICS_BUILD_CHANNELS,
   ANALYTICS_PLANS,
+  type AnalyticsPlan,
   type AnalyticsEventName,
   type AnalyticsEventProps,
   type AnalyticsDevice,
@@ -101,8 +102,13 @@ export interface AnalyticsClientDeps {
     readonly os?: (typeof ANALYTICS_OS)[number];
     readonly build_channel?: (typeof ANALYTICS_BUILD_CHANNELS)[number];
     readonly rule_version?: string;
-    readonly plan?: (typeof ANALYTICS_PLANS)[number];
   };
+  /** Confirmed device plan now. A background host may wait for its bounded authority read.
+   * Unknown access omits the property. */
+  readonly plan?: (accountId: string | null | undefined) =>
+    AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
+  /** A host with a separate purchase-data grant checks it at admission and dispatch. */
+  readonly planAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
   readonly uuid: () => string;
@@ -458,12 +464,13 @@ export class AnalyticsClient {
         !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission))) return false;
       const identity = await this.identity();
       const state = await this.read();
+      const plan = this.deps.plan && state ? await this.eventPlan(state) : undefined;
       if (!identity || !state || !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission)) ||
         state.accountGeneration !== originalScope.accountGeneration || state.userId !== originalScope.subject ||
         state.accountRef !== originalScope.account || (state.userId === null ? state.anonIndex : null) !== originalScope.anonIndex) return false;
       return await this.post([{ ...receipt, permission: observation.permission,
         accountGeneration: state.accountGeneration,
-        properties: { ...receipt.properties, ...this.envelope(state, identity), signed_in: state.userId !== null },
+        properties: { ...receipt.properties, ...this.envelope(state, identity, plan), signed_in: state.userId !== null },
       }], observation.stamp.epoch, true) === "done";
     });
   }
@@ -1595,6 +1602,7 @@ export class AnalyticsClient {
   private envelope(
     state: ClientState,
     identity: AnalyticsIdentity,
+    plan?: AnalyticsPlan,
   ): Record<string, unknown> {
     const { surface, appVersion } = this.deps;
     return {
@@ -1612,9 +1620,7 @@ export class AnalyticsClient {
         ? { build_channel: this.deps.envelope.build_channel }
         : {}),
       ...(isVersion(this.deps.envelope?.rule_version) ? { rule_version: this.deps.envelope!.rule_version } : {}),
-      ...(this.deps.envelope?.plan && ANALYTICS_PLANS.includes(this.deps.envelope.plan)
-        ? { plan: this.deps.envelope.plan }
-        : {}),
+      ...(plan !== undefined && ANALYTICS_PLANS.includes(plan) ? { plan } : {}),
     };
   }
 
@@ -1630,16 +1636,10 @@ export class AnalyticsClient {
     const identity = await this.identity();
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
-    if (
-      !state ||
-      !this.isCurrent(requested) ||
-      !(await this.allowed(permission))
-    )
-      return;
-    const { distinct_id: distinctId, ...common } = this.envelope(
-      state,
-      identity,
-    );
+    if (!state || !this.isCurrent(requested)) return;
+    const plan = this.deps.plan ? await this.eventPlan(state) : undefined;
+    if (!this.isCurrent(requested) || !(await this.allowed(permission))) return;
+    const { distinct_id: distinctId, ...common } = this.envelope(state, identity, plan);
     const timestamp = this.timestamp(options);
     const queued = await this.push({
       event: name,
@@ -1651,6 +1651,28 @@ export class AnalyticsClient {
         : { ...props, ...common },
     }, options);
     return queued ? timestamp : undefined;
+  }
+
+  private async eventPlan(state: ClientState): Promise<AnalyticsPlan | undefined> {
+    // Capture once, before any host read. Undefined is an unconfirmed account, not signed out.
+    const account = this.heldAccount ?? (this.confirmed &&
+      (state.userId === null || state.accountRef !== null) ? state.accountRef : undefined);
+    try {
+      if (this.deps.planAllowed && !(await this.checkPlanGrant())) return;
+      const plan = await this.deps.plan?.(account);
+      if (plan !== undefined && this.deps.planAllowed && !(await this.checkPlanGrant())) return;
+      return plan;
+    } catch {
+      // Access is unknown if its observation failed.
+    }
+  }
+
+  private async checkPlanGrant(): Promise<boolean> {
+    try {
+      return (await this.deps.planAllowed?.()) === true;
+    } catch {
+      return false;
+    }
   }
 
   private scheduleFlush(): void {
@@ -1677,7 +1699,7 @@ export class AnalyticsClient {
     const state = await this.read();
     if (!state || epoch !== this.epoch) return "retry";
     const oldest = this.deps.now() - MAX_EVENT_AGE_MS;
-    const outbound = batch.flatMap((event) => {
+    let outbound = batch.flatMap((event) => {
       if (!samePermission(event.permission ?? null, permission) || (!isAppClientEvent(event.event) &&
         !(canonicalApple && ["purchase_recorded", "purchase_refunded"].includes(event.event)))) return [];
       const props = event.properties;
@@ -1742,6 +1764,17 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
+    if (this.deps.planAllowed && outbound.some((event) => event.properties.plan !== undefined)) {
+      // In Firefox this final browser permission read covers both usage and purchase data. If
+      // either was withdrawn while the consent record was being read, send no plan. With the
+      // sensitive property removed, re-check ordinary usage consent once more for the rest.
+      if (!(await this.checkPlanGrant())) {
+        if (!samePermission(permission, await this.readPermission())) return "retry";
+        outbound = outbound.map(({ properties: { plan: _plan, ...properties }, ...event }) =>
+          ({ ...event, properties }));
+      }
+      if (epoch !== this.epoch) return "retry";
+    }
     const host = this.deps.config.host!.trim().replace(/\/+$/, "");
     // Every request is bounded, and abandonable: switching sharing off aborts it (cancel), so a
     // stuck network can never hold the queue, the switch, or anything behind them.

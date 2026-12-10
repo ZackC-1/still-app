@@ -1,7 +1,7 @@
 import { sharedSyncSession } from "./shared-sync-session.js";
 import { mount } from "svelte";
 import { readAppleBackendProfile, createAppleFulfillmentTransport } from "./backend-profile.js";
-import { PAID_TIER_ENABLED } from "@still/shared-types";
+import { PAID_TIER_ENABLED, type BenefitAccessSnapshot } from "@still/shared-types";
 import type { AppleProHostDeps } from "@still/core/ui/v3/apple-pro-host";
 import type { ApplePurchaseLinkAuthority } from "@still/core/sync";
 import { createClient, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
@@ -31,7 +31,7 @@ import {
 } from "@still/core/native";
 import { isAccessUUID, packagedAccessTrust } from "@still/core/entitlement";
 import { bindTextScale } from "@still/core/ui/v3/text-scale";
-import { buildChannelEnvelope, createAppAnalytics, createDefaultOnAppAnalytics, supabaseSubjectIssuer, type AnalyticsKeyValue, type SubjectDeps } from "@still/core/analytics";
+import { analyticsPlanForAccess, buildChannelEnvelope, createAppAnalytics, createDefaultOnAppAnalytics, supabaseSubjectIssuer, type AnalyticsKeyValue, type SubjectDeps } from "@still/core/analytics";
 import {
   SupabaseAuthPort,
   SupabaseBackendPort,
@@ -106,6 +106,7 @@ let appleAnalyticsRequest: import("@still/core/analytics").AppAnalyticsDeps["pur
 // the one control (no one-time notice since 2026-10-12), per ADR 0004; the Safari extension
 // follows the App Group permission. Every 2.x build folds appleSettingsMode to "legacy", so this
 // choice folds to createAppAnalytics, byte-for-byte.
+let readAnalyticsAccess: (() => BenefitAccessSnapshot) | undefined;
 const analytics = (appleSettingsMode !== "legacy" ? createDefaultOnAppAnalytics : createAppAnalytics)({
   bridge,
   config: {
@@ -113,6 +114,10 @@ const analytics = (appleSettingsMode !== "legacy" ? createDefaultOnAppAnalytics 
     host: import.meta.env.VITE_POSTHOG_HOST,
   },
   envelope: buildChannelEnvelope(import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL),
+  ...(PAID_TIER_ENABLED && appleSettingsMode !== "legacy" ? { plan: () => {
+    const access = readAnalyticsAccess?.();
+    if (access) return analyticsPlanForAccess(access);
+  } } : {}),
   store: storageKeyValue(safeStorage()),
   identifyOnServer: () => identifyOnServer?.() ?? Promise.resolve(),
   purchaseRequest: (body, account, signal, current) => appleAnalyticsRequest?.(body, account, signal, current) ?? Promise.resolve(null),
@@ -476,6 +481,7 @@ async function mountAppleSettings(adapter: WKWebViewStorageAdapter): Promise<voi
     hydration: cache.whenHydrated(),
     ...(launchLocalVerification ? { pendingLocalVerification: launchLocalVerification } : {}),
   });
+  readAnalyticsAccess = () => authority.entitlement.currentAccessSnapshot();
   try {
     mount(AppleSettingsHost, {
       target: document.getElementById("app")!,
@@ -499,6 +505,7 @@ async function mountAppleSettings(adapter: WKWebViewStorageAdapter): Promise<voi
       },
     });
   } catch (error) {
+    readAnalyticsAccess = undefined;
     authority.stop();
     throw error;
   }

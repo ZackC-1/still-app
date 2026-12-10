@@ -45,10 +45,12 @@ export interface FirefoxDataCollectionApi {
 export async function firefoxDataGranted(
   api: () => Pick<FirefoxDataCollectionApi, "getAll"> | undefined,
   kind: DataPermissionKind,
+  options?: { readonly requireUsage?: boolean },
 ): Promise<boolean> {
   try {
-    const all = await api()?.getAll();
-    return Array.isArray(all?.data_collection) && all.data_collection.includes(FIREFOX_DATA_TYPES[kind]);
+    const granted = (await api()?.getAll())?.data_collection;
+    return Array.isArray(granted) && granted.includes(FIREFOX_DATA_TYPES[kind]) &&
+      (!options?.requireUsage || granted.includes("technicalAndInteraction"));
   } catch {
     return false;
   }

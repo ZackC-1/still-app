@@ -907,7 +907,7 @@ export class UiController {
    * continuations, "restore" from a signed-out Restore purchase, "link" from the Apple app's
    * "Link Still Pro to your account", otherwise settings sync. */
   openSignIn(purpose: SignInPurpose = "sync"): void {
-    if (!this.signInOpen) this.track("sign_in_opened", {});
+    if (!this.signInOpen) this.track("sign_in_opened", { purpose });
     this.signInPurpose = purpose;
     this.signInOpen = true;
   }

@@ -7,6 +7,7 @@ import {
   isDeviceClass,
   privacyPolicyReady,
   readAnalyticsPermission,
+  analyticsPlanForAccess,
   type AnalyticsDevice,
   type AnalyticsConfig,
   type AnalyticsKeyValue,
@@ -14,6 +15,7 @@ import {
   type ExtensionAnalyticsHostDeps,
   type MessageSender,
 } from "@still/core/analytics";
+import { parseNativeBenefitReply } from "./native-benefits.js";
 import type { UiAnalytics } from "@still/core/ui";
 
 // Product analytics for the Safari extension (iPhone and Mac), over core's shared extension host.
@@ -60,6 +62,7 @@ export interface SafariAnalyticsDeps extends Pick<
   ExtensionAnalyticsHostDeps,
   "permission" | "privacyPolicy" | "envelope" | "subjects"
 > {
+  readonly reportPlan?: boolean;
   readonly config: AnalyticsConfig;
   readonly appVersion: string;
   readonly sendNative: SendNative;
@@ -92,6 +95,25 @@ export interface SafariBackgroundAnalytics {
 function accountOf(reply: unknown): string | null | undefined {
   const status = (reply as { accountSyncStatus?: unknown } | null)?.accountSyncStatus;
   return status === null ? null : parseAccountSyncStatus(status)?.accountId;
+}
+
+interface NativeAccessScope {
+  readonly accountId: string | null;
+  readonly sessionId: string | null;
+  readonly generation: number;
+}
+
+/** Read only the scope from the existing native access lane. The identifiers remain local. */
+function accessScopeOf(reply: unknown): NativeAccessScope | null {
+  const envelope = (reply as { entitlement?: unknown } | null)?.entitlement;
+  if (typeof envelope !== "string") return null;
+  const value = JSON.parse(envelope) as { ok?: unknown; record?: Record<string, unknown> } | null;
+  if (value?.ok !== true || !value.record) return null;
+  const { generation, accountId, sessionId } = value.record;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return null;
+  if (accountId == null && sessionId == null) return { accountId: null, sessionId: null, generation };
+  if (!isAnalyticsId(accountId) || !isAnalyticsId(sessionId)) return null;
+  return { accountId: accountId.toLowerCase(), sessionId: sessionId.toLowerCase(), generation };
 }
 
 export function createSafariBackgroundAnalytics(
@@ -195,6 +217,24 @@ export function createSafariBackgroundAnalytics(
     privacyPolicy: deps.privacyPolicy,
     permission,
     envelope: deps.envelope,
+    plan: deps.reportPlan ? async (accountId) => {
+      if (accountId === undefined) return;
+      return (await bounded(async () => {
+        // The authority's account and session can change while a native reply is in flight.
+        // Compare the projection's generation against the bound scope on both sides of the read.
+        const readScope = async () => accessScopeOf(await deps.sendNative({ kind: "getAccess" }));
+        const before = await readScope();
+        if (!before || before.accountId !== accountId || stopped) return;
+        const access = parseNativeBenefitReply(await deps.sendNative({ kind: "getBenefitAccess" }));
+        if (access.generation !== before.generation || stopped) return;
+        const after = await readScope();
+        if (after?.accountId !== before.accountId || after.sessionId !== before.sessionId ||
+            after.generation !== before.generation || stopped) return;
+        const displayed = accountOf(await deps.sendNative({ kind: "getAccountSyncStatus" }));
+        const displayedAccount = displayed === null ? null : displayed?.toLowerCase();
+        if (!stopped && displayedAccount === accountId) return analyticsPlanForAccess(access);
+      })) ?? undefined;
+    } : undefined,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of
     // the background); the first check reads again after the native context read.
     consent: async () => {

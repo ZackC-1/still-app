@@ -232,3 +232,17 @@ The owner approved `site_section_opened` with a closed `site` list of YouTube, I
 Facebook, and the existing `where` values. It records a deliberate open of a row in Still.
 Closing or restoring a row is excluded. TikTok has no expandable row. This describes a Still
 control and contains no browsing data.
+
+## Device plan in usage events (owner decision, 2026-12-10)
+
+The owner approved reporting `plan` from the device's confirmed Still Pro access at event
+admission: `pro` for purchased access, `grandfathered` for legacy protection and `free` for
+confirmed missing access. Uncertain access omits the property. Only the trusted event host supplies
+it. Firefox requires the optional financial and payment information grant for any plan, including
+`free`. The Safari extension declares Purchase History for Analytics for this property.
+
+## Sign-in purpose (owner decision, 2026-12-10)
+
+The owner approved `purpose` on `sign_in_opened`, with the closed values `sync`, `purchase`,
+`restore` and `link`. It reports the Still flow that opened the sheet, without the email or
+other sign-in inputs.
