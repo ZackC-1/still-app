@@ -521,6 +521,7 @@ describe("Settings events", () => {
     render(AppleSettings, { props: {
       ...props,
       platform,
+      sync: { onSignIn: props.sync.onSignIn },
       proInterest: proInterestReporter({ track }, "app"),
       pro: { ownership: "none", channel: "ready", offer: { price: "$9.99" }, onBuy },
       help: { ...props.help, onSafariSetup: vi.fn() },
