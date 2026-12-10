@@ -1,5 +1,12 @@
-import { assertEquals } from "@std/assert";
-import { withAuthenticatedUser } from "./auth.ts";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import {
+  accountFence,
+  narrowFence,
+  pairedFence,
+  refusingFence,
+  tokenOnlyFence,
+  withAuthenticatedUser,
+} from "./auth.ts";
 import { signHs256 } from "./jwt.ts";
 import { mintHs256, TEST_EXPECTED_CLAIMS } from "./test-helpers.ts";
 import { jsonResponse } from "./store.ts";
@@ -122,4 +129,218 @@ Deno.test("gate: expired-but-signature-valid token → 401", async () => {
   );
   assertEquals((await withAuthenticatedUser(req("POST", expired), AUTH, body)).status, 401);
   assertEquals(calls.length, 0);
+});
+
+const B = "22222222-2222-2222-2222-222222222222";
+
+function fenceToken(claims: { sub?: string; exp?: number; is_anonymous?: boolean } = {}) {
+  return mintHs256({ sub: A, exp: Math.floor(Date.now() / 1000) + 60, ...claims }, SECRET);
+}
+
+Deno.test("fence: confirm makes exactly one live lookup per call and never caches", async () => {
+  const token = await fenceToken();
+  const calls: string[][] = [];
+  const deps = { ...AUTH, accounts: {
+    confirmed: (token: string, holder: string) => {
+      calls.push([token, holder]);
+      return Promise.resolve(true);
+    },
+  } };
+  const fence = accountFence(deps, { token, holder: A });
+  assertEquals(calls, []);
+  assertEquals(Object.isFrozen(fence), true);
+  for (let i = 0; i < 3; i++) assertEquals(await fence.confirm(), true);
+  assertEquals(calls, [[token, A], [token, A], [token, A]]);
+});
+
+Deno.test("fence: a refused, throwing or missing lookup confirms nothing and never throws", async () => {
+  const token = await fenceToken();
+  const denied = { confirmed: () => Promise.resolve(false) };
+  const rejected = { confirmed: () => Promise.reject(new Error("lookup failed")) };
+  for (const accounts of [denied, rejected, undefined]) {
+    const fence = accountFence({ ...AUTH, accounts }, { token, holder: A });
+    assertEquals(await fence.confirm(), false);
+    assertEquals(fence.current(), false);
+  }
+
+  let calls = 0;
+  const accounts = { confirmed: () => { calls++; return Promise.resolve(true); } };
+  for (const token of [
+    await fenceToken({ sub: B }),
+    await fenceToken({ is_anonymous: true }),
+    await fenceToken({ exp: Math.floor(Date.now() / 1000) - 1 }),
+  ]) {
+    const fence = accountFence({ ...AUTH, accounts }, { token, holder: A });
+    assertEquals(await fence.confirm(), false);
+    assertEquals(fence.current(), false);
+  }
+  assertEquals(calls, 0);
+});
+
+Deno.test("fence: current is false before the first confirm and makes no lookup", async () => {
+  let calls = 0;
+  const accounts = { confirmed: () => { calls++; return Promise.resolve(true); } };
+  const fence = accountFence({ ...AUTH, accounts }, { token: await fenceToken(), holder: A });
+  assertEquals(fence.current(), false);
+  assertEquals(calls, 0);
+});
+
+Deno.test("fence: the latest result wins", async () => {
+  const deps = { ...AUTH, accounts: { confirmed: () => Promise.resolve(true) } };
+  const fence = accountFence(deps, { token: await fenceToken(), holder: A });
+  for (const allowed of [true, false, true]) {
+    deps.accounts = { confirmed: () => Promise.resolve(allowed) };
+    assertEquals(await fence.confirm(), allowed);
+    assertEquals(fence.current(), allowed);
+  }
+});
+
+Deno.test("fence: current turns false when the token's own expiry passes, with no new lookup", async () => {
+  const realNow = Date.now;
+  const exp = Math.floor(realNow() / 1000) + 60;
+  let calls = 0;
+  const accounts = { confirmed: () => { calls++; return Promise.resolve(true); } };
+  const fence = accountFence({ ...AUTH, accounts }, { token: await fenceToken({ exp }), holder: A });
+  try {
+    assertEquals(await fence.confirm(), true);
+    assertEquals(fence.current(), true);
+    Date.now = () => exp * 1000 + 1;
+    assertEquals(fence.current(), false);
+    assertEquals(calls, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("fence: grant runs confirmation then the gate then checks the deadline", async () => {
+  const realNow = Date.now;
+  const exp = Math.floor(realNow() / 1000) + 60;
+  const order: string[] = [];
+  let confirmed = false;
+  let allowed = false;
+  const accounts = {
+    confirmed: () => { order.push("confirm"); return Promise.resolve(confirmed); },
+  };
+  const fence = accountFence({ ...AUTH, accounts }, { token: await fenceToken({ exp }), holder: A }, () => {
+    order.push("gate");
+    if (allowed) Date.now = () => exp * 1000 + 1;
+    return Promise.resolve(allowed);
+  });
+
+  try {
+    assertEquals(await fence.grant(), false);
+    assertEquals(order.splice(0), ["confirm"]);
+    confirmed = true;
+    assertEquals(await fence.grant(), false);
+    assertEquals(order.splice(0), ["confirm", "gate"]);
+    allowed = true;
+    assertEquals(await fence.grant(), false);
+    assertEquals(order, ["confirm", "gate"]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("fence: grant and grantReusing propagate a gate error unchanged", async () => {
+  const accounts = { confirmed: () => Promise.resolve(true) };
+  const error = new Error("gate failed");
+  const fence = accountFence({ ...AUTH, accounts }, { token: await fenceToken(), holder: A },
+    () => Promise.reject(error));
+  assertStrictEquals(await assertRejects(fence.grant), error);
+  assertStrictEquals(await assertRejects(fence.grantReusing), error);
+});
+
+Deno.test("fence: grantReusing skips lookup and skips the gate once confirmation fails", async () => {
+  let calls = 0;
+  let gates = 0;
+  let confirmed = true;
+  const accounts = { confirmed: () => { calls++; return Promise.resolve(confirmed); } };
+  const fence = accountFence({ ...AUTH, accounts }, { token: await fenceToken(), holder: A },
+    () => { gates++; return Promise.resolve(true); });
+  assertEquals(await fence.confirm(), true);
+  assertEquals(await fence.grantReusing(), true);
+  assertEquals([calls, gates], [1, 1]);
+  confirmed = false;
+  assertEquals(await fence.confirm(), false);
+  assertEquals(await fence.grantReusing(), false);
+  assertEquals([calls, gates], [2, 1]);
+});
+
+Deno.test("pairedFence: confirms holder then source, stops at failure and needs both deadlines", async () => {
+  let holderAllowed = false;
+  let sourceAllowed = false;
+  let gates = 0;
+  const order: string[] = [];
+  const gate = () => { gates++; return Promise.resolve(false); };
+  const holder = accountFence({
+    ...AUTH, accounts: { confirmed: () => { order.push("holder"); return Promise.resolve(holderAllowed); } },
+  }, { token: await fenceToken(), holder: A }, gate);
+  const source = accountFence({
+    ...AUTH, accounts: { confirmed: () => { order.push("source"); return Promise.resolve(sourceAllowed); } },
+  }, { token: await fenceToken({ sub: B }), holder: B }, gate);
+  const pair = pairedFence(holder, source);
+
+  assertEquals(Object.isFrozen(pair), true);
+  assertEquals(await pair.confirm(), false);
+  assertEquals(order.splice(0), ["holder"]);
+  holderAllowed = true;
+  assertEquals(await pair.confirm(), false);
+  assertEquals(pair.current(), false);
+  assertEquals(order.splice(0), ["holder", "source"]);
+  sourceAllowed = true;
+  assertEquals(await pair.grant(), true);
+  assertEquals(pair.current(), true);
+  assertEquals(order.splice(0), ["holder", "source"]);
+  assertEquals(await pair.grantReusing(), true);
+  assertEquals(order, []);
+  holderAllowed = false;
+  assertEquals(await holder.confirm(), false);
+  assertEquals(pair.current(), false);
+  assertEquals(await pair.grantReusing(), false);
+  assertEquals(gates, 0);
+});
+
+Deno.test("narrowFence: base then extra gate then current, skips a refused base and propagates gate errors", async () => {
+  const order: string[] = [];
+  const error = new Error("extra gate failed");
+  let baseAllowed = true;
+  let gateFailure = false;
+  const base = {
+    confirm: () => { order.push("confirm"); return Promise.resolve(true); },
+    current: () => { order.push("current"); return true; },
+    grant: () => { order.push("grant"); return Promise.resolve(baseAllowed); },
+    grantReusing: () => { order.push("reuse"); return Promise.resolve(baseAllowed); },
+  };
+  const fence = narrowFence(base, () => {
+    order.push("extra");
+    return gateFailure ? Promise.reject(error) : Promise.resolve(true);
+  });
+
+  assertEquals(Object.isFrozen(fence), true);
+  assertEquals(await fence.confirm(), true);
+  assertEquals(fence.current(), true);
+  assertEquals(order.splice(0), ["confirm", "current"]);
+  assertEquals(await fence.grant(), true);
+  assertEquals(order.splice(0), ["grant", "extra", "current"]);
+  assertEquals(await fence.grantReusing(), true);
+  assertEquals(order.splice(0), ["reuse", "extra", "current"]);
+  baseAllowed = false;
+  assertEquals(await fence.grant(), false);
+  assertEquals(await fence.grantReusing(), false);
+  assertEquals(order.splice(0), ["grant", "reuse"]);
+  baseAllowed = true;
+  gateFailure = true;
+  assertStrictEquals(await assertRejects(fence.grant), error);
+  assertStrictEquals(await assertRejects(fence.grantReusing), error);
+  assertEquals(order, ["grant", "extra", "reuse", "extra"]);
+});
+
+Deno.test("named fences never make a live call", async () => {
+  for (const [fence, permitsGrant] of [[refusingFence, false], [tokenOnlyFence, true]] as const) {
+    assertEquals(Object.isFrozen(fence), true);
+    assertEquals(await fence.confirm(), true);
+    assertEquals(fence.current(), true);
+    assertEquals(await fence.grant(), permitsGrant);
+    assertEquals(await fence.grantReusing(), permitsGrant);
+  }
 });
