@@ -29,6 +29,10 @@ import { runtimePlatformFor } from "../../lib/runtime-platform.js";
 // per-site pause control: it (and the activeTab grant + tab query that powered it) was removed
 // 2026-07-06; only the dormant `pauses` settings field remains in core.
 function init(): void {
+  // Firefox takes a classic scrollbar's room out of the popup's width. Reserve it before layout (#580).
+  if (import.meta.env.FIREFOX) {
+    document.documentElement.style.setProperty("scrollbar-gutter", "stable");
+  }
   const settingsRuntime = modernSettingsRuntime(
     import.meta.env.VITE_SUPABASE_URL as string | undefined,
     import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined,
