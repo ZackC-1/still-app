@@ -58,6 +58,7 @@ function setup(
     installedAt?: unknown;
     reportPlan?: boolean;
     benefitRead?: () => Promise<void>;
+    captureBenefitsBeforePause?: boolean;
   } = {},
   local = memory(),
   policy: AnalyticsPrivacyPolicy = TEST_PRIVACY_POLICY,
@@ -95,10 +96,11 @@ function setup(
       }) };
     }
     if (native.reportPlan && message.kind === "getBenefitAccess") {
-      await native.benefitRead?.();
+      if (!native.captureBenefitsBeforePause) await native.benefitRead?.();
       const snapshot = { ...initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) }), generation };
       const states = Object.fromEntries(Object.entries(snapshot.states).map(([key, state]) =>
         [key, state === "checking" ? (purchased ? "purchased" : "locked") : state]));
+      if (native.captureBenefitsBeforePause) await native.benefitRead?.();
       return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, states } }) };
     }
     if (message.kind === "getAccountSyncStatus") {
@@ -208,12 +210,18 @@ describe("Safari extension analytics", () => {
     const reading = new Promise<void>((resolve) => { entered = resolve; });
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
-    const t = setup({ reportPlan: true, signedIn: true, benefitRead: async () => {
-      if (!hold) return;
-      hold = false;
-      entered();
-      await pending;
-    } });
+    const t = setup({
+      reportPlan: true,
+      signedIn: true,
+      // Let the same-account replacement exercise the scope reread with an in-flight old result.
+      captureBenefitsBeforePause: changed === "session",
+      benefitRead: async () => {
+        if (!hold) return;
+        hold = false;
+        entered();
+        await pending;
+      },
+    });
     const opened = () => t.send({ kind: ANALYTICS_MESSAGE_KIND, action: "track", name: "opened", props: { where: "popup" } }, PAGE);
     t.bg.onStart();
     await vi.waitFor(async () => {
@@ -221,6 +229,8 @@ describe("Safari extension analytics", () => {
       expect(t.events().some((event) => event.event === "opened" && event.properties.plan === "free")).toBe(true);
     });
     const countBefore = t.events().filter((event) => event.event === "opened").length;
+    const scopeReads = () => t.sendNative.mock.calls.filter(([message]) => message.kind === "getAccess").length;
+    const priorScopeReads = scopeReads();
     hold = true;
     const event = opened();
     await reading;
@@ -231,6 +241,7 @@ describe("Safari extension analytics", () => {
     await event;
     const observations = t.events().filter((event) => event.event === "opened");
     expect(observations).toHaveLength(countBefore + 1);
+    expect(scopeReads() - priorScopeReads).toBe(changed === "session" ? 2 : 1);
     expect(observations.at(-1)?.properties).not.toHaveProperty("plan");
     expect(observations.some((entry) => entry.properties.plan === "pro")).toBe(false);
   });
