@@ -26,12 +26,13 @@ their existing behaviour.
 
 ## Verification
 
-The focused core suite passed 431 tests for schema, content-script boundaries, popups, and
-the Mac offer host. The browser Settings suite passed 7 tests. Repository typecheck passed.
-The reviewer requested separate Settings coverage. The paid-on suite passed all 142 tests
-after adding browser and Safari Settings and iPhone and Mac app cases. Lint, repository build,
-and the root Node tests passed. The initial local core package run reported the pre-existing
-native harness failure and test timeouts on the shared machine. The remaining package and browser
-gates are required before merge. The original macOS native
-purchase harness failure is tracked by #628. Physical-device event delivery is owner verification.
-Visual baselines are absent on the build machine.
+The focused core suite passed 431 tests for schema, content-script boundaries, popups and the
+Mac offer host. The paid-on Settings matrix passed 142 tests after covering the browser and
+Safari Settings pages and iPhone and Mac apps. The existing Restore forwarding test caught a
+missing prop, and the corrected wrapper passed it without a test change.
+
+Typecheck, lint, the default build and the root Node suites passed. On the low-worker retry,
+core passed 6,431 tests and reproduced only the existing macOS native harness compile failure
+tracked by #628. The final noncore run passed the owner tools, app webview, Chromium and Safari
+package suites. Browser verification is required before merge. Physical-device event delivery
+is owner verification. Visual baselines are absent on the build machine.
