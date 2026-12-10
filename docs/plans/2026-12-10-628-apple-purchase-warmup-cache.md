@@ -19,6 +19,8 @@ status: active
 - StillKit built and its full suite passed (599 tests). The cache, purchase wiring and pure
   warm-up suites also passed separately (13, 7 and 10 tests).
 - The repaired native purchase-sales harness passed on macOS with all ten scenarios unchanged.
-- Root Node suites passed (59 passed, one existing skip).
+- Root Node suites passed (59 passed, one existing skip), and the workspace build passed.
+- The unsigned iOS Simulator Debug and macOS Debug builds both ended with
+  `** BUILD SUCCEEDED **`. No build was installed.
 - The purchase router, pure warm-up rules and their tests are unchanged.
 - Device checks require the owner's next TestFlight build.
