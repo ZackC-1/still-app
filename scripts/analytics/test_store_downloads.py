@@ -112,6 +112,7 @@ class DownloadImportTests(unittest.TestCase):
             ("chrome", CHROME_REPORT, "Users\nDate,Installs\n", "original Still Chrome"),
             ("chrome", CHROME_REPORT, "Installs\nDate,Users\n", "total daily installs"),
             ("firefox", "firefox.csv", "date,count\n2026-12-02,7\n", "date range"),
+            ("firefox", "firefox.csv", FIREFOX_URL[2:] + "date,count\n", "Still AMO daily downloads"),
             ("firefox", "firefox.csv", FIREFOX_URL + "week,count\n", "daily AMO downloads"),
         )
         for provider, name, body, message in cases:
