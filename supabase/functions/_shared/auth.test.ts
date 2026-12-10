@@ -10,6 +10,10 @@ import {
 import { signHs256 } from "./jwt.ts";
 import { mintHs256, TEST_EXPECTED_CLAIMS } from "./test-helpers.ts";
 import { jsonResponse } from "./store.ts";
+import { reconcileScopedAccess, type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
+import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
+import type { CheckoutRecovery } from "./managed-checkout.ts";
+import type { PurchaseOperation } from "./purchase-operation-store.ts";
 
 // The shared gate is the whole per-function trust boundary (KTD5), consolidated from four
 // copy-pasted preambles — so it gets its own suite. The per-handler tests keep covering the same
@@ -343,4 +347,26 @@ Deno.test("named fences never make a live call", async () => {
     assertEquals(await fence.grant(), permitsGrant);
     assertEquals(await fence.grantReusing(), permitsGrant);
   }
+});
+
+function compileOnlyFenceChecks(
+  access: ScopedReconcileAccess,
+  operation: PurchaseOperation,
+  recovery: CheckoutRecovery,
+  deps: ManagedCheckoutProcessingDeps,
+): void {
+  void reconcileScopedAccess(A, access, "t", {}, refusingFence);
+  void processManagedCheckout(operation, recovery, deps, refusingFence);
+  // @ts-expect-error: Reconcile requires all four fence methods.
+  void reconcileScopedAccess(A, access, "t", {}, { confirm: () => Promise.resolve(true), current: () => true });
+  // @ts-expect-error: Reconcile requires an explicit fence.
+  void reconcileScopedAccess(A, access, "t", {});
+  // @ts-expect-error: Checkout requires all four fence methods.
+  void processManagedCheckout(operation, recovery, deps, { confirm: () => Promise.resolve(true), current: () => true });
+  // @ts-expect-error: Checkout requires an explicit fence.
+  void processManagedCheckout(operation, recovery, deps);
+}
+
+Deno.test("paid-route engines require an AccountFence (compile-time)", () => {
+  assertEquals(typeof compileOnlyFenceChecks, "function");
 });
