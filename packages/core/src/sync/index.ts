@@ -49,6 +49,7 @@ export {
   type PendingOtpRecord,
   type CheckoutPendingRecord,
   type CheckoutOperationRecord,
+  type CheckoutMeasurementRecord,
   type SessionReconcileOutcome,
   type NudgeOutcome,
   type ResumeOutcome,

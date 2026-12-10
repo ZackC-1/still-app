@@ -65,6 +65,7 @@ interface Fixture {
   outcome?: "entitled" | "not-entitled" | "unknown";
   available?: boolean;
   checkout?: Record<string, unknown>;
+  paidOperation?: string;
 }
 
 async function host(options: Fixture = {}) {
@@ -76,6 +77,7 @@ async function host(options: Fixture = {}) {
   let checkout = options.checkout ?? { kind: "checkout-url", url: CHECKOUT_URL };
   let accountId: string | null = options.signedIn === false ? null : ACCOUNT;
   let pending: Record<string, unknown> | null = null;
+  let measured = false;
   // The persisted code entry, as the background keeps it across page loads (AE2).
   let pendingOtp: Record<string, unknown> | null = null;
   let lapses = 0;
@@ -99,6 +101,11 @@ async function host(options: Fixture = {}) {
           snapshot = access(after);
           if (outcome === "entitled") pending = null;
           return outcome;
+        case "claimCheckoutCompletion":
+          if (measured || !options.paidOperation || message.operationId !== options.paidOperation || outcome !== "entitled")
+            return false;
+          measured = true;
+          return true;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
         case "createCheckout": return checkout;
         case "requestCode": return { kind: "sent" };
@@ -243,11 +250,8 @@ describe("paid-tier browser Still Pro card", () => {
   });
 
   it("reports the originating checkout once through the real Settings host", async () => {
-    const f = await host();
-    vi.stubGlobal("navigator", {
-      onLine: true,
-      locks: { request: async (_key: string, run: () => Promise<unknown>) => run() },
-    });
+    const operationId = "aabbccdd-1111-4111-8111-111111111111";
+    const f = await host({ checkout: { kind: "checkout-url", url: CHECKOUT_URL, operationId }, paidOperation: operationId });
     render(OptionsApp);
     const card = await region();
     await fireEvent.click(await within(card).findByRole("button", { name: "Get Still Pro" }));
@@ -262,6 +266,9 @@ describe("paid-tier browser Still Pro card", () => {
       expect.objectContaining({ name: "purchase_completed", props: { purchase_origin: "web", product: "still-pro-v3" } }),
     ]));
     expect(f.pending).toBeNull();
+    expect(f.messages.find((message) => message.action === "claimCheckoutCompletion"))
+      .toMatchObject({ operationId, startedAt: expect.any(Number) });
+    expect(JSON.stringify(results())).not.toContain(operationId);
     visibility("hidden");
     visibility("visible");
     await flush();

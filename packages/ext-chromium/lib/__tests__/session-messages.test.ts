@@ -32,6 +32,7 @@ function sessionStub(): ExtensionSession {
     reconcile: vi.fn(async () => "entitled" as const),
     restore: vi.fn(async () => "not-entitled" as const),
     createCheckout: vi.fn(async () => ({ kind: "checkout-url" as const, url: "https://checkout" })),
+    claimCheckoutCompletion: vi.fn(async () => true),
     setPendingOtp: vi.fn(async () => {}),
     setPurchaseIntent: vi.fn(async () => {}),
     setCheckoutPending: vi.fn(async () => {}),
@@ -53,6 +54,7 @@ const requests: SessionRequest[] = [
   { kind: SESSION_MESSAGE_KIND, action: "reconcile" },
   { kind: SESSION_MESSAGE_KIND, action: "restore" },
   { kind: SESSION_MESSAGE_KIND, action: "createCheckout" },
+  { kind: SESSION_MESSAGE_KIND, action: "claimCheckoutCompletion", operationId: "11111111-1111-4111-8111-111111111111", startedAt: 2 },
   { kind: SESSION_MESSAGE_KIND, action: "setPendingOtp", pending: { email: "a@example.com", requestedAt: 1 } },
   { kind: SESSION_MESSAGE_KIND, action: "setPurchaseIntent", active: true },
   { kind: SESSION_MESSAGE_KIND, action: "setCheckoutPending", pending: { startedAt: 1, tabId: 2 } },
@@ -85,6 +87,7 @@ describe("session protocol registry", () => {
       "entitled",
       "not-entitled",
       { kind: "checkout-url", url: "https://checkout" },
+      true,
       "ok",
       "ok",
       "ok",
@@ -101,6 +104,7 @@ describe("session protocol registry", () => {
     expect(session.reconcile).toHaveBeenCalledOnce();
     expect(session.restore).toHaveBeenCalledOnce();
     expect(session.createCheckout).toHaveBeenCalledOnce();
+    expect(session.claimCheckoutCompletion).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111", 2);
     expect(session.setPendingOtp).toHaveBeenCalledWith({ email: "a@example.com", requestedAt: 1 });
     expect(session.setPurchaseIntent).toHaveBeenCalledWith(true);
     expect(session.setCheckoutPending).toHaveBeenCalledWith({ startedAt: 1, tabId: 2 });

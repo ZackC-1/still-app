@@ -16,7 +16,6 @@ import {
   VISIBLE_RECHECK_SPACING_MS,
   askCheckoutAvailable,
   CHECKOUT_TAB_MARK_KEY,
-  claimCheckoutCompletion,
   extensionCheckoutTabs,
   sessionPendingStore,
   createBrowserPro,
@@ -30,6 +29,7 @@ import { SESSION_MESSAGE_KIND } from "../session-messages.js";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
+const OPERATION = "aabbccdd-1111-4111-8111-111111111111";
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -82,7 +82,7 @@ function harness(options: {
     recheckAccess: vi.fn(async (): Promise<AccessRecheck> => next),
   };
   const checkout = {
-    createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => options.checkout ?? { kind: "checkout-url", url: "https://checkout.invalid/x" }),
+    createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => options.checkout ?? { kind: "checkout-url", url: "https://checkout.invalid/x", operationId: OPERATION }),
     openCheckoutTab: vi.fn(async (_url: string) => ("tab" in options ? options.tab : 7)),
   };
   // The background's one checkout-pending record, shared by every page using this store.
@@ -105,13 +105,14 @@ function harness(options: {
   const available = vi.fn(async () => options.available ?? true);
   const states: BrowserProState[] = [];
   const analytics = { track: vi.fn() };
+  const claimCompletion = options.claimCompletion ?? vi.fn(async () => false);
   const deps: BrowserProDeps = { controller, checkout, available, pending, tabs, analytics, page: visible as unknown as BrowserProDeps["page"],
     focus: visible.window as unknown as BrowserProDeps["focus"], now: () => clock,
-    claimCompletion: options.claimCompletion ?? vi.fn(async () => true),
+    claimCompletion,
     online: () => isOnline, network: network as unknown as BrowserProDeps["network"] };
   const flow = createBrowserPro(deps, state => states.push(state));
   return {
-    flow, controller, checkout, available, page: visible, states, pending, tabs, record, open, analytics,
+    flow, controller, checkout, available, page: visible, states, pending, tabs, record, open, analytics, claimCompletion,
     get state() { return flow.state; },
     advance(ms: number) { clock += ms; },
     networkListeners,
@@ -143,8 +144,9 @@ describe("browser purchase measurement", () => {
     h.flow.stop();
   });
 
-  it("confirms a return and completion even if reconcile removes the pending record first", async () => {
-    const h = harness();
+  it("confirms the exact paid return even if reconcile removes the pending record first", async () => {
+    const claim = vi.fn(async (operationId: string) => operationId === OPERATION);
+    const h = harness({ claimCompletion: claim });
     h.observe("none"); await settle();
     h.flow.buy(); await settle();
     h.page.show("hidden");
@@ -155,6 +157,7 @@ describe("browser purchase measurement", () => {
     });
     h.page.show("visible"); h.page.focus(); await settle();
     h.observe("owned"); await settle();
+    expect(claim).toHaveBeenCalledExactlyOnceWith(OPERATION, 1_000_000);
     expect(h.analytics.track.mock.calls.slice(1)).toEqual([
       ["checkout_returned", { outcome: "success" }],
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
@@ -162,12 +165,14 @@ describe("browser purchase measurement", () => {
     h.flow.stop();
   });
 
-  it("an unknown return can later confirm once under the same account", async () => {
-    const h = harness();
+  it("an unknown return can later confirm the exact paid operation once", async () => {
+    let paid = false;
+    const h = harness({ claimCompletion: async (operationId) => paid && operationId === OPERATION });
     h.observe("none"); await settle();
     h.flow.buy(); await settle();
     h.page.show("hidden"); h.page.show("visible"); await settle();
     h.record.value = null;
+    paid = true;
     h.observe("owned");
     h.observe("owned"); await settle();
     expect(h.analytics.track.mock.calls.slice(1)).toEqual([
@@ -201,23 +206,30 @@ describe("browser purchase measurement", () => {
     replaced.flow.stop();
   });
 
-  it("two Settings pages share one session-store claim for a checkout", async () => {
-    const records: Record<string, unknown> = {};
-    const storage = {
-      get: vi.fn(async (key: string) => ({ [key]: records[key] })),
-      set: vi.fn(async (items: Record<string, unknown>) => { Object.assign(records, items); }),
-    };
-    let pending = Promise.resolve();
-    const locks = {
-      request<T>(_key: string, read: () => Promise<T>): Promise<T> {
-        const answer = pending.then(read);
-        pending = answer.then(() => {});
-        return answer;
-      },
-    } as typeof navigator.locks;
-    const claim = (startedAt: number) => claimCheckoutCompletion(startedAt, storage, locks);
+  it("ownership from another purchase cannot confirm the local unpaid checkout", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.answer("purchased", "entitled");
+    h.page.show("visible"); await settle();
+    h.observe("owned"); await settle();
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("two Settings pages share one stable operation even with different opening times", async () => {
+    const claimed = new Map<string, number>();
+    const claim = vi.fn(async (operationId: string, startedAt: number) => {
+      if (claimed.has(operationId)) return false;
+      claimed.set(operationId, startedAt);
+      return true;
+    });
     const first = harness({ claimCompletion: claim });
     const second = harness({ claimCompletion: claim });
+    second.advance(100);
     for (const h of [first, second]) {
       h.observe("none"); await settle();
       h.flow.buy(); await settle();
@@ -225,7 +237,8 @@ describe("browser purchase measurement", () => {
       h.answer("purchased", "entitled");
     }
     first.page.show("visible"); second.page.show("visible"); await settle();
-    expect(storage.set).toHaveBeenCalledOnce();
+    expect(claim.mock.calls).toEqual([[OPERATION, 1_000_000], [OPERATION, 1_000_100]]);
+    expect(claimed.size).toBe(1);
     expect(count(first, "purchase_completed") + count(second, "purchase_completed")).toBe(1);
     expect([...first.analytics.track.mock.calls, ...second.analytics.track.mock.calls]
       .filter(([name, props]) => name === "checkout_returned" && props.outcome === "success")).toHaveLength(1);

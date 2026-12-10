@@ -97,7 +97,7 @@ export type WebCheckoutOutcome =
   | { readonly kind: "unavailable"; readonly operationId?: string };
 
 export type WebCheckoutCompletion =
-  | { readonly kind: "observed"; readonly operationId: string; readonly terminal: boolean }
+  | { readonly kind: "observed"; readonly operationId: string; readonly terminal: boolean; readonly accessObserved?: true }
   | { readonly kind: "auth-required" }
   | { readonly kind: "unavailable" };
 

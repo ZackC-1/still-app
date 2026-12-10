@@ -83,6 +83,7 @@ export interface ExtensionAnalyticsHostDeps {
   readonly permission?: () => Promise<AnalyticsPermission | null>;
   readonly privacyPolicy?: AnalyticsPrivacyPolicy;
   readonly envelope?: AnalyticsClientDeps["envelope"];
+  readonly purchaseDataAllowed?: AnalyticsClientDeps["purchaseDataAllowed"];
   /** Existing common authority commits the actual reviewed combined choice; legacy toggles cannot grant. */
   readonly commitPermission?: (enabled: boolean) => Promise<void>;
   /** Persist a switch change. Absent where something else owns consent (Firefox's permission,
@@ -573,6 +574,7 @@ export function createExtensionAnalyticsHost(
       : undefined,
     privacyPolicy: deps.privacyPolicy,
     envelope: deps.envelope,
+    purchaseDataAllowed: deps.purchaseDataAllowed,
     fetch: deps.fetch ?? ((...args) => fetch(...args)),
     now,
     uuid,

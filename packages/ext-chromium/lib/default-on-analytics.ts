@@ -9,6 +9,7 @@ import {
 } from "@still/core/analytics";
 import { isExtensionPageSender } from "./session-messages.js";
 import { isFirefoxAndroid, type RuntimePlatform } from "./runtime-platform.js";
+import { firefoxDataGranted, type FirefoxDataCollectionApi } from "./data-permission.js";
 import type { BackgroundAnalyticsDeps } from "./analytics.js";
 
 // Product analytics for V3 Chrome and Firefox builds: usage sharing on by default with a per-device
@@ -35,7 +36,7 @@ interface DataCollectionPermissions {
   remove(p: typeof FIREFOX_DATA): Promise<boolean>;
 }
 
-const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions;
+const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions & FirefoxDataCollectionApi;
 
 export function createDefaultOnBackgroundAnalytics(
   deps: BackgroundAnalyticsDeps,
@@ -74,6 +75,9 @@ export function createDefaultOnBackgroundAnalytics(
     },
     config: deps.config,
     envelope: deps.envelope,
+    purchaseDataAllowed: deps.isFirefox
+      ? () => firefoxDataGranted(firefoxData, "purchase", { requireUsage: true })
+      : undefined,
     appVersion: deps.appVersion,
     // The notice flag follows the disclosure version (kept readable; no notice is asked for since
     // 2026-10-12); everything else is this extension's local storage.

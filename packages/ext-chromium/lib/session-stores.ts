@@ -1,5 +1,6 @@
 import { browser } from "wxt/browser";
 import type {
+  CheckoutMeasurementRecord,
   ExtensionIdentityStore,
   ExtensionSessionStores,
   PersistedSlot,
@@ -34,6 +35,15 @@ export function createSessionStores(): ExtensionSessionStores {
     pendingOtp: slot(PENDING_OTP_KEY),
     checkoutPending: slot(CHECKOUT_PENDING_KEY),
     checkoutOperation: slot(CHECKOUT_OPERATION_KEY),
+    checkoutMeasurement: {
+      async get(operationId) {
+        const key = `still:checkout-measurement:${operationId}`;
+        return (await browser.storage.session.get(key))[key] ?? null;
+      },
+      async set(operationId, record: CheckoutMeasurementRecord) {
+        await browser.storage.session.set({ [`still:checkout-measurement:${operationId}`]: record });
+      },
+    },
     nudgeStamp: slot(NUDGE_STAMP_KEY),
   };
 }

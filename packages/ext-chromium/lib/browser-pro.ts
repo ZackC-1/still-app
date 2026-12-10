@@ -143,13 +143,12 @@ interface TabsApi {
   windows?: { update(windowId: number, properties: { focused: boolean }): Promise<unknown> };
 }
 
-function extensionCheckoutApi(): TabsApi {
-  const scope = globalThis as unknown as { browser?: TabsApi & { runtime?: { id?: string } }; chrome: TabsApi };
-  return scope.browser?.runtime?.id ? scope.browser : scope.chrome;
-}
-
 export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
-  const resolve = () => api ?? extensionCheckoutApi();
+  const resolve = (): TabsApi => {
+    if (api) return api;
+    const scope = globalThis as unknown as { browser?: TabsApi & { runtime?: { id?: string } }; chrome: TabsApi };
+    return scope.browser?.runtime?.id ? scope.browser : scope.chrome;
+  };
   return {
     async focus(record) {
       try {
@@ -183,24 +182,12 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
   };
 }
 
-/** The extension's Settings documents share an origin. Serialize the session-store read and write
- * across them so only one document can claim an attempt. Store the timestamp only in the key. */
-export async function claimCheckoutCompletion(
-  startedAt: number,
-  storage?: TabsApi["storage"]["session"],
-  locks = globalThis.navigator?.locks,
-): Promise<boolean> {
-  if (!locks || !Number.isFinite(startedAt)) return false;
-  const key = `still:pro-checkout-completed:${startedAt}`;
+async function claimCheckoutCompletion(operationId: string, startedAt: number): Promise<boolean> {
   try {
-    const session = storage ?? extensionCheckoutApi().storage.session;
-    return await locks.request(key, async () => {
-      if ((await session.get(key))[key] === true) return false;
-      await session.set({ [key]: true });
-      return true;
-    });
+    return await extensionRuntime().sendMessage({
+      kind: BROWSER_PRO_SESSION_KIND, action: "claimCheckoutCompletion", operationId, startedAt,
+    }) === true;
   } catch {
-    // Unable to guarantee a single measurement. This does not affect ownership or checkout.
     return false;
   }
 }
@@ -208,6 +195,8 @@ export async function claimCheckoutCompletion(
 interface CheckoutMeasurement {
   readonly startedAt: number;
   readonly userId: string;
+  readonly accountRevision: number | undefined;
+  readonly operationId: string | undefined;
   opened: boolean;
   returned: boolean;
 }
@@ -215,7 +204,7 @@ interface CheckoutMeasurement {
 export type BrowserProController = Pick<
   UiController,
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
->;
+> & Partial<Pick<UiController, "accountRevision">>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
@@ -228,7 +217,7 @@ export interface BrowserProDeps {
   /** Defaults to the extension's tabs, windows and session storage. */
   readonly tabs?: CheckoutTabs;
   /** Defaults to the per-attempt marker in shared extension session storage. */
-  readonly claimCompletion?: (startedAt: number) => Promise<boolean>;
+  readonly claimCompletion?: (operationId: string, startedAt: number) => Promise<boolean>;
   /** Defaults to askCheckoutAvailable over the extension runtime. */
   readonly available?: () => Promise<boolean>;
   readonly page?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
@@ -458,17 +447,19 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
 
   function sameCheckout(attempt: CheckoutMeasurement): boolean {
     return !stopped && checkoutMeasurement === attempt && attempt.opened &&
-      seen?.userId === attempt.userId && deps.controller.userId === attempt.userId && !restoreFlight;
+      seen?.userId === attempt.userId && deps.controller.userId === attempt.userId &&
+      deps.controller.accountRevision === attempt.accountRevision && !restoreFlight;
   }
 
   const mayReportPurchase = async () =>
     !deps.permission || await deps.permission.granted("purchase").catch(() => false);
 
   async function claimPurchaseMeasurement(attempt: CheckoutMeasurement): Promise<boolean> {
-    if (!deps.analytics || !sameCheckout(attempt) || !(await mayReportPurchase()) || !sameCheckout(attempt))
+    if (!attempt.operationId || !deps.analytics || !sameCheckout(attempt) ||
+        !(await mayReportPurchase()) || !sameCheckout(attempt))
       return false;
     const claim = deps.claimCompletion ?? claimCheckoutCompletion;
-    return await claim(attempt.startedAt).catch(() => false) && await mayReportPurchase() && sameCheckout(attempt);
+    return await claim(attempt.operationId, attempt.startedAt).catch(() => false) && await mayReportPurchase() && sameCheckout(attempt);
   }
 
   function reportPurchaseCompleted(): void {
@@ -479,20 +470,21 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   async function reportCheckoutReturn(): Promise<void> {
     const ticket = generation;
     const userId = seen?.userId;
+    const revision = deps.controller.accountRevision;
     const attempt = checkoutMeasurement;
-    const check = recheck(true);
+    const check = seen?.ownership === "owned" ? Promise.resolve(null) : recheck(true);
     checkoutReturnRecheck = check;
     const result = await check;
     if (checkoutReturnRecheck === check) checkoutReturnRecheck = undefined;
-    const confirmed = result?.outcome === "entitled" &&
-      browserProOwnership(proAccessVerdict(result.access)) === "owned";
+    const confirmed = seen?.ownership === "owned" || (result?.outcome === "entitled" &&
+      browserProOwnership(proAccessVerdict(result.access)) === "owned");
     const success = Boolean(attempt && confirmed && await claimPurchaseMeasurement(attempt));
-    if (stopped || ticket !== generation || userId !== deps.controller.userId) return;
+    if (stopped || ticket !== generation || userId !== deps.controller.userId ||
+        revision !== deps.controller.accountRevision) return;
     track("checkout_returned", { outcome: success ? "success" : "unknown" });
     if (success) reportPurchaseCompleted();
     else if (attempt && checkoutMeasurement === attempt) {
-      if (confirmed) checkoutMeasurement = null;
-      else attempt.returned = true;
+      attempt.returned = true;
     }
   }
 
@@ -601,6 +593,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (stopped || state.channel !== "ready" || state.purchase === "opening" || state.purchase === "waiting") return;
     if (seen?.userId == null || seen.ownership !== "none") return;
     const userId = seen.userId;
+    const accountRevision = deps.controller.accountRevision;
     // Firefox: asked inside the tap, before anything is awaited (Firefox prompts only then).
     const permitted = asked ?? deps.permission?.ask("purchase");
     const ticket = generation;
@@ -640,7 +633,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (!live()) return;
     if (outcome.kind === "checkout-url") {
       const startedAt = now();
-      const measurement: CheckoutMeasurement = { startedAt, userId, opened: false, returned: false };
+      const measurement: CheckoutMeasurement = {
+        startedAt, userId, accountRevision, operationId: outcome.operationId, opened: false, returned: false,
+      };
       checkoutMeasurement = measurement;
       checkoutReturn = "owed";
       set({ purchase: "waiting" });

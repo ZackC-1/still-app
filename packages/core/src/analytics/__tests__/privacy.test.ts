@@ -97,6 +97,43 @@ function harness(over: Partial<AnalyticsClientDeps> = {}) {
   };
 }
 
+describe("Firefox checkout results at delivery", () => {
+  it("drops completion and makes the return unknown after purchase permission is revoked", async () => {
+    const finalRead = gate();
+    let granted = true;
+    let flushReads = 0;
+    let flushing = false;
+    const h = harness({
+      surface: "firefox",
+      purchaseDataAllowed: async () => granted,
+      permission: async () => {
+        if (flushing && ++flushReads === 4) await finalRead.wait();
+        return TEST_PERMISSION;
+      },
+    });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.track("active", {});
+    flushing = true;
+    const sent = h.client.flush();
+    await finalRead.reached;
+    granted = false;
+    finalRead.open();
+    await sent;
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
+      .toEqual([["checkout_returned", "unknown"], ["active", undefined]]);
+  });
+
+  it("sends both verified outcome events when the Firefox grant is current", async () => {
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => true });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
+      .toEqual([["checkout_returned", "success"], ["purchase_completed", undefined]]);
+  });
+});
+
 describe("reviewed recovery", () => {
   it("cancels the primary and derived host actions under the original account", async () => {
     const paused = gate();

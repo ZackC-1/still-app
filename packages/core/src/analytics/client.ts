@@ -103,6 +103,8 @@ export interface AnalyticsClientDeps {
     readonly rule_version?: string;
     readonly plan?: (typeof ANALYTICS_PLANS)[number];
   };
+  /** Firefox checks its usage and purchase grants together immediately before delivery. */
+  readonly purchaseDataAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
   readonly uuid: () => string;
@@ -1677,7 +1679,7 @@ export class AnalyticsClient {
     const state = await this.read();
     if (!state || epoch !== this.epoch) return "retry";
     const oldest = this.deps.now() - MAX_EVENT_AGE_MS;
-    const outbound = batch.flatMap((event) => {
+    let outbound = batch.flatMap((event) => {
       if (!samePermission(event.permission ?? null, permission) || (!isAppClientEvent(event.event) &&
         !(canonicalApple && ["purchase_recorded", "purchase_refunded"].includes(event.event)))) return [];
       const props = event.properties;
@@ -1742,6 +1744,20 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
+    const success = (event: (typeof outbound)[number]) =>
+      event.event === "checkout_returned" && event.properties.outcome === "success";
+    if (this.deps.purchaseDataAllowed && outbound.some((event) => event.event === "purchase_completed" || success(event))) {
+      const permitted = await this.deps.purchaseDataAllowed().catch(() => false);
+      if (epoch !== this.epoch) return "retry";
+      if (!permitted) {
+        // The remaining events carry only usage data. Re-check that permission after removing
+        // any queued purchase information, including when it was withdrawn after admission.
+        outbound = outbound.flatMap((event) => event.event === "purchase_completed" ? []
+          : [success(event) ? { ...event, properties: { ...event.properties, outcome: "unknown" } } : event]);
+        if (!outbound.length) return "done";
+        if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
+      }
+    }
     const host = this.deps.config.host!.trim().replace(/\/+$/, "");
     // Every request is bounded, and abandonable: switching sharing off aborts it (cancel), so a
     // stuck network can never hold the queue, the switch, or anything behind them.

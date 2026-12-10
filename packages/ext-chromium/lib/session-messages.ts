@@ -88,6 +88,12 @@ export const SESSION_PROTOCOL = {
     (session, _payload: Record<never, never>) => session.createCheckout(),
     { kind: "unavailable" },
   ),
+  claimCheckoutCompletion: defineSessionCapability(
+    (session, payload: { readonly operationId: string; readonly startedAt: number }) =>
+      session.claimCheckoutCompletion?.(payload.operationId, payload.startedAt) ?? Promise.resolve(false),
+    false,
+    (message) => typeof message.operationId === "string" && Number.isFinite(message.startedAt),
+  ),
   setPendingOtp: defineSessionCapability(
     async (
       session,

@@ -241,6 +241,30 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
 });
 
 describe("V3 Firefox: follows the optional technicalAndInteraction permission", () => {
+  it("uses the current Firefox purchase grant when a queued checkout result is delivered", async () => {
+    let granted = true;
+    vi.stubGlobal("chrome", { permissions: { getAll: async () => ({
+      data_collection: granted
+        ? ["technicalAndInteraction", "financialAndPaymentInfo"]
+        : ["technicalAndInteraction"],
+    }) } });
+    const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: true });
+    try {
+      t.bg.onStart(null);
+      await t.bg.flushWhenReady();
+      await t.bg.client.track("checkout_returned", { outcome: "success" });
+      await t.bg.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+      granted = false;
+      await t.bg.flushWhenReady();
+      expect(t.sent()).toEqual(["checkout_returned"]);
+      expect(t.bodies()).toContain('"outcome":"unknown"');
+      expect(t.bodies()).not.toContain('"outcome":"success"');
+    } finally {
+      t.bg.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("off when the install prompt did not grant it: nothing queued, sent or written", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: false });
     await install(t);

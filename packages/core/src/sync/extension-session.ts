@@ -129,10 +129,24 @@ export interface PersistedSlot<T> {
   set(value: T | null): Promise<void>;
 }
 
+/** Private browser-session proof from a paid managed checkout. A claim stamps the initiating
+ * page's timestamp once for the stable operation, even when the operation has opened more than once. */
+export interface CheckoutMeasurementRecord {
+  readonly accountId: string;
+  readonly sessionId: string;
+  readonly reportedStartedAt?: number;
+}
+
+export interface CheckoutMeasurementStore {
+  get(operationId: string): Promise<unknown>;
+  set(operationId: string, value: CheckoutMeasurementRecord): Promise<void>;
+}
+
 export interface ExtensionSessionStores {
   readonly pendingOtp: PersistedSlot<PendingOtpRecord>;
   readonly checkoutPending: PersistedSlot<CheckoutPendingRecord>;
   readonly checkoutOperation?: PersistedSlot<CheckoutOperationRecord>;
+  readonly checkoutMeasurement?: CheckoutMeasurementStore;
   /** ms epoch of the last nudge-triggered reconcile — the NUDGE_THROTTLE_MS stamp. */
   readonly nudgeStamp: PersistedSlot<number>;
 }
@@ -243,6 +257,7 @@ export interface ExtensionSession {
    * "restore" IS a fresh authenticated reconcile — Web Billing has no store-side restore. */
   restore(): Promise<SessionReconcileOutcome>;
   createCheckout(): Promise<WebCheckoutOutcome>;
+  claimCheckoutCompletion?(operationId: string, startedAt: number): Promise<boolean>;
   signOut(): Promise<SignOutSessionOutcome>;
   deleteAccount(): Promise<DeleteAccountSessionOutcome>;
   /** Response-aware sibling; the retained action keeps its historical string contract. */
@@ -418,6 +433,19 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
             if (!await current()) return "unknown" as const;
             if (completion.kind === "auth-required") return "auth-required" as const;
             if (completion.kind !== "observed" || completion.operationId !== operation.operationId) return "unknown" as const;
+            const measurement = stores.checkoutMeasurement;
+            if (completion.terminal && completion.accessObserved && measurement) {
+              // The exact managed operation reached this paid terminal state. An ordinary
+              // entitlement answer, a restore, and other terminal states supply no such proof.
+              await attempt(async () => {
+                const stored = await measurement.get(operation.operationId);
+                const prior = readCheckoutMeasurement(stored);
+                if (stored != null && (!prior || prior.reportedStartedAt !== undefined)) return;
+                if (await current())
+                  await measurement.set(operation.operationId, { accountId: userId, sessionId: session.sessionId });
+              });
+              if (!await current()) return "unknown" as const;
+            }
             if (completion.terminal) await stores.checkoutOperation!.set(null);
             if (!await current()) return "unknown" as const;
           }
@@ -596,6 +624,29 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
     reconcile: runReconcile,
 
     restore: runReconcile,
+
+    async claimCheckoutCompletion(operationId, startedAt) {
+      const measurement = stores.checkoutMeasurement;
+      if (!measurement || !isAccessUUID(operationId) || !Number.isFinite(startedAt) ||
+          startedAt <= 0 || !auth.currentSettingsSession) return false;
+      const generation = generations.capture();
+      try {
+        const session = await auth.currentSettingsSession();
+        if (!session) return false;
+        const current = async () => {
+          const latest = await auth.currentSettingsSession!();
+          return accountStatusTeardowns === 0 && generations.isCurrent(generation) &&
+            latest?.userId === session.userId && latest.sessionId === session.sessionId;
+        };
+        return await serializeCheckout(async () => {
+          const record = readCheckoutMeasurement(await measurement.get(operationId));
+          if (!record || record.accountId !== session.userId || record.sessionId !== session.sessionId ||
+              record.reportedStartedAt !== undefined || !await current()) return false;
+          await measurement.set(operationId, { ...record, reportedStartedAt: startedAt });
+          return await current();
+        });
+      } catch { return false; }
+    },
 
     async createCheckout(): Promise<WebCheckoutOutcome> {
       if (backend.managedCheckout) {
@@ -785,6 +836,18 @@ function parseCheckoutPending(value: unknown): CheckoutPendingRecord | null {
 
 function parseStamp(value: unknown): number | null {
   return isFiniteNumber(value) ? value : null;
+}
+
+function readCheckoutMeasurement(value: unknown): CheckoutMeasurementRecord | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (!isAccessUUID(record.accountId) || typeof record.sessionId !== "string" ||
+      (record.reportedStartedAt !== undefined && !isFiniteNumber(record.reportedStartedAt))) return null;
+  return {
+    accountId: record.accountId,
+    sessionId: record.sessionId,
+    ...(isFiniteNumber(record.reportedStartedAt) ? { reportedStartedAt: record.reportedStartedAt } : {}),
+  };
 }
 
 function parseCheckoutOperation(value: unknown): CheckoutOperationRecord | null {

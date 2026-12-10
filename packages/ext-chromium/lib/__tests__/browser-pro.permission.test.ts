@@ -61,7 +61,7 @@ function harness(initiallyGranted: boolean) {
   const checkout = {
     createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => {
       log.push("createCheckout");
-      return { kind: "checkout-url", url: "https://checkout.invalid/x" };
+      return { kind: "checkout-url", url: "https://checkout.invalid/x", operationId: "aabbccdd-1111-4111-8111-111111111111" };
     }),
     openCheckoutTab: vi.fn(async () => 7),
   };

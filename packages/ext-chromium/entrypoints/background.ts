@@ -781,6 +781,7 @@ function createSessionSpine(
       pendingOtp: orderedSlot(sessionStores.pendingOtp),
       checkoutPending: orderedSlot(sessionStores.checkoutPending),
       checkoutOperation: sessionStores.checkoutOperation ? orderedSlot(sessionStores.checkoutOperation) : undefined,
+      ...(PAID_TIER_ENABLED ? { checkoutMeasurement: sessionStores.checkoutMeasurement } : {}),
       nudgeStamp: orderedSlot(sessionStores.nudgeStamp),
     },
     // Best-effort teardown of a recorded checkout tab (it still carries the old identity); the

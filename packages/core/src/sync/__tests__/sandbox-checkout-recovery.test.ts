@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FunctionsHttpError, type SupabaseClient } from "@supabase/supabase-js";
-import { createExtensionSession, type CheckoutOperationRecord, type ExtensionSessionSync, type PersistedSlot } from "../extension-session.js";
+import { createExtensionSession, type CheckoutMeasurementRecord, type CheckoutOperationRecord, type ExtensionSessionSync, type PersistedSlot } from "../extension-session.js";
 import { SupabaseBackendPort } from "../profile.js";
 
 const accountA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -30,7 +30,16 @@ function harness(initial: unknown = null, extra: Partial<Parameters<typeof creat
   const sync = { onSignedIn: vi.fn(async () => {}), onEntitlementConfirmed: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}), deleteAccount: vi.fn(async () => {}), resume: vi.fn(async () => {}),
     getState: vi.fn() } as unknown as ExtensionSessionSync;
-  const stores = { pendingOtp: slot(null), checkoutPending: slot(null), nudgeStamp: slot<number>(), checkoutOperation: operation };
+  const measurements = new Map<string, CheckoutMeasurementRecord>();
+  const stores = {
+    pendingOtp: slot(null), checkoutPending: slot(null), nudgeStamp: slot<number>(), checkoutOperation: operation,
+    checkoutMeasurement: {
+      get: vi.fn(async (operationId: string) => measurements.get(operationId)),
+      set: vi.fn(async (operationId: string, measurement: CheckoutMeasurementRecord) => {
+        measurements.set(operationId, measurement);
+      }),
+    },
+  };
   const canCreateCheckout = vi.fn(async () => true);
   const closeTab = vi.fn(async (_tabId: number) => {});
   const makeSession = () => createExtensionSession({ auth, backend, records, sync, stores,
@@ -67,6 +76,46 @@ describe("a stored checkout's completion on Firefox without the purchase grant",
       await h.session.restore();
       expect(h.invoke.mock.calls.map(([name]) => name)).toContain("qa-sandbox-complete-web-checkout");
     }
+  });
+});
+
+describe("scoped paid checkout measurement", () => {
+  it("retains an exact paid result even if another reconcile cleared the pending record", async () => {
+    const h = harness({ accountId: accountA, operationId });
+    h.stores.checkoutPending.value = { startedAt: 100, tabId: 7 };
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+    expect(await h.session.reconcile()).toBe("entitled");
+    expect(h.operation.value).toBeNull();
+    expect(h.stores.checkoutPending.value).toBeNull();
+
+    const unrelated = "22222222-2222-4222-8222-222222222222";
+    expect(await h.session.claimCheckoutCompletion?.(unrelated, 99)).toBe(false);
+    // Two reopened Settings pages can have different start times for the same operation.
+    expect(await Promise.all([
+      h.session.claimCheckoutCompletion?.(operationId, 100),
+      h.session.claimCheckoutCompletion?.(operationId, 200),
+    ])).toEqual([true, false]);
+    expect(await h.makeSession().claimCheckoutCompletion?.(operationId, 300)).toBe(false);
+    expect(await h.stores.checkoutMeasurement.get(operationId)).toMatchObject({ reportedStartedAt: 100 });
+  });
+
+  it.each(["paid_verified", "imported", "closed_unpaid", "refunded"])(
+    "an entitled account with a %s operation has no verified checkout outcome", async (status) => {
+      const h = harness({ accountId: accountA, operationId });
+      h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status }, error: null });
+      vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+      expect(await h.session.reconcile()).toBe("entitled");
+      expect(await h.session.claimCheckoutCompletion?.(operationId, 100)).toBe(false);
+    },
+  );
+
+  it("cannot claim an old result from a replacement session of the same account", async () => {
+    const h = harness({ accountId: accountA, operationId });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    await h.session.reconcile();
+    h.replaceSession({ userId: accountA, sessionId: "replacement-session" });
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100)).toBe(false);
   });
 });
 

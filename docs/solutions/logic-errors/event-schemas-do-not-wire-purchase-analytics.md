@@ -35,14 +35,20 @@ Do not label loading Settings as viewing an offer or invent a particular locked-
 The Apple analytics adapter resolves the store from its native platform context.
 
 Resuming an existing checkout tab is not another purchase start. Restore is measured separately.
-An ownership refresh on its own can represent old access, another device or a restore. The
-December 10 owner decision permits browser Settings to report a device-side completion when a
-committed observation confirms ownership for the signed-in account that started that checkout on
-that page. Use an entitled return re-check to confirm success before sending the return event.
-Capture the checkout timestamp before re-checking, because reconciliation can clear the pending
-record. Use a session-storage marker under an extension-origin lock to claim completion
-once. A tab return without that evidence, or without the Firefox purchase-data grant, stays
-unknown. Neither event replaces the server's verified purchase record.
+An ownership refresh on its own can reflect an earlier purchase, a restore, or a purchase made
+elsewhere. The December 10 owner decision permits browser Settings to report a device-side
+completion after that page opened and returned from an exact managed checkout whose paid state
+was verified. The existing completion response distinguishes that paid state from other terminal
+states. Save the page's timestamp and operation before re-checking, because reconciliation can
+clear the pending record. The background serializes claims against its proof for that operation,
+retained in browser session storage. Reopening the same operation with a new timestamp cannot
+produce another completion in that browser session.
+
+Two devices can open one operation for the same account. The originating browser may count that
+exact operation after returning even if payment finished on the other device. A different
+operation cannot qualify. A return without exact proof stays unknown. Firefox needs its current
+purchase-data grant at both observation and delivery. The server's verified purchase record
+remains the source for sales.
 
 ## Verification and prevention
 
