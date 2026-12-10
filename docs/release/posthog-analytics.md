@@ -16,6 +16,10 @@ Portal state changes; verify it directly before acting. Never put keys in this f
 | Supabase `analytics-identify` | the signed-in account's email onto its person, and `account_created` once per new account | Called only while sharing is on |
 | Supabase `delete-user` | deletes the account's person and events | Always, with the account |
 
+After a V3 update, a Safari device can keep using Still before the host app first opens and records
+the V3 sharing permission. That usage is absent from Safari analytics until the app opens. Allow
+for that undercount when comparing Safari activity before and after a release.
+
 In V3 the switch's subtext reads "Helps to improve Still. Never shares the websites, pages or videos
 you visit." (ADR 0004, 2026-10-12). It must stay true to the closed event schema.
 
