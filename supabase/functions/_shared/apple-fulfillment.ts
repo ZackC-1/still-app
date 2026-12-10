@@ -1,6 +1,5 @@
 import { PAID_ACCESS_WINDOW_MS } from "@still/shared-types";
-import type { AuthDeps } from "./auth.ts";
-import { withAuthenticatedUser, confirmedAccountExpiry as confirmed } from "./auth.ts";
+import { type AccountFence, accountFence, type AuthDeps, type ConfirmedAccountPort, pairedFence, refusingFence, withAuthenticatedUser } from "./auth.ts";
 import { isUuid } from "./types.ts";
 import { clientIp, limiterAddress, tooManyRequests, type RateLimiter } from "./rate-limit.ts";
 import { jsonResponse, optionsResponse } from "./store.ts";
@@ -9,10 +8,9 @@ import type { AppleAccessStore, AppleAccessLink } from "./apple-access-store.ts"
 import type { AccessSigner } from "./access-issuer.ts";
 import { hasErrorCode } from "./coded-error.ts";
 
-export interface ConfirmedAppleAccountPort { confirmed(token: string, holder: string): Promise<boolean>; }
 export interface AppleFulfillmentDeps extends AuthDeps {
   readonly limiter: RateLimiter;
-  readonly accounts?: ConfirmedAppleAccountPort;
+  readonly accounts?: ConfirmedAccountPort;
   readonly access?: { readonly verifier: AppleAccessVerifier; readonly store: AppleAccessStore; readonly signer: AccessSigner };
   /** Separately composed production review store. Never available to account linking. */
   readonly reviewAccess?: AppleFulfillmentDeps["access"];
@@ -61,7 +59,7 @@ async function limited(req: Request, deps: AppleFulfillmentDeps, holder?: string
   }
   return null;
 }
-async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link?: AppleAccessLink, authorize?: () => Promise<boolean>, currentAuthority?: () => boolean, review = false): Promise<Response> {
+async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link: AppleAccessLink | undefined, fence: AccountFence, review = false): Promise<Response> {
   const access = review ? deps.reviewAccess : deps.access;
   if (!access || !access.signer.signAppleBinding) return unavailable();
   if (review && (link || access.signer.environment !== "production")) return unavailable();
@@ -81,7 +79,7 @@ async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link
     return unavailable();
   }
   // Token expiry, bans/deletion and account confirmation are rechecked after provider latency.
-  if (authorize && !await authorize() || currentAuthority?.() === false) return unavailable();
+  if (!await fence.confirm() || !fence.current()) return unavailable();
   const result = await access.store.commit(current, token, link);
   if (result.status === "owned_elsewhere" || result.status === "stale") return jsonResponse(200, { status: result.status });
   if (!("right" in result)) return unavailable();
@@ -98,7 +96,7 @@ async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link
     expiresAt: right.verified_at + PAID_ACCESS_WINDOW_MS });
   const accountProof = link ? await access.signer.sign(right) : null;
   // Signing is async: live account authority may disappear before the final SQL fence.
-  if (authorize && !await authorize() || !await access.store.confirm(current, token, right) || currentAuthority?.() === false) return jsonResponse(200, { status: "stale" });
+  if (!await fence.confirm() || !await access.store.confirm(current, token, right) || !fence.current()) return jsonResponse(200, { status: "stale" });
   if (link) return jsonResponse(200, { status: result.status, ownershipRevision: right.revision,
     issuerTime: result.issuer_time, localProof, accountProof, nativeBinding });
   return jsonResponse(200, { schema: 1, status: "verified", proofs: [localProof],
@@ -122,7 +120,7 @@ export async function handleVerifyAppleAccess(req: Request, deps: AppleFulfillme
       sandboxHint = JSON.parse(atob(payload.replaceAll("-", "+").replaceAll("_", "/"))).environment === "Sandbox";
     } catch { /* The normal verifier returns unavailable for malformed evidence. */ }
     const review = deps.access?.signer.environment === "production" && sandboxHint;
-    return await fulfill(body.transaction, deps, undefined, undefined, undefined, review);
+    return await fulfill(body.transaction, deps, undefined, refusingFence, review);
   } catch { return unavailable(); }
 }
 
@@ -153,8 +151,8 @@ async function linkAppleAccess(req: Request, deps: AppleFulfillmentDeps, holder:
     (typeof body.operationId !== "string" || !isUuid(body.operationId)) || !safe(body.expectedOwnershipRevision) || body.expectedOwnershipRevision >= Number.MAX_SAFE_INTEGER ||
     !isAppleEvidence(body.evidence)) return invalid();
   const bearer = req.headers.get("Authorization")!.slice(7);
-  const expiresAt = await confirmed(bearer, holder, deps);
-  if (!expiresAt) return jsonResponse(403, { error: "confirmed_account_required" });
+  const holderFence = accountFence(deps, { token: bearer, holder });
+  if (!await holderFence.confirm()) return jsonResponse(403, { error: "confirmed_account_required" });
   const link: AppleAccessLink = { holder, operation: body.operationId, expectedRevision: body.expectedOwnershipRevision };
   if (keys === transfer) {
     if ((typeof body.sourceAccountId !== "string" || !isUuid(body.sourceAccountId)) || body.sourceAccountId === holder || typeof body.sourceAuthority !== "string" ||
@@ -162,17 +160,15 @@ async function linkAppleAccess(req: Request, deps: AppleFulfillmentDeps, holder:
       return jsonResponse(403, { error: "source_authority_required" });
     }
     const source = body.sourceAccountId, sourceToken = body.sourceAuthority;
-    const sourceExpiresAt = await confirmed(sourceToken, source, deps);
-    if (!sourceExpiresAt) return jsonResponse(403, { error: "source_authority_required" });
-    const currentAuthority = () => expiresAt > Date.now() && sourceExpiresAt > Date.now();
-    return await fulfill(body.evidence, deps, { ...link, sourceHolder: source },
-      async () => !!await confirmed(bearer, holder, deps) && !!await confirmed(sourceToken, source, deps) && currentAuthority(), currentAuthority);
+    const sourceFence = accountFence(deps, { token: sourceToken, holder: source });
+    if (!await sourceFence.confirm()) return jsonResponse(403, { error: "source_authority_required" });
+    return await fulfill(body.evidence, deps, { ...link, sourceHolder: source }, pairedFence(holderFence, sourceFence));
   }
-  return await fulfill(body.evidence, deps, link, async () => !!await confirmed(bearer, holder, deps), () => expiresAt > Date.now());
+  return await fulfill(body.evidence, deps, link, holderFence);
 }
 
 /** Live project Auth read: bans/deletion/anonymous or unconfirmed accounts cannot link rights. */
-export class HttpConfirmedAppleAccounts implements ConfirmedAppleAccountPort {
+export class HttpConfirmedAppleAccounts implements ConfirmedAccountPort {
   constructor(private readonly supabaseUrl: string, private readonly publicApiKey: string) {}
   async confirmed(token: string, holder: string): Promise<boolean> {
     if (!this.publicApiKey || !/^https?:\/\//.test(this.supabaseUrl)) return false;

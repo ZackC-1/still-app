@@ -3,11 +3,10 @@ import { readManagedCheckoutBindings } from "./managed-checkout-config.ts";
 import { handleManagedCheckout } from "./managed-checkout-handler.ts";
 import type { ManagedCheckoutBilling } from "./managed-checkout-processor.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { withAuthenticatedUser, type AuthDeps } from "./auth.ts";
+import { withAuthenticatedUser, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { authenticatedClaims } from "./jwt.ts";
 import { jsonResponse } from "./store.ts";
 import { type RateLimiter } from "./rate-limit.ts";
-import type { ConfirmedAppleAccountPort } from "./apple-fulfillment.ts";
 import type { QaSandboxMembership } from "./qa-sandbox-auth.ts";
 import { readQaSandboxAppleConfig, type QaSandboxAppleConfig } from "./qa-sandbox-config.ts";
 import { createQaSandboxRuntime } from "./qa-sandbox-runtime.ts";
@@ -24,7 +23,7 @@ const AUTHORITY_INPUTS = ["ACCESS_PROOF_KEY_ID", "ACCESS_PROOF_PRIVATE_KEY_PKCS8
 export type QaCheckoutBilling = ManagedCheckoutBilling;
 export interface QaSandboxCheckoutDeps extends AuthDeps {
   readonly configurationHash: string;
-  readonly accounts: ConfirmedAppleAccountPort;
+  readonly accounts: ConfirmedAccountPort;
   readonly membership: QaSandboxMembership;
   readonly limiter: RateLimiter;
   readonly operations: QaPurchaseOperationStore;

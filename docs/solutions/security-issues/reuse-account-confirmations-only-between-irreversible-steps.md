@@ -6,6 +6,7 @@ problem_type: security_issue
 module: supabase/functions/_shared
 applies_when: A checkout or purchase route confirms the account with the sign-in service several times in one request and you want fewer network round trips
 date: 2026-12-08
+last_updated: 2026-12-10
 status: active
 tags: [checkout, auth, latency, managed-checkout, claim, rate-limit]
 ---
@@ -46,11 +47,15 @@ request.
   5. immediately before the provider create;
   6. after the create, before the address is returned.
 - Reuse is allowed only for the two checks before steps that grant nothing: before preparing the
-  operation and before starting the observation. Keep the memo in the request's closure
-  (`validUntil`), never across requests. A failed confirmation sets it to 0, so every later check in
-  the request fails too.
+  operation and before starting the observation. Keep the memo in the request's account fence
+  (`accountFence` in `_shared/auth.ts`), never across requests. A failed confirmation sets the
+  fence's deadline to 0, so every later reused check (`grantReusing()`, `current()`) fails. A later
+  live confirmation asks again, and if it succeeds the request continues: the latest result wins.
+  So a brief sign-in-service failure at confirmation 2 or 3 gives no 409, and if confirmation 4
+  succeeds the request can still create a payment session for an account that already owns Still
+  Pro. Whether one failure should refuse the rest of the request is a separate owner decision.
 - A live check may reuse an earlier one only if no external call happened in between.
-- Keep the non-auth gate (the sales or membership check, `runtime.canGrant`) running at every check.
+- Keep the fence's route gate (`runtime.canGrant`) running at every check.
 - Leave the completion and recovery routes alone. They have their own guards and are not on the wait
   the customer sees.
 
