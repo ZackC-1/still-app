@@ -94,7 +94,11 @@ async function host(options: Fixture = {}) {
         case "setCheckoutPending": pending = (message.pending as Record<string, unknown> | null) ?? null; return "ok";
         case "getSyncStatus": return accountId ? { accountId, email: "fixture@still.test", lastSyncedAt: 1, pendingUpload: false, cloudReachable: true, updatedAt: 1 } : null;
         case "getVerifiedAccount": return accountId ? { id: accountId, email: "fixture@still.test", emailConfirmed: true } : null;
-        case "reconcile": if (reconcileHold) await reconcileHold; snapshot = access(after); return outcome;
+        case "reconcile":
+          if (reconcileHold) await reconcileHold;
+          snapshot = access(after);
+          if (outcome === "entitled") pending = null;
+          return outcome;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
         case "createCheckout": return checkout;
         case "requestCode": return { kind: "sent" };
@@ -236,6 +240,33 @@ describe("paid-tier browser Still Pro card", () => {
         props: { purchase_origin: "web", product: "still-pro-v3" } },
     ]);
     expect(f.messages.some(message => message.name === "purchase_completed" || message.name === "purchase_recorded")).toBe(false);
+  });
+
+  it("reports the originating checkout once through the real Settings host", async () => {
+    const f = await host();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      locks: { request: async (_key: string, run: () => Promise<unknown>) => run() },
+    });
+    render(OptionsApp);
+    const card = await region();
+    await fireEvent.click(await within(card).findByRole("button", { name: "Get Still Pro" }));
+    await waitFor(() => expect(f.pending).toMatchObject({ tabId: 7 }));
+    visibility("hidden");
+    f.set({ after: "purchased", outcome: "entitled" });
+    visibility("visible");
+    const results = () => f.messages.filter((message) =>
+      message.name === "checkout_returned" || message.name === "purchase_completed");
+    await waitFor(() => expect(results()).toEqual([
+      expect.objectContaining({ name: "checkout_returned", props: { outcome: "success" } }),
+      expect.objectContaining({ name: "purchase_completed", props: { purchase_origin: "web", product: "still-pro-v3" } }),
+    ]));
+    expect(f.pending).toBeNull();
+    visibility("hidden");
+    visibility("visible");
+    await flush();
+    expect(results()).toHaveLength(2);
+    expect(f.messages.some((message) => message.name === "purchase_recorded")).toBe(false);
   });
 
   it("Buy again brings the open checkout tab forward instead of opening a second", async () => {

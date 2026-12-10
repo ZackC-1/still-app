@@ -7,7 +7,7 @@ module: packages/core/src/analytics
 applies_when: Analytics validators accept purchase events but real purchase UI never emits them
 date: 2026-10-21
 status: active
-last_updated: 2026-12-02
+last_updated: 2026-12-10
 tags:
   - analytics
   - purchases
@@ -35,9 +35,14 @@ Do not label loading Settings as viewing an offer or invent a particular locked-
 The Apple analytics adapter resolves the store from its native platform context.
 
 Resuming an existing checkout tab is not another purchase start. Restore is measured separately.
-An ownership refresh can represent old access, another device, a restore or an isolated Apple
-review right; never turn it into a new-sale event. A tab return alone has an unknown outcome.
-Canonical sale/refund reporting needs a separate authoritative, deduplicated consent-aware path.
+An ownership refresh on its own can represent old access, another device or a restore. The
+December 10 owner decision permits browser Settings to report a device-side completion when a
+committed observation confirms ownership for the signed-in account that started that checkout on
+that page. Use an entitled return re-check to confirm success before sending the return event.
+Capture the checkout timestamp before re-checking, because reconciliation can clear the pending
+record. Use a session-storage marker under an extension-origin lock to claim completion
+once. A tab return without that evidence, or without the Firefox purchase-data grant, stays
+unknown. Neither event replaces the server's verified purchase record.
 
 ## Verification and prevention
 

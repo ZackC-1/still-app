@@ -198,6 +198,13 @@ different surfaces, so label every insight with the definition it uses.
   their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
+- **Browser checkout.** `checkout_returned` reports `success` when a return re-check confirms
+  ownership for the same account and a checkout started by the Settings page. Other returns are
+  `unknown`. `purchase_completed {purchase_origin: web, product: still-pro-v3}` completes the
+  device funnel once the locally started checkout is confirmed, including a later observation
+  that finds ownership after an unknown return. Restores, pre-existing access and purchases with
+  no local start do not count. Firefox needs the optional financial and payment information grant
+  for either success signal. The server's `purchase_recorded` remains the verified sales record.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
   24 hours, unique persons. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.

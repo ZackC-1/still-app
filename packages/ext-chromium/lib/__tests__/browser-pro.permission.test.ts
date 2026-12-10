@@ -86,6 +86,7 @@ function harness(initiallyGranted: boolean) {
     pending,
     tabs,
     permission,
+    claimCompletion: async () => true,
     page: page as unknown as BrowserProDeps["page"],
     focus: quiet as unknown as BrowserProDeps["focus"],
     network: quiet as unknown as BrowserProDeps["network"],
@@ -195,6 +196,7 @@ describe("a purchase waiting in its checkout tab", () => {
     h.flow.buy();
     await settle();
     expect(h.state.purchase).toBe("waiting");
+    h.controller.recheckAccess.mockResolvedValue({ access: access("purchased"), outcome: "entitled" });
     h.grant(false); // withdrawn in about:addons while the checkout tab is open
     h.page.visibilityState = "hidden";
     for (const listener of [...h.listeners]) listener();
@@ -203,6 +205,10 @@ describe("a purchase waiting in its checkout tab", () => {
     await settle();
     expect(h.controller.recheckAccess).toHaveBeenCalled();
     expect(h.state.purchase).toBe("idle");
+    expect(h.permission.granted).toHaveBeenCalledWith("purchase");
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
     h.flow.stop();
   });
 });

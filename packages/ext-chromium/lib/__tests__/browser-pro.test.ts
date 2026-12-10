@@ -16,6 +16,7 @@ import {
   VISIBLE_RECHECK_SPACING_MS,
   askCheckoutAvailable,
   CHECKOUT_TAB_MARK_KEY,
+  claimCheckoutCompletion,
   extensionCheckoutTabs,
   sessionPendingStore,
   createBrowserPro,
@@ -61,6 +62,7 @@ function page(initial: DocumentVisibilityState = "visible") {
 function harness(options: {
   recheck?: AccessState; outcome?: CheckoutReconcileOutcome; available?: boolean; checkout?: WebCheckoutOutcome; tab?: number | undefined;
   record?: { value: CheckoutPendingLike | null }; openTabs?: Set<number>;
+  claimCompletion?: BrowserProDeps["claimCompletion"];
 } = {}) {
   let clock = 1_000_000;
   const visible = page();
@@ -105,6 +107,7 @@ function harness(options: {
   const analytics = { track: vi.fn() };
   const deps: BrowserProDeps = { controller, checkout, available, pending, tabs, analytics, page: visible as unknown as BrowserProDeps["page"],
     focus: visible.window as unknown as BrowserProDeps["focus"], now: () => clock,
+    claimCompletion: options.claimCompletion ?? vi.fn(async () => true),
     online: () => isOnline, network: network as unknown as BrowserProDeps["network"] };
   const flow = createBrowserPro(deps, state => states.push(state));
   return {
@@ -130,7 +133,6 @@ describe("browser purchase measurement", () => {
     h.observe("none"); await settle();
     h.flow.buy(); await settle();
     h.page.show("hidden");
-    h.observe("owned"); // the background can deliver access before the person returns
     h.page.show("visible"); h.page.focus(); await settle();
     expect(h.analytics.track.mock.calls.filter(([name]) => name === "checkout_returned")).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
@@ -139,6 +141,95 @@ describe("browser purchase measurement", () => {
     expect(h.analytics.track.mock.calls.filter(([name]) => name === "checkout_returned")).toHaveLength(1);
     expect(h.analytics.track.mock.calls.some(([name]) => name === "purchase_completed")).toBe(false);
     h.flow.stop();
+  });
+
+  it("confirms a return and completion even if reconcile removes the pending record first", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.controller.recheckAccess.mockImplementation(async () => {
+      h.record.value = null;
+      h.observe("owned");
+      return { access: access("purchased"), outcome: "entitled" };
+    });
+    h.page.show("visible"); h.page.focus(); await settle();
+    h.observe("owned"); await settle();
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "success" }],
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("an unknown return can later confirm once under the same account", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    h.record.value = null;
+    h.observe("owned");
+    h.observe("owned"); await settle();
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("does not report a success when the account changes or Restore finds ownership", async () => {
+    const restored = harness();
+    restored.observe("none"); await settle();
+    restored.flow.buy(); await settle();
+    restored.answer("purchased", "entitled");
+    restored.flow.restore(); await settle();
+    restored.observe("owned"); await settle();
+    expect(count(restored, "purchase_completed")).toBe(0);
+    restored.flow.stop();
+
+    const replaced = harness();
+    replaced.observe("none"); await settle();
+    replaced.flow.buy(); await settle();
+    let resolve!: (value: AccessRecheck) => void;
+    replaced.controller.recheckAccess.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    replaced.page.show("hidden"); replaced.page.show("visible"); await settle();
+    replaced.observe("none", OTHER);
+    resolve({ access: access("purchased"), outcome: "entitled" }); await settle();
+    replaced.observe("owned", OTHER);
+    expect(count(replaced, "purchase_completed")).toBe(0);
+    expect(count(replaced, "checkout_returned")).toBe(0);
+    replaced.flow.stop();
+  });
+
+  it("two Settings pages share one session-store claim for a checkout", async () => {
+    const records: Record<string, unknown> = {};
+    const storage = {
+      get: vi.fn(async (key: string) => ({ [key]: records[key] })),
+      set: vi.fn(async (items: Record<string, unknown>) => { Object.assign(records, items); }),
+    };
+    let pending = Promise.resolve();
+    const locks = {
+      request<T>(_key: string, read: () => Promise<T>): Promise<T> {
+        const answer = pending.then(read);
+        pending = answer.then(() => {});
+        return answer;
+      },
+    } as typeof navigator.locks;
+    const claim = (startedAt: number) => claimCheckoutCompletion(startedAt, storage, locks);
+    const first = harness({ claimCompletion: claim });
+    const second = harness({ claimCompletion: claim });
+    for (const h of [first, second]) {
+      h.observe("none"); await settle();
+      h.flow.buy(); await settle();
+      h.page.show("hidden");
+      h.answer("purchased", "entitled");
+    }
+    first.page.show("visible"); second.page.show("visible"); await settle();
+    expect(storage.set).toHaveBeenCalledOnce();
+    expect(count(first, "purchase_completed") + count(second, "purchase_completed")).toBe(1);
+    expect([...first.analytics.track.mock.calls, ...second.analytics.track.mock.calls]
+      .filter(([name, props]) => name === "checkout_returned" && props.outcome === "success")).toHaveLength(1);
+    first.flow.stop(); second.flow.stop();
   });
 
   const count = (h: ReturnType<typeof harness>, event: string) =>
