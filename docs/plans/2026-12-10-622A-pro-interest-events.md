@@ -38,3 +38,4 @@ package suites. Browser verification is required before merge. Physical-device e
 is owner verification. Visual baselines are absent on the build machine.
 
 - All five local Playwright fixture lanes and the real Firefox scenarios passed, each with its own build. The repaired macOS harness passed on current main. Independent review verified the final reporter forwarding.
+- CI twice failed the existing single-tab TikTok allowance test before reaching its second-tab assertion. The fixture now observes Still lifting its navigation hold before starting the same one-second stability check. The other tab must still show the blocked page, and reopening the allowed tab must still show the feed. Independent review and all 41 local real-browser scenarios passed on version 161.0 with a clean unconfigured build.
