@@ -437,6 +437,8 @@ The [acquisition dashboard](https://us.posthog.com/project/624923/dashboard/2447
 
 Use the Still listing in each publisher dashboard. Export daily Apple **Total Downloads → By Device** from App Store Connect, **Installs** from Chrome Web Store, and **Downloaded by Date** from Firefox Add-ons. Keep original files and normalized archives outside Git. Use a new output filename each time. The previous normalized archive retains history outside the new export window.
 
+The import reads the `Installs` column of Chrome's total daily installs CSV. It counts new and returning installs. The imported date is timestamped at UTC midnight, while the app records first runs at the time they happen. Different day boundaries and returning installs, including installs that browser sync may trigger on other devices, could explain some of the gap. Confirm the contribution of each with the original exports before drawing a conclusion.
+
 ```sh
 python3 scripts/analytics/store-downloads.py \
   --apple "$apple_csv" --chrome "$chrome_csv" --firefox "$firefox_csv" \
