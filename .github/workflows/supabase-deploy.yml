@@ -3,6 +3,7 @@ name: Supabase exact operation foundation
 on:
   pull_request:
     paths:
+      - "scripts/release/sales-list.mjs"
       - "scripts/backend/**"
       - "supabase/**"
       - ".github/workflows/supabase-deploy.yml"

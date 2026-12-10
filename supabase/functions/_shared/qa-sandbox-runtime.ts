@@ -1,9 +1,9 @@
 import type postgres from "postgres";
 import { authenticatedClaims } from "./jwt.ts";
-import { withAuthenticatedUser, confirmedAccountExpiry as confirmed, type AuthDeps } from "./auth.ts";
+import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { type AppleAccessVerifier } from "./apple-access.ts";
 import { createAppleFulfillmentRuntimeFromConfig } from "./apple-access-runtime.ts";
-import { HttpConfirmedAppleAccounts, type AppleFulfillmentDeps, type ConfirmedAppleAccountPort } from "./apple-fulfillment.ts";
+import { HttpConfirmedAppleAccounts, type AppleFulfillmentDeps } from "./apple-fulfillment.ts";
 import { VerifiedAppleAccountRefresher } from "./apple-account-access.ts";
 import { PgQaSandboxMembership, type QaSandboxMembership } from "./qa-sandbox-auth.ts";
 import { QaSandboxAccessRightStore, QaSandboxAppleAccessStore, QaSandboxPgRateLimiter } from "./qa-sandbox-store.ts";
@@ -17,7 +17,7 @@ import { accessRequest, reconcileScopedAccess, RECONCILE_RATE_LIMIT, type Scoped
 
 export interface QaSandboxReconcileDeps extends AuthDeps {
   readonly limiter: RateLimiter;
-  readonly accounts: ConfirmedAppleAccountPort;
+  readonly accounts: ConfirmedAccountPort;
   readonly membership: QaSandboxMembership;
   readonly access?: ScopedReconcileAccess;
 }
@@ -25,7 +25,7 @@ export interface QaSandboxRuntime { readonly apple: AppleFulfillmentDeps; readon
 /** Trusted server/test ports only. No HTTP input selects a store, provider, environment or config. */
 export interface QaSandboxRuntimePorts {
   readonly sql: ReturnType<typeof postgres>;
-  readonly accounts?: ConfirmedAppleAccountPort;
+  readonly accounts?: ConfirmedAccountPort;
   readonly appleVerifier?: AppleAccessVerifier;
   readonly provider?: RevenueCatAccessClient;
 }
@@ -76,14 +76,11 @@ export function handleQaSandboxReconcile(req: Request, deps: QaSandboxReconcileD
     if (limited) return limited;
     if (await accessRequest(req) !== "scoped") return jsonResponse(400, { error: "invalid_access_request" });
     const bearer = req.headers.get("Authorization")!.slice(7);
-    const expiresAt = await confirmed(bearer, holder, deps);
-    if (!expiresAt) return jsonResponse(403, { error: "confirmed_account_required" });
-    const current = () => expiresAt > Date.now();
-    const authorize = async () => !!await confirmed(bearer, holder, deps) && current();
+    const fence = accountFence(deps, { token: bearer, holder }, () => deps.membership.enabled(holder));
+    if (!await fence.confirm()) return jsonResponse(403, { error: "confirmed_account_required" });
     let token: string | null = null;
     try { token = await deps.access?.rights.begin(holder, "sandbox") ?? null; } catch { /* No new authority. */ }
-    return reconcileScopedAccess(holder, deps.access, token, {}, { authorize, current,
-      canGrant: async () => await authorize() && await deps.membership.enabled(holder) && current() });
+    return reconcileScopedAccess(holder, deps.access, token, {}, fence);
   });
 }
 

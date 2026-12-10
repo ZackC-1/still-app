@@ -122,6 +122,12 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   work captured before a network wait is discarded when the generation moved. Shared by the
   Apple session orchestrator and the Extension session orchestrator; each host's own gate
   conditions stay in its host.
+- **Purchase warm-up** (`StillKit/ApplePurchaseWarmupCache`) — the Apple app's read-only early
+  ownership check when the Still Pro screen asks for the offer. The next Get Still Pro tap may use
+  the result once, within 30 seconds, under exactly the store identity that read it. An identity
+  change made by the app moves the identity generation. A warm-up forget (leaving the foreground,
+  Restore, any purchase outcome, or a receipt change) moves the epoch and voids reads in flight.
+  This read-only cache is independent of analytics **Forget** and never writes entitlement.
 - **App-Group bridge** — the Swift↔web↔extension seam on Apple: settings lane (`SettingsBridge`,
   sync metadata/epochs and local timestamp ordering) + entitlement lane (`EntitlementBridge`,
   app-written after receipt or server confirmation through `StampPolicy`). Safari reads entitlement;
@@ -131,6 +137,14 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   POST-only → Bearer shape → `verifyJwt` (HS256/ES256 + defense-in-depth claims) → UUID subject.
   The subject UUID never comes from the request body (KTD5 IDOR defense); handler bodies receive
   only what the gate proved. `AuthDeps` is the shared auth slice per-function Deps extend.
+  Paid routes then build an **account fence** (`accountFence`, same file) after their rate limit and
+  body checks: `confirm()` asks the sign-in service live, `current()` re-reads the latest result
+  without I/O, `grant()` is confirm → the route's sales or membership gate → current, and
+  `grantReusing()` skips the live lookup and is allowed only before steps that write nothing
+  lasting. The latest confirmation wins. `reconcileScopedAccess`, `processManagedCheckout` and
+  Apple fulfillment require one. Production reconcile passes `tokenOnlyFence` (verified token only,
+  no live lookup); the payment webhook and accountless Apple verification pass `refusingFence`
+  (never grants).
 - **Design contract** — the visual invariants every distributed UI host (extension popups/options,
   WKWebView app, native onboarding, docs pages) must share: self-hosted InterVariable, Still Blue,
   system dark mode, no CSS `zoom`. Enforced as file-content assertions in
