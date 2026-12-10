@@ -22,6 +22,7 @@ import { STRINGS } from "../strings.js";
 import DesktopPopup from "./DesktopPopup.svelte";
 import MobilePopup from "./MobilePopup.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
+import AppleSettings from "./AppleSettings.svelte";
 import NativeProOfferCard from "./NativeProOfferCard.svelte";
 import { fixture as desktopFixture } from "./DesktopPopup.fixtures.js";
 import { fixture as settingsFixture } from "./ExtensionSettings.test-fixtures.js";
@@ -478,6 +479,68 @@ describe("Settings Still Pro card (Chrome, Firefox, Firefox for Android), paid w
     // Owned (owner, 19 Oct): the tag on the sync card's heading row is the one signal.
     expect(within(sync).getByText("Still Pro User")).toHaveClass("access-tag", "success");
     expect(screen.queryByRole("region", { name: "Still Pro" })).toBeNull();
+  });
+});
+
+describe("Settings events", () => {
+  it.each(["browser", "safari"] as const)("%s Settings distinguishes opening an offer from scrolling to the card", async (host) => {
+    const { props } = await settingsFixture("locked");
+    const track = vi.fn();
+    const handoff = vi.fn();
+    render(ExtensionSettings, { props: {
+      ...props,
+      proInterest: proInterestReporter({ track }, "options"),
+      pro: host === "browser" ? { ownership: "none", channel: "ready", onBuy: vi.fn() } : undefined,
+      proHandoff: host === "safari" ? handoff : undefined,
+    } });
+    await fireEvent.click(screen.getByRole("button", { name: "Instagram Blocker" }));
+    const panel = screen.getByRole("group", { name: "Instagram Blocker" });
+    await fireEvent.click(within(panel).getAllByRole("button", { name: /Included in Still Pro/ })[0]!);
+    const locked = track.mock.calls[1]![1];
+    expect(locked).toMatchObject({ site: "instagram", where: "options" });
+    expect(track.mock.calls.slice(0, 2)).toEqual([
+      ["site_section_opened", { site: "instagram", where: "options" }],
+      ["locked_switch_tapped", locked],
+    ]);
+    if (host === "browser") {
+      expect(track.mock.calls).toHaveLength(2);
+      expect(screen.getByRole("region", { name: "Still Pro" })).toHaveFocus();
+      return;
+    }
+    expect(track.mock.calls[2]).toEqual(["paywall_viewed", { trigger: "locked_switch", ...locked }]);
+    expect(track.mock.invocationCallOrder[2]).toBeLessThan(handoff.mock.invocationCallOrder[0]!);
+    await fireEvent.click(screen.getByRole("button", { name: "Get Still Pro" }));
+    expect(track.mock.calls[3]).toEqual(["paywall_viewed", { trigger: "upgrade_button", where: "options" }]);
+    expect(handoff).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["ios", "mac"] as const)("%s Settings reports an app lock and only the Mac opens the offer", async (platform) => {
+    const { props } = await settingsFixture("locked");
+    const track = vi.fn();
+    const onBuy = vi.fn();
+    render(AppleSettings, { props: {
+      ...props,
+      platform,
+      proInterest: proInterestReporter({ track }, "app"),
+      pro: { ownership: "none", channel: "ready", offer: { price: "$9.99" }, onBuy },
+      help: { ...props.help, onSafariSetup: vi.fn() },
+    } });
+    await fireEvent.click(screen.getByRole("button", { name: "Instagram Blocker" }));
+    const panel = screen.getByRole("group", { name: "Instagram Blocker" });
+    await fireEvent.click(within(panel).getAllByRole("button", { name: /Included in Still Pro/ })[0]!);
+    const locked = track.mock.calls[1]![1];
+    expect(locked).toMatchObject({ site: "instagram", where: "app" });
+    expect(track.mock.calls).toEqual([
+      ["site_section_opened", { site: "instagram", where: "app" }],
+      ["locked_switch_tapped", locked],
+    ]);
+    if (platform === "mac") {
+      expect(onBuy).toHaveBeenCalledExactlyOnceWith(locked.switch);
+      expect(track.mock.invocationCallOrder[1]).toBeLessThan(onBuy.mock.invocationCallOrder[0]!);
+    } else {
+      expect(onBuy).not.toHaveBeenCalled();
+      expect(screen.getByRole("region", { name: "Still Pro" })).toHaveFocus();
+    }
   });
 });
 

@@ -28,6 +28,10 @@ their existing behaviour.
 
 The focused core suite passed 431 tests for schema, content-script boundaries, popups, and
 the Mac offer host. The browser Settings suite passed 7 tests. Repository typecheck passed.
-The remaining repository and browser gates are required before merge. The original macOS native
+The reviewer requested separate Settings coverage. The paid-on suite passed all 142 tests
+after adding browser and Safari Settings and iPhone and Mac app cases. Lint, repository build,
+and the root Node tests passed. The initial local core package run reported the pre-existing
+native harness failure and test timeouts on the shared machine. The remaining package and browser
+gates are required before merge. The original macOS native
 purchase harness failure is tracked by #628. Physical-device event delivery is owner verification.
 Visual baselines are absent on the build machine.
