@@ -37,8 +37,13 @@ The Firefox permission boundary and background analytics suites passed all 107 t
 moving the grant check into the analytics factory. Typecheck, lint, the root Node suites, the
 default build and Safari extension manifest lint passed. The low-worker core suite passed
 6,435 tests and reproduced only the existing macOS native purchase harness failure tracked by
-#628. The final noncore run passed the owner tools, app webview, Chromium and Safari package
-suites. Browser verification is required before merge. Existing App Store and Chrome
+#628. With #628 and 622-A merged, lint, typecheck, the manifest and the complete serial package
+run passed, including the repaired harness and 6,448 core tests. Both unconfigured shards,
+the configured lane and modern-sync fixtures ran with separate builds. The unconfigured
+shard's three text-size timeouts passed in one isolated rerun. The paid-tier build ran all three
+fixture commands. Two single-tab navigation scenarios timed out during a load spike and passed
+on the isolated rerun. All 41 real Firefox scenarios passed with a fresh build. The default
+build and root Node suites also passed on current main. Existing App Store and Chrome
 declarations already list the applicable category. Firefox's optional purchase-data entry covers
 the plan. Confirm store forms and publish the privacy page before release. Event delivery on
 physical devices is owner verification. Visual references are unavailable on this machine.
