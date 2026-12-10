@@ -74,6 +74,8 @@ export function createDefaultOnBackgroundAnalytics(
     },
     config: deps.config,
     envelope: deps.envelope,
+    plan: deps.plan,
+    planAllowed: deps.planAllowed,
     appVersion: deps.appVersion,
     // The notice flag follows the disclosure version (kept readable; no notice is asked for since
     // 2026-10-12); everything else is this extension's local storage.

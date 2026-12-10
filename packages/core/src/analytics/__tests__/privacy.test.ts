@@ -17,6 +17,7 @@ import {
   EVENT_SCHEMA,
   isAppClientEvent,
   validateEvent,
+  type AnalyticsPlan,
 } from "../events.js";
 import {
   createExtensionAnalyticsHost,
@@ -96,6 +97,51 @@ function harness(over: Partial<AnalyticsClientDeps> = {}) {
     bodies,
   };
 }
+
+describe("confirmed plan at event admission", () => {
+  it("keeps the plan on each observation and leaves unknown or invalid answers out", async () => {
+    let plan: AnalyticsPlan | undefined;
+    const h = harness({ plan: () => plan });
+    await h.client.track("opened", { where: "options" });
+    plan = "free";
+    await h.client.track("sign_in_opened", { purpose: "purchase" });
+    plan = "pro";
+    await h.client.track("signed_in", {});
+    plan = "grandfathered";
+    await h.client.track("opened", { where: "options" });
+    // Like a caller compiled against a different client or a corrupted host value.
+    plan = "arbitrary" as AnalyticsPlan;
+    await h.client.track("opened", { where: "options" });
+    plan = undefined;
+    await h.client.flush();
+    expect(h.bodies.flatMap((body) => body.batch.map(({ properties }) => properties.plan)))
+      .toEqual([undefined, "free", "pro", "grandfathered", undefined]);
+  });
+
+  it("does not collect a Firefox plan without the purchase grant or send a queued plan after revocation", async () => {
+    let granted = false;
+    const plan = vi.fn(() => "pro" as const);
+    const h = harness({
+      surface: "firefox",
+      plan,
+      planAllowed: async () => granted,
+    });
+    await h.client.track("opened", { where: "options" });
+    expect(plan).not.toHaveBeenCalled();
+    granted = true;
+    await h.client.track("sign_in_opened", { purpose: "sync" });
+    expect(plan).toHaveBeenCalledOnce();
+    await h.client.flush();
+    expect(h.bodies.flatMap((body) => body.batch.map(({ properties }) => properties.plan)))
+      .toEqual([undefined, "pro"]);
+
+    await h.client.track("opened", { where: "options" });
+    granted = false;
+    await h.client.flush();
+    expect(h.bodies[1]?.batch).toHaveLength(1);
+    expect(h.bodies[1]?.batch[0]?.properties).not.toHaveProperty("plan");
+  });
+});
 
 describe("reviewed recovery", () => {
   it("cancels the primary and derived host actions under the original account", async () => {
@@ -966,6 +1012,15 @@ describe("closed V3 catalogue", () => {
       ).toBeNull();
     },
   );
+  it("accepts only the closed sign-in purposes and no page-supplied plan", () => {
+    for (const purpose of ["sync", "purchase", "restore", "link"]) {
+      expect(validateEvent("sign_in_opened", { purpose })).toEqual({ purpose });
+    }
+    expect(validateEvent("sign_in_opened", {})).toBeNull();
+    expect(validateEvent("sign_in_opened", { purpose: "arbitrary" })).toBeNull();
+    expect(validateEvent("sign_in_opened", { purpose: "sync", plan: "pro" })).toBeNull();
+  });
+
   it("requires the locked switch to belong to its declared site", () => {
     const inline = { trigger: "settings_card", where: "options" };
     expect(validateEvent("paywall_viewed", inline)).toEqual(inline);

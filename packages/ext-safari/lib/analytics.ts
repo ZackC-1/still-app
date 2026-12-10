@@ -58,7 +58,7 @@ export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
 
 export interface SafariAnalyticsDeps extends Pick<
   ExtensionAnalyticsHostDeps,
-  "permission" | "privacyPolicy" | "envelope" | "subjects"
+  "permission" | "privacyPolicy" | "envelope" | "subjects" | "plan"
 > {
   readonly config: AnalyticsConfig;
   readonly appVersion: string;
@@ -195,6 +195,7 @@ export function createSafariBackgroundAnalytics(
     privacyPolicy: deps.privacyPolicy,
     permission,
     envelope: deps.envelope,
+    plan: deps.plan,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of
     // the background); the first check reads again after the native context read.
     consent: async () => {

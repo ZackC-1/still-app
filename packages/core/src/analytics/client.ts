@@ -9,6 +9,7 @@ import {
   ANALYTICS_OS,
   ANALYTICS_BUILD_CHANNELS,
   ANALYTICS_PLANS,
+  type AnalyticsPlan,
   type AnalyticsEventName,
   type AnalyticsEventProps,
   type AnalyticsDevice,
@@ -101,8 +102,11 @@ export interface AnalyticsClientDeps {
     readonly os?: (typeof ANALYTICS_OS)[number];
     readonly build_channel?: (typeof ANALYTICS_BUILD_CHANNELS)[number];
     readonly rule_version?: string;
-    readonly plan?: (typeof ANALYTICS_PLANS)[number];
   };
+  /** Confirmed device plan now. Unknown access omits the property. */
+  readonly plan?: () => AnalyticsPlan | undefined;
+  /** A host with a separate purchase-data grant checks it at admission and dispatch. */
+  readonly planAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
   readonly uuid: () => string;
@@ -1595,8 +1599,15 @@ export class AnalyticsClient {
   private envelope(
     state: ClientState,
     identity: AnalyticsIdentity,
+    includePlan = true,
   ): Record<string, unknown> {
     const { surface, appVersion } = this.deps;
+    let plan: AnalyticsPlan | undefined;
+    try {
+      plan = includePlan ? this.deps.plan?.() : undefined;
+    } catch {
+      // Access is unknown if its observation failed.
+    }
     return {
       distinct_id: state.userId ?? this.anonymousId(state, identity),
       $device_id: this.permission!.provider.deviceId,
@@ -1612,9 +1623,7 @@ export class AnalyticsClient {
         ? { build_channel: this.deps.envelope.build_channel }
         : {}),
       ...(isVersion(this.deps.envelope?.rule_version) ? { rule_version: this.deps.envelope!.rule_version } : {}),
-      ...(this.deps.envelope?.plan && ANALYTICS_PLANS.includes(this.deps.envelope.plan)
-        ? { plan: this.deps.envelope.plan }
-        : {}),
+      ...(plan !== undefined && ANALYTICS_PLANS.includes(plan) ? { plan } : {}),
     };
   }
 
@@ -1636,9 +1645,14 @@ export class AnalyticsClient {
       !(await this.allowed(permission))
     )
       return;
+    const includePlan = this.deps.planAllowed
+      ? await this.checkPlanGrant()
+      : true;
+    if (this.deps.planAllowed && (!this.isCurrent(requested) || !(await this.allowed(permission)))) return;
     const { distinct_id: distinctId, ...common } = this.envelope(
       state,
       identity,
+      includePlan,
     );
     const timestamp = this.timestamp(options);
     const queued = await this.push({
@@ -1651,6 +1665,14 @@ export class AnalyticsClient {
         : { ...props, ...common },
     }, options);
     return queued ? timestamp : undefined;
+  }
+
+  private async checkPlanGrant(): Promise<boolean> {
+    try {
+      return (await this.deps.planAllowed?.()) === true;
+    } catch {
+      return false;
+    }
   }
 
   private scheduleFlush(): void {
@@ -1676,6 +1698,9 @@ export class AnalyticsClient {
       return "retry";
     const state = await this.read();
     if (!state || epoch !== this.epoch) return "retry";
+    const omitPlan = this.deps.planAllowed && batch.some((event) => event.properties.plan !== undefined)
+      ? !(await this.checkPlanGrant())
+      : false;
     const oldest = this.deps.now() - MAX_EVENT_AGE_MS;
     const outbound = batch.flatMap((event) => {
       if (!samePermission(event.permission ?? null, permission) || (!isAppClientEvent(event.event) &&
@@ -1730,13 +1755,15 @@ export class AnalyticsClient {
         (props.plan !== undefined && !(ANALYTICS_PLANS as readonly unknown[]).includes(props.plan))
       )
         return [];
+      // Keep the event if optional purchase-data permission was withdrawn while it was queued.
+      const { plan: _plan, ...withoutPlan } = props;
       // Strip all private permission/origin data; validate persisted records again at actual send.
       return [
         {
           event: event.event,
           uuid: event.uuid,
           timestamp: event.timestamp,
-          properties: props,
+          properties: omitPlan ? withoutPlan : props,
         },
       ];
     });

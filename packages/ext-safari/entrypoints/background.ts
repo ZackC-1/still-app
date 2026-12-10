@@ -13,7 +13,7 @@ import {
   replaceProjection,
 } from "../lib/reinstall-reconcile.js";
 import { NATIVE_APP, pushSettingsToApp } from "../lib/native-settings.js";
-import { buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush } from "@still/core/analytics";
+import { backgroundAnalyticsPlan, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush } from "@still/core/analytics";
 import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { wireSafariTiktokHost } from "../lib/tiktok-host.js";
 import { createSafariBackgroundAnalytics } from "../lib/analytics.js";
@@ -102,7 +102,10 @@ export default defineBackground(() => {
     (import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true" &&
       import.meta.env.VITE_SUPABASE_URL &&
       import.meta.env.VITE_SUPABASE_ANON_KEY)
-      ? defaultOnSafariAnalytics((message) => browser.runtime.sendNativeMessage(NATIVE_APP, message))
+      ? {
+          ...defaultOnSafariAnalytics((message) => browser.runtime.sendNativeMessage(NATIVE_APP, message)),
+          ...(PAID_TIER_ENABLED ? { plan: () => backgroundAnalyticsPlan(entitlements) } : {}),
+        }
       : {}),
   });
   browser.runtime.onInstalled.addListener((details) => analytics.onInstalled(details));

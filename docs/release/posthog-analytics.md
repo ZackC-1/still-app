@@ -155,7 +155,8 @@ App Store Connect → App Privacy → Purchases → Purchase History to include 
 **App Functionality**. Keep **Linked to you: Yes**, **Tracking: No**, and no browsing-history category.
 The two canonical events use the current permitted per-device analytics identity; anonymous history
 is not merged into a later signed-in subject. The Apple app manifest declares both purposes; the
-Safari extension does not emit these purchase events and retains its existing data types.
+Safari extension does not emit these purchase events. Its manifest declares Purchase History for
+Analytics because its usage events can carry the device's confirmed plan.
 
 Confirm the final archive's privacy report and publish the matching `docs/privacy.html` notice before
 activation. Check [the label table](store-listing-copy.md#4-apple--app-privacy-the-label) and
@@ -199,8 +200,14 @@ different surfaces, so label every insight with the definition it uses.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
-  24 hours, unique persons. `sign_in_abandoned` only fires when someone presses the sheet's close
+  24 hours, grouped by `$device_id`. Signing in changes the analytics identity, so a person-based
+  funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
+  to distinguish the routes. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.
+- **Device plan.** `plan` reflects confirmed access when an event is queued: `pro` for purchased
+  access, `grandfathered` for legacy protection and `free` for confirmed missing access. It is
+  omitted while access is checking, unavailable or otherwise inconclusive. Firefox omits it
+  without the optional financial and payment information grant, regardless of the plan.
 - **New accounts.** `account_created` is sent by the server once per account created since the 2.1
   launch, when the account first shares usage. Break it down by the person's first store. It counts
   only people who share usage.
