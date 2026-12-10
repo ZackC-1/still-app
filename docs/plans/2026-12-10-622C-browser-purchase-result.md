@@ -34,8 +34,9 @@ server record remains the source for verified sales.
   its original sharing permission is in force. Restore and pre-existing ownership supply no completion.
 - Firefox checks its purchase grant at observation and uses one final grant read for both plan
   and paid checkout results at delivery. Revocation omits the plan, drops completion, and persists
-  the downgrade of a queued successful return to unknown before trying delivery. A failed request
-  cannot restore the withdrawn checkout result when the grant returns.
+  the downgrade of a queued successful return to unknown before trying delivery. A failed network
+  request after that write cannot restore the result when the grant returns. If the rewrite itself
+  fails and the worker stops, dispatch still needs the browser's current grant.
 
 ## Verification
 
@@ -44,6 +45,9 @@ message protocol and permission suites passed 262 tests. The worker analytics su
 tests with scoped admission. The cold-start and private-window regressions passed in reruns of
 143 core and 61 browser tests. Root Node suites passed. After integrating plan reporting and
 tightening the original-permission checks, lint, workspace typecheck, 186 focused core tests,
-and 249 focused browser package tests passed. Browser fixture verification is in progress.
-Device confirmation is an owner check.
-Visual references are unavailable on this machine.
+and 249 focused browser package tests passed. The full serial package suite, root Node suites
+and the default build passed on the final runtime. All five Playwright lanes ran with separate
+builds. One configured case timed out while the Mac entered low-power sleep and passed once
+in isolation without changing the test. All 41 real Firefox scenarios passed from a separate
+unconfigured build. Device confirmation is an owner check. Visual references are unavailable
+on this machine.
