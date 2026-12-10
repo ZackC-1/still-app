@@ -9,8 +9,8 @@ import { generateKeyPairSync } from "node:crypto";
 import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, committedRevisions, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
-import { PRODUCTION_SALES_BUILDS } from "../backend/deploy/operations.mjs";
-import { adviceFor, assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, SALES_SURFACES, templateBuilds } from "./sales-admission.mjs";
+import { PRODUCTION_SALES_BUILDS, SALES_SURFACES, UNSOLD_PAID_REVISIONS, RETIRED_SALES_BUILDS, OWNER_RETIRED_PAID_REVISIONS, PAID_HISTORY_EXEMPT, PRODUCTION_SALES_SQL } from "./sales-list.mjs";
+import { adviceFor, assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, templateBuilds } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -212,23 +212,7 @@ test("every command that builds a store package asks production first and refuse
 
 // ---- every version that ever shipped paid stays able to sell ----
 
-// Committed revisions of version.json that declared the paid tier on but never shipped as a paid
-// release, by full hash. 357b2705 turned the paid tier on for the 3.0 line one commit before
-// 1f3cf7cf set the 3.0 version strings, the same day; its 2.1.1 / 2.1.0 never reached a store
-// with the paid tier on (every 2.x store build is free). Add to this only with that evidence.
-const UNSOLD_PAID_REVISIONS = Object.freeze(["357b27051b90d6d91730c3a26c8221f89c737f6b"]);
-// Entries removed from the sales list deliberately (it holds at most 32), as { surface, build }.
-// Name an entry here in the same reviewed change that drops it; nothing else may disappear.
-// Retiring an entry does NOT silence the paid-history guard below: a version that shipped paid
-// stays required until its version.json revisions are also named in OWNER_RETIRED_PAID_REVISIONS.
-const RETIRED_SALES_BUILDS = Object.freeze([]);
-// OWNER APPROVAL REQUIRED. Committed version.json revisions that shipped paid and whose versions the
-// owner has agreed may stop selling, as { hash, approval } with the full hash and where and when the
-// owner approved it. Retiring a paid version stops every install still on it from buying, against
-// the owner's 8 December 2026 rule, so nothing goes here without that approval on record.
-const OWNER_RETIRED_PAID_REVISIONS = Object.freeze([]);
-const PAID_HISTORY_EXEMPT = [...UNSOLD_PAID_REVISIONS, ...OWNER_RETIRED_PAID_REVISIONS.map(({ hash }) => hash)];
-const SALES_SQL = ["on", "off"].map((mode) => `scripts/backend/deploy/operations/production-sales-policy-${mode}.sql`);
+const SALES_SQL = ["on", "off"].map((mode) => PRODUCTION_SALES_SQL[mode]);
 
 // The owner's rule (8 December 2026): production accepts purchases from the latest released version
 // and from every earlier one. A revision whose paidTier is true may have been packaged and shipped,

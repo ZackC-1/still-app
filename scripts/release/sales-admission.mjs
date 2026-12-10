@@ -30,15 +30,9 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
+import { PRODUCTION_SALES_BUILDS, SALES_SURFACES } from "./sales-list.mjs";
 import { readVersions } from "./version.mjs";
 
-/** Each selling surface, and the version.json key whose value it sends, verbatim, with a Buy. */
-export const SALES_SURFACES = Object.freeze({
-  chrome_desktop: "extension",
-  firefox_desktop: "extension",
-  apple_mobile_host: "apple",
-  apple_macos_host: "apple",
-});
 export const POLICY_PATH = "/functions/v1/product-policy";
 
 /** The admissions a paid release needs; none when the release line ships with the paid tier off. */
@@ -202,8 +196,6 @@ async function main([command, ...rest]) {
   const versions = readVersions();
   const origin = rest[0]?.startsWith("https://") ? rest.shift() : PRODUCTION_SUPABASE_ORIGIN;
   if (command === "check") {
-    // Loaded here only: the packagers import this file and have no use for the deploy tooling.
-    const { PRODUCTION_SALES_BUILDS } = await import("../backend/deploy/operations.mjs");
     const missing = missingSalesAdmissions(versions, PRODUCTION_SALES_BUILDS);
     if (missing.length) {
       process.stderr.write(`The reviewed sales list does not admit ${describeMissing(missing)}. Every Buy on that version would be refused.\n${FIX}\n`);
@@ -215,7 +207,6 @@ async function main([command, ...rest]) {
       process.exitCode = 2;
       return;
     }
-    const { PRODUCTION_SALES_BUILDS } = await import("../backend/deploy/operations.mjs");
     const { revision, problems } = await liveListedReport(origin, PRODUCTION_SALES_BUILDS);
     if (problems.length) {
       process.stderr.write(`Production cannot sell every listed version: ${problems.join("; ")}.\n${adviceFor(problems)}\n`);

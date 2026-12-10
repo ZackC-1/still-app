@@ -213,6 +213,7 @@ export async function prepareQaSource(
         "packages/core/src",
         "packages/shared-types/src",
         "scripts/backend",
+        "scripts/release/sales-list.mjs",
         ".github/workflows",
       ]],
       ["tar", ["-xf", archive, "-C", sourceDir]],

@@ -2,6 +2,7 @@
 // network or secret: git runs against throwaway repositories and every psql call goes to an
 // in-memory fake of the roles, connections and migration history it would touch.
 import assert from "node:assert/strict";
+import { PRODUCTION_SALES_BUILDS } from "../../release/sales-list.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +33,6 @@ import {
   QA_SANDBOX_CUTOFF,
   PRODUCTION_CUTOFF,
   PRODUCTION_SALES_TEMPLATES,
-  PRODUCTION_SALES_BUILDS,
   derivePolicyPlan,
   QA_SANDBOX_SALES_BUILDS,
   QA_SANDBOX_SALES_TEMPLATES,
