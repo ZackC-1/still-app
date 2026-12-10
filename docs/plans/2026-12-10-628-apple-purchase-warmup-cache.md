@@ -24,5 +24,8 @@ status: active
 - Root Node suites passed (59 passed, one existing skip), and the workspace build passed.
 - The unsigned iOS Simulator Debug and macOS Debug builds both ended with
   `** BUILD SUCCEEDED **`. No build was installed.
-- The purchase router, pure warm-up rules and their tests are unchanged.
+- Both unconfigured Playwright shards, configured, modern-sync and paid-tier fixtures passed on
+  separate builds. All 41 real Firefox scenarios passed on a freshly built extension.
+- Independent review found all lifecycle triggers, synchronous charge checks and ten harness states
+  preserved. The purchase router, pure warm-up rules and their tests are unchanged.
 - Device checks require the owner's next TestFlight build.
