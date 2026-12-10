@@ -42,6 +42,7 @@
     commandsDisabled = false,
     accountActions,
     onSeePro,
+    proInterest,
     appHandoff = false,
     proOfferReady = true,
     account,
@@ -155,6 +156,7 @@
   );
   function toggleSection(service: ServiceId) {
     open = open === service ? null : service;
+    if (open === service) proInterest?.sectionOpened(service);
     sectionMemory?.write(open);
   }
 </script>
@@ -286,7 +288,12 @@
                           onFeatureChange(row.id, next);
                       }}
                       host={appHandoff ? "safari" : "browser"}
-                      onLock={proDestinationReady ? openPro : undefined}
+                      onLock={proDestinationReady
+                  ? () => {
+                      proInterest?.lockTapped(row.id, true);
+                      openPro();
+                    }
+                  : undefined}
                     />
                   {/each}
                 {/if}
@@ -302,7 +309,10 @@
     <PopupSyncBox {account} {stillPro} {onSignIn} {appHandoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
-      onOpen={openPro}
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openPro();
+      }}
       {appHandoff}
     />{:else if proCheckingShown}<PopupProCard checking />{/if}
   <footer class="popup-footer">

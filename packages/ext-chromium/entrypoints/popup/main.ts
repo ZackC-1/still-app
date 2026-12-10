@@ -6,6 +6,7 @@ import {
   createExtensionUiController,
   type CommittedPopupBinding,
   committedToggleReporter,
+  proInterestReporter,
   type LegacyPopupAuthority,
 } from "@still/core/ui";
 import {
@@ -96,6 +97,7 @@ function init(): void {
       committedPopupBinding,
       legacyPopupAuthority,
       onCommittedPopupToggle,
+      proInterest: proInterestReporter(analytics, "popup"),
       onRestore: purchase ? restoreHandler(controller) : undefined,
       surfaceGuidance,
       // Asked once at open; the popup waits for it before choosing a presentation. The Chromium

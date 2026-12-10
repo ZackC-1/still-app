@@ -225,3 +225,10 @@ The approved `purchase_recorded` and `purchase_refunded` events remain authored 
 A preparation made under the original permitted scope, actual new native purchase provenance, and verified production transaction within the ten-minute preparation interval establish attribution. Restores, already-owned shortcuts, sandbox, family access, later opt-in and later account linking cannot establish it. Signed-out transport uses the existing anonymous distinct ID; neither that ID nor the private erasure key is sent to the new backend. No payment identifier, receipt, capability or private permission origin reaches PostHog.
 
 Retries require another ordinary foreground on the original device, fresh permission, and the exact original identity scope. Stable server UUIDs and original timestamps are reused; events older than 30 days are omitted. Off, identity changes and erasure cannot reattribute or revive delivery. Optional server attribution and local capability expire after 90 days, with bounded cleanup through existing protected erasure maintenance. Late refunds, users who do not return, failed initial binding and other unproven cases are deliberately undercounted. Financial and entitlement truth remain independent of this optional analytics subset. See [plan 005](../plans/2026-10-21-005-apple-canonical-purchase-analytics.md).
+
+### Opening per-site options (owner decision, 2026-12-10)
+
+The owner approved `site_section_opened` with a closed `site` list of YouTube, Instagram and
+Facebook, and the existing `where` values. It records a deliberate open of a row in Still.
+Closing or restoring a row is excluded. TikTok has no expandable row. This describes a Still
+control and contains no browsing data.

@@ -51,6 +51,7 @@ export interface AppleSettingsProps extends Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"
