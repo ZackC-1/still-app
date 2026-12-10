@@ -139,7 +139,9 @@ jobs:
             exit 0
           fi
           # The pull request ref is the branch merged into current main: its first parent is main.
-          git diff --name-only HEAD^1 HEAD > changed.txt
+          # --no-renames lists a moved file under both names, so moving a tested file into a
+          # skipped folder still runs the lanes.
+          git diff --no-renames --name-only HEAD^1 HEAD > changed.txt
           echo "Changed files:"; cat changed.txt
           run=false
           [ -s changed.txt ] || run=true
