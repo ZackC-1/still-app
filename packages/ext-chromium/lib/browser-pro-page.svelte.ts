@@ -1,5 +1,5 @@
 import type { BenefitAccessSnapshot } from "@still/shared-types";
-import type { PriceStepPort, SignInPriceStep, UiController } from "@still/core/ui";
+import type { PriceStepPort, ProInterestReporter, SignInPriceStep, UiController } from "@still/core/ui";
 import type { RestoreStatusCardProps } from "@still/core/ui/v3/extension-settings-presentation";
 import { browserProOwnership, proAccessVerdict } from "@still/core/ui/v3/pro-access-verdict";
 import {
@@ -35,6 +35,7 @@ export type BrowserProPageController = BrowserProController &
 export interface BrowserProPageOptions {
   readonly controller: BrowserProPageController;
   readonly access: BrowserAccessSource;
+  readonly proInterest?: ProInterestReporter;
   /** The flow's ports. Absent when the build has no sign-in spine: no flow, no price-step port,
    * an informational card. */
   readonly flow?: Omit<BrowserProDeps, "controller">;
@@ -79,11 +80,17 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
   // The committed access observation is the only authority for what the card shows (ADR 0003).
   const ownership = $derived(browserProOwnership(proAccessVerdict(access)));
   const actions: BrowserOfferActions = Object.freeze({
-    buy: () => flow?.buy(),
+    buy: () => {
+      options.proInterest?.upgradeTapped();
+      flow?.buy();
+    },
     restore: () => flow?.restore(),
     retry: () => flow?.retry(),
     // Get Still Pro, signed out: the purchase sign-in (ISS-0123), not the settings-sync one.
-    signIn: () => controller.openSignIn("purchase"),
+    signIn: () => {
+      options.proInterest?.upgradeTapped();
+      controller.openSignIn("purchase");
+    },
   });
   const verdict = $derived(
     browserOfferVerdict(

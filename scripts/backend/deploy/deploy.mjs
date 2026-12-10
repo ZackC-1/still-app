@@ -48,6 +48,7 @@ export const TOOLING_PATHS = Object.freeze([
   "scripts/backend/deploy/sql/rehearsal-data-fingerprint.sql",
   "scripts/backend/deploy/sql/role-facts.sql",
   "scripts/backend/deploy/sql/server-version.sql",
+  "scripts/release/sales-list.mjs",
 ]);
 const isOperation = (plan) => plan?.kind === OPERATION_KIND;
 /** Plan kind of the qa-sandbox-secrets operation (qa-secrets.mjs via qa-secrets-operation.mjs). */

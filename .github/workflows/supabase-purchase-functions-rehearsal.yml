@@ -9,6 +9,7 @@ name: Supabase purchase function rehearsal
 on:
   pull_request:
     paths:
+      - "scripts/release/sales-list.mjs"
       - "scripts/backend/deploy/**"
       - "scripts/backend/plan.mjs"
       - "supabase/**"

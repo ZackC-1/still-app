@@ -51,6 +51,7 @@ export type { AccountStatusSnapshot } from "./account-status.js";
 export type CommittedPopupBinding = ReturnType<
   typeof import("./v3/desktop-popup-binding.js").createDesktopPopupBinding
 >;
+export { proInterestReporter, type ProInterestReporter } from "./pro-interest-analytics.js";
 export { committedToggleReporter, type CommittedPopupToggle } from "./committed-toggle-analytics.js";
 export type { LegacyPopupAuthority } from "./v3/legacy-popup-view-binding.svelte.js";
 

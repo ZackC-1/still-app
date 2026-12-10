@@ -111,7 +111,7 @@ export interface ProOfferCardProps {
   restoreHeld?: boolean;
   state?: "idle" | "pending" | "failed" | "success";
   onSignIn?: () => void;
-  onBuy?: () => void;
+  onBuy?: (lockedFeature?: FeatureId) => void;
   onRestore?: () => void;
   onRetry?: () => void;
 }
@@ -159,13 +159,14 @@ export type SettingsSiteListProps = Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"
   | "commandsDisabled"
 > & {
   /** A locked row's action while Still Pro is offered; the opener is that row's lock button. */
-  onProAction?: (opener: HTMLElement) => void;
+  onProAction?: (opener: HTMLElement, feature: FeatureId) => void;
   /** "safari": a lock chip names the Still app as its destination (see proHandoff). */
   host?: "browser" | "safari";
   /** The line under a Still Pro row this host cannot run. Omitted: the browser line. Safari says
@@ -194,6 +195,7 @@ export interface ExtensionSettingsProps extends Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"

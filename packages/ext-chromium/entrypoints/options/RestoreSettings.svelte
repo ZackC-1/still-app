@@ -41,6 +41,7 @@
     onServiceChange,
     onFeatureChange,
     sectionMemory,
+    proInterest,
     services,
     features,
     labels,
@@ -93,6 +94,7 @@
   {onServiceChange}
   {onFeatureChange}
   {sectionMemory}
+  {proInterest}
   {services}
   {features}
   {labels}

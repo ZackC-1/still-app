@@ -1,3 +1,4 @@
+import type { ProInterestReporter } from "../pro-interest-analytics.js";
 import type {
   PopupInvitationPresentation,
   InvitationIntentPort,
@@ -123,6 +124,7 @@ export function rowsFor(service: ServiceId) {
 }
 
 export interface DesktopPopupProps {
+  proInterest?: ProInterestReporter;
   settings: SettingsV2;
   access: BenefitAccessSnapshot;
   browser: "Chrome" | "Firefox";

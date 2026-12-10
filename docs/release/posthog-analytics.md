@@ -203,6 +203,15 @@ different surfaces, so label every insight with the definition it uses.
   their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
+- **Still Pro interest.** `locked_switch_tapped {site, switch, where}` records an available lock
+  tap on a Still control. `paywall_viewed {trigger: locked_switch, site, switch, where}` also fires
+  when that tap opens a separate offer screen: the browser popup, Safari popup or Settings, and
+  the Mac app. Browser Settings and the iPhone app scroll to the card on a lock tap. Get Still Pro
+  taps report `paywall_viewed {trigger: upgrade_button, where}` once, before any sign-in or handoff.
+  The browser Settings card's `settings_card` impression remains separate, and Mac dismissals
+  carry the trigger from the corresponding opening.
+- **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
+  or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
   24 hours. Group device funnels by `$device_id`. Signing in changes the analytics identity,
   so a person-based funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
@@ -438,6 +447,8 @@ The [acquisition dashboard](https://us.posthog.com/project/624923/dashboard/2447
 ### Refreshing aggregate reports
 
 Use the Still listing in each publisher dashboard. Export daily Apple **Total Downloads → By Device** from App Store Connect, **Installs** from Chrome Web Store, and **Downloaded by Date** from Firefox Add-ons. Keep original files and normalized archives outside Git. Use a new output filename each time. The previous normalized archive retains history outside the new export window.
+
+The import reads the `Installs` column of Chrome's total daily installs CSV. It counts new and returning installs. The imported date is timestamped at UTC midnight, while the app records first runs at the time they happen. Different day boundaries and returning installs, including installs that browser sync may trigger on other devices, could explain some of the gap. Confirm the contribution of each with the original exports before drawing a conclusion.
 
 ```sh
 python3 scripts/analytics/store-downloads.py \

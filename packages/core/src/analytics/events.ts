@@ -134,6 +134,10 @@ export const EVENT_SCHEMA = {
     enabled: "boolean",
     where: ["popup", "options", "app"],
   },
+  site_section_opened: {
+    site: ["youtube", "instagram", "facebook"],
+    where: ["popup", "options", "app"],
+  },
   locked_switch_tapped: {
     site: ["youtube", "instagram", "facebook"],
     switch: [

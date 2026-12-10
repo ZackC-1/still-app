@@ -14,6 +14,7 @@ import {
   appleSettingsCacheOptions,
   appleSettingsHelp,
   appleSettingsToggleReporter,
+  proInterestReporter,
   createAppleSettingsAuthority,
   openExternalLink,
   selectAppleSettingsMode,
@@ -500,6 +501,7 @@ async function mountAppleSettings(adapter: WKWebViewStorageAdapter): Promise<voi
         // "Open Safari Settings" on the setup card: one fixed destination, from the tap.
         openDestination: (destination) => void openNativeDestination(destination),
         onCommittedToggle: appleSettingsToggleReporter(analytics.ui),
+        proInterest: proInterestReporter(analytics.ui, "app"),
       },
     });
   } catch (error) {

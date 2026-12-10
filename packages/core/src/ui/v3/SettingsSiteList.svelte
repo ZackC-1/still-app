@@ -17,6 +17,7 @@
     features,
     labels = {},
     onProAction,
+    proInterest,
     host = "browser",
     unsupportedText = "Not available in this browser. Your choice is saved.",
     commandsDisabled = false,
@@ -39,6 +40,7 @@
   let dormant = $derived(proRowsDormant(access));
   function toggleSection(service: ServiceId) {
     open = open === service ? null : service;
+    if (open === service) proInterest?.sectionOpened(service);
     sectionMemory?.write(open);
   }
 </script>
@@ -122,7 +124,12 @@
                   onChange={(next) => {
                     if (!commandsDisabled) onFeatureChange(row.id, next);
                   }}
-                  onLock={onProAction}
+                  onLock={onProAction
+                    ? (opener) => {
+                        proInterest?.lockTapped(row.id, host === "safari");
+                        onProAction?.(opener, row.id);
+                      }
+                    : undefined}
                   {host}
                 />
               {/each}

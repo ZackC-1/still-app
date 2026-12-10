@@ -9,6 +9,7 @@
     type CommittedPopupBinding,
     type CommittedPopupToggle,
     type LegacyPopupAuthority,
+    type ProInterestReporter,
   } from "@still/core/ui";
   import {
     popupPresentationLoader,
@@ -28,6 +29,7 @@
     browser?: "Chrome" | "Firefox";
     committedPopupBinding?: CommittedPopupBinding;
     legacyPopupAuthority?: LegacyPopupAuthority;
+    proInterest?: ProInterestReporter;
     onCommittedPopupToggle?: (toggle: CommittedPopupToggle) => void;
     /** Web restore = a fresh authenticated reconcile (plan U5/U6). Absent on builds without the
      * purchase spine — the paywall then renders its explanatory state with no live buttons. */
@@ -44,6 +46,7 @@
     committedPopupBinding,
     legacyPopupAuthority,
     onCommittedPopupToggle,
+    proInterest,
     onRestore,
     surfaceGuidance,
     platform = Promise.resolve("desktop"),
@@ -174,6 +177,7 @@
           onSettings: openOptions,
           onSeePro: destinationReady && canNavigateToPro() ? openPro : undefined,
           proOfferReady,
+          proInterest,
           loadDesktop,
           sectionMemory,
         }

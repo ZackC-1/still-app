@@ -1009,8 +1009,8 @@ describe("observation and transport authority", () => {
 });
 
 describe("closed V3 catalogue", () => {
-  it("contains exactly 42 declared events and one canonical master producer", () => {
-    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(42);
+  it("contains exactly 43 declared events and one canonical master producer", () => {
+    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(43);
     expect(
       validateEvent("service_toggled", {
         service: "youtube",
@@ -1061,6 +1061,16 @@ describe("closed V3 catalogue", () => {
     expect(validateEvent("sign_in_opened", {})).toBeNull();
     expect(validateEvent("sign_in_opened", { purpose: "arbitrary" })).toBeNull();
     expect(validateEvent("sign_in_opened", { purpose: "sync", plan: "pro" })).toBeNull();
+  });
+
+  it("accepts only the expandable Still settings rows and known screens", () => {
+    for (const site of ["youtube", "instagram", "facebook"]) {
+      for (const where of ["popup", "options", "app"]) {
+        expect(validateEvent("site_section_opened", { site, where })).toEqual({ site, where });
+      }
+    }
+    expect(validateEvent("site_section_opened", { site: "tiktok", where: "options" })).toBeNull();
+    expect(validateEvent("site_section_opened", { site: "youtube", where: "content" })).toBeNull();
   });
 
   it("requires the locked switch to belong to its declared site", () => {

@@ -14,6 +14,8 @@ import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { PurchaseViewProps } from "./purchase-presentation.js";
 import { appleProOwnership, proAccessVerdict } from "./pro-access-verdict.js";
 import { STRINGS } from "../strings.js";
+import type { AnalyticsEventProps } from "../../analytics/events.js";
+import { proInterestFeature } from "../pro-interest-analytics.js";
 import type { UiAnalytics } from "../controller.svelte.js";
 
 export interface AppleProAccount {
@@ -143,7 +145,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let provenanceEpoch = 0;
   let busy = false;
   let opening = false;
-  let measuredOffer = false;
+  let measuredOffer: AnalyticsEventProps<"paywall_dismissed"> | undefined;
   let offer: NativeLifetimeOffering | null = null;
   let access: BenefitAccessSnapshot | null = null;
   let purchase: PurchaseViewProps["purchase"] = { state: "idle" };
@@ -195,8 +197,9 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   };
   function closeOffer() {
     if (measuredOffer) {
-      measuredOffer = false;
-      track("paywall_dismissed", { trigger: "upgrade_button", where: "app" });
+      const dismissed = measuredOffer;
+      measuredOffer = undefined;
+      track("paywall_dismissed", dismissed);
     }
     opening = false;
     purchaseSignIn = false;
@@ -1099,7 +1102,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       seenAccount = accountKey(deps.account());
       if (replaced) {
         // Dismissal must not be attributed to a replacement account that never saw this opening.
-        measuredOffer = false;
+        measuredOffer = undefined;
         // Cancel only checks that have not reached native purchase/Restore. A dispatched
         // purchase still needs its independent signed-rights recovery, never another charge.
         if (preflightGeneration === epoch) {
@@ -1240,11 +1243,14 @@ export function createAppleProHost(deps: AppleProHostDeps) {
           ...(pendingKind !== undefined ? { verificationRequired: true } : {}),
           ...(purchase.notCharged ? { notCharged: true } : {}),
           ...(signInToRestore() ? { onSignInToRestore: openRestoreSignIn } : {}),
-          onBuy: () => {
+          onBuy: (lockedFeature) => {
             if (stopped) return;
             if (!opening && owner() === "none" && offer && deps.bridge.available) {
-              measuredOffer = true;
-              track("paywall_viewed", { trigger: "upgrade_button", where: "app" });
+              const locked = lockedFeature && proInterestFeature(lockedFeature);
+              measuredOffer = locked
+                ? { trigger: "locked_switch", where: "app", ...locked }
+                : { trigger: "upgrade_button", where: "app" };
+              track("paywall_viewed", measuredOffer);
             }
             opening = true;
             changed();

@@ -1,16 +1,15 @@
-import { withAuthenticatedUser, confirmedAccountExpiry as authorized, type AuthDeps } from "./auth.ts";
+import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { isUuid } from "./types.ts";
 import { jsonResponse } from "./store.ts";
 import { enforceRateLimit, type RateLimiter } from "./rate-limit.ts";
-import type { ConfirmedAppleAccountPort } from "./apple-fulfillment.ts";
 import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
-import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
+import { confirmedStatus, processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
 import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
 
 export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedCheckoutProcessingDeps, "operations"> {
-  readonly accounts: ConfirmedAppleAccountPort;
+  readonly accounts: ConfirmedAccountPort;
   readonly limiter: RateLimiter;
   readonly operationStore: (admission?: CheckoutAdmission, analytics?: { originProof: string; projectKeySha256: string }) => PurchaseOperationStore;
   readonly canGrant: (holder: string) => Promise<boolean>;
@@ -64,9 +63,6 @@ function identity(operation: PurchaseOperation): CheckoutOperation { return { op
 function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
   return operation.holder === holder && operation.environment === deps.environment && operation.configuration_hash === deps.configurationHash;
 }
-const statusResponse = (operation: PurchaseOperation, extra: Record<string,unknown> = {}) => jsonResponse(200, {
-  operation_id: operation.operation_id, status: operation.status, ...extra,
-});
 const unavailable = () => jsonResponse(502,{ error: "checkout_unavailable" });
 
 // Fixed step names for the create-web-checkout timing line (checkout-timing.ts).
@@ -118,12 +114,9 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     if (!input) return jsonResponse(400,{ error: "invalid_checkout_request" });
     const deps = { ...runtime,operations: runtime.operationStore(input.admission,input.analytics) };
     const bearer = req.headers.get("Authorization")!.slice(7);
-    // validUntil is this request's own record of its latest live account confirmation. A failed
-    // confirmation sets it to 0, so every later check in the same request also fails.
-    let validUntil = 0;
-    const authorize = async () => { validUntil = await authorized(bearer,holder,deps) ?? 0; return validUntil > Date.now(); };
-    const isCurrent = () => validUntil > Date.now();
-    const canGrant = async () => await authorize() && await runtime.canGrant(holder) && isCurrent();
+    // A failed live confirmation makes every later reused check fail. A later live confirmation
+    // asks again, and the latest result wins.
+    const fence = accountFence(deps, { token: bearer, holder }, () => runtime.canGrant(holder));
     // A NEW checkout confirms the account live six times: here at the start; inside the
     // existing-purchase check, before it records what it observed and again before it confirms that
     // observation (so an already_entitled refusal rests on a live confirmation); before the one-way
@@ -133,22 +126,21 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     // two checks before preparing the operation and before starting the existing-purchase check reuse
     // the confirmation this same request made a moment earlier; nothing is shared across requests.
     // The sales gate itself still runs every time.
-    const canGrantEarlier = async () => isCurrent() && await runtime.canGrant(holder) && isCurrent();
-    if (!await authorize()) return jsonResponse(403,{ error: "confirmed_account_required" });
+    if (!await fence.confirm()) return jsonResponse(403,{ error: "confirmed_account_required" });
     try {
       let operation = input.operation ? await deps.operations.read(input.operation,holder) : null;
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
-        if (complete || !await canGrantEarlier()) return jsonResponse(403,{ error: runtime.admissionError });
+        if (complete || !await fence.grantReusing()) return jsonResponse(403,{ error: runtime.admissionError });
         operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash);
       }
       if (!scoped(operation,holder,deps)) return unavailable();
-      if (["refunded","closed_unpaid"].includes(operation.status)) return await authorize() ? statusResponse(operation) : unavailable();
+      if (["refunded","closed_unpaid"].includes(operation.status)) return await confirmedStatus(fence, operation);
       let recovery: CheckoutRecovery | { readonly status: "unavailable" };
       if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
       else if (operation.creation_started_at) recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at));
       else {
-        if (complete || !await canGrantEarlier()) return await authorize() ? statusResponse(operation) : unavailable();
+        if (complete || !await fence.grantReusing()) return await confirmedStatus(fence, operation);
         // Refuse a known current account purchase before a NEW payment handoff. An unknown
         // first-customer RC lookup cannot prove absence and supplies no grant, but is not a
         // blanket first-purchase prohibition. The one-open operation still fences retries.
@@ -157,23 +149,23 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
           // Live checks: the observation is committed and an already_entitled answer given only on a
           // confirmation made inside this check. Its lookups run together, so it is timed as one step.
           const access = deps.access;
-          const existing = await (await step("access.check", () => reconcileScopedAccess(holder,access,observation,{}, { authorize,canGrant }))).json();
+          const existing = await (await step("access.check", () => reconcileScopedAccess(holder,access,observation,{}, fence))).json();
           if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
         }
         // Live confirmation before the one-way claim. The check above ends with a database write after
         // its last confirmation, so this one cannot reuse it.
-        if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
+        if (!await fence.grant()) return await confirmedStatus(fence, operation);
         const claim = await deps.operations.claimCreation(operation.operation_id,holder,deps.configurationHash);
         operation = claim.operation;
         if (!scoped(operation,holder,deps)) return unavailable();
         if (claim.claimed) {
           // Live confirmation immediately before the payment session is created.
-          if (!await canGrant()) return await authorize() ? statusResponse(operation) : unavailable();
+          if (!await fence.grant()) return await confirmedStatus(fence, operation);
           recovery = await deps.billing.createCheckout(identity(operation),Date.parse(operation.creation_started_at!));
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
         else recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at!));
       }
-      return processManagedCheckout(operation,recovery,deps,{ authorize,canGrant,isCurrent });
+      return processManagedCheckout(operation,recovery,deps,fence);
     } catch { return unavailable(); }
   });
 }

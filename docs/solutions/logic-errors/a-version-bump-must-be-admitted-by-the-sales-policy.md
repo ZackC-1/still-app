@@ -3,7 +3,7 @@ title: A version bump must be admitted by the sales policy before it ships
 category: logic-errors
 track: bug
 problem_type: logic_error
-module: scripts/backend/deploy/operations.mjs
+module: scripts/release/sales-list.mjs
 applies_when: Changing version.json, preparing a store submission, or reading purchase_failed reason not_allowed in analytics
 date: 2026-12-08
 status: active
@@ -58,7 +58,9 @@ the list only run when backend files change, which a version edit is not.
 
 ## Prevention
 
-- Treat the sales list as a version consumer. Change it in the same commit as `version.json`.
+- The writing version commands append admissions to the sales list and regenerate both production
+  SQL templates and their pins. Commit the generated files with `version.json`. `release.test.mjs`
+  fails when the committed SQL or pins differ from the generated output.
 - Apply the policy to production before any store submission, then run the live check. A merged
   list that was not applied refuses every Buy exactly as a missing one does.
 - Keep earlier versions listed; updates roll out over weeks. `release.test.mjs` reads every

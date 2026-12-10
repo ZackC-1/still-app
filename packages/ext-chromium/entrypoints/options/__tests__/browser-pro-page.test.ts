@@ -7,6 +7,7 @@ import {
   type AccessState,
   type BenefitAccessSnapshot,
 } from "@still/shared-types";
+import { proInterestReporter } from "@still/core/ui";
 import { ACCESS_BENEFITS, initialAccessSnapshot } from "@still/core/entitlement";
 import { UiController, type AccessRecheck, type UiAnalytics } from "../../../../core/src/ui/controller.svelte.js";
 import { SettingsCache } from "../../../../core/src/storage/cache.js";
@@ -131,6 +132,7 @@ function setup(options: { flow?: boolean } = {}) {
   const browserPage = createBrowserProPage({
     controller,
     access: source,
+    proInterest: proInterestReporter(analytics, "options"),
     ...(options.flow === false ? {} : { flow }),
   });
   return { controller, analytics, recheckAccess, available, source, page, focus, network, browserPage };
@@ -290,6 +292,28 @@ describe("the page-lived browser Pro flow", () => {
     t.browserPage.reportOfferViewed();
     expect(impressions()).toHaveLength(1);
     t.browserPage.stop();
+  });
+
+  it("measures the signed-out and signed-in card taps, but not the price-step continuation", async () => {
+    const t = setup();
+    t.browserPage.attach();
+    await waitFor(() => expect(t.browserPage.verdict.sellable).toBe(true));
+    t.browserPage.verdict.card?.onSignIn?.();
+    expect(t.controller.signInOpen).toBe(true);
+    await signedInReady(t);
+    t.controller.priceStepPort?.current?.buy();
+    await settle();
+    expect(vi.mocked(t.analytics.track).mock.calls.filter(([name]) => name === "paywall_viewed"))
+      .toEqual([["paywall_viewed", { trigger: "upgrade_button", where: "options" }]]);
+    t.browserPage.stop();
+
+    const signedIn = setup();
+    signedIn.browserPage.attach();
+    await signedInReady(signedIn);
+    signedIn.browserPage.verdict.card?.onBuy?.();
+    expect(vi.mocked(signedIn.analytics.track).mock.calls.filter(([name]) => name === "paywall_viewed"))
+      .toEqual([["paywall_viewed", { trigger: "upgrade_button", where: "options" }]]);
+    signedIn.browserPage.stop();
   });
 
   it("stop clears the port, stops the flow and removes its listeners", async () => {
