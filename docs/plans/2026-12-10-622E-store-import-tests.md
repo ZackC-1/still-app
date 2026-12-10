@@ -10,7 +10,8 @@ Run the store-import tests, repository gates and applicable browser lanes. The s
 
 ## Verification
 
-- All seven Python import tests passed. Cold review confirmed the importer stayed unchanged and added coverage for the separate report-provenance refusal.
+- All seven Python import tests passed. Cold review confirmed the importer stayed unchanged. An additional fixture covers the separate report-provenance refusal.
 - Lint, type checking, build and the root Node tests passed.
-- The core workspace run passed 6,419 tests, with 60 skips and the macOS native harness failure reproduced on unchanged main. The remaining packages passed separately.
+- The core workspace run passed 6,419 tests, with 60 skips and the macOS native harness failure reproduced on unchanged main. The remaining packages passed separately. The repaired native harness passed after updating from main.
 - Listing impressions and views are tracked in [#638](https://github.com/ZackC-1/still-app/issues/638).
+- All five Playwright fixture lanes passed with their own builds. The real Firefox lane does not trigger on these paths.
