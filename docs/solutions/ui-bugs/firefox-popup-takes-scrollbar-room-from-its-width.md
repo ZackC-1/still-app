@@ -46,6 +46,10 @@ point and keep the document responsible for scrolling.
   The control switches the root gutter to `auto`, checks that the scrollbar takes exactly the
   room lost from the expander's right edge, and restores the rule for another open and close.
   The test logs geometry and overflow changes and attaches toolbar captures.
+- In the factory's real Firefox run at 16px, the stable gutter gave a 395px panel and a
+  380px content column in both states. With an auto gutter, the panel stayed 380px wide
+  and the column narrowed from 380px to 365px when YouTube opened. Vertical overflow
+  still flipped up to four times per transition with either gutter setting.
 
 ```sh
 pnpm --filter @still/ext-chromium exec vitest run lib/__tests__/popup-width.test.ts

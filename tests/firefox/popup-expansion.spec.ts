@@ -420,6 +420,14 @@ for (const { font, overlay } of [
           false,
         );
 
+        // Closing the section clears what the next popup remembers. Leave it open before
+        // closing the toolbar popup to switch themes.
+        const beforeDark = last(await samplePopup(page, "youtube"));
+        expectSection(
+          beforeDark,
+          "youtube",
+          "open before switching to dark mode",
+        );
         await closePopup(page, chrome);
         await chrome.setColorScheme("dark");
         await chrome.openPopup();
@@ -429,6 +437,7 @@ for (const { font, overlay } of [
           "remembered section in dark mode",
         );
         const darkBaseline = last(await samplePopup(page, "youtube"));
+        expectSection(darkBaseline, null, "closed in dark mode");
         await attachPopup(chrome, info, "stable-dark-closed");
         const darkOpen = await samplePopup(page, "youtube");
         expectSection(last(darkOpen), "youtube", "open in dark mode");
