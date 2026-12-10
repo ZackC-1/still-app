@@ -15,4 +15,10 @@ status: active
 ## Verification
 
 - On the unchanged base, the macOS purchase-sales harness failed to compile due to missing warm-up and timing definitions.
+- Frozen dependency installation, lint and type checking passed.
+- StillKit built and its full suite passed (599 tests). The cache, purchase wiring and pure
+  warm-up suites also passed separately (13, 7 and 10 tests).
+- The repaired native purchase-sales harness passed on macOS with all ten scenarios unchanged.
+- Root Node suites passed (59 passed, one existing skip).
+- The purchase router, pure warm-up rules and their tests are unchanged.
 - Device checks require the owner's next TestFlight build.
