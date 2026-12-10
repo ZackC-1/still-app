@@ -7,6 +7,7 @@ module: apps/apple
 tags: [swift, testing, stillkit, wkwebview, security, spm]
 applies_when: Adding or hardening logic in the Apple app target (Shared (App)/*) that you want unit-tested
 date: 2026-06-24
+last_updated: 2026-12-10
 status: active
 ---
 
@@ -67,7 +68,26 @@ in the app target and flag it for on-device verification.
 Counter-case: don't extract logic that is *only* framework orchestration (no branch worth asserting) —
 that just adds indirection. The signal is "is there a branch a test could pin?"
 
+## Stateful coordinators: move the state too, behind injected ports
+
+State that survives an await can carry race rules. Generations, epochs, a task in flight, and a
+value consumed once all belong with the transitions that govern them. Source-text checks cannot
+establish how those transitions interact when two calls overlap.
+
+Use a `@MainActor final class` in StillKit with a small port for each framework read and for the
+clock. Script the reads and use a gated fake to exercise overlapping work and late results. The
+class can supply a synchronous read to a caller that must stay on the main actor without awaiting.
+At the adapter boundary, source-text checks can still pin that production ports only read.
+
+The same counter-case applies: framework orchestration with no decision worth testing can stay
+in the app target.
+
 ## Related
+
+- `ApplePurchaseWarmupCache` tests read reuse, invalidation and overlap with injected identity,
+  ownership and clock reads.
+- `FreePeriodRestoreCheck` tests its restore states through a store port and gates overlapping
+  calls in its tests.
 
 - The purchase-readiness gate was later extracted the same way: `PurchaseDecision.readiness(...)`
   (`PurchaseDecision.swift` + `PurchaseDecisionTests.swift`), called from

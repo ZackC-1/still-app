@@ -122,6 +122,12 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   work captured before a network wait is discarded when the generation moved. Shared by the
   Apple session orchestrator and the Extension session orchestrator; each host's own gate
   conditions stay in its host.
+- **Purchase warm-up** (`StillKit/ApplePurchaseWarmupCache`) — the Apple app's read-only early
+  ownership check when the Still Pro screen asks for the offer. The next Get Still Pro tap may use
+  the result once, within 30 seconds, under exactly the store identity that read it. An identity
+  change made by the app moves the identity generation. A warm-up forget (leaving the foreground,
+  Restore, any purchase outcome, or a receipt change) moves the epoch and voids reads in flight.
+  This read-only cache is independent of analytics **Forget** and never writes entitlement.
 - **App-Group bridge** — the Swift↔web↔extension seam on Apple: settings lane (`SettingsBridge`,
   sync metadata/epochs and local timestamp ordering) + entitlement lane (`EntitlementBridge`,
   app-written after receipt or server confirmation through `StampPolicy`). Safari reads entitlement;
