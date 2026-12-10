@@ -46,5 +46,10 @@ in CI.
   status parser already maps the specified 502 boundary to unavailable. Pending checkout
   bindings and recovery are unchanged. This comparison used release source and the server
   diff, with no hosted requests.
+- The root Node suites and workspace build passed. The two-worker sequential package run passed
+  6,419 core tests, with 60 existing skips and the same native purchase harness compile failure
+  reproduced on unchanged main. All remaining packages passed when run separately.
+- Independent review covered all 13 status sites, the opening order for transfers and gate
+  exception propagation. No findings remained.
 - The paths qualify for the browser CI skip. Visual reference images are unavailable on
   this machine. Device and deployed behavior are covered by the owner checks above.
