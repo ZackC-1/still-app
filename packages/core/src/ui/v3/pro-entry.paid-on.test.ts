@@ -17,6 +17,7 @@ import {
   DESKTOP_LAYOUT_ONLY_PRO,
   phoneLayoutFeatures,
 } from "../../entitlement/access-policy.js";
+import { proInterestReporter } from "../pro-interest-analytics.js";
 import { STRINGS } from "../strings.js";
 import DesktopPopup from "./DesktopPopup.svelte";
 import MobilePopup from "./MobilePopup.svelte";
@@ -237,6 +238,38 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
     expect(sync.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("reports the control and offer before handoff, and never reports a restored or closed section", async () => {
+    const track = vi.fn();
+    const navigate = vi.fn();
+    const where = "popup";
+    await mountPopup(surface, "locked", {
+      proInterest: proInterestReporter({ track }, where),
+      onSeePro: navigate,
+      sectionMemory: { read: () => "youtube", write: vi.fn() },
+    });
+    expect(track).not.toHaveBeenCalled();
+    const youtube = screen.getByRole("group", { name: "YouTube Blocker" });
+    const lock = within(youtube).getAllByRole("button", { name: /Included in Still Pro/ })[0]!;
+    await fireEvent.click(lock);
+    const locked = track.mock.calls[0]![1];
+    expect(locked).toMatchObject({ site: "youtube", where });
+    expect(track.mock.calls).toEqual([
+      ["locked_switch_tapped", locked],
+      ["paywall_viewed", { trigger: "locked_switch", ...locked }],
+    ]);
+    expect(track.mock.invocationCallOrder[1]).toBeLessThan(navigate.mock.invocationCallOrder[0]!);
+
+    await fireEvent.click(screen.getByRole("button", { name: "YouTube Blocker" }));
+    const instagram = screen.getByRole("button", { name: "Instagram Blocker" });
+    await fireEvent.click(instagram);
+    await fireEvent.click(instagram);
+    await fireEvent.click(screen.getByRole("button", { name: "Get Still Pro" }));
+    expect(track.mock.calls.slice(2)).toEqual([
+      ["site_section_opened", { site: "instagram", where }],
+      ["paywall_viewed", { trigger: "upgrade_button", where }],
+    ]);
+  });
+
   it("checking without a destination, or while the destination would not sell: no checking line", async () => {
     const first = await mountPopup(surface, "checking", { onSeePro: undefined });
     expect(screen.queryByText("Checking your Still Pro access…")).toBeNull();
@@ -246,9 +279,18 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
   });
 
   it("locked without a host destination: no card and inert locks", async () => {
-    const { seePro } = await mountPopup(surface, "locked", { onSeePro: undefined });
+    const track = vi.fn();
+    const { seePro } = await mountPopup(surface, "locked", {
+      onSeePro: undefined,
+      proInterest: proInterestReporter({ track }, "popup"),
+      sectionMemory: { read: () => "youtube", write: vi.fn() },
+    });
     expect(proCard()).toBeNull();
+    const youtube = screen.getByRole("group", { name: "YouTube Blocker" });
+    const lock = within(youtube).getAllByRole("button", { name: /Included in Still Pro/ })[0]!;
+    await fireEvent.click(lock);
     expect(seePro).not.toHaveBeenCalled();
+    expect(track).not.toHaveBeenCalled();
   });
 
   it("purchased and signed in: the sync card keeps the account's sync status, no Still Pro card", async () => {

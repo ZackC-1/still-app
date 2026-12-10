@@ -159,6 +159,22 @@ describe("real Apple Pro host composition", () => {
     expect(analytics.track.mock.calls.some(([name]) => name === "purchase_recorded")).toBe(false);
   });
 
+  it("remembers a Mac lock opening as a lock through dismissal", async () => {
+    const analytics = { track: vi.fn() };
+    const { host } = await harness({ analytics });
+    host.settings().pro?.onBuy?.("youtube.related");
+    host.settings().pro?.onBuy?.();
+    host.close();
+    host.close();
+    const opening = {
+      trigger: "locked_switch", site: "youtube", switch: "youtube.related", where: "app",
+    };
+    expect(analytics.track.mock.calls).toEqual([
+      ["paywall_viewed", opening],
+      ["paywall_dismissed", opening],
+    ]);
+  });
+
   it("does not count Verify purchase or Restore as an offer or a new purchase", async () => {
     const analytics = { track: vi.fn() };
     const { host, settle } = await harness({ analytics });

@@ -63,6 +63,7 @@
     controller: c,
     binding,
     report: onCommittedToggle,
+    proInterest,
   } = untrack(() => composition);
 
   const view = createPopupViewBinding(
@@ -149,6 +150,7 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
+      {proInterest}
       {onSignIn}
       appHandoff
       privacyUrl={PRIVACY_POLICY_URL}
@@ -167,6 +169,7 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
+      {proInterest}
       {onSignIn}
       appHandoff
       privacyUrl={PRIVACY_POLICY_URL}

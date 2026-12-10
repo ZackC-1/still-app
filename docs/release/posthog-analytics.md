@@ -198,6 +198,15 @@ different surfaces, so label every insight with the definition it uses.
   their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
+- **Still Pro interest.** `locked_switch_tapped {site, switch, where}` records an available lock
+  tap on a Still control. `paywall_viewed {trigger: locked_switch, site, switch, where}` also fires
+  when that tap opens a separate offer screen: the browser popup, Safari popup or Settings, and
+  the Mac app. Browser Settings and the iPhone app scroll to the card on a lock tap. Get Still Pro
+  taps report `paywall_viewed {trigger: upgrade_button, where}` once, before any sign-in or handoff.
+  The browser Settings card's `settings_card` impression remains separate, and Mac dismissals
+  carry the trigger from the corresponding opening.
+- **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
+  or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
   24 hours, unique persons. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.

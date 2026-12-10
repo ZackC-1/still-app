@@ -6,7 +6,7 @@
   // keeps the dependency outside this package's rootDir: src. Keep this leaf out of @still/core/ui.
   import { tick, untrack } from "svelte";
   import PurchaseView from "@still/core/ui/v3/PurchaseView.svelte";
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, type FeatureId } from "@still/shared-types";
   import {
     APPLE_PURCHASE_SIGN_IN_COPY,
     createAppleProHost,
@@ -64,6 +64,7 @@
       | "linkPurchase"
       | "readHistoricalPurchase"
     >;
+    proInterest?: AppleSettingsProps["proInterest"];
     onCommittedToggle?: (toggle: CommittedPopupToggle) => void;
     /** The app's pending fixed routes (still://pro and still://sync), read by one router. */
     appRoutes?: Pick<NativeBridge, "pendingAppRoute" | "acknowledgeAppRoute">;
@@ -78,6 +79,7 @@
     restoreBridge,
     openDestination,
     onCommittedToggle,
+    proInterest,
     proServices,
     appRoutes,
     accountSettled,
@@ -387,12 +389,12 @@
     return () => { live = false; };
   });
   // Capture before hiding Settings: real browsers clear focus when its ancestor becomes hidden.
-  function openPurchase() {
+  function openPurchase(lockedFeature?: FeatureId) {
     const active = document.activeElement;
     purchaseReturnFocus = active instanceof HTMLElement && settingsScreen?.contains(active)
       ? active : undefined;
     purchaseReturnScroll = document.scrollingElement?.scrollTop ?? 0;
-    proState?.pro?.onBuy?.();
+    proState?.pro?.onBuy?.(lockedFeature);
   }
   let settingsPro = $derived(platform === "mac" && proState?.pro ? {
     ...proState.pro,
@@ -473,6 +475,7 @@
 {#if !purchaseOpen || platform === "mac"}
 {#if view.settings && view.state && view.commands}
   <AppleSettings
+    {proInterest}
     commandsDisabled={view.held}
     settings={view.settings}
     access={view.state.access}
