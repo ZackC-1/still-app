@@ -127,14 +127,15 @@ export function removedSalesBuilds(previous, builds, retired = []) {
  * @returns {string} The generated block including both marker lines and the final newline.
  */
 export function renderSalesListBlock(builds, pins) {
+  const declaration = "export const";
   return [
     BEGIN_LIST,
-    "export const PRODUCTION_SALES_BUILDS = Object.freeze(",
+    `${declaration} PRODUCTION_SALES_BUILDS = Object.freeze(`,
     "  [",
     ...builds.map(({ surface, build }) => `    [${JSON.stringify(surface)}, ${JSON.stringify(build)}],`),
     "  ].map(([surface, build]) => Object.freeze({ surface, build })),",
     ");",
-    "export const PRODUCTION_SALES_SQL_SHA256 = Object.freeze({",
+    `${declaration} PRODUCTION_SALES_SQL_SHA256 = Object.freeze({`,
     `  off: "${pins.off}",`,
     `  on: "${pins.on}",`,
     "});",
