@@ -19,10 +19,38 @@ export interface AuthDeps {
   readonly expected?: ExpectedClaims;
 }
 
+/** The live account lookup at the sign-in service's /auth/v1/user. */
+export interface ConfirmedAccountPort {
+  confirmed(token: string, holder: string): Promise<boolean>;
+}
+
+/** Token verification settings and the live lookup. */
+export type AccountConfirmationDeps = AuthDeps & { readonly accounts?: ConfirmedAccountPort };
+
+/** A bearer token and the subject it must belong to. */
+export interface FenceSubject {
+  readonly token: string;
+  readonly holder: string;
+}
+
+/** A separate route requirement, such as sandbox membership. */
+export type RouteGate = () => Promise<boolean>;
+
+export interface AccountFence {
+  /** Live confirmation, holder first. Never throws. */
+  readonly confirm: () => Promise<boolean>;
+  /** Recheck the latest result and deadline without I/O. */
+  readonly current: () => boolean;
+  /** Live confirmation, route gate, then a deadline check. Gate errors propagate. */
+  readonly grant: () => Promise<boolean>;
+  /** Reuse confirmation before a step that writes nothing lasting. Gate errors propagate. */
+  readonly grantReusing: () => Promise<boolean>;
+}
+
 /** Current confirmed account authority, with the verified deadline retained across live Auth.
  * Membership remains a separate route/SQL gate; this helper never grants purchase rights. */
-export async function confirmedAccountExpiry(token: string, holder: string,
-  deps: AuthDeps & { readonly accounts?: { confirmed(token: string, holder: string): Promise<boolean> } },
+async function confirmedAccountExpiry(token: string, holder: string,
+  deps: AccountConfirmationDeps,
 ): Promise<number | null> {
   try {
     if (!isUuid(holder)) return null;
@@ -34,6 +62,68 @@ export async function confirmedAccountExpiry(token: string, holder: string,
     return await deps.accounts.confirmed(token, holder) && expiresAt > Date.now() ? expiresAt : null;
   } catch { return null; }
 }
+
+/** Request-local live confirmation. A fresh result replaces the previous deadline. */
+export function accountFence(
+  deps: AccountConfirmationDeps,
+  subject: FenceSubject,
+  gate: RouteGate = () => Promise.resolve(true),
+): AccountFence {
+  let deadline = 0;
+  const current = () => deadline > Date.now();
+  const confirm = async () => {
+    try { deadline = await confirmedAccountExpiry(subject.token, subject.holder, deps) ?? 0; }
+    catch { deadline = 0; }
+    return current();
+  };
+  return Object.freeze({
+    confirm,
+    current,
+    grant: async () => await confirm() && await gate() && current(),
+    grantReusing: async () => current() && await gate() && current(),
+  });
+}
+
+/** On a transfer the source is checked only after the holder confirms. */
+export function pairedFence(holder: AccountFence, source: AccountFence): AccountFence {
+  const confirm = async () => await holder.confirm() && await source.confirm();
+  const current = () => holder.current() && source.current();
+  return Object.freeze({
+    confirm,
+    current,
+    grant: async () => await confirm() && current(),
+    grantReusing: () => Promise.resolve(current()),
+  });
+}
+
+/** Add a grant condition after the base fence's own route gate. */
+export function narrowFence(base: AccountFence, gate: RouteGate): AccountFence {
+  return Object.freeze({
+    confirm: base.confirm,
+    current: base.current,
+    grant: async () => await base.grant() && await gate() && base.current(),
+    grantReusing: async () => await base.grantReusing() && await gate() && base.current(),
+  });
+}
+
+/** No account bearer: nothing to confirm, and never grants an account right. */
+export const refusingFence: AccountFence = Object.freeze({
+  confirm: () => Promise.resolve(true),
+  current: () => true,
+  grant: () => Promise.resolve(false),
+  grantReusing: () => Promise.resolve(false),
+});
+
+/** Production reconcile trusts the verified token alone. It restores only rights already recorded
+ * for the subject and skips the sales gate so historical entitlements restore. A deleted or
+ * banned account can refresh its proofs until its token expires. Adding a live lookup would add a
+ * round trip to every sign-in and is a separate owner decision. */
+export const tokenOnlyFence: AccountFence = Object.freeze({
+  confirm: () => Promise.resolve(true),
+  current: () => true,
+  grant: () => Promise.resolve(true),
+  grantReusing: () => Promise.resolve(true),
+});
 
 /**
  * Run the shared gate, then hand the VERIFIED subject UUID to the handler body. Responses:

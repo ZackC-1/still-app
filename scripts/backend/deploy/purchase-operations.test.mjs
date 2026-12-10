@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { test } from "node:test";
 import {
   checkFreshness,
@@ -311,7 +311,7 @@ test("the bound tooling covers the whole import closure of the apply process", a
     seen.add(path);
     const text = (await real(path)).toString("utf8");
     for (const m of text.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*)["'](\.\.?\/[^"']+)["']/g)) {
-      const target = m[1].startsWith("../") ? `scripts/backend/${m[1].slice(3)}` : `${dir}${m[1].slice(2)}`;
+      const target = posix.normalize(posix.join(posix.dirname(path), m[1]));
       queue.push(target);
     }
   }
