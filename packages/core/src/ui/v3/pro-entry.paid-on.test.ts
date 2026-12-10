@@ -519,7 +519,11 @@ describe("Settings events", () => {
     const track = vi.fn();
     const onBuy = vi.fn();
     render(AppleSettings, { props: {
-      ...props,
+      settings: props.settings,
+      access: props.access,
+      onGlobalChange: props.onGlobalChange,
+      onServiceChange: props.onServiceChange,
+      onFeatureChange: props.onFeatureChange,
       platform,
       sync: { onSignIn: props.sync.onSignIn },
       proInterest: proInterestReporter({ track }, "app"),
