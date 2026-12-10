@@ -314,6 +314,18 @@ test("sales-admission check names drifted files", async () => {
   }
 });
 
+test("the version commands that write consumers also run the sales sync", () => {
+  const source = readFileSync(join(ROOT, "scripts/release/version.mjs"), "utf8");
+  const main = source.slice(source.indexOf("function main("));
+  const commands = [...main.matchAll(/command === "([^"]+)"/g)];
+  assert.deepEqual(commands.map(([, command]) => command), ["check", "sync", "bump-build", "set"]);
+  for (const [index, { 1: command, index: start }] of commands.entries()) {
+    const branch = main.slice(start, commands[index + 1]?.index);
+    if (command === "check") assert.doesNotMatch(branch, /syncSalesList\(\)/);
+    else assert.match(branch, /syncSalesList\(\)/);
+  }
+});
+
 // ---- every version that ever shipped paid stays able to sell ----
 
 const SALES_SQL = ["on", "off"].map((mode) => PRODUCTION_SALES_SQL[mode]);
