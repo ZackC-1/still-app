@@ -131,6 +131,14 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   POST-only → Bearer shape → `verifyJwt` (HS256/ES256 + defense-in-depth claims) → UUID subject.
   The subject UUID never comes from the request body (KTD5 IDOR defense); handler bodies receive
   only what the gate proved. `AuthDeps` is the shared auth slice per-function Deps extend.
+  Paid routes then build an **account fence** (`accountFence`, same file) after their rate limit and
+  body checks: `confirm()` asks the sign-in service live, `current()` re-reads the latest result
+  without I/O, `grant()` is confirm → the route's sales or membership gate → current, and
+  `grantReusing()` skips the live lookup and is allowed only before steps that write nothing
+  lasting. The latest confirmation wins. `reconcileScopedAccess`, `processManagedCheckout` and
+  Apple fulfillment require one. Production reconcile passes `tokenOnlyFence` (verified token only,
+  no live lookup); the payment webhook and accountless Apple verification pass `refusingFence`
+  (never grants).
 - **Design contract** — the visual invariants every distributed UI host (extension popups/options,
   WKWebView app, native onboarding, docs pages) must share: self-hosted InterVariable, Still Blue,
   system dark mode, no CSS `zoom`. Enforced as file-content assertions in
