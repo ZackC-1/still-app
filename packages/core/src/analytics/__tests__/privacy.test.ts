@@ -97,6 +97,31 @@ function harness(over: Partial<AnalyticsClientDeps> = {}) {
   };
 }
 
+describe("checkout measurement scope at admission", () => {
+  it("cannot admit the claimed outcome after the analytics account was replaced", async () => {
+    const h = harness();
+    await h.client.confirm(testSubjectFor(B), { accountId: B, quiet: true });
+    const checkoutScope = { accountId: A, current: async () => true };
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, { checkoutScope });
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event }) => event))).not.toContain("purchase_completed");
+  });
+
+  it("drops an outcome if the account changes while the claimed checkout checks its scope", async () => {
+    const h = harness();
+    await h.client.confirm(testSubjectFor(A), { accountId: A, quiet: true });
+    const hold = gate();
+    const checkoutScope = { accountId: A, current: async () => { await hold.wait(); return true; } };
+    const outcome = h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, { checkoutScope });
+    await hold.reached;
+    const replacing = h.client.confirm(testSubjectFor(B), { accountId: B, quiet: true });
+    hold.open();
+    await Promise.all([outcome, replacing]);
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event }) => event))).not.toContain("purchase_completed");
+  });
+});
+
 describe("Firefox checkout results at delivery", () => {
   it("drops completion and makes the return unknown after purchase permission is revoked", async () => {
     const finalRead = gate();
@@ -122,6 +147,23 @@ describe("Firefox checkout results at delivery", () => {
     await sent;
     expect(h.bodies.flatMap(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
       .toEqual([["checkout_returned", "unknown"], ["active", undefined]]);
+  });
+
+  it("keeps the recorded downgrade on a network retry after the Firefox grant returns", async () => {
+    let granted = false;
+    const payloads: { batch: { event: string; properties: Record<string, unknown> }[] }[] = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      payloads.push(JSON.parse(String(init?.body)));
+      return new Response("{}", { status: payloads.length === 1 ? 503 : 200 });
+    });
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted, fetch });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.flush();
+    granted = true;
+    await h.client.flush();
+    expect(payloads.map(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
+      .toEqual([[["checkout_returned", "unknown"]], [["checkout_returned", "unknown"]]]);
   });
 
   it("sends both verified outcome events when the Firefox grant is current", async () => {

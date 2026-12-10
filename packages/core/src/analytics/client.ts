@@ -132,6 +132,18 @@ interface QueuedEvent {
   readonly accountGeneration?: number;
 }
 
+type AnalyticsPayload = Pick<QueuedEvent, "event" | "properties">;
+const carriesCheckoutResult = (event: AnalyticsPayload): boolean =>
+  event.event === "purchase_completed" ||
+  (event.event === "checkout_returned" && event.properties.outcome === "success");
+
+function withoutCheckoutResults<T extends AnalyticsPayload>(events: readonly T[]): T[] {
+  return events.flatMap((event) => event.event === "purchase_completed" ? []
+    : [carriesCheckoutResult(event)
+      ? { ...event, properties: { ...event.properties, outcome: "unknown" } }
+      : event]);
+}
+
 interface ClientState {
   /** The signed-in account this install currently reports as, or null. */
   readonly userId: string | null;
@@ -300,6 +312,8 @@ export interface TrackOptions {
   readonly at?: number;
   /** Derived work retains the permission and account that observed the originating action. */
   readonly observation?: AnalyticsObservation;
+  /** Trusted checkout producer only. Keeps the verified result under its original account and session. */
+  readonly checkoutScope?: { readonly accountId: string; readonly current: () => Promise<boolean> };
 }
 
 /** When work was asked: the account generation, the consent epoch and the holds asked so far. */
@@ -373,6 +387,7 @@ export class AnalyticsClient {
   private readonly configured: boolean;
   private chain: Promise<unknown> = Promise.resolve();
   private flushScheduled = false;
+  private checkoutDataDropOwed = false;
   /** Bumped synchronously whenever sharing is switched off or an account is forgotten, so a flush
    * in progress stops before its next request and one still waiting its turn never starts (rule
    * 1's only exception). */
@@ -1638,6 +1653,10 @@ export class AnalyticsClient {
       !(await this.allowed(permission))
     )
       return;
+    const scope = options.checkoutScope;
+    if (scope && (!this.confirmed || state.accountRef?.toLowerCase() !== scope.accountId.toLowerCase() ||
+        !(await scope.current().catch(() => false)) ||
+        !this.isCurrent(requested) || !(await this.allowed(permission)))) return;
     const { distinct_id: distinctId, ...common } = this.envelope(
       state,
       identity,
@@ -1744,16 +1763,18 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
-    const success = (event: (typeof outbound)[number]) =>
-      event.event === "checkout_returned" && event.properties.outcome === "success";
-    if (this.deps.purchaseDataAllowed && outbound.some((event) => event.event === "purchase_completed" || success(event))) {
-      const permitted = await this.deps.purchaseDataAllowed().catch(() => false);
+    if (this.deps.purchaseDataAllowed && outbound.some(carriesCheckoutResult)) {
+      const permitted = !this.checkoutDataDropOwed && await this.deps.purchaseDataAllowed().catch(() => false);
       if (epoch !== this.epoch) return "retry";
       if (!permitted) {
-        // The remaining events carry only usage data. Re-check that permission after removing
-        // any queued purchase information, including when it was withdrawn after admission.
-        outbound = outbound.flatMap((event) => event.event === "purchase_completed" ? []
-          : [success(event) ? { ...event, properties: { ...event.properties, outcome: "unknown" } } : event]);
+        this.checkoutDataDropOwed = true;
+        const queued = await this.loadQueue();
+        if (!queued || epoch !== this.epoch ||
+            !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
+        const persisted = await this.loadQueue();
+        if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
+        this.checkoutDataDropOwed = false;
+        outbound = withoutCheckoutResults(outbound);
         if (!outbound.length) return "done";
         if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
       }

@@ -41,14 +41,18 @@ completion after that page opened and returned from an exact managed checkout wh
 was verified. The existing completion response distinguishes that paid state from other terminal
 states. Save the page's timestamp and operation before re-checking, because reconciliation can
 clear the pending record. The background serializes claims against its proof for that operation,
-retained in browser session storage. Reopening the same operation with a new timestamp cannot
-produce another completion in that browser session.
+retained in browser session storage. The worker admits the events under the verified session
+within the same request, so a delayed page message cannot attribute a previous account's result
+to a new account. Consuming or clearing the pending proof erases its account and session fields.
+Reopening the operation under a new timestamp cannot produce another completion in the browser
+session.
 
 Two devices can open one operation for the same account. The originating browser may count that
 exact operation after returning even if payment finished on the other device. A different
 operation cannot qualify. A return without exact proof stays unknown. Firefox needs its current
-purchase-data grant at both observation and delivery. The server's verified purchase record
-remains the source for sales.
+purchase-data grant at both observation and delivery. If withdrawal is seen during delivery,
+the suppressed data is also retired from the queue, including on a network retry. The server's
+verified purchase record remains the source for sales.
 
 ## Verification and prevention
 

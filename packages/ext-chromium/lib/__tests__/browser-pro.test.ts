@@ -106,9 +106,15 @@ function harness(options: {
   const states: BrowserProState[] = [];
   const analytics = { track: vi.fn() };
   const claimCompletion = options.claimCompletion ?? vi.fn(async () => false);
+  const backgroundClaim: NonNullable<BrowserProDeps["claimCompletion"]> = async (operationId, startedAt, returned) => {
+    if (!await claimCompletion(operationId, startedAt, returned)) return false;
+    if (returned) analytics.track("checkout_returned", { outcome: "success" });
+    analytics.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    return true;
+  };
   const deps: BrowserProDeps = { controller, checkout, available, pending, tabs, analytics, page: visible as unknown as BrowserProDeps["page"],
     focus: visible.window as unknown as BrowserProDeps["focus"], now: () => clock,
-    claimCompletion,
+    claimCompletion: backgroundClaim,
     online: () => isOnline, network: network as unknown as BrowserProDeps["network"] };
   const flow = createBrowserPro(deps, state => states.push(state));
   return {
@@ -157,7 +163,7 @@ describe("browser purchase measurement", () => {
     });
     h.page.show("visible"); h.page.focus(); await settle();
     h.observe("owned"); await settle();
-    expect(claim).toHaveBeenCalledExactlyOnceWith(OPERATION, 1_000_000);
+    expect(claim).toHaveBeenCalledExactlyOnceWith(OPERATION, 1_000_000, true);
     expect(h.analytics.track.mock.calls.slice(1)).toEqual([
       ["checkout_returned", { outcome: "success" }],
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
@@ -177,6 +183,29 @@ describe("browser purchase measurement", () => {
     h.observe("owned"); await settle();
     expect(h.analytics.track.mock.calls.slice(1)).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("claims late proof on focus when committed ownership already arrived before the return", async () => {
+    let paid = false;
+    const claim = vi.fn(async (operationId: string) => paid && operationId === OPERATION);
+    const h = harness({ claimCompletion: claim });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.observe("owned");
+    h.page.show("visible"); await settle();
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
+    const rechecks = h.controller.recheckAccess.mock.calls.length;
+    paid = true;
+    h.page.focus(); h.page.focus(); await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(rechecks);
+    expect(claim).toHaveBeenCalledTimes(2);
+    expect(h.analytics.track.mock.calls.slice(2)).toEqual([
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
     h.flow.stop();
@@ -237,7 +266,7 @@ describe("browser purchase measurement", () => {
       h.answer("purchased", "entitled");
     }
     first.page.show("visible"); second.page.show("visible"); await settle();
-    expect(claim.mock.calls).toEqual([[OPERATION, 1_000_000], [OPERATION, 1_000_100]]);
+    expect(claim.mock.calls).toEqual([[OPERATION, 1_000_000, true], [OPERATION, 1_000_100, true]]);
     expect(claimed.size).toBe(1);
     expect(count(first, "purchase_completed") + count(second, "purchase_completed")).toBe(1);
     expect([...first.analytics.track.mock.calls, ...second.analytics.track.mock.calls]

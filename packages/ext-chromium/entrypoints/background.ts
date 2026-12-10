@@ -17,6 +17,7 @@ import {
   backendRouteEnvironmentMatches,
   backendRoutes,
   type ExtensionSession,
+  type ExtensionSessionDeps,
 } from "@still/core/sync";
 import { AUTH_STORAGE_KEY, clearExtensionAuthStorage, createAuthStorage, persistedAuthAbsent, readAccessSession } from "../lib/auth-storage.js";
 import { createOriginalInstallStore, ensureOriginalInstall, parseOriginalInstall } from "../lib/original-install.js";
@@ -30,7 +31,7 @@ import {
 } from "../lib/session-messages.js";
 import { buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
 import { createBackgroundAnalytics, storageKeyValue } from "../lib/analytics.js";
-import { createDefaultOnBackgroundAnalytics } from "../lib/default-on-analytics.js";
+import { createDefaultOnBackgroundAnalytics, reportBrowserCheckout } from "../lib/default-on-analytics.js";
 import {
   afterPlatformAnswer,
   gatedDocumentVerification,
@@ -438,6 +439,7 @@ export default defineBackground(() => {
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
     spine.setPurchaseAnalytics(capture);
+    spine.setCheckoutMeasurement(scope => reportBrowserCheckout(analytics.client, scope));
     reportPurchaseAnalytics = purchaseAnalyticsReporter({ capture, prepare: spine.preparePurchaseAnalytics });
   }
   chrome.runtime.onMessage.addListener(analytics.listener);
@@ -648,6 +650,7 @@ function createSessionSpine(
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
   accessEvidenceDeadline: () => number | null;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
+  setCheckoutMeasurement: (report: ExtensionSessionDeps["reportCheckoutMeasurement"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
 } | null {
   const config = settingsRuntime.supabase;
@@ -659,6 +662,7 @@ function createSessionSpine(
   if (routeProfile === "shared-hosted-sandbox" && !settingsRuntime.modernCloud) return null;
 
   let capturePurchaseAnalytics: () => Promise<PurchaseAnalyticsContext | null> = () => Promise.resolve(null);
+  let checkoutMeasurementReporter: ExtensionSessionDeps["reportCheckoutMeasurement"];
   const paymentFetch = PAID_TIER_ENABLED && routeProfile === "production"
     ? withCheckoutAnalytics(fetch, `${config.url.replace(/\/$/, "")}/functions/v1/create-web-checkout`, () => capturePurchaseAnalytics()) : fetch;
   // Firefox: the email address (as personal data) and purchase data leave only with their optional
@@ -768,6 +772,7 @@ function createSessionSpine(
     // Firefox: completing a stored checkout sends its operation id, so it waits for the purchase
     // grant; the reconcile itself never does (lib/firefox-data-guard.ts).
     ...(import.meta.env.FIREFOX ? { mayCompleteCheckout: () => firefoxDataGranted(firefoxPermissions, "purchase") } : {}),
+    reportCheckoutMeasurement: PAID_TIER_ENABLED ? scope => checkoutMeasurementReporter?.(scope) ?? Promise.resolve() : undefined,
     canCreateCheckout: PAID_TIER_ENABLED ? async () => {
       const surface = await checkoutSurface;
       if (!surface) return false;
@@ -803,6 +808,7 @@ function createSessionSpine(
     : created;
   return { session, client,
     setPurchaseAnalytics: capture => { capturePurchaseAnalytics = capture; },
+    setCheckoutMeasurement: report => { checkoutMeasurementReporter = report; },
     preparePurchaseAnalytics: async () => {
       if (routeProfile !== "production") return null;
       const { data, error } = await client.auth.getSession();

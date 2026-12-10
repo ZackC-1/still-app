@@ -129,17 +129,18 @@ export interface PersistedSlot<T> {
   set(value: T | null): Promise<void>;
 }
 
-/** Private browser-session proof from a paid managed checkout. A claim stamps the initiating
- * page's timestamp once for the stable operation, even when the operation has opened more than once. */
+/** The browser's latest unconsumed paid checkout proof, scoped to its live account session. */
 export interface CheckoutMeasurementRecord {
+  readonly operationId: string;
   readonly accountId: string;
   readonly sessionId: string;
-  readonly reportedStartedAt?: number;
 }
 
 export interface CheckoutMeasurementStore {
-  get(operationId: string): Promise<unknown>;
-  set(operationId: string, value: CheckoutMeasurementRecord): Promise<void>;
+  readonly pending: PersistedSlot<CheckoutMeasurementRecord>;
+  wasReported(operationId: string): Promise<boolean>;
+  /** Record the start timestamp without retaining the account/session, and clear the proof atomically. */
+  consume(operationId: string, startedAt: number): Promise<void>;
 }
 
 export interface ExtensionSessionStores {
@@ -187,6 +188,12 @@ export interface ExtensionSessionDeps {
    * status, which sends no purchase data; the stored operation waits for a later completion.
    * Absent (every other host): always. */
   readonly mayCompleteCheckout?: () => Promise<boolean>;
+  /** Admit this claimed outcome under the exact account/session. Never report authority to a page. */
+  readonly reportCheckoutMeasurement?: (scope: {
+    accountId: string;
+    current: () => Promise<boolean>;
+    returned: boolean;
+  }) => Promise<void>;
   /** Best-effort chrome.tabs.remove: teardown closes a recorded checkout tab — an open
    * pay.rev.cat tab still carries the previous identity. */
   readonly closeTab: (tabId: number) => Promise<void>;
@@ -257,7 +264,7 @@ export interface ExtensionSession {
    * "restore" IS a fresh authenticated reconcile — Web Billing has no store-side restore. */
   restore(): Promise<SessionReconcileOutcome>;
   createCheckout(): Promise<WebCheckoutOutcome>;
-  claimCheckoutCompletion?(operationId: string, startedAt: number): Promise<boolean>;
+  claimCheckoutCompletion?(operationId: string, startedAt: number, returned: boolean): Promise<boolean>;
   signOut(): Promise<SignOutSessionOutcome>;
   deleteAccount(): Promise<DeleteAccountSessionOutcome>;
   /** Response-aware sibling; the retained action keeps its historical string contract. */
@@ -381,6 +388,7 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
     }
     await attempt(() => stores.checkoutPending.set(null));
     if (stores.checkoutOperation) await attempt(() => stores.checkoutOperation!.set(null));
+    if (stores.checkoutMeasurement) await attempt(() => stores.checkoutMeasurement!.pending.set(null));
     stagedIntent = false;
     await attempt(() => stores.pendingOtp.set(null));
     await attempt(() => stores.nudgeStamp.set(null)); // the old user's throttle must not mute the next
@@ -438,11 +446,11 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
               // The exact managed operation reached this paid terminal state. An ordinary
               // entitlement answer, a restore, and other terminal states supply no such proof.
               await attempt(async () => {
-                const stored = await measurement.get(operation.operationId);
-                const prior = readCheckoutMeasurement(stored);
-                if (stored != null && (!prior || prior.reportedStartedAt !== undefined)) return;
-                if (await current())
-                  await measurement.set(operation.operationId, { accountId: userId, sessionId: session.sessionId });
+                if (await measurement.wasReported(operation.operationId) || !await current()) return;
+                await measurement.pending.set({
+                  operationId: operation.operationId, accountId: userId, sessionId: session.sessionId,
+                });
+                if (!await current()) await measurement.pending.set(null);
               });
               if (!await current()) return "unknown" as const;
             }
@@ -625,7 +633,7 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
 
     restore: runReconcile,
 
-    async claimCheckoutCompletion(operationId, startedAt) {
+    async claimCheckoutCompletion(operationId, startedAt, returned) {
       const measurement = stores.checkoutMeasurement;
       if (!measurement || !isAccessUUID(operationId) || !Number.isFinite(startedAt) ||
           startedAt <= 0 || !auth.currentSettingsSession) return false;
@@ -638,13 +646,18 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
           return accountStatusTeardowns === 0 && generations.isCurrent(generation) &&
             latest?.userId === session.userId && latest.sessionId === session.sessionId;
         };
-        return await serializeCheckout(async () => {
-          const record = readCheckoutMeasurement(await measurement.get(operationId));
-          if (!record || record.accountId !== session.userId || record.sessionId !== session.sessionId ||
-              record.reportedStartedAt !== undefined || !await current()) return false;
-          await measurement.set(operationId, { ...record, reportedStartedAt: startedAt });
-          return await current();
+        const claimed = await serializeCheckout(async () => {
+          const record = readCheckoutMeasurement(await measurement.pending.get());
+          if (!record || record.operationId !== operationId || record.accountId !== session.userId ||
+              record.sessionId !== session.sessionId || await measurement.wasReported(operationId) ||
+              !await current()) return false;
+          await measurement.consume(operationId, startedAt);
+          return true;
         });
+        if (!claimed || !await current()) return false;
+        const report = deps.reportCheckoutMeasurement;
+        if (report) await attempt(() => report({ accountId: session.userId, returned, current }));
+        return true;
       } catch { return false; }
     },
 
@@ -841,13 +854,9 @@ function parseStamp(value: unknown): number | null {
 function readCheckoutMeasurement(value: unknown): CheckoutMeasurementRecord | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
-  if (!isAccessUUID(record.accountId) || typeof record.sessionId !== "string" ||
-      (record.reportedStartedAt !== undefined && !isFiniteNumber(record.reportedStartedAt))) return null;
-  return {
-    accountId: record.accountId,
-    sessionId: record.sessionId,
-    ...(isFiniteNumber(record.reportedStartedAt) ? { reportedStartedAt: record.reportedStartedAt } : {}),
-  };
+  if (!isAccessUUID(record.operationId) || !isAccessUUID(record.accountId) ||
+      typeof record.sessionId !== "string") return null;
+  return { operationId: record.operationId, accountId: record.accountId, sessionId: record.sessionId };
 }
 
 function parseCheckoutOperation(value: unknown): CheckoutOperationRecord | null {

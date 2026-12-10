@@ -16,7 +16,7 @@ import {
   type AnalyticsKeyValue,
 } from "@still/core/analytics";
 import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, type BackgroundAnalyticsDeps } from "../analytics.js";
-import { createDefaultOnBackgroundAnalytics } from "../default-on-analytics.js";
+import { createDefaultOnBackgroundAnalytics, reportBrowserCheckout } from "../default-on-analytics.js";
 
 // A V3 build: the default-on basis is compiled in (core build-basis.ts reads the build flags).
 vi.mock("../../../core/src/analytics/build-basis.js", () => ({ USAGE_ON_BY_DEFAULT_BUILD: true }));
@@ -238,6 +238,22 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
     expect(t.fetch).not.toHaveBeenCalled();
     expect(await t.send({ action: "sharing" })).toMatchObject({ enabled: false });
   });
+});
+
+it("a worker reports its claimed checkout only under the proved account", async () => {
+  const t = setup(createDefaultOnBackgroundAnalytics);
+  const account = "11111111-1111-4111-8111-111111111111";
+  const subject = "22222222-2222-4222-8222-222222222222";
+  try {
+    await t.bg.client.confirm(subject, { accountId: account, quiet: true });
+    await reportBrowserCheckout(t.bg.client, { accountId: account, returned: true, current: async () => true });
+    await t.bg.client.flush();
+    expect(t.sent().slice(-2)).toEqual(["checkout_returned", "purchase_completed"]);
+    expect(t.bodies()).toContain(subject);
+    expect(t.bodies()).not.toContain(account);
+  } finally {
+    t.bg.stop();
+  }
 });
 
 describe("V3 Firefox: follows the optional technicalAndInteraction permission", () => {

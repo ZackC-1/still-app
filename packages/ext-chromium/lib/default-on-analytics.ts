@@ -5,6 +5,7 @@ import {
   createExtensionAnalyticsHost,
   resolveAnalyticsIdentity,
   versionedNotice,
+  type AnalyticsClient,
   type ExtensionAnalyticsHost,
 } from "@still/core/analytics";
 import { isExtensionPageSender } from "./session-messages.js";
@@ -37,6 +38,18 @@ interface DataCollectionPermissions {
 }
 
 const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions & FirefoxDataCollectionApi;
+
+/** Called by the privileged claim, while its original functional account and session still bind. */
+export async function reportBrowserCheckout(
+  client: AnalyticsClient,
+  scope: { accountId: string; current: () => Promise<boolean>; returned: boolean },
+): Promise<void> {
+  const observation = await client.captureObservation();
+  if (!observation) return;
+  const options = { observation, checkoutScope: scope };
+  if (scope.returned) await client.track("checkout_returned", { outcome: "success" }, options);
+  await client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, options);
+}
 
 export function createDefaultOnBackgroundAnalytics(
   deps: BackgroundAnalyticsDeps,

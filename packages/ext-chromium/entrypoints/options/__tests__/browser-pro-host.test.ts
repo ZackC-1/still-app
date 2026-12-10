@@ -105,6 +105,13 @@ async function host(options: Fixture = {}) {
           if (measured || !options.paidOperation || message.operationId !== options.paidOperation || outcome !== "entitled")
             return false;
           measured = true;
+          if (message.returned === true) messages.push({
+            kind: "still:analytics", action: "track", name: "checkout_returned", props: { outcome: "success" },
+          });
+          messages.push({
+            kind: "still:analytics", action: "track", name: "purchase_completed",
+            props: { purchase_origin: "web", product: "still-pro-v3" },
+          });
           return true;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
         case "createCheckout": return checkout;
@@ -267,7 +274,7 @@ describe("paid-tier browser Still Pro card", () => {
     ]));
     expect(f.pending).toBeNull();
     expect(f.messages.find((message) => message.action === "claimCheckoutCompletion"))
-      .toMatchObject({ operationId, startedAt: expect.any(Number) });
+      .toMatchObject({ operationId, startedAt: expect.any(Number), returned: true });
     expect(JSON.stringify(results())).not.toContain(operationId);
     visibility("hidden");
     visibility("visible");
