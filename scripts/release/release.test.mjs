@@ -9,8 +9,9 @@ import { generateKeyPairSync } from "node:crypto";
 import { readStoreTrust, sha256, TRUST_FILE } from "./access-trust.mjs";
 import { amoInstructions, assertPaidBuildEnv, buildPackages, cleanEnv, PINNED_ENV_KEYS, PUBLIC_ENV_KEYS, sourceEntries, treeEntries, unlistedViteReferences } from "./package.mjs";
 import { assertBuildHistory, bumpBuild, committedRevisions, compareSemver, findMismatches, isShallow, packageVersion, parseVersions, readVersions, ROOT, setVersion, sync } from "./version.mjs";
-import { PRODUCTION_SALES_BUILDS, SALES_SURFACES, UNSOLD_PAID_REVISIONS, RETIRED_SALES_BUILDS, OWNER_RETIRED_PAID_REVISIONS, PAID_HISTORY_EXEMPT, PRODUCTION_SALES_SQL } from "./sales-list.mjs";
-import { adviceFor, assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, removedSalesBuilds, requiredSalesBuilds, templateBuilds } from "./sales-admission.mjs";
+import { OPERATIONS, PRODUCTION_SALES_TEMPLATES } from "../backend/deploy/operations.mjs";
+import { PRODUCTION_SALES_BUILDS, PRODUCTION_SALES_SQL_SHA256, SALES_SURFACES, UNSOLD_PAID_REVISIONS, RETIRED_SALES_BUILDS, OWNER_RETIRED_PAID_REVISIONS, PAID_HISTORY_EXEMPT, PRODUCTION_SALES_SQL } from "./sales-list.mjs";
+import { adviceFor, assertProductionSells, describeMissing, historicalSalesGaps, liveListedReport, liveSalesProblems, missingSalesAdmissions, onlyOption, planSalesSync, removedSalesBuilds, requiredSalesBuilds, syncSalesFiles, templateBuilds } from "./sales-admission.mjs";
 import { createZip } from "./zip.mjs";
 
 // The lowest appleBuild ever recorded on main when this guard was written. Raise it with every
@@ -116,7 +117,7 @@ test("setVersion refuses to go backwards", () => {
 test("the production sales list admits the version this repository ships, on every selling surface", () => {
   const missing = missingSalesAdmissions(readVersions(), PRODUCTION_SALES_BUILDS);
   assert.deepEqual(missing, [], `the production sales list does not admit ${describeMissing(missing)}: every Buy on that version would be refused. `
-    + "Add it to PRODUCTION_SALES_BUILDS and both production-sales-policy SQL templates, then apply it (docs/release/production-sales-policy.md)");
+    + "Run node scripts/release/sales-admission.mjs sync (version.mjs sync, set and bump-build run it too), commit the list and both production-sales-policy SQL files, then apply it: docs/release/production-sales-policy.md.");
 });
 
 test("a paid version missing from the sales list is reported per surface; the match is exact; a free line needs none", () => {
@@ -162,12 +163,12 @@ test("the live check passes only on a production policy that is on and admits ev
   assert.deepEqual(await liveSalesProblems("https://project.example", versions, async () => { throw new Error("offline"); }), ["the policy function could not be read"]);
   const before = calls.length;
   // The list fix is advised only when a version is missing; a failed read says to retry instead.
-  assert.match(adviceFor(["revision 1 does not admit chrome_desktop 3.0.1"]), /Add the version to PRODUCTION_SALES_BUILDS/);
+  assert.match(adviceFor(["revision 1 does not admit chrome_desktop 3.0.1"]), /sales-admission\.mjs sync/);
   assert.match(adviceFor(["sales are off at revision 2"]), /policy_mode=on/);
-  assert.doesNotMatch(adviceFor(["sales are off at revision 2"]), /PRODUCTION_SALES_BUILDS/);
+  assert.doesNotMatch(adviceFor(["sales are off at revision 2"]), /sales-admission\.mjs sync/);
   for (const failure of ["the policy function answered 503", "the policy function could not be read", "the answer is not a production sales policy"]) {
     assert.match(adviceFor([failure]), /retry.*product-policy function/s, failure);
-    assert.doesNotMatch(adviceFor([failure]), /PRODUCTION_SALES_BUILDS/, failure);
+    assert.doesNotMatch(adviceFor([failure]), /sales-admission\.mjs sync/, failure);
   }
   for (const origin of ["http://project.example", "https://project.example/other", "not a url"])
     assert.equal((await liveSalesProblems(origin, versions, serve(200, body))).length, 1, origin);
@@ -206,8 +207,111 @@ test("every command that builds a store package asks production first and refuse
   const serve = (builds) => async () => ({ status: 200, json: async () => ({ schema: 1, environment: "production", revision: 2, salesEnabled: true, builds }) });
   await assertProductionSells(versions, serve(requiredSalesBuilds(versions)));
   await assert.rejects(assertProductionSells(versions, serve([])), /Production cannot sell this version yet: revision 2 does not admit chrome_desktop 3\.0\.1/);
-  await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), (error) => /could not be read/.test(error.message) && /retry/.test(error.message) && !/PRODUCTION_SALES_BUILDS/.test(error.message));
-  await assert.rejects(assertProductionSells(versions, serve([])), /Add the version to PRODUCTION_SALES_BUILDS/);
+  await assert.rejects(assertProductionSells(versions, async () => { throw new Error("offline"); }), (error) => /could not be read/.test(error.message) && /retry/.test(error.message) && !/sales-admission\.mjs sync/.test(error.message));
+  await assert.rejects(assertProductionSells(versions, serve([])), /sales-admission\.mjs sync/);
+});
+
+// ---- one source for the production sales list ----
+
+function salesSyncInputs() {
+  return {
+    builds: PRODUCTION_SALES_BUILDS,
+    versions: readVersions(),
+    templates: PRODUCTION_SALES_TEMPLATES,
+    sql: Object.fromEntries(Object.entries(PRODUCTION_SALES_SQL).map(([mode, path]) => [mode, readFileSync(join(ROOT, path), "utf8")])),
+    listText: readFileSync(join(ROOT, "scripts/release/sales-list.mjs"), "utf8"),
+  };
+}
+
+test("the production sales SQL and its pins are exactly what the sales list generates", () => {
+  const input = salesSyncInputs();
+  const plan = planSalesSync(input);
+  assert.deepEqual(plan.appended, []);
+  assert.deepEqual(plan.sql, input.sql);
+  assert.equal(plan.listText, input.listText);
+  assert.deepEqual(plan.sha256, PRODUCTION_SALES_SQL_SHA256);
+  for (const mode of ["off", "on"]) assert.equal(plan.sha256[mode], OPERATIONS[`production-sales-policy-${mode}`].sql.sha256);
+});
+
+test("a pretend version bump appends one entry per selling surface and changes only the builds and the pins", () => {
+  const input = salesSyncInputs();
+  const bump = { extension: "3.2.0", apple: "3.2", appleBuild: 18, paidTier: true };
+  const plan = planSalesSync({ ...input, versions: bump });
+  assert.deepEqual(plan.appended, [
+    { surface: "chrome_desktop", build: "3.2.0" },
+    { surface: "firefox_desktop", build: "3.2.0" },
+    { surface: "apple_mobile_host", build: "3.2" },
+    { surface: "apple_macos_host", build: "3.2" },
+  ]);
+  assert.deepEqual(plan.builds, [...PRODUCTION_SALES_BUILDS, ...plan.appended]);
+  assert.ok(plan.builds.every(({ surface }) => surface !== "firefox_android"));
+  let expectedList = input.listText.replace(
+    "  ].map(([surface, build])",
+    () => plan.appended.map(({ surface, build }) => `    ["${surface}", "${build}"],\n`).join("") + "  ].map(([surface, build])",
+  );
+  for (const mode of ["off", "on"]) {
+    const previous = input.sql[mode].split("\n");
+    const updated = plan.sql[mode].split("\n");
+    assert.equal(updated.length, previous.length);
+    assert.deepEqual(updated.flatMap((line, index) => line === previous[index] ? [] : [index + 1]), [9]);
+    assert.deepEqual(templateBuilds(plan.sql[mode]), plan.builds);
+    assert.equal(plan.sha256[mode], sha256(plan.sql[mode]));
+    assert.notEqual(plan.sha256[mode], PRODUCTION_SALES_SQL_SHA256[mode]);
+    expectedList = expectedList.replace(PRODUCTION_SALES_SQL_SHA256[mode], plan.sha256[mode]);
+  }
+  assert.equal(plan.listText, expectedList);
+  assert.deepEqual(planSalesSync({ ...input, versions: { ...bump, apple: "3.1.0" } }).appended, plan.appended.slice(0, 2));
+
+  const free = planSalesSync({ ...input, versions: { ...bump, paidTier: false } });
+  assert.deepEqual(free.appended, []);
+  assert.deepEqual(free.sql, input.sql);
+  assert.equal(free.listText, input.listText);
+
+  const again = planSalesSync({ ...input, ...plan, versions: bump });
+  assert.deepEqual(again, { ...plan, appended: [] });
+});
+
+test("the sales generator refuses what it must never write", () => {
+  const input = salesSyncInputs();
+  const withBuilds = (extra) => planSalesSync({ ...input, builds: [...input.builds, ...extra] });
+  const makeBuild = (build, surface = "chrome_desktop") => ({ surface, build });
+  assert.throws(() => withBuilds(Array.from({ length: 21 }, (_, index) => makeBuild(`1.0.${index}`))), /32/);
+  assert.throws(() => withBuilds([input.builds[0]]), /Duplicate sales build/);
+  assert.throws(() => withBuilds([makeBuild("3.1.0", "firefox_android")]), /Unknown selling surface/);
+  assert.throws(() => withBuilds([makeBuild("3.0.1'")]), /Invalid sales build/);
+  for (const on of ["select 1;\n", input.sql.on.repeat(2)]) {
+    assert.throws(() => planSalesSync({ ...input, sql: { ...input.sql, on } }), /exactly one v_template/);
+  }
+  assert.throws(() => planSalesSync({ ...input, listText: "" }), /generated list markers/);
+});
+
+test("sales-admission check passes on this repository", () => {
+  const result = spawnSync(process.execPath, [join(ROOT, "scripts/release/sales-admission.mjs"), "check"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /the reviewed sales list admits this version on every surface/);
+});
+
+test("sales-admission check names drifted files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "still-sales-sync-"));
+  const paths = ["version.json", ...Object.values(PRODUCTION_SALES_SQL), "scripts/release/sales-list.mjs"];
+  try {
+    for (const path of paths) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      cpSync(join(ROOT, path), join(root, path));
+    }
+    const original = readFileSync(join(root, PRODUCTION_SALES_SQL.on), "utf8");
+    writeFileSync(join(root, PRODUCTION_SALES_SQL.on), original.replace(
+      '{"surface":"apple_macos_host","build":"3.1.0"}',
+      '{"surface":"apple_macos_host","build":"3.1.9"}',
+    ));
+    const before = paths.map((path) => readFileSync(join(root, path)));
+    assert.deepEqual((await syncSalesFiles({ root, write: false })).changed, [PRODUCTION_SALES_SQL.on]);
+    assert.deepEqual(paths.map((path) => readFileSync(join(root, path))), before);
+    assert.deepEqual((await syncSalesFiles({ root })).changed, [PRODUCTION_SALES_SQL.on]);
+    assert.equal(readFileSync(join(root, PRODUCTION_SALES_SQL.on), "utf8"), original);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // ---- every version that ever shipped paid stays able to sell ----
@@ -308,7 +412,7 @@ test("the live check of every listed version reports the revision and every gap 
     const down = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed"], { encoding: "utf8" });
     assert.equal(down.status, 1);
     assert.match(down.stderr, /answered 503[^]*retry/);
-    assert.doesNotMatch(down.stderr, /PRODUCTION_SALES_BUILDS|live sales revision/);
+    assert.doesNotMatch(down.stderr, /sales-admission\.mjs sync|live sales revision/);
     const mixed = spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "live", "--all-listed", "--only", "chrome_desktop=3.1.0"], { encoding: "utf8" });
     assert.equal(mixed.status, 2);
   } finally {

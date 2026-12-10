@@ -6,8 +6,10 @@
 // without being listed, and every purchase attempt on it was refused until the list was corrected.
 //
 //   node scripts/release/sales-admission.mjs check            exit 1 unless the reviewed list in
-//                                                             scripts/backend/deploy/operations.mjs
 //                                                             admits version.json on every surface
+//                                                             and both SQL templates and pins match
+//   node scripts/release/sales-admission.mjs sync             append any missing admissions and
+//                                                             regenerate production sales SQL and pins
 //   node scripts/release/sales-admission.mjs live             exit 1 unless the policy production
 //                                                             serves right now admits it
 //   node scripts/release/sales-admission.mjs live --only chrome_desktop=3.0.1
@@ -25,13 +27,21 @@
 // (Chrome and Firefox by hand), the Chrome release workflow before a store upload, and
 // apps/apple/scripts/archive.sh. `live` sends the same public question the apps send, with no
 // account, key or identifier, to the pinned production project (or to an https origin given as the
-// next argument). Nothing here writes anywhere or talks to a store.
+// next argument). Only sync writes, to local release files. Nothing here talks to a store.
 
-import { resolve } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
-import { PRODUCTION_SALES_BUILDS, SALES_SURFACES } from "./sales-list.mjs";
-import { readVersions } from "./version.mjs";
+import { PRODUCTION_SUPABASE_ORIGIN, sha256 } from "./access-trust.mjs";
+import { MAX_SALES_BUILDS, PRODUCTION_SALES_BUILDS, PRODUCTION_SALES_SQL, SALES_SURFACES } from "./sales-list.mjs";
+import { readVersions, ROOT } from "./version.mjs";
+
+/** @typedef {{ surface: keyof typeof SALES_SURFACES, build: string }} SalesBuild */
+/** The CLI build format, which also keeps quotes out of the SQL literal. */
+export const BUILD_PATTERN = /^[a-z0-9][a-z0-9._-]{0,95}$/;
+const SALES_LIST_PATH = "scripts/release/sales-list.mjs";
+const BEGIN_LIST = "// BEGIN GENERATED SALES LIST: written by node scripts/release/sales-admission.mjs sync";
+const END_LIST = "// END GENERATED SALES LIST";
 
 export const POLICY_PATH = "/functions/v1/product-policy";
 
@@ -62,7 +72,7 @@ export function onlyOption(args) {
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] !== "--only") throw new Error(`unexpected argument ${args[i]}`);
     const [surface, build, ...extra] = String(args[i += 1] ?? "").split("=");
-    if (!Object.hasOwn(SALES_SURFACES, surface) || extra.length || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(build ?? ""))
+    if (!Object.hasOwn(SALES_SURFACES, surface) || extra.length || !BUILD_PATTERN.test(build ?? ""))
       throw new Error("--only needs <surface>=<version> for a selling surface");
     pairs.push({ surface, build });
   }
@@ -109,6 +119,107 @@ export function removedSalesBuilds(previous, builds, retired = []) {
       removed.push({ hash, ...entry });
     }
   return removed;
+}
+
+/**
+ * @param {readonly SalesBuild[]} builds
+ * @param {{off: string, on: string}} pins
+ * @returns {string} The generated block including both marker lines and the final newline.
+ */
+export function renderSalesListBlock(builds, pins) {
+  return [
+    BEGIN_LIST,
+    "export const PRODUCTION_SALES_BUILDS = Object.freeze(",
+    "  [",
+    ...builds.map(({ surface, build }) => `    [${JSON.stringify(surface)}, ${JSON.stringify(build)}],`),
+    "  ].map(([surface, build]) => Object.freeze({ surface, build })),",
+    ");",
+    "export const PRODUCTION_SALES_SQL_SHA256 = Object.freeze({",
+    `  off: "${pins.off}",`,
+    `  on: "${pins.on}",`,
+    "});",
+    END_LIST,
+    "",
+  ].join("\n");
+}
+
+/**
+ * Plan the generated text without reading or writing files.
+ * @param {{builds: readonly SalesBuild[], versions: object, templates: {off: object, on: object},
+ *   sql: {off: string, on: string}, listText: string}} input
+ * @returns {{appended: SalesBuild[], builds: SalesBuild[], sql: {off: string, on: string},
+ *   sha256: {off: string, on: string}, listText: string}}
+ */
+export function planSalesSync({ builds, versions, templates, sql, listText }) {
+  const appended = missingFrom(requiredSalesBuilds(versions), builds);
+  const next = [...builds, ...appended];
+  if (next.length > MAX_SALES_BUILDS) {
+    throw new Error(`The sales list holds at most ${MAX_SALES_BUILDS} entries. See the retirement procedure in docs/release/production-sales-policy.md.`);
+  }
+  const seen = new Set();
+  for (const { surface, build } of next) {
+    if (!Object.hasOwn(SALES_SURFACES, surface)) throw new Error(`Unknown selling surface: ${surface}`);
+    if (typeof build !== "string" || !BUILD_PATTERN.test(build)) throw new Error(`Invalid sales build: ${build}`);
+    const key = `${surface} ${build}`;
+    if (seen.has(key)) throw new Error(`Duplicate sales build: ${key}`);
+    seen.add(key);
+  }
+
+  const nextSql = {};
+  const pins = {};
+  for (const mode of ["off", "on"]) {
+    const line = /^ {2}v_template constant jsonb := '([^']*)';$/gm;
+    if ([...sql[mode].matchAll(line)].length !== 1) {
+      throw new Error(`${PRODUCTION_SALES_SQL[mode]} must contain exactly one v_template line`);
+    }
+    const literal = JSON.stringify({ ...templates[mode], builds: next.map(({ surface, build }) => ({ surface, build })) });
+    nextSql[mode] = sql[mode].replace(line, () => `  v_template constant jsonb := '${literal}';`);
+    pins[mode] = sha256(nextSql[mode]);
+  }
+
+  const lines = listText.split("\n");
+  const begin = lines.indexOf(BEGIN_LIST);
+  const end = lines.indexOf(END_LIST);
+  if (begin === -1 || end <= begin || begin !== lines.lastIndexOf(BEGIN_LIST) || end !== lines.lastIndexOf(END_LIST)) {
+    throw new Error(`${SALES_LIST_PATH} must contain exactly one ordered pair of generated list markers`);
+  }
+  const block = lines.slice(begin, end + 1).join("\n");
+  const prefix = begin ? `${lines.slice(0, begin).join("\n")}\n` : "";
+  const suffix = listText.slice(prefix.length + block.length);
+  const markedBlock = block + (suffix ? "\n" : "");
+  return {
+    appended,
+    builds: next,
+    sql: nextSql,
+    sha256: pins,
+    listText: prefix + listText.slice(prefix.length).replace(markedBlock, () => renderSalesListBlock(next, pins)),
+  };
+}
+
+/** Read and plan under root. Write only changed files, or report them with write=false. */
+export async function syncSalesFiles({ write = true, root = ROOT } = {}) {
+  // The release scripts ship in the Firefox source bundle. The backend tooling stays lazy because
+  // it is outside the bundle and the packagers only use the live check.
+  const { PRODUCTION_SALES_TEMPLATES } = await import("../backend/deploy/operations.mjs");
+  const paths = [PRODUCTION_SALES_SQL.off, PRODUCTION_SALES_SQL.on, SALES_LIST_PATH];
+  const texts = await Promise.all(paths.map((path) => readFile(join(root, path), "utf8")));
+  const [off, on, listText] = texts;
+  const plan = planSalesSync({
+    builds: PRODUCTION_SALES_BUILDS,
+    versions: readVersions(root),
+    templates: PRODUCTION_SALES_TEMPLATES,
+    sql: { off, on },
+    listText,
+  });
+
+  const generated = [plan.sql.off, plan.sql.on, plan.listText];
+  const changed = [];
+  for (const [index, path] of paths.entries()) {
+    if (texts[index] === generated[index]) continue;
+    changed.push(path);
+    if (write) await writeFile(join(root, path), generated[index]);
+  }
+  return { appended: plan.appended, changed };
 }
 
 /** Read the sales policy a deployed policy function serves: { policy } or { problem }, never a throw. */
@@ -172,14 +283,14 @@ export async function liveListedReport(origin, builds, fetcher = fetch) {
   return problem ? { revision: null, problems: [problem] } : { revision: policy.revision, problems: policyProblems(policy, builds) };
 }
 
-const USAGE = "usage: sales-admission.mjs check | live [https://project-origin] [--only <surface>=<version>]... | live [https://project-origin] --all-listed\n";
+const USAGE = "usage: sales-admission.mjs check | sync | live [https://project-origin] [--only <surface>=<version>]... | live [https://project-origin] --all-listed\n";
 /** Refuse (throw) unless production can sell the version in version.json on every surface now. */
 export async function assertProductionSells(versions, fetcher = fetch) {
   const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, versions, fetcher);
   if (problems.length) throw new Error(`Production cannot sell this version yet: ${problems.join("; ")}.\n${adviceFor(problems)}`);
 }
 
-const FIX = "Add the version to PRODUCTION_SALES_BUILDS and both production-sales-policy SQL templates, then apply it: docs/release/production-sales-policy.md.";
+const FIX = "Run node scripts/release/sales-admission.mjs sync (version.mjs sync, set and bump-build run it too), commit the list and both production-sales-policy SQL files, then apply it: docs/release/production-sales-policy.md.";
 const SALES_OFF = "Production sales are off: apply production-sales-policy with policy_mode=on (docs/release/production-sales-policy.md).";
 const UNREAD = "The live policy could not be checked: retry, and if it keeps failing check that the product-policy function is deployed and answering. Nothing was found missing from the list.";
 
@@ -193,6 +304,20 @@ export function adviceFor(problems) {
 }
 
 async function main([command, ...rest]) {
+  if (command === "sync") {
+    try {
+      const { appended, changed } = await syncSalesFiles({ write: true });
+      const additions = appended.length ? `appended ${describeMissing(appended)}; ` : "";
+      const message = changed.length
+        ? `${additions}rewrote ${changed.join(", ")}`
+        : "the sales list and both production SQL templates are current";
+      process.stdout.write(`${message}\n`);
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   const versions = readVersions();
   const origin = rest[0]?.startsWith("https://") ? rest.shift() : PRODUCTION_SUPABASE_ORIGIN;
   if (command === "check") {
@@ -200,7 +325,19 @@ async function main([command, ...rest]) {
     if (missing.length) {
       process.stderr.write(`The reviewed sales list does not admit ${describeMissing(missing)}. Every Buy on that version would be refused.\n${FIX}\n`);
       process.exitCode = 1;
-    } else process.stdout.write("the reviewed sales list admits this version on every surface\n");
+    }
+    try {
+      const { changed } = await syncSalesFiles({ write: false });
+      if (changed.length) {
+        for (const path of changed) process.stderr.write(`sales sync would rewrite ${path}\n`);
+        process.stderr.write("run: node scripts/release/sales-admission.mjs sync\n");
+        process.exitCode = 1;
+      }
+    } catch (error) {
+      process.stderr.write(`${error.message}\nrun: node scripts/release/sales-admission.mjs sync\n`);
+      process.exitCode = 1;
+    }
+    if (!process.exitCode) process.stdout.write("the reviewed sales list admits this version on every surface\n");
   } else if (command === "live" && rest.includes("--all-listed")) {
     if (rest.length !== 1) {
       process.stderr.write(`--all-listed takes no other option\n${USAGE}`);
