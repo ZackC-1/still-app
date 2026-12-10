@@ -1,9 +1,9 @@
 import type postgres from "postgres";
 import { authenticatedClaims } from "./jwt.ts";
-import { withAuthenticatedUser, confirmedAccountExpiry as confirmed, type AuthDeps } from "./auth.ts";
+import { withAuthenticatedUser, confirmedAccountExpiry as confirmed, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { type AppleAccessVerifier } from "./apple-access.ts";
 import { createAppleFulfillmentRuntimeFromConfig } from "./apple-access-runtime.ts";
-import { HttpConfirmedAppleAccounts, type AppleFulfillmentDeps, type ConfirmedAppleAccountPort } from "./apple-fulfillment.ts";
+import { HttpConfirmedAppleAccounts, type AppleFulfillmentDeps } from "./apple-fulfillment.ts";
 import { VerifiedAppleAccountRefresher } from "./apple-account-access.ts";
 import { PgQaSandboxMembership, type QaSandboxMembership } from "./qa-sandbox-auth.ts";
 import { QaSandboxAccessRightStore, QaSandboxAppleAccessStore, QaSandboxPgRateLimiter } from "./qa-sandbox-store.ts";
@@ -17,7 +17,7 @@ import { accessRequest, reconcileScopedAccess, RECONCILE_RATE_LIMIT, type Scoped
 
 export interface QaSandboxReconcileDeps extends AuthDeps {
   readonly limiter: RateLimiter;
-  readonly accounts: ConfirmedAppleAccountPort;
+  readonly accounts: ConfirmedAccountPort;
   readonly membership: QaSandboxMembership;
   readonly access?: ScopedReconcileAccess;
 }
@@ -25,7 +25,7 @@ export interface QaSandboxRuntime { readonly apple: AppleFulfillmentDeps; readon
 /** Trusted server/test ports only. No HTTP input selects a store, provider, environment or config. */
 export interface QaSandboxRuntimePorts {
   readonly sql: ReturnType<typeof postgres>;
-  readonly accounts?: ConfirmedAppleAccountPort;
+  readonly accounts?: ConfirmedAccountPort;
   readonly appleVerifier?: AppleAccessVerifier;
   readonly provider?: RevenueCatAccessClient;
 }

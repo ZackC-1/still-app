@@ -1,5 +1,5 @@
 import { PAID_ACCESS_WINDOW_MS } from "@still/shared-types";
-import type { AuthDeps } from "./auth.ts";
+import type { AuthDeps, ConfirmedAccountPort } from "./auth.ts";
 import { withAuthenticatedUser, confirmedAccountExpiry as confirmed } from "./auth.ts";
 import { isUuid } from "./types.ts";
 import { clientIp, limiterAddress, tooManyRequests, type RateLimiter } from "./rate-limit.ts";
@@ -9,10 +9,9 @@ import type { AppleAccessStore, AppleAccessLink } from "./apple-access-store.ts"
 import type { AccessSigner } from "./access-issuer.ts";
 import { hasErrorCode } from "./coded-error.ts";
 
-export interface ConfirmedAppleAccountPort { confirmed(token: string, holder: string): Promise<boolean>; }
 export interface AppleFulfillmentDeps extends AuthDeps {
   readonly limiter: RateLimiter;
-  readonly accounts?: ConfirmedAppleAccountPort;
+  readonly accounts?: ConfirmedAccountPort;
   readonly access?: { readonly verifier: AppleAccessVerifier; readonly store: AppleAccessStore; readonly signer: AccessSigner };
   /** Separately composed production review store. Never available to account linking. */
   readonly reviewAccess?: AppleFulfillmentDeps["access"];
@@ -172,7 +171,7 @@ async function linkAppleAccess(req: Request, deps: AppleFulfillmentDeps, holder:
 }
 
 /** Live project Auth read: bans/deletion/anonymous or unconfirmed accounts cannot link rights. */
-export class HttpConfirmedAppleAccounts implements ConfirmedAppleAccountPort {
+export class HttpConfirmedAppleAccounts implements ConfirmedAccountPort {
   constructor(private readonly supabaseUrl: string, private readonly publicApiKey: string) {}
   async confirmed(token: string, holder: string): Promise<boolean> {
     if (!this.publicApiKey || !/^https?:\/\//.test(this.supabaseUrl)) return false;

@@ -1,8 +1,7 @@
-import { withAuthenticatedUser, confirmedAccountExpiry as authorized, type AuthDeps } from "./auth.ts";
+import { withAuthenticatedUser, confirmedAccountExpiry as authorized, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { isUuid } from "./types.ts";
 import { jsonResponse } from "./store.ts";
 import { enforceRateLimit, type RateLimiter } from "./rate-limit.ts";
-import type { ConfirmedAppleAccountPort } from "./apple-fulfillment.ts";
 import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
 import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
@@ -10,7 +9,7 @@ import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
 import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
 
 export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedCheckoutProcessingDeps, "operations"> {
-  readonly accounts: ConfirmedAppleAccountPort;
+  readonly accounts: ConfirmedAccountPort;
   readonly limiter: RateLimiter;
   readonly operationStore: (admission?: CheckoutAdmission, analytics?: { originProof: string; projectKeySha256: string }) => PurchaseOperationStore;
   readonly canGrant: (holder: string) => Promise<boolean>;
