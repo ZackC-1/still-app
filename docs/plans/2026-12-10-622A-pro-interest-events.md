@@ -36,3 +36,5 @@ core passed 6,431 tests and reproduced only the existing macOS native harness co
 tracked by #628. The final noncore run passed the owner tools, app webview, Chromium and Safari
 package suites. Browser verification is required before merge. Physical-device event delivery
 is owner verification. Visual baselines are absent on the build machine.
+
+- All five local Playwright fixture lanes and the real Firefox scenarios passed, each with its own build. The repaired macOS harness passed on current main. Independent review verified the final reporter forwarding.
