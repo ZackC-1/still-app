@@ -2,6 +2,7 @@
 // network or secret: git runs against throwaway repositories and every psql call goes to an
 // in-memory fake of the roles, connections and migration history it would touch.
 import assert from "node:assert/strict";
+import { PRODUCTION_SALES_BUILDS, PRODUCTION_SALES_SQL, PRODUCTION_SALES_SQL_SHA256, SALES_SURFACES } from "../../release/sales-list.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +33,6 @@ import {
   QA_SANDBOX_CUTOFF,
   PRODUCTION_CUTOFF,
   PRODUCTION_SALES_TEMPLATES,
-  PRODUCTION_SALES_BUILDS,
   derivePolicyPlan,
   QA_SANDBOX_SALES_BUILDS,
   QA_SANDBOX_SALES_TEMPLATES,
@@ -2796,6 +2796,21 @@ test("the apply command hands the list secret only to the run and prints none of
     assert.ok(!unmasked.includes(leak), leak);
 });
 
+test("the production sales operations take their list and pins from the sales list", () => {
+  for (const mode of ["off", "on"]) {
+    const { sql } = OPERATIONS[`production-sales-policy-${mode}`];
+    assert.equal(sql.path, PRODUCTION_SALES_SQL[mode]);
+    assert.equal(sql.sha256, PRODUCTION_SALES_SQL_SHA256[mode]);
+    assert.equal(PRODUCTION_SALES_TEMPLATES[mode].builds, PRODUCTION_SALES_BUILDS);
+  }
+  for (const { surface } of PRODUCTION_SALES_BUILDS) {
+    assert.ok(Object.hasOwn(SALES_SURFACES, surface));
+    assert.notEqual(surface, "firefox_android");
+    assert.notEqual(surface, "edge_desktop");
+  }
+  assert.ok(TOOLING_PATHS.includes("scripts/release/sales-list.mjs"));
+});
+
 test("production sales pin the four released-free benefits and exclude QA/Android build admission", async () => {
   assert.deepEqual(PRODUCTION_CUTOFF, {
     product: "still-free-v2",
@@ -2806,20 +2821,6 @@ test("production sales pin the four released-free benefits and exclude QA/Androi
       "youtube.shorts",
     ],
   });
-  assert.deepEqual(PRODUCTION_SALES_BUILDS, [
-    { surface: "chrome_desktop", build: "3.0.0" },
-    { surface: "firefox_desktop", build: "3.0.0" },
-    { surface: "apple_mobile_host", build: "3.0" },
-    { surface: "apple_macos_host", build: "3.0" },
-    { surface: "chrome_desktop", build: "3.0.1" },
-    { surface: "firefox_desktop", build: "3.0.1" },
-    { surface: "apple_mobile_host", build: "3.0.1" },
-    { surface: "apple_macos_host", build: "3.0.1" },
-    { surface: "chrome_desktop", build: "3.1.0" },
-    { surface: "firefox_desktop", build: "3.1.0" },
-    { surface: "apple_mobile_host", build: "3.1.0" },
-    { surface: "apple_macos_host", build: "3.1.0" },
-  ]);
   for (const mode of ["off", "on"]) {
     const op = OPERATIONS[`production-sales-policy-${mode}`];
     const sql = await real(op.sql.path);
@@ -2859,20 +2860,7 @@ test("production sales on applies only the admitted released builds once final p
   const body = JSON.parse(on.body);
   assert.equal(body.environment, "production");
   assert.equal(body.salesEnabled, true);
-  assert.deepEqual(body.builds, [
-    { surface: "chrome_desktop", build: "3.0.0" },
-    { surface: "firefox_desktop", build: "3.0.0" },
-    { surface: "apple_mobile_host", build: "3.0" },
-    { surface: "apple_macos_host", build: "3.0" },
-    { surface: "chrome_desktop", build: "3.0.1" },
-    { surface: "firefox_desktop", build: "3.0.1" },
-    { surface: "apple_mobile_host", build: "3.0.1" },
-    { surface: "apple_macos_host", build: "3.0.1" },
-    { surface: "chrome_desktop", build: "3.1.0" },
-    { surface: "firefox_desktop", build: "3.1.0" },
-    { surface: "apple_mobile_host", build: "3.1.0" },
-    { surface: "apple_macos_host", build: "3.1.0" },
-  ]);
+  assert.deepEqual(body.builds, [...PRODUCTION_SALES_BUILDS]);
   assert.deepEqual(on.cutoff, PRODUCTION_CUTOFF);
   assert.deepEqual(on.provisional, []);
   assert.doesNotMatch(renderOperationPlan(on), /Provisional content/);

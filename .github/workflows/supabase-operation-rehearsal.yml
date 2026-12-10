@@ -19,6 +19,7 @@ name: Supabase operation rehearsal
 on:
   pull_request:
     paths:
+      - "scripts/release/sales-list.mjs"
       - "scripts/backend/deploy/**"
       - "supabase/migrations/**"
       - "supabase/config.toml"
