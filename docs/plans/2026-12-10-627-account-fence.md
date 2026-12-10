@@ -32,3 +32,19 @@ Run the Deno lint, entrypoint type check, handler tests, and no-permissions auth
 changed response with the former handler and review released client call sites offline. Run the
 workspace checks and confirm that only the auth test file changed. The pull request rehearsals run
 in CI.
+
+### Evidence
+
+- Frozen workspace install, lint, and type check passed.
+- Deno install, lint, and all function entrypoint checks passed. The test command passed 681
+  tests and 147 nested steps, with one existing ignored test. The separate no-permissions run
+  passed all 22 auth tests, including the compile-time controls.
+- The old guard-name scan returned the two private-helper lines and the two existing
+  exceptions. The only changed server test file is `_shared/auth.test.ts`.
+- The released Chrome and Firefox 3.0.0, 3.0.1, and 3.1.0 clients and Apple 3.0, 3.0.1,
+  and 3.1.0 clients accept the same requests, statuses, and response fields. The checkout
+  status parser already maps the specified 502 boundary to unavailable. Pending checkout
+  bindings and recovery are unchanged. This comparison used release source and the server
+  diff, with no hosted requests.
+- The paths qualify for the browser CI skip. Visual reference images are unavailable on
+  this machine. Device and deployed behavior are covered by the owner checks above.
