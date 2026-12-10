@@ -33,8 +33,11 @@ The focused core suites passed 171 tests for analytics, consent, entitlement, an
 controller. Chromium passed 112 tests including the actual Settings Restore host. Safari passed
 75 analytics-host tests, including native access changes in one worker session and pending reads
 that cross account replacement or a new session for the same account.
-Repository typecheck and Safari extension manifest lint passed. The remaining repository and
-browser gates are required before merging. Existing App Store and Chrome
+The Firefox permission boundary and background analytics suites passed all 107 tests after
+moving the grant check into the analytics factory. Typecheck, lint, the root Node suites, the
+default build and Safari extension manifest lint passed. The low-worker core suite passed
+6,435 tests and reproduced only the existing macOS native purchase harness failure. Remaining
+package and browser verification is required before merge. Existing App Store and Chrome
 declarations already list the applicable category. Firefox's optional purchase-data entry covers
 the plan. Confirm store forms and publish the privacy page before release. Event delivery on
 physical devices is owner verification. Visual references are unavailable on this machine.

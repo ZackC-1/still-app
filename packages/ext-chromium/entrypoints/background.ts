@@ -339,9 +339,6 @@ export default defineBackground(() => {
       ...(PAID_TIER_ENABLED && import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true"
         ? {
             plan: async () => analyticsPlanForAccess(await entitlements.observeBenefits()),
-            ...(import.meta.env.FIREFOX ? { planAllowed: () =>
-              firefoxDataGranted(() => chrome.permissions as unknown as FirefoxDataCollectionApi, "purchase", { requireUsage: true })
-            } : {}),
           }
         : {}),
       appVersion: browser.runtime.getManifest().version,

@@ -49,6 +49,7 @@ function setup(
     local?: ReturnType<typeof memory>;
     issueSubject?: BackgroundAnalyticsDeps["issueSubject"];
     reportPurchases?: () => void;
+    plan?: BackgroundAnalyticsDeps["plan"];
     production?: boolean;
   } = {},
 ) {
@@ -74,6 +75,7 @@ function setup(
     uuid: () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
     issueSubject: over.issueSubject,
     reportPurchases: over.reportPurchases,
+    plan: over.plan,
   };
   const bg = factory(deps, RUNTIME_ID, ORIGIN);
   const send = (message: Record<string, unknown>) =>
@@ -241,6 +243,33 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
 });
 
 describe("V3 Firefox: follows the optional technicalAndInteraction permission", () => {
+  it("reads the plan only inside analytics for a device with both Firefox grants", async () => {
+    const grants = ["technicalAndInteraction"];
+    const getAll = vi.fn(async () => ({ data_collection: [...grants] }));
+    const plan = vi.fn(() => "free" as const);
+    vi.stubGlobal("chrome", { permissions: { getAll } });
+    const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: true, plan });
+    try {
+      t.bg.onStart(null);
+      await t.bg.flushWhenReady();
+      expect(getAll).not.toHaveBeenCalled();
+
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.sent()).toContain("opened");
+      expect(plan).not.toHaveBeenCalled();
+      expect(t.bodies()).not.toContain('"plan"');
+
+      grants.push("financialAndPaymentInfo");
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.bodies()).toContain('"plan":"free"');
+    } finally {
+      t.bg.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("off when the install prompt did not grant it: nothing queued, sent or written", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: false });
     await install(t);

@@ -61,7 +61,6 @@ export interface BackgroundAnalyticsDeps {
   /** Packaged context; QA builds label every event build_channel "test" (buildChannelEnvelope). */
   readonly envelope?: { readonly build_channel: "test" };
   readonly plan?: ExtensionAnalyticsHostDeps["plan"];
-  readonly planAllowed?: ExtensionAnalyticsHostDeps["planAllowed"];
   readonly appVersion: string;
   readonly local: AnalyticsKeyValue;
   /** Where the queue waits: IndexedDB private to the background, never seen by content scripts. */
