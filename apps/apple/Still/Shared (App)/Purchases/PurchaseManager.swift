@@ -129,16 +129,20 @@ final class PurchaseManager {
   /// task itself keeps running until StoreKit settles.
   private nonisolated static let purchaseWaitNs: UInt64 = 120_000_000_000
 
-  /// #611: moves on every identity change this file makes (`invalidatePurchaseWarmup`), so a read
-  /// made before one is never reused after it (`StoreIdentityObservation`).
-  private var identityGeneration: UInt64 = 0
-  /// The latest warmed "already has Still Pro" read, and the one in flight with the identity it
-  /// started under. Read-only state: filled by `warmPurchaseChecks`, used once by a purchase.
-  private var warmedOwnership: WarmedOwnershipRead?
-  private var ownershipWarmup: Task<WarmedOwnershipRead, Never>?
-  private var ownershipWarmupIdentity: StoreIdentityObservation?
-  /// Moves whenever the warmed reads are forgotten, so a read in flight then is not kept.
-  private var warmupEpoch: UInt64 = 0
+  /// #611: the purchase warm-up cache. StillKit owns its state and rules. These ports only read
+  /// the store identity (nil before configuration) and the sellable entitlement (nil when its read
+  /// failed). The clock counts sleep.
+  private lazy var warmup: ApplePurchaseWarmupCache = ApplePurchaseWarmupCache(
+    readIdentity: { [unowned self] in
+      guard self.isConfigured else { return nil }
+      return (signedInAppUserID: self.currentAppUserID, storeAppUserID: Purchases.shared.appUserID,
+        storeIsAnonymous: Purchases.shared.isAnonymous)
+    },
+    readOwnership: {
+      guard let info = try? await Purchases.shared.customerInfo() else { return nil }
+      return PurchaseManager.sellableEntitlementIsActive(in: info)
+    },
+    clock: PurchaseClock.nowNs)
 
   /// The tap's own reads, handed to `purchaseStillPro` so it does not make them again (#611). Used
   /// there only while `identity` still holds (`ApplePurchasePreparation.reusable`).
@@ -148,10 +152,9 @@ final class PurchaseManager {
     let package: Package
     /// The latest sellable transaction before this charge, for new-purchase attribution.
     let before: (Bool, String?)
-    let ownership: Task<WarmedOwnershipRead, Never>?
-    /// `warmupEpoch` when the tap began: a clear since then (Restore, receipt change, background)
-    /// voids the warmed read, even one the task above still returns.
-    let warmupEpoch: UInt64
+    /// The cache's read in flight and epoch when the tap began (#611). A warm-up forget since then
+    /// voids the read.
+    let ticket: WarmupTicket
     let timer: PurchaseStepTimer
   }
 
@@ -289,61 +292,27 @@ final class PurchaseManager {
 
   // MARK: - Purchase warm-up (#611)
 
-  /// Monotonic nanoseconds for the purchase timing and the warm-up's age.
-  /// Keeps counting while the device sleeps (`PurchaseClock`), so a warmed read's age is never
-  /// understated across a sleep.
+  /// Monotonic nanoseconds for purchase timing, including time spent asleep.
   private nonisolated static func monotonicNs() -> UInt64 { PurchaseClock.nowNs() }
 
-  /// The store identity as it is now, read without changing it; nil before configuration.
+  /// Read the cache's current store identity without changing it.
   private func storeIdentity() -> StoreIdentityObservation? {
-    guard isConfigured else { return nil }
-    return StoreIdentityObservation(generation: identityGeneration, signedInAppUserID: currentAppUserID,
-      storeAppUserID: Purchases.shared.appUserID, storeIsAnonymous: Purchases.shared.isAnonymous)
+    warmup.identity()
   }
 
-  /// Forget every warmed read: called on every identity change this file makes, before and after.
+  /// Move the cache's generation and forget warmed reads on store identity changes.
   private func invalidatePurchaseWarmup() {
-    identityGeneration &+= 1
-    forgetWarmedPurchaseChecks()
+    warmup.invalidateIdentity()
   }
 
-  /// Forget the warmed read and any in flight (whose answer is then not kept): on leaving the
-  /// foreground, a Restore, every purchase outcome, a receipt change, and every identity change.
+  /// Forget the cache's settled and in-flight reads after a possible ownership change.
   func forgetWarmedPurchaseChecks() {
-    warmupEpoch &+= 1
-    warmedOwnership = nil
-    ownershipWarmup = nil
-    ownershipWarmupIdentity = nil
+    warmup.forget()
   }
 
-  /// #611: start the "already has Still Pro" read early, when the Still Pro screen asks for the offer
-  /// (and again at the tap, which asks for it too), so the tap finds it ready. READ-ONLY: it reads the
-  /// identity's anonymous flag and the store SDK's customer record, and only on an identity that is
-  /// already account-free and anonymous. It never logs out, re-keys or repairs an identity; only a
-  /// deliberate purchase may (`ensureAnonymousIdentity`). Returns the read in flight, a new one, or
-  /// nil when a fresh warmed read already exists or the identity may not be warmed.
-  @discardableResult
-  func warmPurchaseChecks() -> Task<WarmedOwnershipRead, Never>? {
-    guard let identity = storeIdentity(), ApplePurchaseWarmup.mayWarm(identity) else { return nil }
-    if let ownershipWarmup, ownershipWarmupIdentity == identity { return ownershipWarmup }
-    let startedAt = Self.monotonicNs()
-    if ApplePurchaseWarmup.reusable(warmedOwnership, at: identity, nowNs: startedAt) { return nil }
-    let epoch = warmupEpoch
-    let task = Task { @MainActor () -> WarmedOwnershipRead in
-      let info = try? await Purchases.shared.customerInfo()
-      let read = WarmedOwnershipRead(identity: identity, startedAtNs: startedAt,
-        sellableEntitled: info.map { Self.sellableEntitlementIsActive(in: $0) })
-      // An identity change meanwhile discards it: it is kept only under the identity it was read on.
-      if self.storeIdentity() == identity, self.warmupEpoch == epoch { self.warmedOwnership = read }
-      if self.warmupEpoch == epoch, self.ownershipWarmupIdentity == identity {
-        self.ownershipWarmup = nil
-        self.ownershipWarmupIdentity = nil
-      }
-      return read
-    }
-    ownershipWarmup = task
-    ownershipWarmupIdentity = identity
-    return task
+  /// Start the cache's read-only ownership check when the Still Pro screen asks for the offer.
+  func warmPurchaseChecks() {
+    warmup.warm()
   }
 
   /// Run one read and note when it finished, for the per-step purchase timing.
@@ -592,10 +561,9 @@ final class PurchaseManager {
     unclaimedPurchaseResult = nil
     let task = Task { @MainActor in
       var timer = PurchaseStepTimer(startNs: Self.monotonicNs())
-      let warmupEpoch = self.warmupEpoch
-      // #611: the "already has Still Pro" read starts now too, unless the Still Pro screen's warm-up
-      // already holds a fresh one. Read-only; it never repairs the identity.
-      let ownership = self.warmPurchaseChecks()
+      // #611: join the Still Pro screen's warm-up read, or start one now. This only reads.
+      // The ticket remembers when the tap began, so a clear since then voids the read.
+      let ticket = self.warmup.beginTap()
       // #611: the three independent reads run together and every one is awaited before any
       // decision: the receipt (only the sellable product means this device already owns Still Pro,
       // ISS-0132, so a historical purchase never turns Get Still Pro into a Restore the server then
@@ -636,7 +604,7 @@ final class PurchaseManager {
       // #611: hand over the receipt read, the identity check, the package and the pre-charge
       // transaction read, so `purchaseStillPro` does not make them again.
       let prepared = PreparedPurchase(identity: identity, preflightRead: owned, package: package,
-        before: before, ownership: ownership, warmupEpoch: warmupEpoch, timer: timer)
+        before: before, ticket: ticket, timer: timer)
       var newPurchaseEvidence: [String: String]?
       let outcome = await self.purchaseStillPro(expectedOffer: offer, historicalCountsAsOwned: false, prepared: prepared,
         onNewPurchase: { newPurchaseEvidence = $0 }, onVerifiedRevocation: onVerifiedRevocation)
@@ -866,20 +834,10 @@ final class PurchaseManager {
       timer.record(.identity, fromNs: start, toNs: Self.monotonicNs())
     }
     if startingUserID != nil || verifiedAnonymous {
-      // Already unlocked on this identity; never double-charge. A prepared purchase may use the
-      // warmed read only if it is fresh and was read under exactly the current identity.
       let start = Self.monotonicNs()
-      var warmed: WarmedOwnershipRead?
-      if let prepared {
-        warmed = await prepared.ownership?.value ?? warmedOwnership
-        // Cleared since the tap began: the warmed read no longer counts; read it fresh below.
-        if warmupEpoch != prepared.warmupEpoch { warmed = nil }
-      }
-      // A warmed "not owned" counts only after a conclusive receipt read (`ApplePurchaseWarmup.answer`).
-      if prepared != nil, let answer = ApplePurchaseWarmup.answer(warmed, at: storeIdentity(), nowNs: Self.monotonicNs(),
-        receiptConclusive: preflightRead.conclusive) {
+      // The cache accepts only a fresh read under the current identity with no forget since the tap.
+      if let prepared, let answer = await warmup.answer(prepared.ticket, receiptConclusive: preflightRead.conclusive) {
         timer.record(.storeOwnershipWarm, fromNs: start, toNs: Self.monotonicNs())
-        warmedOwnership = nil // used once
         if answer { stop = .alreadyOwned; return .purchased }
       } else {
         let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil
