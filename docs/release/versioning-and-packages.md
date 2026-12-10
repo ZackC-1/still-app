@@ -26,11 +26,13 @@ node scripts/release/version.mjs set apple 2.2           # x.y or x.y.z
 node scripts/release/version.mjs bump-build             # appleBuild + 1, then syncs
 node scripts/release/version.mjs check                  # exits 1 if any consumer disagrees
 node scripts/release/version.mjs sync                   # rewrite consumers from version.json
+node scripts/release/sales-admission.mjs sync           # regenerate the sales list, SQL and pins
 ```
 
 A new `extension` or `apple` version cannot sell Still Pro until the production sales policy admits
-it, and the policy matches the version string exactly. Add the version to the sales list in the same
-change and apply it to production before any store submission: follow
+it, and the policy matches the version string exactly. The version commands that write consumers
+also append the paid version and regenerate the production SQL and pins. Commit the generated files
+with the version change and apply the policy to production before any store submission. Follow
 [Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
 `pnpm test:release` fails while `version.json` is missing from the reviewed list, and while any
 committed `version.json` with `paidTier` true is. Those history checks read every revision reachable

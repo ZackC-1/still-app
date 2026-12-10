@@ -13,7 +13,8 @@
 //   node scripts/release/version.mjs set extension <x.y.z>   refuses to go backwards, then sync
 //   node scripts/release/version.mjs set apple <x.y[.z]>     refuses to go backwards, then sync
 //
-// The consumers are package.json files and the Xcode project. Nothing here talks to a store.
+// The consumers are package.json files and the Xcode project. The writing commands also
+// regenerate the reviewed production sales list, SQL templates and pins. Nothing here talks to a store.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -170,6 +171,15 @@ export function setVersion(channel, version, root = ROOT) {
   sync(root);
 }
 
+function syncSalesList() {
+  try {
+    execFileSync(process.execPath, [join(ROOT, "scripts/release/sales-admission.mjs"), "sync"], { cwd: ROOT, stdio: "inherit" });
+  } catch {
+    process.stderr.write("the version consumers were written, but the sales list was not; fix the message above and run node scripts/release/sales-admission.mjs sync\n");
+    process.exitCode = 1;
+  }
+}
+
 function main([command, ...args]) {
   if (command === "check") {
     const problems = findMismatches();
@@ -180,10 +190,14 @@ function main([command, ...args]) {
   } else if (command === "sync") {
     sync();
     process.stdout.write("synced\n");
-  } else if (command === "bump-build") process.stdout.write(`appleBuild is now ${bumpBuild()}\n`);
-  else if (command === "set") {
+    syncSalesList();
+  } else if (command === "bump-build") {
+    process.stdout.write(`appleBuild is now ${bumpBuild()}\n`);
+    syncSalesList();
+  } else if (command === "set") {
     setVersion(args[0], args[1]);
     process.stdout.write(`${args[0]} is now ${args[1]}\n`);
+    syncSalesList();
   } else {
     process.stderr.write("usage: version.mjs check | sync | bump-build | set extension <x.y.z> | set apple <x.y[.z]>\n");
     process.exitCode = 2;

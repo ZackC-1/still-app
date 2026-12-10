@@ -21,7 +21,8 @@
 //
 // Guarantees enforced here (each has a test and a negative control in operations.test.mjs):
 // - only the operations in OPERATIONS exist; an operation never runs together with migrations;
-// - the SQL bytes must equal the hash pinned below, and every statement must be one of the exact
+// - SQL bytes must match the pin. The two production sales pins are written by
+//   sales-admission.mjs sync into scripts/release/sales-list.mjs. Every statement must be one of the exact
 //   allowed shapes of the operation's kind (a login switch names only its own target role);
 // - a post-apply read-only check proves the end state (login off and no connections, or login
 //   on), and a before/after comparison of every role's attributes proves that nothing but the
@@ -33,6 +34,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { PRODUCTION_SALES_BUILDS, PRODUCTION_SALES_SQL, PRODUCTION_SALES_SQL_SHA256 } from "../../release/sales-list.mjs";
 import {
   CLI_TARBALL_SHA256,
   CLI_VERSION,
@@ -206,32 +208,6 @@ export const QA_SANDBOX_CUTOFF = Object.freeze({
   ]),
 });
 
-/**
- * Every released version that may sell Still Pro. The match is exact, per surface, on the version
- * string the package sends (the extension manifest version; the Apple apps' marketing version), so a
- * version missing here has every Buy refused before any charge. That happened to 3.0.1 on
- * 3 December 2026. Append each new version before its packages are submitted and keep the earlier
- * ones, because people stay on old versions for weeks. `scripts/release/release.test.mjs` fails any
- * `version.json` that is not listed here, any committed paid `version.json` it no longer admits, and
- * any entry an earlier commit listed that is gone; `scripts/release/sales-admission.mjs` checks the
- * live policy.
- */
-export const PRODUCTION_SALES_BUILDS = Object.freeze(
-  [
-    ["chrome_desktop", "3.0.0"],
-    ["firefox_desktop", "3.0.0"],
-    ["apple_mobile_host", "3.0"],
-    ["apple_macos_host", "3.0"],
-    ["chrome_desktop", "3.0.1"],
-    ["firefox_desktop", "3.0.1"],
-    ["apple_mobile_host", "3.0.1"],
-    ["apple_macos_host", "3.0.1"],
-    ["chrome_desktop", "3.1.0"],
-    ["firefox_desktop", "3.1.0"],
-    ["apple_mobile_host", "3.1.0"],
-    ["apple_macos_host", "3.1.0"],
-  ].map(([surface, build]) => Object.freeze({ surface, build })),
-);
 export const PRODUCTION_SALES_TEMPLATES = Object.freeze(
   Object.fromEntries(
     [false, true].map((enabled) => [
@@ -349,7 +325,8 @@ const subjects = (mode, { sql, verification }) =>
 
 /**
  * The complete list of operations. Changing an operation's SQL or check means changing its pinned
- * hash here too, in the same reviewed commit; the planner refuses any other bytes.
+ * hash in the same reviewed commit. The two production sales SQL pins are written by
+ * sales-admission.mjs sync into scripts/release/sales-list.mjs. The planner refuses any other bytes.
  */
 export const OPERATIONS = Object.freeze({
   "pause-settings-sync": loginSwitch({
@@ -452,9 +429,8 @@ export const OPERATIONS = Object.freeze({
   }),
   "production-sales-policy-off": productionSalesPolicy("off", {
     sql: {
-      path: "scripts/backend/deploy/operations/production-sales-policy-off.sql",
-      sha256:
-        "6c6ffd25ebe18982ed2c1cfd1996486959889ee1c68f9f5bb2f44c3b3e921d21",
+      path: PRODUCTION_SALES_SQL.off,
+      sha256: PRODUCTION_SALES_SQL_SHA256.off,
     },
     verification: {
       path: "scripts/backend/deploy/operations/production-sales-policy-off.verify.sql",
@@ -464,9 +440,8 @@ export const OPERATIONS = Object.freeze({
   }),
   "production-sales-policy-on": productionSalesPolicy("on", {
     sql: {
-      path: "scripts/backend/deploy/operations/production-sales-policy-on.sql",
-      sha256:
-        "070fd21552de084dd6ee3b1a74393cce71f5725825b29719f0137b28ab560f22",
+      path: PRODUCTION_SALES_SQL.on,
+      sha256: PRODUCTION_SALES_SQL_SHA256.on,
     },
     verification: {
       path: "scripts/backend/deploy/operations/production-sales-policy-on.verify.sql",
