@@ -111,47 +111,134 @@ jobs:
       - name: Test offline QA secret bundle check with synthetic bundles
         run: deno test --config supabase/functions/deno.json --no-prompt --allow-env=PGMAX,PGHOST,PGPORT,PGUSERNAME,PGUSER,PGDATABASE,PGPASSWORD,PGSSL,PGSSLNEGOTIATION,PGIDLE_TIMEOUT,PGCONNECT_TIMEOUT,PGMAX_LIFETIME,PGMAX_PIPELINE,PGBACKOFF,PGKEEP_ALIVE,PGDEBUG,PGFETCH_TYPES,PGPUBLICATIONS,PGTARGET_SESSION_ATTRS,PGTARGETSESSIONATTRS,PGAPPNAME --allow-read --allow-write --allow-run=deno scripts/backend/qa-secret-bundle-check.test.ts
 
-  e2e:
-    name: Playwright on fixtures
+  # Decides whether the browser tests can affect this change. A pull request whose every changed
+  # file is outside the extension, screen and website code (server functions, the native Apple
+  # app, release and backend scripts, Markdown notes) skips the browser lanes; the required
+  # "Playwright on fixtures" check below still reports. Anything else, and every push to main,
+  # runs them all. When in doubt a path runs: add to the skip list only paths no browser test
+  # builds or reads (tests/playwright reads docs/ for the website and the store images).
+  e2e-scope:
+    name: Playwright scope
     runs-on: ubuntu-latest
-    needs: check
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether the browser lanes run
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Not a pull request: every browser lane runs."
+            exit 0
+          fi
+          # The pull request ref is the branch merged into current main: its first parent is main.
+          git diff --name-only HEAD^1 HEAD > changed.txt
+          echo "Changed files:"; cat changed.txt
+          run=false
+          [ -s changed.txt ] || run=true
+          while IFS= read -r f; do
+            case "$f" in
+              docs/release/screenshots/*) run=true ;;
+              *.md) ;;
+              supabase/*|apps/apple/Still/*|apps/apple/StillKit/*|scripts/release/*|scripts/backend/*) ;;
+              *) run=true ;;
+            esac
+          done < changed.txt
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Browser lanes run: $run"
+
+  # The browser lanes run side by side, each on its own runner with its own build, instead of one
+  # after another in one job. Each lane rebuilds the extensions exactly as its old step did, so no
+  # lane ever reuses another lane's build. They do not wait for the lint job.
+  e2e-lane:
+    name: Playwright lane (${{ matrix.lane }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
+    runs-on: ubuntu-latest
+    needs: e2e-scope
+    if: needs.e2e-scope.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No sign-in configured, the longest lane, split in two by spec file.
+          - lane: unconfigured
+            shard: 1/2
+            browsers: chromium webkit
+          - lane: unconfigured
+            shard: 2/2
+            browsers: chromium webkit
+          - lane: configured
+            browsers: chromium webkit
+          # The combination 3.0 ships: configured for sign-in, modern settings sync on, and the
+          # paid tier as committed (on for 3.x). The other lanes build either no sign-in or the
+          # 2.x screens, so this is the one place the shipped V3 popup and Settings run.
+          - lane: modern-sync
+            browsers: chromium
+          # The paid tier compiled on (V3 Pro and paid sandbox QA builds). A free outcome broken
+          # only there (ISS-0036: TikTok left open without Still Pro) needs this guard. Locked
+          # Still Pro rows show only the name and the Still Pro pill, on one line at 1x
+          # (ISS-0122); at large text the row's name must stay readable (review F-1, 22 Oct).
+          - lane: paid-tier
+            browsers: chromium
     steps:
       - uses: actions/checkout@v7
 
-      - name: Detect Playwright harness
-        id: detect
-        run: |
-          if [ -f playwright.config.ts ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Playwright harness not present yet (added in U16) — skipping e2e."
-          fi
-
       - uses: pnpm/action-setup@v6.1.0
-        if: steps.detect.outputs.present == 'true'
 
       - uses: actions/setup-node@v7
-        if: steps.detect.outputs.present == 'true'
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
-        if: steps.detect.outputs.present == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Build unconfigured extensions
+      # Synthetic public values only. The paid-tier lane starts from the modern-sync build, the
+      # state its old step ran in, before it builds its own paid-tier extensions.
+      - name: Build the extensions for this lane
         env:
-          VITE_SUPABASE_URL: ""
-          VITE_SUPABASE_ANON_KEY: ""
-        if: steps.detect.outputs.present == 'true'
-        run: pnpm build
+          LANE: ${{ matrix.lane }}
+        run: |
+          case "$LANE" in
+            unconfigured)
+              VITE_SUPABASE_URL="" VITE_SUPABASE_ANON_KEY="" pnpm build ;;
+            configured)
+              VITE_SUPABASE_URL=https://still-audit.invalid \
+              VITE_SUPABASE_ANON_KEY=public-audit-placeholder pnpm build ;;
+            modern-sync|paid-tier)
+              VITE_SUPABASE_URL=https://still-audit.invalid \
+              VITE_SUPABASE_ANON_KEY=public-audit-placeholder \
+              VITE_MODERN_SETTINGS_SYNC_ENABLED=true pnpm build ;;
+            *) echo "unknown lane $LANE"; exit 1 ;;
+          esac
+          if [ "$LANE" = "paid-tier" ]; then
+            # Firefox shares the Chromium content code; its paid build is checked by the
+            # real-Firefox lane on demand (tests/firefox/qa-tiktok.spec.ts), so CI builds only
+            # what it loads here. The builds use no backend and modify no source file.
+            node scripts/qa/paid-tier-extension.mjs chrome safari
+          fi
 
-      # WebKit runs tests/playwright/app-webview-v3-bundle.spec.ts: the Apple web view bundle in the
-      # engine behind WKWebView.
-      - name: Install Playwright Chromium and WebKit
-        if: steps.detect.outputs.present == 'true'
+      # The browser download is cached by Playwright version; the system packages still install.
+      - name: Read the Playwright version
+        id: pw
+        run: echo "version=$(pnpm exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}-${{ matrix.browsers }}
+
+      # WebKit runs tests/playwright/app-webview-v3-bundle.spec.ts (the Apple web view bundle in
+      # the engine behind WKWebView); only the lanes that run every spec install it.
+      - name: Install Playwright browsers
+        env:
+          BROWSERS: ${{ matrix.browsers }}
         # Exit 100 here is apt (--with-deps), not the browser CDN: a stale package index on
         # some runner images 404s persistently — it killed 5+ CI runs on 2026-07-07 alone and
         # survives in-job retries without a refresh. Update the index first, then retry with
@@ -164,92 +251,72 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
           for i in 1 2 3; do
             sudo apt-get update -qq || true
-            pnpm exec playwright install --with-deps chromium webkit && exit 0
+            # BROWSERS is a space-separated list; word splitting is intended.
+            # shellcheck disable=SC2086
+            pnpm exec playwright install --with-deps $BROWSERS && exit 0
             echo "playwright install failed (attempt $i); retrying in $((i * 20))s"
             sleep $((i * 20))
           done
           exit 1
 
-      - name: Run unconfigured Playwright fixture tests (gating)
+      - name: Run this lane's Playwright tests (gating)
         env:
-          STILL_TEST_SYNC_CONFIGURED: "false"
-        if: steps.detect.outputs.present == 'true'
-        run: pnpm exec playwright test --project=fixtures
-
-      # Rebuild sequentially in this job; tests below must never reuse the shorter unconfigured UI.
-      - name: Build configured extensions with synthetic public configuration
-        if: steps.detect.outputs.present == 'true'
-        env:
-          VITE_SUPABASE_URL: https://still-audit.invalid
-          VITE_SUPABASE_ANON_KEY: public-audit-placeholder
+          LANE: ${{ matrix.lane }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          rm -rf packages/ext-chromium/dist packages/ext-safari/dist
-          pnpm build
+          case "$LANE" in
+            unconfigured)
+              STILL_TEST_SYNC_CONFIGURED=false \
+                pnpm exec playwright test --project=fixtures --shard="$SHARD" ;;
+            configured)
+              STILL_TEST_SYNC_CONFIGURED=true pnpm exec playwright test --project=fixtures ;;
+            modern-sync)
+              STILL_EXPECT_MODERN_SIGN_IN=1 pnpm exec playwright test --project=fixtures \
+                tests/playwright/settings-restore.spec.ts tests/playwright/sync-invitation.spec.ts \
+                tests/playwright/sign-in-sheet-dismiss.spec.ts tests/playwright/text-scale.spec.ts \
+                tests/playwright/pro-access-signed-out.spec.ts ;;
+            paid-tier)
+              export STILL_TEST_PAID_TIER=true
+              export STILL_CHROMIUM_EXTENSION=.output/test-paid-tier/chrome
+              export STILL_SAFARI_EXTENSION=.output/test-paid-tier/safari
+              # The free outcome on every service, both content lanes: TikTok
+              # (paid-tier-free-outcome, tiktok-blocked), YouTube Shorts and Instagram/Facebook
+              # Reels on the legacy seed lane (fixtures) and the format-2 lane (fixtures-format2),
+              # all without Still Pro.
+              pnpm exec playwright test --project=fixtures \
+                tests/playwright/paid-tier-free-outcome.spec.ts tests/playwright/tiktok-blocked.spec.ts \
+                tests/playwright/fixtures.spec.ts tests/playwright/fixtures-format2.spec.ts
+              # Locked rows on one line, and readable at large text.
+              pnpm exec playwright test --project=fixtures tests/playwright/text-scale.spec.ts --grep "paid tier on"
+              pnpm exec playwright test --project=fixtures tests/playwright/locked-rows-one-line.spec.ts ;;
+            *) echo "unknown lane $LANE"; exit 1 ;;
+          esac
 
-      - name: Run configured Playwright fixture tests (gating)
-        if: steps.detect.outputs.present == 'true'
+  # The required check for main. It passes only when every browser lane passed, or when the
+  # scope job found nothing the browser tests can see. A failed, cancelled or missing lane fails it.
+  e2e:
+    name: Playwright on fixtures
+    runs-on: ubuntu-latest
+    needs: [e2e-scope, e2e-lane]
+    if: always()
+    steps:
+      - name: Check every browser lane
         env:
-          STILL_TEST_SYNC_CONFIGURED: "true"
-        run: pnpm exec playwright test --project=fixtures
-
-      # The combination 3.0 ships: configured for sign-in, modern settings sync on, and the paid tier
-      # as committed (on for 3.x). Synthetic public values only. The lanes above build either no
-      # sign-in or the 2.x screens, so this is the one place the shipped V3 popup and Settings run.
-      - name: Build configured modern-sync extensions with synthetic public configuration
-        if: steps.detect.outputs.present == 'true'
-        env:
-          VITE_SUPABASE_URL: https://still-audit.invalid
-          VITE_SUPABASE_ANON_KEY: public-audit-placeholder
-          VITE_MODERN_SETTINGS_SYNC_ENABLED: "true"
+          SCOPE_RESULT: ${{ needs.e2e-scope.result }}
+          RUN: ${{ needs.e2e-scope.outputs.run }}
+          LANES_RESULT: ${{ needs.e2e-lane.result }}
         run: |
-          rm -rf packages/ext-chromium/dist packages/ext-safari/dist
-          pnpm build
+          echo "scope=$SCOPE_RESULT run=$RUN lanes=$LANES_RESULT"
+          if [ "$SCOPE_RESULT" != "success" ]; then
+            echo "::error::The Playwright scope job did not succeed."; exit 1
+          fi
+          if [ "$RUN" = "false" ]; then
+            echo "No browser-visible change: browser lanes skipped."; exit 0
+          fi
+          if [ "$LANES_RESULT" != "success" ]; then
+            echo "::error::A browser lane did not pass."; exit 1
+          fi
+          echo "Every browser lane passed."
 
-      - name: Run configured modern-sync Playwright tests (gating)
-        if: steps.detect.outputs.present == 'true'
-        env:
-          STILL_EXPECT_MODERN_SIGN_IN: "1"
-        run: >-
-          pnpm exec playwright test --project=fixtures
-          tests/playwright/settings-restore.spec.ts tests/playwright/sync-invitation.spec.ts
-          tests/playwright/sign-in-sheet-dismiss.spec.ts tests/playwright/text-scale.spec.ts
-          tests/playwright/pro-access-signed-out.spec.ts
-
-      # Third pass: the paid tier compiled on (V3 Pro and paid sandbox QA builds). Every shipped 2.x
-      # build keeps it off, so the two lanes above never run the paid tier gate; a free outcome
-      # broken only there (ISS-0036: TikTok left open without Still Pro) needs this guard. The
-      # builds use no backend and modify no source file (scripts/qa/paid-tier-extension.mjs).
-      - name: Build paid-tier-on extensions (no backend)
-        if: steps.detect.outputs.present == 'true'
-        # Firefox shares the Chromium content code; its paid build is checked by the real-Firefox
-        # lane on demand (tests/firefox/qa-tiktok.spec.ts), so CI builds only what it loads here.
-        run: node scripts/qa/paid-tier-extension.mjs chrome safari
-
-      - name: Run paid-tier-on Playwright free-outcome tests (gating)
-        if: steps.detect.outputs.present == 'true'
-        env:
-          STILL_TEST_PAID_TIER: "true"
-          STILL_CHROMIUM_EXTENSION: .output/test-paid-tier/chrome
-          STILL_SAFARI_EXTENSION: .output/test-paid-tier/safari
-        # The free outcome on every service, both content lanes: TikTok (paid-tier-free-outcome,
-        # tiktok-blocked), YouTube Shorts and Instagram/Facebook Reels on the legacy seed lane
-        # (fixtures) and the format-2 lane (fixtures-format2), all without Still Pro.
-        run: >-
-          pnpm exec playwright test --project=fixtures
-          tests/playwright/paid-tier-free-outcome.spec.ts tests/playwright/tiktok-blocked.spec.ts
-          tests/playwright/fixtures.spec.ts tests/playwright/fixtures-format2.spec.ts
-
-      # Locked Still Pro rows with the paid tier on show only the name and the Still Pro pill, on one
-      # line at 1x (ISS-0122); at large text the row's name must stay readable (review F-1, 22 Oct).
-      - name: Run paid-tier-on Playwright locked-row checks (gating)
-        if: steps.detect.outputs.present == 'true'
-        env:
-          STILL_TEST_PAID_TIER: "true"
-          STILL_CHROMIUM_EXTENSION: .output/test-paid-tier/chrome
-          STILL_SAFARI_EXTENSION: .output/test-paid-tier/safari
-        run: |
-          pnpm exec playwright test --project=fixtures tests/playwright/text-scale.spec.ts --grep "paid tier on"
-          pnpm exec playwright test --project=fixtures tests/playwright/locked-rows-one-line.spec.ts
-
-      # The real-site smoke layer is intentionally NOT run here — it is non-gating
-      # and lives in a separate, retry-allowed job (KTD10). It must never block merge.
+  # The real-site smoke layer is intentionally NOT run here — it is non-gating
+  # and lives in a separate, retry-allowed job (KTD10). It must never block merge.

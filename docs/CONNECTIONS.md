@@ -133,7 +133,13 @@ threads, an up-to-date branch and three CI checks: `lint · typecheck · unit ·
 and branch deletion; its required approval count is zero for the solo-maintainer workflow.
 Legacy branch-protection API 404 is not proof that this ruleset is absent.
 
-Current CI runs fixture tests for both unconfigured and synthetic-configured bundles. It does not
+Current CI runs fixture tests for both unconfigured and synthetic-configured bundles, plus the
+modern-sync and paid-tier-on bundles. Each runs as its own `Playwright lane` job, side by side and
+with its own build; `Playwright on fixtures` is the summary job that passes only when every lane
+passed. A pull request whose every changed file is outside what the browser tests build or read
+(server functions, the native Apple app, release and backend scripts, Markdown notes) skips the
+lanes, and the summary still reports; the skip list lives in the `e2e-scope` job of
+`.github/workflows/ci.yml`. It does not
 certify production credentials, native devices or public store availability. Keep the exact submitted
 artifact source/configuration separate from later documentation and dependency commits. Owner portal
 copy and builds already in review must be preserved while waiting for release.
