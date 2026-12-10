@@ -105,7 +105,8 @@ export interface AnalyticsClientDeps {
   };
   /** Confirmed device plan now. A background host may wait for its bounded authority read.
    * Unknown access omits the property. */
-  readonly plan?: () => AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
+  readonly plan?: (accountId: string | null | undefined) =>
+    AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
   /** A host with a separate purchase-data grant checks it at admission and dispatch. */
   readonly planAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
@@ -463,7 +464,7 @@ export class AnalyticsClient {
         !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission))) return false;
       const identity = await this.identity();
       const state = await this.read();
-      const plan = this.deps.plan ? await this.eventPlan() : undefined;
+      const plan = this.deps.plan && state ? await this.eventPlan(state) : undefined;
       if (!identity || !state || !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission)) ||
         state.accountGeneration !== originalScope.accountGeneration || state.userId !== originalScope.subject ||
         state.accountRef !== originalScope.account || (state.userId === null ? state.anonIndex : null) !== originalScope.anonIndex) return false;
@@ -1636,7 +1637,7 @@ export class AnalyticsClient {
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
     if (!state || !this.isCurrent(requested)) return;
-    const plan = this.deps.plan ? await this.eventPlan() : undefined;
+    const plan = this.deps.plan ? await this.eventPlan(state) : undefined;
     if (!this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const { distinct_id: distinctId, ...common } = this.envelope(state, identity, plan);
     const timestamp = this.timestamp(options);
@@ -1652,10 +1653,13 @@ export class AnalyticsClient {
     return queued ? timestamp : undefined;
   }
 
-  private async eventPlan(): Promise<AnalyticsPlan | undefined> {
+  private async eventPlan(state: ClientState): Promise<AnalyticsPlan | undefined> {
+    // Capture once, before any host read. Undefined is an unconfirmed account, not signed out.
+    const account = this.heldAccount ?? (this.confirmed &&
+      (state.userId === null || state.accountRef !== null) ? state.accountRef : undefined);
     try {
       if (this.deps.planAllowed && !(await this.checkPlanGrant())) return;
-      const plan = await this.deps.plan?.();
+      const plan = await this.deps.plan?.(account);
       if (plan !== undefined && this.deps.planAllowed && !(await this.checkPlanGrant())) return;
       return plan;
     } catch {

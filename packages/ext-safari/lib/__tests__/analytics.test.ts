@@ -57,6 +57,7 @@ function setup(
     anchorId?: string;
     installedAt?: unknown;
     reportPlan?: boolean;
+    benefitRead?: () => Promise<void>;
   } = {},
   local = memory(),
   policy: AnalyticsPrivacyPolicy = TEST_PRIVACY_POLICY,
@@ -71,6 +72,8 @@ function setup(
   let account: string | null = native.signedIn ? ACCOUNT : null;
   let clock = 1_000_000;
   let purchased = false;
+  let generation = 1;
+  let sessionId = INSTALL;
   const sendNative = vi.fn(async (message: Record<string, unknown>) => {
     if (native.available === false) throw new Error("no app");
     if (message.kind === "analyticsContext") {
@@ -86,8 +89,14 @@ function setup(
         },
       };
     }
+    if (native.reportPlan && message.kind === "getAccess") {
+      return { entitlement: JSON.stringify({
+        ok: true, record: { accountId: account, sessionId: account ? sessionId : null, generation },
+      }) };
+    }
     if (native.reportPlan && message.kind === "getBenefitAccess") {
-      const snapshot = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
+      await native.benefitRead?.();
+      const snapshot = { ...initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) }), generation };
       const states = Object.fromEntries(Object.entries(snapshot.states).map(([key, state]) =>
         [key, state === "checking" ? (purchased ? "purchased" : "locked") : state]));
       return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, states } }) };
@@ -150,6 +159,10 @@ function setup(
           properties: Record<string, unknown>;
         }[]
       | undefined) ?? [];
+  const setAccount = (value: string | null) => {
+    if (account !== value) generation++;
+    account = value;
+  };
   return {
     bg,
     local,
@@ -159,8 +172,9 @@ function setup(
     sendNative,
     setConsent: (v: boolean) => void (consent = v),
     setPurchased: (value: boolean) => void (purchased = value),
-    setSignedIn: (v: boolean) => void (account = v ? ACCOUNT : null),
-    setAccount: (value: string | null) => void (account = value),
+    replaceSession: () => { sessionId = ANCHOR; generation++; },
+    setSignedIn: (v: boolean) => setAccount(v ? ACCOUNT : null),
+    setAccount,
     advance: (ms: number) => void (clock += ms),
   };
 }
@@ -186,6 +200,39 @@ describe("Safari extension analytics", () => {
     });
     expect(t.sendNative.mock.calls.filter(([message]) => message.kind === "getBenefitAccess").length)
       .toBeGreaterThan(priorReads);
+  });
+
+  it.each(["account", "session"] as const)("omits the plan if the native benefit reply crosses a %s change", async (changed) => {
+    let hold = false;
+    let entered!: () => void;
+    const reading = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const t = setup({ reportPlan: true, signedIn: true, benefitRead: async () => {
+      if (!hold) return;
+      hold = false;
+      entered();
+      await pending;
+    } });
+    const opened = () => t.send({ kind: ANALYTICS_MESSAGE_KIND, action: "track", name: "opened", props: { where: "popup" } }, PAGE);
+    t.bg.onStart();
+    await vi.waitFor(async () => {
+      await opened();
+      expect(t.events().some((event) => event.event === "opened" && event.properties.plan === "free")).toBe(true);
+    });
+    const countBefore = t.events().filter((event) => event.event === "opened").length;
+    hold = true;
+    const event = opened();
+    await reading;
+    if (changed === "account") t.setAccount("44444444-4444-4444-8444-444444444444");
+    else t.replaceSession();
+    t.setPurchased(true);
+    release();
+    await event;
+    const observations = t.events().filter((event) => event.event === "opened");
+    expect(observations).toHaveLength(countBefore + 1);
+    expect(observations.at(-1)?.properties).not.toHaveProperty("plan");
+    expect(observations.some((entry) => entry.properties.plan === "pro")).toBe(false);
   });
 
   it("reports under the fresh provider scope, with the right surface, never as the signed-in account", async () => {

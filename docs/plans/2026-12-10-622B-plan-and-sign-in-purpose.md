@@ -12,7 +12,9 @@ date: 2026-12-10
 Implement items 3 and 4 of the December 10 addendum. Take the plan from the existing entitlement
 verdict at enqueue. A cold background waits for its bounded entitlement observation. Safari
 reads directly from the app's native authority because the worker's UI snapshot may outlive an
-account change. An independent Firefox permission check gates the plan before enqueue and is
+account change. The projection's generation must match the same local account and session
+before and after the read, and the app must still display the account captured at enqueue.
+An independent Firefox permission check gates the plan before enqueue and is
 the final browser read before dispatch. The sign-in controller reports its initial purpose.
 Record both owner decisions and the funnel's device grouping in the runbook.
 
@@ -29,7 +31,8 @@ Record both owner decisions and the funnel's device grouping in the runbook.
 
 The focused core suites passed 171 tests for analytics, consent, entitlement, and the sign-in
 controller. Chromium passed 112 tests including the actual Settings Restore host. Safari passed
-73 analytics-host tests, including a native access change in one worker session.
+75 analytics-host tests, including native access changes in one worker session and pending reads
+that cross account replacement or a new session for the same account.
 Repository typecheck and Safari extension manifest lint passed. The remaining repository and
 browser gates are required before merging. Existing App Store and Chrome
 declarations already list the applicable category. Firefox's optional purchase-data entry covers
