@@ -6,7 +6,7 @@ problem_type: maintainability
 module: repository
 applies_when: Cleaning a multi-platform repository while preserving releases and project history
 date: 2026-09-14
-last_updated: 2026-10-22
+last_updated: 2026-12-02
 status: active
 tags: [documentation, repository, preservation]
 ---
@@ -62,3 +62,31 @@ link to the later decision rather than leaving two competing current instruction
 The [October 22 review](../../plans/2026-10-22-002-refactor-main-simplification-review.md) records
 the cleanup and verification. Source-comment edits can be checked separately by comparing
 TypeScript tokens with comments excluded; this establishes unchanged code, not identical build hashes.
+
+## Reclaim local QA storage without losing evidence
+
+Build outputs, evidence and installed extensions have different lifetimes. Remove only explicit
+generated targets after recording their paths and allocated sizes. Preserve build receipts,
+unique delivery notes, Xcode logs, submitted packages and screenshot sources. A delivery ZIP can
+contain a different README even when its packaged application matches another copy; verify every
+entry and retain unique documents before deleting the ZIP.
+
+Check installed extension registrations before removing any backing directory. An unpacked
+Chrome extension still depends on its source folder. Safari may register an extension from an
+installed app rather than DerivedData; verify the actual path instead of assuming either one.
+Shared browsers, runtimes and tools are not disposable Still artifacts.
+
+Cloud placeholders are not local backups. Request downloads, copy to the ignored QA workspace,
+compare the complete directory inventories and file hashes, then remove the original only within
+the owner's authorized cloud-move scope. Preserve a compatibility link when existing tools or
+unpacked extensions reference the old path. Do not print private QA file contents during verification.
+
+Retire only explicitly identified, shut-down project simulators. Preserve their unique media,
+app data and logs, verify the archive, and use `simctl delete` with exact device IDs. Keep current
+screenshot devices and shared runtimes. Verify compressed archives in one sequential pass;
+repeated random member lookups can repeatedly decompress the same data.
+
+The [December 2 cleanup plan](../../plans/2026-12-02-local-qa-cleanup.md) records the scope.
+Private manifests and evidence live under `docs/build/qa/cleanup-2026-12-02/`. Protected-file
+hashes, app signature checks and registration checks establish preservation during cleanup;
+they do not replace fresh functional tests of blocking, sync or purchases.
