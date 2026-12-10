@@ -238,30 +238,16 @@ export class ChromeEntitlementAdapter implements EntitlementAdapter, Entitlement
 
   private benefitFlight: Promise<BenefitAccessSnapshot> | null = null;
 
-  /** The current authoritative projection, if its revision, scope and freshness still match. */
-  currentBenefits(): BenefitAccessSnapshot | null {
-    return this.freshBenefits(this.now());
-  }
-
-  private freshBenefits(wall: number): BenefitAccessSnapshot | null {
-    return this.options.authority && this.benefitSnapshot &&
-      this.benefitContextEpoch === this.contextEpoch &&
-      this.benefitRevision === (writerRevisions.get(chrome.storage.local) ?? 0) &&
-      wall >= this.benefitObservedWall && wall < this.benefitDeadline
-      ? this.benefitSnapshot
-      : null;
-  }
-
   /** One resolved projection per background observation, shared across page consumers. */
   observeBenefits(signal?: AbortSignal): Promise<BenefitAccessSnapshot> {
     // Broker consumers have separate request starts and cancellation ownership. Only the
     // background authority may share proof/storage work between those timed requests.
     if (this.options.authority && this.benefitFlight) return this.benefitFlight;
     const observedWall = this.now();
-    const current = this.freshBenefits(observedWall);
-    if (current) {
-      return Promise.resolve(parseBenefitAccessSnapshot({ ...current,
-        refreshAfterMs: current.refreshAfterMs === null ? null : this.benefitDeadline - observedWall,
+    if (this.options.authority && this.benefitSnapshot && this.benefitContextEpoch === this.contextEpoch &&
+        this.benefitRevision === (writerRevisions.get(chrome.storage.local) ?? 0) && observedWall >= this.benefitObservedWall && observedWall < this.benefitDeadline) {
+      return Promise.resolve(parseBenefitAccessSnapshot({ ...this.benefitSnapshot,
+        refreshAfterMs: this.benefitSnapshot.refreshAfterMs === null ? null : this.benefitDeadline - observedWall,
       }));
     }
     let epoch = this.contextEpoch;

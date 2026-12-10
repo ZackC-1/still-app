@@ -118,6 +118,48 @@ describe("confirmed plan at event admission", () => {
       .toEqual([undefined, "free", "pro", "grandfathered", undefined]);
   });
 
+  it("waits for a background's first bounded plan read before recording its only daily active event", async () => {
+    const opening = gate();
+    const h = harness({ plan: async () => {
+      await opening.wait();
+      return "pro" as const;
+    } });
+    const first = h.client.trackDaily("active-day", "active", {});
+    await opening.reached;
+    expect(await h.store.get(QUEUE_KEY)).toEqual([]);
+    opening.open();
+    await first;
+    await h.client.flush();
+    expect(h.bodies[0]?.batch).toEqual([
+      expect.objectContaining({ event: "active", properties: expect.objectContaining({ plan: "pro" }) }),
+    ]);
+  });
+
+  it("omits the Firefox plan when the purchase grant is withdrawn during the last usage read", async () => {
+    const finalUsageRead = gate();
+    let granted = true;
+    let reads = 0;
+    let flushing = false;
+    const h = harness({
+      surface: "firefox",
+      plan: () => "pro",
+      planAllowed: async () => granted,
+      permission: async () => {
+        if (flushing && ++reads === 4) await finalUsageRead.wait();
+        return TEST_PERMISSION;
+      },
+    });
+    await h.client.track("opened", { where: "options" });
+    flushing = true;
+    const flush = h.client.flush();
+    await finalUsageRead.reached;
+    granted = false;
+    finalUsageRead.open();
+    await flush;
+    expect(h.bodies[0]?.batch).toHaveLength(1);
+    expect(h.bodies[0]?.batch[0]?.properties).not.toHaveProperty("plan");
+  });
+
   it("does not collect a Firefox plan without the purchase grant or send a queued plan after revocation", async () => {
     let granted = false;
     const plan = vi.fn(() => "pro" as const);

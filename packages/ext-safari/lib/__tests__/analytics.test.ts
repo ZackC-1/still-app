@@ -1,3 +1,4 @@
+import { ACCESS_BENEFITS, initialAccessSnapshot } from "@still/core/entitlement";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ANALYTICS_MESSAGE_KIND,
@@ -55,6 +56,7 @@ function setup(
     installId?: string;
     anchorId?: string;
     installedAt?: unknown;
+    reportPlan?: boolean;
   } = {},
   local = memory(),
   policy: AnalyticsPrivacyPolicy = TEST_PRIVACY_POLICY,
@@ -68,6 +70,7 @@ function setup(
   let consent = native.consent ?? true;
   let account: string | null = native.signedIn ? ACCOUNT : null;
   let clock = 1_000_000;
+  let purchased = false;
   const sendNative = vi.fn(async (message: Record<string, unknown>) => {
     if (native.available === false) throw new Error("no app");
     if (message.kind === "analyticsContext") {
@@ -82,6 +85,12 @@ function setup(
           installedAt: native.installedAt,
         },
       };
+    }
+    if (native.reportPlan && message.kind === "getBenefitAccess") {
+      const snapshot = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
+      const states = Object.fromEntries(Object.entries(snapshot.states).map(([key, state]) =>
+        [key, state === "checking" ? (purchased ? "purchased" : "locked") : state]));
+      return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, states } }) };
     }
     if (message.kind === "getAccountSyncStatus") {
       await native.accountWait;
@@ -103,6 +112,7 @@ function setup(
   const bg = createSafariBackgroundAnalytics({
     config,
     appVersion: "2.1.0",
+    reportPlan: native.reportPlan,
     privacyPolicy: HOST_TEST.inject ? policy : undefined,
     envelope: { build_channel: "test" },
     permission: HOST_TEST.inject
@@ -148,6 +158,7 @@ function setup(
     events,
     sendNative,
     setConsent: (v: boolean) => void (consent = v),
+    setPurchased: (value: boolean) => void (purchased = value),
     setSignedIn: (v: boolean) => void (account = v ? ACCOUNT : null),
     setAccount: (value: string | null) => void (account = value),
     advance: (ms: number) => void (clock += ms),
@@ -155,6 +166,28 @@ function setup(
 }
 
 describe("Safari extension analytics", () => {
+  it("reads the app's plan again when native access changes within one worker session", async () => {
+    const t = setup({ reportPlan: true, signedIn: true });
+    t.setPurchased(true);
+    t.bg.onStart();
+    const opened = () => t.send({ kind: ANALYTICS_MESSAGE_KIND, action: "track", name: "opened", props: { where: "popup" } }, PAGE);
+    await vi.waitFor(async () => {
+      await opened();
+      expect(t.events().some((event) => event.event === "opened" && event.properties.plan === "pro")).toBe(true);
+    });
+    const priorReads = t.sendNative.mock.calls.filter(([message]) => message.kind === "getBenefitAccess").length;
+
+    t.setPurchased(false);
+    t.setSignedIn(false);
+    await vi.waitFor(async () => {
+      await opened();
+      const events = t.events().filter((event) => event.event === "opened");
+      expect(events.at(-1)?.properties).toMatchObject({ plan: "free", signed_in: false });
+    });
+    expect(t.sendNative.mock.calls.filter(([message]) => message.kind === "getBenefitAccess").length)
+      .toBeGreaterThan(priorReads);
+  });
+
   it("reports under the fresh provider scope, with the right surface, never as the signed-in account", async () => {
     const { bg, events } = setup({ signedIn: true, os: "mac" });
     bg.onStart();

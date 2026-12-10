@@ -226,7 +226,7 @@ A preparation made under the original permitted scope, actual new native purchas
 
 Retries require another ordinary foreground on the original device, fresh permission, and the exact original identity scope. Stable server UUIDs and original timestamps are reused; events older than 30 days are omitted. Off, identity changes and erasure cannot reattribute or revive delivery. Optional server attribution and local capability expire after 90 days, with bounded cleanup through existing protected erasure maintenance. Late refunds, users who do not return, failed initial binding and other unproven cases are deliberately undercounted. Financial and entitlement truth remain independent of this optional analytics subset. See [plan 005](../plans/2026-10-21-005-apple-canonical-purchase-analytics.md).
 
-### Device plan in usage events (owner decision, 2026-12-10)
+## Device plan in usage events (owner decision, 2026-12-10)
 
 The owner approved reporting `plan` from the device's confirmed Still Pro access at event
 admission: `pro` for purchased access, `grandfathered` for legacy protection and `free` for
@@ -234,7 +234,7 @@ confirmed missing access. Uncertain access omits the property. Only the trusted 
 it. Firefox requires the optional financial and payment information grant for any plan, including
 `free`. The Safari extension declares Purchase History for Analytics for this property.
 
-### Sign-in purpose (owner decision, 2026-12-10)
+## Sign-in purpose (owner decision, 2026-12-10)
 
 The owner approved `purpose` on `sign_in_opened`, with the closed values `sync`, `purchase`,
 `restore` and `link`. It reports the Still flow that opened the sheet, without the email or

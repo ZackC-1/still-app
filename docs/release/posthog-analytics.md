@@ -200,8 +200,8 @@ different surfaces, so label every insight with the definition it uses.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
-  24 hours, grouped by `$device_id`. Signing in changes the analytics identity, so a person-based
-  funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
+  24 hours. Group device funnels by `$device_id`. Signing in changes the analytics identity,
+  so a person-based funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
   to distinguish the routes. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.
 - **Device plan.** `plan` reflects confirmed access when an event is queued: `pro` for purchased

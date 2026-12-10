@@ -28,7 +28,7 @@ import { gateAccountAnalytics, guardFirefoxDataFetch, watchFirefoxAccountEmail, 
 import {
   createSessionMessageRouter,
 } from "../lib/session-messages.js";
-import { backgroundAnalyticsPlan, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
+import { analyticsPlanForAccess, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
 import { createBackgroundAnalytics, storageKeyValue } from "../lib/analytics.js";
 import { createDefaultOnBackgroundAnalytics } from "../lib/default-on-analytics.js";
 import {
@@ -338,9 +338,9 @@ export default defineBackground(() => {
       envelope: buildChannelEnvelope(import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL),
       ...(PAID_TIER_ENABLED && import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true"
         ? {
-            plan: () => backgroundAnalyticsPlan(entitlements),
+            plan: async () => analyticsPlanForAccess(await entitlements.observeBenefits()),
             ...(import.meta.env.FIREFOX ? { planAllowed: () =>
-              firefoxDataGranted(() => chrome.permissions as unknown as FirefoxDataCollectionApi, "purchase")
+              firefoxDataGranted(() => chrome.permissions as unknown as FirefoxDataCollectionApi, "purchase", { requireUsage: true })
             } : {}),
           }
         : {}),

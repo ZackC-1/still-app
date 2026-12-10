@@ -2,7 +2,7 @@
 // extension pages, extension backgrounds and the Apple app's web view only, never from a content
 // script (enforced by analytics/__tests__/boundaries.test.ts).
 export * from "./events.js";
-export { analyticsPlanForAccess, backgroundAnalyticsPlan } from "./plan.js";
+export { analyticsPlanForAccess } from "./plan.js";
 export * from "./identity.js";
 export * from "./consent.js";
 export * from "./default-on.js";

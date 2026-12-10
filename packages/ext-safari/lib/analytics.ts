@@ -7,6 +7,7 @@ import {
   isDeviceClass,
   privacyPolicyReady,
   readAnalyticsPermission,
+  analyticsPlanForAccess,
   type AnalyticsDevice,
   type AnalyticsConfig,
   type AnalyticsKeyValue,
@@ -14,6 +15,7 @@ import {
   type ExtensionAnalyticsHostDeps,
   type MessageSender,
 } from "@still/core/analytics";
+import { parseNativeBenefitReply } from "./native-benefits.js";
 import type { UiAnalytics } from "@still/core/ui";
 
 // Product analytics for the Safari extension (iPhone and Mac), over core's shared extension host.
@@ -58,8 +60,9 @@ export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
 
 export interface SafariAnalyticsDeps extends Pick<
   ExtensionAnalyticsHostDeps,
-  "permission" | "privacyPolicy" | "envelope" | "subjects" | "plan"
+  "permission" | "privacyPolicy" | "envelope" | "subjects"
 > {
+  readonly reportPlan?: boolean;
   readonly config: AnalyticsConfig;
   readonly appVersion: string;
   readonly sendNative: SendNative;
@@ -195,7 +198,13 @@ export function createSafariBackgroundAnalytics(
     privacyPolicy: deps.privacyPolicy,
     permission,
     envelope: deps.envelope,
-    plan: deps.plan,
+    plan: deps.reportPlan ? async () => {
+      // The native state can change independently of this worker between page opens. A cached
+      // UI projection can still belong to the previous account, so use the App Group's current
+      // authority for the analytics observation instead.
+      const reply = await bounded(() => deps.sendNative({ kind: "getBenefitAccess" }));
+      if (reply && !stopped) return analyticsPlanForAccess(parseNativeBenefitReply(reply));
+    } : undefined,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of
     // the background); the first check reads again after the native context read.
     consent: async () => {

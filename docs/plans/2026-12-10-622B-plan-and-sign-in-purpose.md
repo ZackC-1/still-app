@@ -10,9 +10,10 @@ date: 2026-12-10
 ## Scope
 
 Implement items 3 and 4 of the December 10 addendum. Take the plan from the existing entitlement
-verdict at enqueue. A cold or stale background projection prepares a refresh and leaves the
-current event unlabeled. An independent Firefox permission check gates the plan before enqueue
-and again when a queued event is sent. The sign-in controller reports its initial purpose.
+verdict at enqueue. A cold background waits for its bounded entitlement observation. Safari
+reads directly from the app's native authority because the worker's UI snapshot may outlive an
+account change. An independent Firefox permission check gates the plan before enqueue and is
+the final browser read before dispatch. The sign-in controller reports its initial purpose.
 Record both owner decisions and the funnel's device grouping in the runbook.
 
 ## Acceptance
@@ -26,8 +27,9 @@ Record both owner decisions and the funnel's device grouping in the runbook.
 
 ## Verification
 
-The focused core suites passed 170 tests for analytics, consent, entitlement, and the sign-in
-controller. The Chromium suites passed 99 tests, including the actual Settings Restore host.
+The focused core suites passed 171 tests for analytics, consent, entitlement, and the sign-in
+controller. Chromium passed 112 tests including the actual Settings Restore host. Safari passed
+73 analytics-host tests, including a native access change in one worker session.
 Repository typecheck and Safari extension manifest lint passed. The remaining repository and
 browser gates are required before merging. Existing App Store and Chrome
 declarations already list the applicable category. Firefox's optional purchase-data entry covers
