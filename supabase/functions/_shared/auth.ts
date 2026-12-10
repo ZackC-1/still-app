@@ -49,7 +49,7 @@ export interface AccountFence {
 
 /** Current confirmed account authority, with the verified deadline retained across live Auth.
  * Membership remains a separate route/SQL gate; this helper never grants purchase rights. */
-export async function confirmedAccountExpiry(token: string, holder: string,
+async function confirmedAccountExpiry(token: string, holder: string,
   deps: AccountConfirmationDeps,
 ): Promise<number | null> {
   try {
