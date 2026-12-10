@@ -18,7 +18,7 @@
   import { emailConsent } from "../../lib/email-consent.js";
   import { extensionNoticePermissions, extensionNoticeStorage, watchEmailPermissionNotice } from "../../lib/data-permission.js";
   import { surfaceGuidance } from "../../lib/surface-guidance.js";
-  import { createPageAnalytics } from "../../lib/analytics.js";
+  import { createPageAnalytics, observeCheckoutReturn } from "../../lib/analytics.js";
   import { modernSettingsRuntime } from "../../lib/modern-settings-runtime.js";
   import { observeDirectControls } from "@still/core/ui/v3/direct-control-observer";
   import { reportDirectControl } from "../../lib/invitation-client.js";
@@ -121,7 +121,10 @@
                 access: committedPopupBinding,
                 proInterest,
                 ...(purchase
-                  ? { flow: { checkout: purchase.checkout, analytics, permission: purchase.dataPermission } }
+                  ? { flow: {
+                      checkout: purchase.checkout, analytics, permission: purchase.dataPermission,
+                      observeCheckoutReturn: () => observeCheckoutReturn(Boolean(import.meta.env.FIREFOX)),
+                    } }
                   : {}),
               });
             module.bindBrowserProPage(browserProPage);

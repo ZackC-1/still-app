@@ -212,6 +212,14 @@ different surfaces, so label every insight with the definition it uses.
   carry the trigger from the corresponding opening.
 - **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
   or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
+- **Browser checkout.** `checkout_returned` reports `success` when a Settings page returns from
+  a checkout it opened and Still confirms ownership and the paid result for that exact checkout.
+  Other returns are `unknown`. `purchase_completed {purchase_origin: web, product: still-pro-v3}`
+  completes the funnel once per operation in the browser session. A later verified observation
+  can complete the funnel after an unknown return. The browser may count the same operation if
+  another device paid it. Restores, existing access and unrelated purchases do not qualify.
+  Firefox needs its optional financial and payment information grant to send either success
+  signal. The server's `purchase_recorded` remains the verified sales record.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
   24 hours. Group device funnels by `$device_id`. Signing in changes the analytics identity,
   so a person-based funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`

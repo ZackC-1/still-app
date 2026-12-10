@@ -14,6 +14,7 @@ import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 // they never ask and never wait on the grant: Still Pro cannot lock for want of it.
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
 
 function access(state: AccessState): BenefitAccessSnapshot {
   const value = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
@@ -61,7 +62,7 @@ function harness(initiallyGranted: boolean) {
   const checkout = {
     createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => {
       log.push("createCheckout");
-      return { kind: "checkout-url", url: "https://checkout.invalid/x" };
+      return { kind: "checkout-url", url: "https://checkout.invalid/x", operationId: "aabbccdd-1111-4111-8111-111111111111" };
     }),
     openCheckoutTab: vi.fn(async () => 7),
   };
@@ -78,14 +79,20 @@ function harness(initiallyGranted: boolean) {
   const tabs = { focus: vi.fn(async () => false), remember: vi.fn(async () => {}), close: vi.fn(async () => {}) };
   const states: BrowserProState[] = [];
   const analytics = { track: vi.fn() };
+  const claimCompletion = vi.fn(async () => granted);
   const deps: BrowserProDeps = {
     analytics,
+    observeCheckoutReturn: async () => ({
+      permissionOrigin: PERMISSION_ORIGIN,
+      reportUnknown: () => analytics.track("checkout_returned", { outcome: "unknown" }),
+    }),
     controller,
     checkout,
     available: async () => true,
     pending,
     tabs,
     permission,
+    claimCompletion,
     page: page as unknown as BrowserProDeps["page"],
     focus: quiet as unknown as BrowserProDeps["focus"],
     network: quiet as unknown as BrowserProDeps["network"],
@@ -100,6 +107,7 @@ function harness(initiallyGranted: boolean) {
     listeners,
     permission,
     analytics,
+    claimCompletion,
     controller,
     checkout,
     get state() {
@@ -195,6 +203,7 @@ describe("a purchase waiting in its checkout tab", () => {
     h.flow.buy();
     await settle();
     expect(h.state.purchase).toBe("waiting");
+    h.controller.recheckAccess.mockResolvedValue({ access: access("purchased"), outcome: "entitled" });
     h.grant(false); // withdrawn in about:addons while the checkout tab is open
     h.page.visibilityState = "hidden";
     for (const listener of [...h.listeners]) listener();
@@ -203,6 +212,12 @@ describe("a purchase waiting in its checkout tab", () => {
     await settle();
     expect(h.controller.recheckAccess).toHaveBeenCalled();
     expect(h.state.purchase).toBe("idle");
+    expect(h.claimCompletion).toHaveBeenCalledWith(
+      "aabbccdd-1111-4111-8111-111111111111", expect.any(Number), true, PERMISSION_ORIGIN,
+    );
+    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
     h.flow.stop();
   });
 });

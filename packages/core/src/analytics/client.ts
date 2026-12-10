@@ -107,8 +107,8 @@ export interface AnalyticsClientDeps {
    * Unknown access omits the property. */
   readonly plan?: (accountId: string | null | undefined) =>
     AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
-  /** A host with a separate purchase-data grant checks it at admission and dispatch. */
-  readonly planAllowed?: () => Promise<boolean>;
+  /** Firefox checks usage and purchase grants together for plans and paid checkout results. */
+  readonly purchaseDataAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
   readonly uuid: () => string;
@@ -134,6 +134,18 @@ interface QueuedEvent {
   /** Private admission authority; never included in the provider envelope. */
   readonly permission?: AnalyticsPermission;
   readonly accountGeneration?: number;
+}
+
+type AnalyticsPayload = Pick<QueuedEvent, "event" | "properties">;
+const carriesCheckoutResult = (event: AnalyticsPayload): boolean =>
+  event.event === "purchase_completed" ||
+  (event.event === "checkout_returned" && event.properties.outcome === "success");
+
+function withoutCheckoutResults<T extends AnalyticsPayload>(events: readonly T[]): T[] {
+  return events.flatMap((event) => event.event === "purchase_completed" ? []
+    : [carriesCheckoutResult(event)
+      ? { ...event, properties: { ...event.properties, outcome: "unknown" } }
+      : event]);
 }
 
 interface ClientState {
@@ -304,6 +316,8 @@ export interface TrackOptions {
   readonly at?: number;
   /** Derived work retains the permission and account that observed the originating action. */
   readonly observation?: AnalyticsObservation;
+  /** Trusted checkout producer only. Keeps the verified result under its original account and session. */
+  readonly checkoutScope?: { readonly accountId: string; readonly current: () => Promise<boolean> };
 }
 
 /** When work was asked: the account generation, the consent epoch and the holds asked so far. */
@@ -377,6 +391,7 @@ export class AnalyticsClient {
   private readonly configured: boolean;
   private chain: Promise<unknown> = Promise.resolve();
   private flushScheduled = false;
+  private checkoutDataDropOwed = false;
   /** Bumped synchronously whenever sharing is switched off or an account is forgotten, so a flush
    * in progress stops before its next request and one still waiting its turn never starts (rule
    * 1's only exception). */
@@ -1017,6 +1032,15 @@ export class AnalyticsClient {
     const permission = await this.readPermission();
     return permission ? { stamp, permission } : null;
   }
+
+  /** Collect checkout proof only under the current usage origin and any separate purchase grant. */
+  async observeCheckoutMeasurement(): Promise<AnalyticsObservation | null> {
+    if (!this.enabled) return null;
+    const observation = await this.observe();
+    if (!observation || (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant()))) return null;
+    return this.revive(observation);
+  }
+
   async observationCurrent(
     observation: Awaited<ReturnType<AnalyticsClient["captureObservation"]>>,
   ): Promise<boolean> {
@@ -1638,7 +1662,11 @@ export class AnalyticsClient {
     const state = await this.read();
     if (!state || !this.isCurrent(requested)) return;
     const plan = this.deps.plan ? await this.eventPlan(state) : undefined;
-    if (!this.isCurrent(requested) || !(await this.allowed(permission))) return;
+    const scope = options.checkoutScope;
+    if (scope && (!this.confirmed || state.accountRef?.toLowerCase() !== scope.accountId.toLowerCase() ||
+        !(await scope.current().catch(() => false)) ||
+        (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())))) return;
+    if (!this.isCurrent(requested) || !(await this.allowed(permission)) || !this.isCurrent(requested)) return;
     const { distinct_id: distinctId, ...common } = this.envelope(state, identity, plan);
     const timestamp = this.timestamp(options);
     const queued = await this.push({
@@ -1658,18 +1686,18 @@ export class AnalyticsClient {
     const account = this.heldAccount ?? (this.confirmed &&
       (state.userId === null || state.accountRef !== null) ? state.accountRef : undefined);
     try {
-      if (this.deps.planAllowed && !(await this.checkPlanGrant())) return;
+      if (this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())) return;
       const plan = await this.deps.plan?.(account);
-      if (plan !== undefined && this.deps.planAllowed && !(await this.checkPlanGrant())) return;
+      if (plan !== undefined && this.deps.purchaseDataAllowed && !(await this.checkPurchaseDataGrant())) return;
       return plan;
     } catch {
       // Access is unknown if its observation failed.
     }
   }
 
-  private async checkPlanGrant(): Promise<boolean> {
+  private async checkPurchaseDataGrant(): Promise<boolean> {
     try {
-      return (await this.deps.planAllowed?.()) === true;
+      return (await this.deps.purchaseDataAllowed?.()) === true;
     } catch {
       return false;
     }
@@ -1764,16 +1792,32 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
-    if (this.deps.planAllowed && outbound.some((event) => event.properties.plan !== undefined)) {
-      // In Firefox this final browser permission read covers both usage and purchase data. If
-      // either was withdrawn while the consent record was being read, send no plan. With the
-      // sensitive property removed, re-check ordinary usage consent once more for the rest.
-      if (!(await this.checkPlanGrant())) {
-        if (!samePermission(permission, await this.readPermission())) return "retry";
-        outbound = outbound.map(({ properties: { plan: _plan, ...properties }, ...event }) =>
-          ({ ...event, properties }));
-      }
+    const hasCheckoutResult = outbound.some(carriesCheckoutResult);
+    const hasPlan = outbound.some((event) => event.properties.plan !== undefined);
+    if (this.deps.purchaseDataAllowed && (hasCheckoutResult || hasPlan)) {
+      // One final Firefox read covers both usage and purchase data. Retrying an owed checkout
+      // downgrade also keeps this batch free of purchase data while the queue is repaired.
+      const permitted = !(hasCheckoutResult && this.checkoutDataDropOwed) &&
+        await this.checkPurchaseDataGrant();
       if (epoch !== this.epoch) return "retry";
+      if (!permitted) {
+        if (hasCheckoutResult) {
+          this.checkoutDataDropOwed = true;
+          const queued = await this.loadQueue();
+          if (!queued || epoch !== this.epoch ||
+              !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
+          const persisted = await this.loadQueue();
+          if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
+          this.checkoutDataDropOwed = false;
+          outbound = withoutCheckoutResults(outbound);
+          if (!outbound.length) return "done";
+        }
+        if (hasPlan) {
+          outbound = outbound.map(({ properties: { plan: _plan, ...properties }, ...event }) =>
+            ({ ...event, properties }));
+        }
+        if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
+      }
     }
     const host = this.deps.config.host!.trim().replace(/\/+$/, "");
     // Every request is bounded, and abandonable: switching sharing off aborts it (cancel), so a

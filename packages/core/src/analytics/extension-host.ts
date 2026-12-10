@@ -84,7 +84,7 @@ export interface ExtensionAnalyticsHostDeps {
   readonly privacyPolicy?: AnalyticsPrivacyPolicy;
   readonly envelope?: AnalyticsClientDeps["envelope"];
   readonly plan?: AnalyticsClientDeps["plan"];
-  readonly planAllowed?: AnalyticsClientDeps["planAllowed"];
+  readonly purchaseDataAllowed?: AnalyticsClientDeps["purchaseDataAllowed"];
   /** Existing common authority commits the actual reviewed combined choice; legacy toggles cannot grant. */
   readonly commitPermission?: (enabled: boolean) => Promise<void>;
   /** Persist a switch change. Absent where something else owns consent (Firefox's permission,
@@ -139,6 +139,8 @@ export interface ExtensionAnalyticsHost {
   onActivity(observation?: Observation): void;
   /** Terminal host teardown, including owned startup/send timers and pending authority. */
   stop(): void;
+  /** Wait for the existing bounded startup account check. */
+  waitForStartupAccount(): Promise<void>;
   /** Flush after the start's account check has settled (the alarm handler). */
   flushWhenReady(): Promise<void>;
   /** Identify the install, and once per account have the server attach the email. */
@@ -159,6 +161,7 @@ type PageRequest =
       readonly action: "track";
       readonly name: string;
       readonly props?: unknown;
+      readonly expectedPermissionOrigin?: string;
     }
   | { readonly action: "identify"; readonly userId: string }
   | { readonly action: "reset"; readonly forgetAccount: boolean; readonly account?: string }
@@ -576,7 +579,7 @@ export function createExtensionAnalyticsHost(
     privacyPolicy: deps.privacyPolicy,
     envelope: deps.envelope,
     plan: deps.plan,
-    planAllowed: deps.planAllowed,
+    purchaseDataAllowed: deps.purchaseDataAllowed,
     fetch: deps.fetch ?? ((...args) => fetch(...args)),
     now,
     uuid,
@@ -674,7 +677,8 @@ export function createExtensionAnalyticsHost(
         // A worker this screen woke confirms "signed out" at its start, after the screen's event
         // was observed; when that let go of nobody the event is kept (client.revive, ISS-0115).
         const captured = await client.revive(await observation);
-        if (!captured) return false;
+        if (!captured || (request.expectedPermissionOrigin !== undefined &&
+            captured.permission.origin !== request.expectedPermissionOrigin)) return false;
         await client.trackUnchecked(request.name, request.props, {
           observation: captured,
         });
@@ -921,6 +925,7 @@ export function createExtensionAnalyticsHost(
         await requestFlushIfNeeded();
       })().catch(() => {});
     },
+    waitForStartupAccount: waitForStart,
     async flushWhenReady() {
       if (stopped) return;
       await waitForStart();
@@ -971,9 +976,13 @@ function parsePageRequest(m: Record<string, unknown>): PageRequest | null {
   switch (m.action) {
     case "track": {
       const event = canonicalEvent(m.name, m.props);
-      return event && isAppClientEvent(event.name)
-        ? { action: "track", name: event.name, props: event.props }
-        : null;
+      if (!event || !isAppClientEvent(event.name)) return null;
+      if (m.expectedPermissionOrigin !== undefined) {
+        if (event.name !== "checkout_returned" || event.props.outcome !== "unknown" ||
+            !isAnalyticsId(m.expectedPermissionOrigin)) return null;
+        return { action: "track", name: event.name, props: event.props, expectedPermissionOrigin: m.expectedPermissionOrigin };
+      }
+      return { action: "track", name: event.name, props: event.props };
     }
     case "identify":
       return typeof m.userId === "string"

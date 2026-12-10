@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { unmount } from "svelte";
 import { FEATURE_REGISTRY, type AccessState, type BenefitAccessSnapshot } from "@still/shared-types";
 import { initialAccessSnapshot, ACCESS_BENEFITS } from "@still/core/entitlement";
+import { CONSENT_KEY, USAGE_PERMISSION_VERSION, type AnalyticsPermission } from "@still/core/analytics";
 import { browser, flush } from "../../../../core/src/ui/__tests__/committed-popup-host.fixtures.js";
 
 // The paid-tier browser Still Pro card over the actual options page, controller, App and
@@ -26,6 +27,7 @@ vi.mock("svelte", async original => {
 import OptionsApp from "../OptionsApp.svelte";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
 const CHECKOUT_URL = "https://checkout.fixture.invalid/session";
 
 beforeAll(async () => {
@@ -65,10 +67,22 @@ interface Fixture {
   outcome?: "entitled" | "not-entitled" | "unknown";
   available?: boolean;
   checkout?: Record<string, unknown>;
+  paidOperation?: string;
 }
 
 async function host(options: Fixture = {}) {
   const f = await browser();
+  await chrome.storage.local.set({
+    [CONSENT_KEY]: {
+      schemaVersion: 1,
+      state: "granted",
+      origin: PERMISSION_ORIGIN,
+      version: USAGE_PERMISSION_VERSION,
+      generation: 1,
+      provider: { anonymousId: "44444444-4444-4444-8444-444444444444", deviceId: "55555555-5555-4555-8555-555555555555" },
+      purposes: { usage: true, email: true, ai: true },
+    } satisfies AnalyticsPermission,
+  });
   let snapshot = access(options.before ?? "verification_required");
   let after = options.after ?? "locked";
   let outcome = options.outcome ?? "not-entitled";
@@ -76,6 +90,7 @@ async function host(options: Fixture = {}) {
   let checkout = options.checkout ?? { kind: "checkout-url", url: CHECKOUT_URL };
   let accountId: string | null = options.signedIn === false ? null : ACCOUNT;
   let pending: Record<string, unknown> | null = null;
+  let measured = false;
   // The persisted code entry, as the background keeps it across page loads (AE2).
   let pendingOtp: Record<string, unknown> | null = null;
   let lapses = 0;
@@ -94,7 +109,24 @@ async function host(options: Fixture = {}) {
         case "setCheckoutPending": pending = (message.pending as Record<string, unknown> | null) ?? null; return "ok";
         case "getSyncStatus": return accountId ? { accountId, email: "fixture@still.test", lastSyncedAt: 1, pendingUpload: false, cloudReachable: true, updatedAt: 1 } : null;
         case "getVerifiedAccount": return accountId ? { id: accountId, email: "fixture@still.test", emailConfirmed: true } : null;
-        case "reconcile": if (reconcileHold) await reconcileHold; snapshot = access(after); return outcome;
+        case "reconcile":
+          if (reconcileHold) await reconcileHold;
+          snapshot = access(after);
+          if (outcome === "entitled") pending = null;
+          return outcome;
+        case "claimCheckoutCompletion":
+          if (measured || !options.paidOperation || message.operationId !== options.paidOperation ||
+              message.permissionOrigin !== PERMISSION_ORIGIN || outcome !== "entitled")
+            return false;
+          measured = true;
+          if (message.returned === true) messages.push({
+            kind: "still:analytics", action: "track", name: "checkout_returned", props: { outcome: "success" },
+          });
+          messages.push({
+            kind: "still:analytics", action: "track", name: "purchase_completed",
+            props: { purchase_origin: "web", product: "still-pro-v3" },
+          });
+          return true;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
         case "createCheckout": return checkout;
         case "requestCode": return { kind: "sent" };
@@ -236,6 +268,33 @@ describe("paid-tier browser Still Pro card", () => {
         props: { purchase_origin: "web", product: "still-pro-v3" } },
     ]);
     expect(f.messages.some(message => message.name === "purchase_completed" || message.name === "purchase_recorded")).toBe(false);
+  });
+
+  it("reports the originating checkout once through the real Settings host", async () => {
+    const operationId = "aabbccdd-1111-4111-8111-111111111111";
+    const f = await host({ checkout: { kind: "checkout-url", url: CHECKOUT_URL, operationId }, paidOperation: operationId });
+    render(OptionsApp);
+    const card = await region();
+    await fireEvent.click(await within(card).findByRole("button", { name: "Get Still Pro" }));
+    await waitFor(() => expect(f.pending).toMatchObject({ tabId: 7 }));
+    visibility("hidden");
+    f.set({ after: "purchased", outcome: "entitled" });
+    visibility("visible");
+    const results = () => f.messages.filter((message) =>
+      message.name === "checkout_returned" || message.name === "purchase_completed");
+    await waitFor(() => expect(results()).toEqual([
+      expect.objectContaining({ name: "checkout_returned", props: { outcome: "success" } }),
+      expect.objectContaining({ name: "purchase_completed", props: { purchase_origin: "web", product: "still-pro-v3" } }),
+    ]));
+    expect(f.pending).toBeNull();
+    expect(f.messages.find((message) => message.action === "claimCheckoutCompletion"))
+      .toMatchObject({ operationId, startedAt: expect.any(Number), returned: true, permissionOrigin: PERMISSION_ORIGIN });
+    expect(JSON.stringify(results())).not.toContain(operationId);
+    visibility("hidden");
+    visibility("visible");
+    await flush();
+    expect(results()).toHaveLength(2);
+    expect(f.messages.some((message) => message.name === "purchase_recorded")).toBe(false);
   });
 
   it("Buy again brings the open checkout tab forward instead of opening a second", async () => {

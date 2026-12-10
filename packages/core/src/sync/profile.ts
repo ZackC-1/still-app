@@ -122,7 +122,8 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
       if (error) return { kind: statusOf(error) === 401 ? "auth-required" : "unavailable" };
       const result = readManagedCheckoutResponse(data, this.sandbox, operationId);
       return result ? { kind: "observed", operationId: result.operationId,
-        terminal: ["refunded", "closed_unpaid", "access_observed"].includes(result.status) } : { kind: "unavailable" };
+        terminal: ["refunded", "closed_unpaid", "access_observed"].includes(result.status),
+        ...(result.status === "access_observed" ? { accessObserved: true } : {}) } : { kind: "unavailable" };
     } catch { return { kind: "unavailable" }; }
   }
 

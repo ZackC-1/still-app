@@ -88,6 +88,13 @@ export const SESSION_PROTOCOL = {
     (session, _payload: Record<never, never>) => session.createCheckout(),
     { kind: "unavailable" },
   ),
+  claimCheckoutCompletion: defineSessionCapability(
+    (session, payload: { readonly operationId: string; readonly startedAt: number; readonly returned: boolean; readonly permissionOrigin: string }) =>
+      session.claimCheckoutCompletion?.(payload.operationId, payload.startedAt, payload.returned, payload.permissionOrigin) ?? Promise.resolve(false),
+    false,
+    (message) => typeof message.operationId === "string" && Number.isFinite(message.startedAt) &&
+      typeof message.returned === "boolean" && typeof message.permissionOrigin === "string",
+  ),
   setPendingOtp: defineSessionCapability(
     async (
       session,
@@ -194,6 +201,7 @@ export interface SessionMessageSender {
   readonly id?: string;
   readonly url?: string;
   readonly tab?: unknown;
+  readonly incognito?: boolean;
 }
 
 /** Popup/options pages (including embedded options) are privileged; page content scripts are not. */
@@ -219,6 +227,8 @@ export function createSessionMessageRouter(
 ): SessionMessageListener {
   return (message, sender, sendResponse) => {
     if (!isSessionRequest(message) || !isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (message.action === "claimCheckoutCompletion" && (sender.incognito === true ||
+        (typeof sender.tab === "object" && (sender.tab as { incognito?: boolean } | null)?.incognito === true))) return false;
     void dispatchSession(session, message).then(sendResponse).catch(() => {});
     return true;
   };

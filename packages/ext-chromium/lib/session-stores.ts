@@ -1,5 +1,6 @@
 import { browser } from "wxt/browser";
 import type {
+  CheckoutMeasurementRecord,
   ExtensionIdentityStore,
   ExtensionSessionStores,
   PersistedSlot,
@@ -14,6 +15,7 @@ import type {
 const PENDING_OTP_KEY = "still:pending-otp";
 const CHECKOUT_PENDING_KEY = "still:checkout-pending";
 const CHECKOUT_OPERATION_KEY = "still:qa-checkout-operation";
+const CHECKOUT_MEASUREMENT_KEY = "still:checkout-measurement";
 const NUDGE_STAMP_KEY = "still:nudge-stamp";
 const LAST_IDENTITY_KEY = "still:last-identity";
 
@@ -34,6 +36,26 @@ export function createSessionStores(): ExtensionSessionStores {
     pendingOtp: slot(PENDING_OTP_KEY),
     checkoutPending: slot(CHECKOUT_PENDING_KEY),
     checkoutOperation: slot(CHECKOUT_OPERATION_KEY),
+    checkoutMeasurement: {
+      pending: {
+        async get() {
+          return (await browser.storage.session.get(CHECKOUT_MEASUREMENT_KEY))[CHECKOUT_MEASUREMENT_KEY] ?? null;
+        },
+        async set(record: CheckoutMeasurementRecord | null) {
+          await browser.storage.session.set({ [CHECKOUT_MEASUREMENT_KEY]: record });
+        },
+      },
+      async wasReported(operationId) {
+        const key = `still:checkout-measured:${operationId}`;
+        return (await browser.storage.session.get(key))[key] !== undefined;
+      },
+      async consume(operationId, startedAt) {
+        await browser.storage.session.set({
+          [CHECKOUT_MEASUREMENT_KEY]: null,
+          [`still:checkout-measured:${operationId}`]: startedAt,
+        });
+      },
+    },
     nudgeStamp: slot(NUDGE_STAMP_KEY),
   };
 }

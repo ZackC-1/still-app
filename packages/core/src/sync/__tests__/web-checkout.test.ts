@@ -154,7 +154,10 @@ describe("fixed QA checkout transport", () => {
       expect.objectContaining({ body: { access_schema: 1, operation_id: operationId }, signal: expect.any(AbortSignal) }));
     for (const status of ["access_observed", "refunded", "closed_unpaid"]) {
       invoke.mockResolvedValue({ data: { operation_id: operationId, status }, error: null });
-      expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "observed", operationId, terminal: true });
+      expect(await port.completeWebCheckout(operationId)).toEqual({
+        kind: "observed", operationId, terminal: true,
+        ...(status === "access_observed" ? { accessObserved: true } : {}),
+      });
     }
     invoke.mockResolvedValue({ data: { ...success(), operation_id: "22222222-2222-4222-8222-222222222222" }, error: null });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "unavailable" });

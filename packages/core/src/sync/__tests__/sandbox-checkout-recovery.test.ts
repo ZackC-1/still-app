@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { FunctionsHttpError, type SupabaseClient } from "@supabase/supabase-js";
-import { createExtensionSession, type CheckoutOperationRecord, type ExtensionSessionSync, type PersistedSlot } from "../extension-session.js";
+import { createExtensionSession, type CheckoutMeasurementRecord, type CheckoutOperationRecord, type ExtensionSessionSync, type PersistedSlot } from "../extension-session.js";
 import { SupabaseBackendPort } from "../profile.js";
 
 const accountA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const accountB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const operationId = "11111111-1111-4111-8111-111111111111";
+const permissionOrigin = "33333333-3333-4333-8333-333333333333";
 const url = "https://checkout.stripe.com/c/pay/cs_test_synthetic";
 const created = () => ({ operation_id: operationId, status: "session_bound", checkout_url: url });
 function slot<T>(initial: unknown = null) {
@@ -30,14 +31,27 @@ function harness(initial: unknown = null, extra: Partial<Parameters<typeof creat
   const sync = { onSignedIn: vi.fn(async () => {}), onEntitlementConfirmed: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}), deleteAccount: vi.fn(async () => {}), resume: vi.fn(async () => {}),
     getState: vi.fn() } as unknown as ExtensionSessionSync;
-  const stores = { pendingOtp: slot(null), checkoutPending: slot(null), nudgeStamp: slot<number>(), checkoutOperation: operation };
+  const measurement = slot<CheckoutMeasurementRecord>();
+  const measured = new Map<string, number>();
+  const stores = {
+    pendingOtp: slot(null), checkoutPending: slot(null), nudgeStamp: slot<number>(), checkoutOperation: operation,
+    checkoutMeasurement: {
+      pending: measurement,
+      wasReported: vi.fn(async (operationId: string) => measured.has(operationId)),
+      consume: vi.fn(async (operationId: string, startedAt: number) => {
+        measurement.value = null;
+        measured.set(operationId, startedAt);
+      }),
+    },
+  };
   const canCreateCheckout = vi.fn(async () => true);
   const closeTab = vi.fn(async (_tabId: number) => {});
   const makeSession = () => createExtensionSession({ auth, backend, records, sync, stores,
     canCreateCheckout,
+    checkoutAnalytics: { permissionOrigin: async () => permissionOrigin, prepare: async () => async () => {} },
     identity: { get: async () => accountA, set: async () => {} }, closeTab,
     clearAuthStorage: async () => { identity = null; }, ...extra });
-  return { makeSession, session: makeSession(), backend, invoke, records, stores, operation, canCreateCheckout, closeTab, auth,
+  return { makeSession, session: makeSession(), backend, invoke, records, stores, operation, measured, canCreateCheckout, closeTab, auth,
     replaceSession: (next: typeof identity) => { identity = next; } };
 }
 function deferred<T>() {
@@ -67,6 +81,117 @@ describe("a stored checkout's completion on Firefox without the purchase grant",
       await h.session.restore();
       expect(h.invoke.mock.calls.map(([name]) => name)).toContain("qa-sandbox-complete-web-checkout");
     }
+  });
+});
+
+describe("scoped paid checkout measurement", () => {
+  it("retains an exact paid result even if another reconcile cleared the pending record", async () => {
+    const h = harness({ accountId: accountA, operationId });
+    h.stores.checkoutPending.value = { startedAt: 100, tabId: 7 };
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+    expect(await h.session.reconcile()).toBe("entitled");
+    expect(h.operation.value).toBeNull();
+    expect(h.stores.checkoutPending.value).toBeNull();
+
+    const unrelated = "22222222-2222-4222-8222-222222222222";
+    expect(await h.session.claimCheckoutCompletion?.(unrelated, 99, true, permissionOrigin)).toBe(false);
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 99, true, unrelated)).toBe(false);
+    // Two reopened Settings pages can have different start times for the same operation.
+    expect(await Promise.all([
+      h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin),
+      h.session.claimCheckoutCompletion?.(operationId, 200, true, permissionOrigin),
+    ])).toEqual([true, false]);
+    expect(await h.makeSession().claimCheckoutCompletion?.(operationId, 300, true, permissionOrigin)).toBe(false);
+    expect(h.measured.get(operationId)).toBe(100);
+    expect(await h.stores.checkoutMeasurement.pending.get()).toBeNull();
+  });
+
+  it("keeps the paid proof until the worker can prepare analytics", async () => {
+    const preparing = deferred<(() => Promise<void>) | undefined>();
+    const entered = deferred<void>();
+    const report = vi.fn(async () => {});
+    const prepareCheckoutMeasurement = vi.fn().mockImplementationOnce(() => {
+      entered.resolve();
+      return preparing.promise;
+    }).mockResolvedValueOnce(report);
+    const h = harness({ accountId: accountA, operationId }, {
+      checkoutAnalytics: { permissionOrigin: async () => permissionOrigin, prepare: prepareCheckoutMeasurement },
+    });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+    expect(await h.session.reconcile()).toBe("entitled");
+    const cold = h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin);
+    await entered.promise;
+    expect(h.measured.has(operationId)).toBe(false);
+    preparing.resolve(undefined);
+    expect(await cold).toBe(false);
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, false, permissionOrigin)).toBe(true);
+    expect(h.measured.get(operationId)).toBe(100);
+    expect(report).toHaveBeenCalledOnce();
+  });
+
+  it("recovers access without waiting for consent and never backfills a paid result observed while off", async () => {
+    const observed = deferred<string | null>();
+    const prepare = vi.fn(async () => async () => {});
+    const capture = vi.fn().mockReturnValueOnce(observed.promise).mockResolvedValue(permissionOrigin);
+    const h = harness({ accountId: accountA, operationId }, {
+      checkoutAnalytics: { permissionOrigin: capture, prepare },
+    });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+    expect(await h.session.reconcile()).toBe("entitled");
+    expect(h.operation.value).toBeNull();
+    expect(capture).toHaveBeenCalledOnce();
+    observed.resolve(null);
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin)).toBe(false);
+    expect(await h.stores.checkoutMeasurement.pending.get()).toBeNull();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("retires paid proof if its permission is withdrawn or replaced before the claim", async () => {
+    const report = vi.fn(async () => {});
+    const prepare = vi.fn().mockResolvedValueOnce("retire").mockResolvedValue(report);
+    const h = harness({ accountId: accountA, operationId }, {
+      checkoutAnalytics: { permissionOrigin: async () => permissionOrigin, prepare },
+    });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    await h.session.reconcile();
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin)).toBe(false);
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ permissionOrigin }));
+    expect(await h.stores.checkoutMeasurement.pending.get()).toBeNull();
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin)).toBe(false);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it.each(["paid_verified", "imported", "closed_unpaid", "refunded"])(
+    "an entitled account with a %s operation has no verified checkout outcome", async (status) => {
+      const h = harness({ accountId: accountA, operationId });
+      h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status }, error: null });
+      vi.spyOn(h.backend, "readEntitlement").mockResolvedValue("entitled");
+      expect(await h.session.reconcile()).toBe("entitled");
+      expect(await h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin)).toBe(false);
+    },
+  );
+
+  it("clears unconsumed scope on teardown", async () => {
+    const h = harness({ accountId: accountA, operationId });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    await h.session.reconcile();
+    await vi.waitFor(async () => {
+      expect(await h.stores.checkoutMeasurement.pending.get()).toMatchObject({ operationId, accountId: accountA, permissionOrigin });
+    });
+    await h.session.signOut();
+    expect(await h.stores.checkoutMeasurement.pending.get()).toBeNull();
+    expect(h.measured.size).toBe(0);
+  });
+
+  it("cannot claim an old result from a replacement session of the same account", async () => {
+    const h = harness({ accountId: accountA, operationId });
+    h.invoke.mockResolvedValueOnce({ data: { operation_id: operationId, status: "access_observed" }, error: null });
+    await h.session.reconcile();
+    h.replaceSession({ userId: accountA, sessionId: "replacement-session" });
+    expect(await h.session.claimCheckoutCompletion?.(operationId, 100, true, permissionOrigin)).toBe(false);
   });
 });
 
