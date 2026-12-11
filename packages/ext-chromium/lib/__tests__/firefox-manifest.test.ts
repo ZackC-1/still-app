@@ -153,15 +153,15 @@ describe("Firefox manifest compatibility", () => {
     expect(JSON.stringify(manifest)).not.toContain("declarativeNetRequest");
   });
 
-  it("keeps the Chromium manifest exactly as it was: no Firefox or Android key leaks into it", () => {
+  it("uses the Chromium store copy and keeps Firefox and Android fields out", () => {
     const chrome = stillManifest("chrome", UNCONFIGURED);
     expect(stillManifest("chrome", CONFIGURED_V3)).toEqual(chrome);
     expect(chrome).not.toHaveProperty("browser_specific_settings");
     expect(JSON.stringify(chrome)).not.toContain("gecko");
     expect(chrome).toEqual({
-      name: "Still: Remove Shorts & Reels, Stop Scrolling",
+      name: "Still: Reels & Shorts Blocker",
       description:
-        "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac.",
+        "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.",
       permissions: ["storage", "alarms", "declarativeNetRequestWithHostAccess"],
       host_permissions: FOUR_HOSTS,
       action: { default_title: "Still" },

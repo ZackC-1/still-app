@@ -153,15 +153,14 @@ export function firefoxDescriptionFor(env: ManifestBuildEnv): string {
 //     which is browser-agnostic. The background's DNR wiring no-ops when the API is absent.
 export function stillManifest(browser: string, env: ManifestBuildEnv = process.env) {
   const isFirefox = browser === "firefox";
+  // Chrome uses the packaged title and short description in the store listing.
+  const name = isFirefox ? "Still: Remove Shorts & Reels, Stop Scrolling" : "Still: Reels & Shorts Blocker";
   return {
-    // Store-search copy (docs/release/store-listing-copy.md): the stores read the listing's name and
-    // summary from here. Firefox's validator caps the name at 45 characters; Chrome caps the
-    // description at 132 and AMO's summary at 250 (lib/__tests__/firefox-manifest.test.ts).
-    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : "Still: Remove Shorts & Reels, Stop Scrolling",
+    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : name,
     ...(qaSandboxPackage(env) ? { version: qaPackageVersion(env, storeVersion()) } : {}),
     description: isFirefox
       ? firefoxDescriptionFor(env)
-      : "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac.",
+      : "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.",
     permissions: [
       "storage",
       // Sends quietly recorded analytics at a random later time, so arrival never marks a site
