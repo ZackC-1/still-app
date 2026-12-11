@@ -1,6 +1,6 @@
 # Still store listing copy
 
-For the 3.1.0 Chrome update, use the [3.1.0 Chrome Web Store copy](#310-chrome-web-store).
+For the 3.1.0 browser updates, use the [Chrome and Firefox copy](#310-chrome-web-store-and-firefox-add-ons).
 
 **Current: the [3.0 release listing](#30-release-listing-minimal-update-of-the-21-copy), a minimal
 update of the 2.1 copy. Draft written October 22, 2026; owner-gated: nothing here goes into a store
@@ -37,21 +37,18 @@ Chrome’s single purpose, permission justifications, data declarations and test
 notes to reviewer) stay complete and technical: they may name the sandbox, the payment provider or
 anything else a reviewer needs.
 
-## 3.1.0 Chrome Web Store
+## 3.1.0 Chrome Web Store and Firefox Add-ons
 
-**Store listing tab**
+**Packaged title and short description**
 
-| Box | Value | Length |
+| Field | Value | Characters |
 |---|---|---|
-| Name (from the manifest) | Still: Reels & Shorts Blocker | 29/75 |
-| Summary (from the manifest) | Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use. | 107/132 |
-| Category | Tools | |
-| Language | English (United States) | |
-| Homepage URL | https://stillapp.fit/ | |
-| Support URL | https://stillapp.fit/support/ | |
+| Name | Still: Reels & Shorts Blocker | 29 |
+| Short description | Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use. | 107 |
 
-The name and summary are packaged in `packages/ext-chromium/wxt.config.ts`. Enter the full
-description below in the Chrome Web Store dashboard for 3.1.0.
+Both packages use these fields from `packages/ext-chromium/wxt.config.ts`. Enter the full
+description below in the Chrome Web Store and Firefox Add-ons dashboards. Firefox Add-ons also
+lets you edit its public title and summary separately.
 
 **Description**
 
@@ -67,10 +64,10 @@ HOW STILL HELPS YOU TAKE BACK YOUR TIME (FREE)
 • Toolbar controls: Turn blocking on or off for each site from your browser toolbar. No account required.
 
 FREE SETTINGS SYNC ACROSS SUPPORTED DEVICES
-Sign in with your email, if you choose, to sync your blocking settings for free across desktop Chrome and Firefox and Safari on iPhone, iPad and Mac. This Chrome extension runs on desktop. On iPhone and iPad, Still runs on websites in Safari.
+Sign in with your email, if you choose, to sync your blocking settings for free across desktop Chrome and Firefox and Safari on iPhone, iPad and Mac. This extension runs on desktop. On iPhone and iPad, Still runs on websites in Safari.
 
 STILL PRO (OPTIONAL ONE-TIME PURCHASE)
-Core short-video blocking and settings sync are free. Still Pro is a one-time purchase with lifetime access and no subscription. It adds controls across supported browsers and devices, such as hiding Instagram Stories, Facebook Stories, YouTube comments, and YouTube related videos.
+Core short-video blocking and settings sync are free. Still Pro is a one-time purchase with lifetime access and no subscription. It adds controls across supported browsers and devices, such as hiding Instagram Stories, Facebook Stories, YouTube comments and YouTube related videos.
 
 PRIVATE BY DESIGN
 Blocking runs on your device. Still doesn’t collect your browsing history or show ads. Basic usage data excludes the pages you visit, videos you watch and searches you make. You can turn off sharing in Still’s settings.
@@ -890,7 +887,7 @@ Android (runbook 6.5); the listing says nothing about Android.
 | License | Keep the current source-available license; never call it open source | |
 | Requires payment | Leave unticked (no payment is needed to use Still); see open question 5 | |
 
-The store build’s summary is `FIREFOX_2X_DESCRIPTION` in `packages/ext-chromium/wxt.config.ts`
+The 3.0 store build’s summary was then called `FIREFOX_2X_DESCRIPTION` in `packages/ext-chromium/wxt.config.ts`
 (the `FIREFOX_V3_DESCRIPTION` text mentions Android and is only used by builds that declare it).
 
 **Data-collection disclosure.** The 3.0 manifest declares `authenticationInfo` as required and

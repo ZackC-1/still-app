@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import config, {
   declaresFirefoxAndroid,
-  FIREFOX_2X_DESCRIPTION,
+  DESKTOP_STORE_DESCRIPTION,
   FIREFOX_ANDROID_RELEASE_DEFERRED,
   FIREFOX_V3_DESCRIPTION,
   firefoxAndroidSettings,
@@ -96,16 +96,14 @@ describe("Firefox manifest compatibility", () => {
     const manifest = stillManifest("firefox", qa2x);
     expect(manifest).toHaveProperty("browser_specific_settings.gecko.id", "still-qa-sandbox@chartash.com");
     expect(manifest).not.toHaveProperty("browser_specific_settings.gecko_android");
-    expect(manifest.description).toBe(FIREFOX_2X_DESCRIPTION);
+    expect(manifest.description).toBe(DESKTOP_STORE_DESCRIPTION);
   });
 
   it("names Firefox on Android in the summary only for builds listed for Android", () => {
-    // The 2.x store summary, byte-for-byte as it shipped before Firefox for Android. While Android
-    // is deferred, V3 store builds keep it too (owner decision, 20 Oct 2026).
-    const shipped2x =
-      "Remove YouTube Shorts and Instagram & Facebook Reels, and block the TikTok website. Free, with no timers or stats. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Desktop Firefox.";
+    const desktopDescription =
+      "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.";
     for (const env of [CONFIGURED_2X, UNCONFIGURED, CONFIGURED_V3, RELEASE_V3]) {
-      expect(stillManifest("firefox", env).description, JSON.stringify(env)).toBe(shipped2x);
+      expect(stillManifest("firefox", env).description, JSON.stringify(env)).toBe(desktopDescription);
       expect(stillManifest("firefox", env).description).not.toContain("Android");
     }
     // The sandbox QA package, listed for Android, keeps the V3 wording unchanged.
@@ -245,7 +243,7 @@ describe("Firefox manifest compatibility", () => {
         expect(manifest.browser_specific_settings).toEqual(firefoxBrowserSpecificSettings);
         expect(manifest).not.toHaveProperty("browser_specific_settings.gecko_android");
         expect(manifest.options_ui).toEqual({ page: "options.html", open_in_tab: true });
-        expect(manifest.description).toBe(FIREFOX_2X_DESCRIPTION);
+        expect(manifest.description).toBe(DESKTOP_STORE_DESCRIPTION);
       }
     });
 
