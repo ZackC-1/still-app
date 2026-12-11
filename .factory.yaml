@@ -86,6 +86,14 @@ issue_tracker:
       means: This issue or pull request already exists
     - name: wontfix
       means: This will not be worked on
+    - name: needs-triage
+      means: The owner needs to look at it
+    - name: needs-info
+      means: Waiting on the person who filed it for more information
+    - name: ready-for-agent
+      means: Fully specified, ready for the factory
+    - name: ready-for-human
+      means: Needs a person to build it
 
 # How the factory's reviewers see the app at the base commit and at the job's
 # commit. This is a browser extension, so there is no server: each review copy
