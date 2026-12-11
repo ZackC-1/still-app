@@ -123,21 +123,12 @@ export function qaPackageVersion(env: ManifestBuildEnv, storeVersion: string): s
 const storeVersion = (): string =>
   JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 
-/** The shipped desktop Firefox summary: every build without `gecko_android` (2.x, and V3 store builds while Android is deferred). */
-export const FIREFOX_2X_DESCRIPTION =
-  "Remove YouTube Shorts and Instagram & Facebook Reels, and block the TikTok website. Free, with no timers or stats. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Desktop Firefox.";
+export const DESKTOP_STORE_DESCRIPTION =
+  "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.";
+
 /** The V3 Firefox summary, with the owner-approved Firefox on Android wording: builds listed for Android only. */
 export const FIREFOX_V3_DESCRIPTION =
   "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Works in Safari on iPhone and iPad, and in Firefox on Android.";
-
-/**
- * The Firefox summary follows the same rule as `gecko_android`: Android is named only where listed.
- * While Firefox for Android is deferred, V3 store builds keep the shipped desktop summary; the V3
- * wording waits for the Android update (owner decision, 20 Oct 2026).
- */
-export function firefoxDescriptionFor(env: ManifestBuildEnv): string {
-  return declaresFirefoxAndroid(env) ? FIREFOX_V3_DESCRIPTION : FIREFOX_2X_DESCRIPTION;
-}
 
 // WebExtension build for Chromium (Chrome/Edge/Brave/Arc) AND Firefox — both MV3, same entrypoints.
 // Build Chromium with `wxt build` (→ dist/chrome-mv3) and Firefox with `wxt build -b firefox`
@@ -154,14 +145,9 @@ export function firefoxDescriptionFor(env: ManifestBuildEnv): string {
 export function stillManifest(browser: string, env: ManifestBuildEnv = process.env) {
   const isFirefox = browser === "firefox";
   return {
-    // Store-search copy (docs/release/store-listing-copy.md): the stores read the listing's name and
-    // summary from here. Firefox's validator caps the name at 45 characters; Chrome caps the
-    // description at 132 and AMO's summary at 250 (lib/__tests__/firefox-manifest.test.ts).
-    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : "Still: Remove Shorts & Reels, Stop Scrolling",
+    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : "Still: Reels & Shorts Blocker",
     ...(qaSandboxPackage(env) ? { version: qaPackageVersion(env, storeVersion()) } : {}),
-    description: isFirefox
-      ? firefoxDescriptionFor(env)
-      : "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac.",
+    description: isFirefox && declaresFirefoxAndroid(env) ? FIREFOX_V3_DESCRIPTION : DESKTOP_STORE_DESCRIPTION,
     permissions: [
       "storage",
       // Sends quietly recorded analytics at a random later time, so arrival never marks a site
