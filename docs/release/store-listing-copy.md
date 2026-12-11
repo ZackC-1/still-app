@@ -56,7 +56,7 @@ description below in the Chrome Web Store dashboard for 3.1.0.
 **Description**
 
 ```
-Break free from the short-form video habit without giving up the sites you use. Still hides YouTube Shorts, and Instagram and Facebook Reels. It blocks the TikTok website so you can get on with what you came to do.
+Break free from the short-form video habit without giving up the sites you use. Still hides YouTube Shorts and Reels on Instagram and Facebook. It blocks the TikTok website so you can get on with what you came to do.
 
 Short-form feeds are designed to pull you in. Still removes them where you browse, so you can keep watching regular videos, checking posts and replying to messages.
 
