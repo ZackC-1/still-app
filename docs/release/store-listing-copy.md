@@ -1,5 +1,7 @@
 # Still store listing copy
 
+For the 3.1.0 Chrome update, use the [3.1.0 Chrome Web Store copy](#310-chrome-web-store).
+
 **Current: the [3.0 release listing](#30-release-listing-minimal-update-of-the-21-copy), a minimal
 update of the 2.1 copy. Draft written October 22, 2026; owner-gated: nothing here goes into a store
 portal until the owner approves it line by line.** Below it, the
@@ -34,6 +36,48 @@ curly quotes. Reviewer-only fields (Apple App Review notes and the in-app purcha
 Chrome’s single purpose, permission justifications, data declarations and test instructions, AMO
 notes to reviewer) stay complete and technical: they may name the sandbox, the payment provider or
 anything else a reviewer needs.
+
+## 3.1.0 Chrome Web Store
+
+**Store listing tab**
+
+| Box | Value | Length |
+|---|---|---|
+| Name (from the manifest) | Still: Reels & Shorts Blocker | 29/75 |
+| Summary (from the manifest) | Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use. | 107/132 |
+| Category | Tools | |
+| Language | English (United States) | |
+| Homepage URL | https://stillapp.fit/ | |
+| Support URL | https://stillapp.fit/support/ | |
+
+The name and summary are packaged in `packages/ext-chromium/wxt.config.ts`. Enter the full
+description below in the Chrome Web Store dashboard for 3.1.0.
+
+**Description**
+
+```
+Break free from the short-form video habit without giving up the sites you use. Still hides YouTube Shorts, and Instagram and Facebook Reels. It blocks the TikTok website so you can get on with what you came to do.
+
+Short-form feeds are designed to pull you in. Still removes them where you browse, so you can keep watching regular videos, checking posts and replying to messages.
+
+HOW STILL HELPS YOU TAKE BACK YOUR TIME (FREE)
+• YouTube: Removes Shorts from Home, search results, subscriptions and the sidebar. Shorts links open in the regular video player.
+• Instagram and Facebook: Removes Reels while keeping regular posts and direct messages available.
+• TikTok: Blocks the TikTok website completely.
+• Toolbar controls: Turn blocking on or off for each site from your browser toolbar. No account required.
+
+FREE SETTINGS SYNC ACROSS SUPPORTED DEVICES
+Sign in with your email, if you choose, to sync your blocking settings for free across desktop Chrome and Firefox and Safari on iPhone, iPad and Mac. This Chrome extension runs on desktop. On iPhone and iPad, Still runs on websites in Safari.
+
+STILL PRO (OPTIONAL ONE-TIME PURCHASE)
+Core short-video blocking and settings sync are free. Still Pro is a one-time purchase with lifetime access and no subscription. It adds controls across supported browsers and devices, such as hiding Instagram Stories, Facebook Stories, YouTube comments, and YouTube related videos.
+
+PRIVATE BY DESIGN
+Blocking runs on your device. Still doesn’t collect your browsing history or show ads. Basic usage data excludes the pages you visit, videos you watch and searches you make. You can turn off sharing in Still’s settings.
+
+Setup and support: https://stillapp.fit/support/
+Privacy: https://stillapp.fit/privacy/
+```
 
 ## 3.0 release listing (minimal update of the 2.1 copy)
 
@@ -735,37 +779,50 @@ publish only after the privacy policy (runbook 7.1) says the same.
 
 | Box | Value | Length |
 |---|---|---|
-| Name (from the manifest) | Still: Reels & Shorts Blocker | 29/75 |
-| Summary (from the manifest) | Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use. | 107/132 |
-| Category | Tools | |
-| Language | English (United States) | |
+| Name (from the manifest) | Still: Remove Shorts & Reels, Stop Scrolling | 44/45 |
+| Summary (from the manifest, recommended: unchanged) | Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac. | 130/132 |
+| Summary (alternative, needs a manifest change) | Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free. Optional Still Pro hides even more. | 121/132 |
+| Category | Productivity (keep the current subcategory) | |
+| Language | English | |
 | Homepage URL | https://stillapp.fit/ | |
 | Support URL | https://stillapp.fit/support/ | |
 
-The name and summary are packaged in `packages/ext-chromium/wxt.config.ts`. Enter the full
-description below in the Chrome Web Store dashboard for 3.1.0.
+The name and summary ship inside the extension (`packages/ext-chromium/wxt.config.ts`), so the
+alternative summary needs a reviewed code change and a new package; this documentation PR changes
+no code. The current summary stays true in V3.
 
-**Description**
+**Description** (2909/16000):
 
 ```
-Break free from the short-form video habit without giving up the sites you use. Still hides YouTube Shorts, Instagram Reels, and Facebook Reels and blocks the TikTok website so you can get on with what you came to do.
+Still removes Shorts and Reels from the websites you use, so a quick visit stays a quick visit. Change your settings on any device, and the latest version follows you across your browsers.
 
-Short-form feeds are designed to pull you in. Still removes them where you browse, so you can keep watching regular videos, checking posts, and replying to messages.
+FREE, NO ACCOUNT NEEDED
+• Removes YouTube Shorts from the home page, search, subscriptions and the sidebar. A Shorts link opens as a normal video.
+• Removes Instagram Reels and Facebook Reels. A single Reel someone sends you still plays, and the Reels feed stops there.
+• Blocks the TikTok website.
+• One switch per site, right in your toolbar. Turn any of them on or off whenever you want.
 
-HOW STILL HELPS YOU TAKE BACK YOUR TIME (FREE)
-• YouTube: Removes Shorts from Home, search results, subscriptions, and the sidebar. Shorts links open in the regular video player.
-• Instagram and Facebook: Removes Reels while keeping regular posts and direct messages available.
-• TikTok: Blocks the TikTok website completely.
-• Toolbar controls: Turn blocking on or off for each site from your browser toolbar. No account required.
+WHAT YOU KEEP
+Regular YouTube videos, search and subscriptions. Instagram and Facebook posts, friends and messages. Still takes out the short videos and leaves the rest of each site as it is.
 
-FREE SETTINGS SYNC ACROSS SUPPORTED DEVICES
-Sign in with your email, if you choose, to sync your blocking settings for free across desktop Chrome and Firefox and Safari on iPhone, iPad, and Mac. This Chrome extension runs on desktop. On iPhone and iPad, Still runs on websites in Safari.
+YOUR SETTINGS FOLLOW YOU
+Sign-in is optional and free. Sign in with your email, and your settings sync between Chrome and Firefox on your computer, Safari on your Mac and Safari on your iPhone and iPad through the Still app. Change a setting here, or in the Still app on your iPhone or Mac, and your other browsers follow. Install Still on each browser or device you use.
 
-STILL PRO (OPTIONAL ONE-TIME PURCHASE)
-Core short-video blocking and settings sync are free. Still Pro is a one-time purchase with lifetime access and no subscription. It adds controls across supported browsers and devices, such as hiding Instagram Stories, Facebook Stories, YouTube comments, and YouTube related videos.
+STILL PRO, IF YOU WANT MORE
+Still Pro is an optional one-time purchase, with lifetime access and no subscription. It adds twelve extra switches. Each one starts off, so you turn on only the ones you want:
+• YouTube: Related videos, end-of-video suggestions, comments and live chat, plus autoplay prevention.
+• Instagram: Explore recommendations, Stories and Highlights, suggested accounts and Threads links.
+• Facebook: Stories, the Video tab and desktop sidebar ads.
+Buying Still Pro here needs a free Still account, so you can restore it in your other browsers. Already bought Still Pro in the Still app on iPhone or Mac? Sign in with the same account and it works here too. If Still Pro isn’t for you, you can ask for a full refund within seven days of buying. Still Pro never changes what’s free: removing Shorts and Reels, blocking the TikTok website and settings sync need no purchase.
+
+SIMPLE ON PURPOSE
+No timers, no streaks, no screen-time stats. Just the switches, where you want them, when you want them.
+
+WHERE IT WORKS
+This extension works in Chrome on desktop. Still is also available for Firefox, and for Safari on iPhone, iPad and Mac. On phones, Still works in Safari on iPhone and iPad. It doesn’t work in mobile Chrome or Firefox, or inside the YouTube, Instagram, Facebook or TikTok apps.
 
 PRIVATE BY DESIGN
-Blocking runs on your device. Still doesn’t collect your browsing history or show ads. Basic usage data excludes the pages you visit, videos you watch, and searches you make. You can turn off sharing in Still’s settings.
+Blocking runs on your device. Still doesn’t collect your browsing history or show ads, and it only has access to YouTube, Instagram, Facebook and TikTok. Still shares usage data, such as which switches are on, to help improve the extension. It never includes the websites, pages or videos you visit, and you can turn it off in Still’s settings.
 
 Setup and support: https://stillapp.fit/support/
 Privacy: https://stillapp.fit/privacy/
