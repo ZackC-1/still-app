@@ -48,21 +48,31 @@ checks:
     local: pnpm -r --workspace-concurrency=1 --if-present test
     ci: pnpm test
     timeout_minutes: 15
+    # For the same reason it runs with no other check beside it.
+    alone: true
   # The second half of `pnpm test` on GitHub: the visual harness's own tests.
   harness: node --test tests/visual/run.test.mjs tests/visual/real/inputs.test.mjs tests/visual/real/frames.test.mjs tests/visual/app/gallery-coverage.test.mjs tests/visual/reference/capture.test.mjs scripts/qa/paid-tier-extension.test.mjs
   # Builds both browser packages twice, so it is the slowest: about 4 minutes.
   release:
     local: pnpm test:release
     timeout_minutes: 15
+    # It rebuilds the browser packages that e2e and firefox test, so it runs by itself.
+    alone: true
   build: pnpm build
   e2e:
     local: pnpm exec playwright test --project=fixtures
     timeout_minutes: 30
+    after: [build]
   # The real-Firefox lane. It drives a stock Firefox with the extension that
   # `build` just made, so it runs after `build`.
+  # The factory runs checks side by side unless a check says `alone` or
+  # names the checks it must run `after`.
   firefox:
     local: pnpm test:firefox
     timeout_minutes: 20
+    after: [build]
+    # It drives a real Firefox with the build's output, so it keeps clear of e2e.
+    alone: true
 required_ci_checks:
   - "lint · typecheck · unit · build"
   - "Playwright on fixtures"
