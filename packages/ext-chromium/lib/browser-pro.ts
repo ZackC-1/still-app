@@ -637,6 +637,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (!live()) return;
     const startedUnsettled = unsettled();
     track("purchase_started", { purchase_origin: "web", product: "still-pro-v3" });
+    const requestedAt = now();
     let outcome: Awaited<ReturnType<UiCheckout["createCheckout"]>>;
     try {
       outcome = await deps.checkout.createCheckout();
@@ -644,7 +645,13 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       outcome = { kind: "unavailable" };
     }
     if (!live()) return;
+    if (outcome.kind === "unavailable" && outcome.timedOut) {
+      track("checkout_handoff", { stage: "timeout" });
+    } else if (now() - requestedAt >= 8_000) {
+      track("checkout_handoff", { stage: "slow" });
+    }
     if (outcome.kind === "checkout-url") {
+      track("checkout_handoff", { stage: "url_ready" });
       const startedAt = now();
       const measurement: CheckoutMeasurement = {
         startedAt, userId, accountRevision, operationId: outcome.operationId,
@@ -657,7 +664,8 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       // closes that tab (it carries this account), and supported-site visits reconcile while it
       // exists, so a purchase unlocks even if this page is never shown again.
       await pendingStore.write({ startedAt });
-      const tab = await deps.checkout.openCheckoutTab(outcome.url);
+      if (!live()) return;
+      const tab = await deps.checkout.openCheckoutTab(outcome.url).catch(() => undefined);
       const latest = await pendingStore.read();
       const ours = latest?.startedAt === startedAt;
       if (tab === undefined) {
@@ -668,6 +676,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
           checkoutMeasurement = null;
           checkoutReturn = "none";
           if (current().purchase === "waiting") {
+            track("checkout_handoff", { stage: "tab_failed" });
             track("purchase_failed", { purchase_origin: "web", product: "still-pro-v3", reason: "unknown" });
             set({ purchase: "failed" });
           }
@@ -688,6 +697,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
         return;
       }
       measurement.opened = true;
+      if (live()) track("checkout_handoff", { stage: "tab_opened" });
       await pendingStore.write({ startedAt, tabId: tab });
       await tabs.remember({ startedAt, tabId: tab });
       return;

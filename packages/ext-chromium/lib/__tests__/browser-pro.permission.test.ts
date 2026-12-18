@@ -215,7 +215,7 @@ describe("a purchase waiting in its checkout tab", () => {
     expect(h.claimCompletion).toHaveBeenCalledWith(
       "aabbccdd-1111-4111-8111-111111111111", expect.any(Number), true, PERMISSION_ORIGIN,
     );
-    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
     ]);
     h.flow.stop();

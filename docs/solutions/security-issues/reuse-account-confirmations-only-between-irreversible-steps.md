@@ -6,7 +6,7 @@ problem_type: security_issue
 module: supabase/functions/_shared
 applies_when: A checkout or purchase route confirms the account with the sign-in service several times in one request and you want fewer network round trips
 date: 2026-12-08
-last_updated: 2026-12-10
+last_updated: 2026-12-18
 status: active
 tags: [checkout, auth, latency, managed-checkout, claim, rate-limit]
 ---
@@ -81,3 +81,17 @@ calls) and signs the account out after each number of confirmations. It proves:
 - no claim is made without a live confirmation;
 - no session is created after the pre-create confirmation fails;
 - no address is returned after the post-create confirmation fails.
+
+## Budget the entire browser handoff
+
+A successful server response can arrive after the extension has abandoned the request. The
+creation call includes several sequential checks, each with its own latency. In
+`packages/core/src/sync/profile.ts` give creation its own bounded deadline and discard late
+replies. The delayed-response test in `web-checkout.test.ts` accepts a 12-second reply and
+rejects one beyond 25 seconds without issuing another POST.
+
+Overlap only the merchant account GET with the existing access check. It carries no customer
+data and uses the same per-instance cache. A mismatch must stop a new purchase before the
+one-way claim. The production runtime test checks that no claim or POST occurs on mismatch.
+A tab creation signal only establishes that the browser accepted the tab request. Never infer
+a page load, card entry, decline or payment from it.

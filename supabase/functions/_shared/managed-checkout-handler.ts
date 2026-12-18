@@ -67,7 +67,7 @@ const unavailable = () => jsonResponse(502,{ error: "checkout_unavailable" });
 
 // Fixed step names for the create-web-checkout timing line (checkout-timing.ts).
 const OPERATION_STEPS = { prepare: "db.prepare", read: "db.read", claimCreation: "db.claim", bindSession: "db.bind", recordStatus: "db.status" } as const;
-const BILLING_STEPS = { createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
+const BILLING_STEPS = { verifyMerchant: "provider.merchant", createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
 const RIGHTS_STEPS = { begin: "access.begin", commit: "access.commit", confirm: "access.confirm", removals: "access.removals" } as const;
 
 function timedRuntime(runtime: ManagedCheckoutRequestDeps, timer: StepTimer): ManagedCheckoutRequestDeps {
@@ -149,8 +149,14 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
           // Live checks: the observation is committed and an already_entitled answer given only on a
           // confirmation made inside this check. Its lookups run together, so it is timed as one step.
           const access = deps.access;
-          const existing = await (await step("access.check", () => reconcileScopedAccess(holder,access,observation,{}, fence))).json();
+          // Start only a read of our merchant identity alongside the access lookup.
+          // createCheckout still enforces its own existing merchant check and TTL.
+          const [existing, merchant] = await step("access.check", () => Promise.all([
+            reconcileScopedAccess(holder,access,observation,{}, fence).then(response => response.json()),
+            deps.billing.verifyMerchant?.().catch(() => false) ?? true,
+          ]));
           if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
+          if (!merchant) return unavailable();
         }
         // Live confirmation before the one-way claim. The check above ends with a database write after
         // its last confirmation, so this one cannot reuse it.
