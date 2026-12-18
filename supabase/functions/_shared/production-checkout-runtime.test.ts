@@ -294,7 +294,7 @@ Deno.test("switch redeployment refreshes a warmed checkout attribution gate in b
 type Composed = { runtime: ManagedCheckoutRequestDeps; counts: { auth: number; stripe: number; posts: number; revenuecat: number; sql: number };
   rpcCalls: string[]; logs: string[]; forgetOperation: () => void; committed: number[] };
 async function withComposed(options: { owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
-  lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
+  checkoutUrl?: () => string; lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch, originalLog = console.log;
   const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
   const pause = () => options.lookupDelayMs ? new Promise(resolve => setTimeout(resolve,options.lookupDelayMs)) : Promise.resolve();
@@ -350,7 +350,7 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
       assert(operation);
       const session = { object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:HOLDER,
-        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",url:CHECKOUT };
+        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",url:options.checkoutUrl?.() ?? CHECKOUT };
       if (init?.method === "POST") { counts.posts++; return respond({ ...session,line_items:items() }); }
       if (url.includes("/line_items?")) return respond(items());
       return respond(session);
@@ -550,5 +550,27 @@ Deno.test("#612 the timing line says whether a request is the instance's first, 
     };
     assertEquals(await firstLines(false),[true,false]);
     assertEquals(await firstLines(true),[false,false]);
+  });
+});
+
+Deno.test("an open Stripe g/pay session resumes after an uncertain reply without another POST", async () => {
+  const valid = CHECKOUT.replace("/c/pay/", "/g/pay/") + "#abc_123%2B";
+  let url = valid.replace(SESSION, SESSION + "other");
+  await withComposed({ checkoutUrl: () => url }, async c => {
+    const first = await (await handleProductionCheckout(await request(), c.runtime, false)).json();
+    assertEquals(first.status, "recovery_required");
+    assertEquals(first.checkout_url, undefined);
+    url = valid;
+    const retry = await (await handleProductionCheckout(await request(), c.runtime, false)).json();
+    assertEquals(retry.operation_id, first.operation_id);
+    assertEquals(retry.status, "session_bound");
+    assertEquals(retry.checkout_url, valid);
+    assertEquals(c.counts.posts, 1);
+    assertEquals(c.logs.join("").includes(valid), false);
+  });
+  await withComposed({ checkoutUrl: () => valid }, async c => {
+    const first = await (await handleProductionCheckout(await request(), c.runtime, false)).json();
+    assertEquals(first.checkout_url, valid);
+    assertEquals(first.status, "session_bound");
   });
 });

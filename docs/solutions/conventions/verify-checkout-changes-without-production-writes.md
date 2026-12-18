@@ -98,3 +98,13 @@ versions that cannot be updated quickly.
 - `docs/release/shared-hosted-sandbox-qa.md`
 - `docs/release/production-sales-policy.md`
 - Issue #612, PR #618
+
+## Verify both sides of a checkout URL change
+
+Exercise both Stripe paths, `/c/pay/` and `/g/pay/`, with synthetic sessions on
+the exact checkout host. The server must match the bound session ID. Each browser
+client checks the environment, URL and response status independently. An uncertain
+operation may resume only after the provider confirms the same open unpaid session
+and the account and sales checks pass again. Test the response as seen by the
+extension and count provider POSTs across retries. Never rewrite a provider URL,
+log its fragment or release a creation claim to retry.
