@@ -5,6 +5,7 @@ import type { CheckoutEnvironment, PurchaseOperation, PurchaseOperationStore } f
 import { reconcileScopedAccess, type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
 
 export interface ManagedCheckoutBilling {
+  verifyMerchant?(): Promise<boolean>;
   createCheckout(operation: CheckoutOperation, creationStartedAtMs: number): Promise<CheckoutRecovery | { readonly status: "unavailable" }>;
   recoverCheckout(operation: CheckoutOperation, session: string): Promise<CheckoutRecovery>;
   recoverUnknownCheckout(operation: CheckoutOperation, startedAtMs: number): Promise<CheckoutRecovery>;

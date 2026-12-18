@@ -171,7 +171,7 @@ describe("browser purchase measurement", () => {
     h.page.show("visible"); h.page.focus(); await settle();
     h.observe("owned"); await settle();
     expect(claim).toHaveBeenCalledExactlyOnceWith(OPERATION, 1_000_000, true, PERMISSION_ORIGIN);
-    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
       ["checkout_returned", { outcome: "success" }],
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
@@ -188,7 +188,7 @@ describe("browser purchase measurement", () => {
     paid = true;
     h.observe("owned");
     h.observe("owned"); await settle();
-    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
@@ -227,7 +227,7 @@ describe("browser purchase measurement", () => {
     h.page.show("hidden");
     h.observe("owned");
     h.page.show("visible"); await settle();
-    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
     ]);
     const rechecks = h.controller.recheckAccess.mock.calls.length;
@@ -235,7 +235,7 @@ describe("browser purchase measurement", () => {
     h.page.focus(); h.page.focus(); await settle();
     expect(h.controller.recheckAccess).toHaveBeenCalledTimes(rechecks);
     expect(claim).toHaveBeenCalledTimes(2);
-    expect(h.analytics.track.mock.calls.slice(2)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(4)).toEqual([
       ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
     h.flow.stop();
@@ -273,7 +273,7 @@ describe("browser purchase measurement", () => {
     h.answer("purchased", "entitled");
     h.page.show("visible"); await settle();
     h.observe("owned"); await settle();
-    expect(h.analytics.track.mock.calls.slice(1)).toEqual([
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
     ]);
     h.flow.stop();
@@ -363,14 +363,16 @@ describe("browser purchase measurement", () => {
     h.flow.buy(); h.flow.buy(); await settle();
     expect(h.analytics.track.mock.calls).toEqual([
       ["purchase_started", { purchase_origin: "web", product: "still-pro-v3" }],
+      ["checkout_handoff", { stage: "url_ready" }],
+      ["checkout_handoff", { stage: "tab_opened" }],
     ]);
     h.page.focus(); await settle();
     h.flow.buy(); await settle();
     expect(h.checkout.createCheckout).toHaveBeenCalledOnce();
-    expect(h.analytics.track).toHaveBeenCalledOnce();
+    expect(h.analytics.track).toHaveBeenCalledTimes(3);
     h.observe("owned"); await settle();
     // Access can come from an existing or cross-device right: it cannot certify a new sale.
-    expect(h.analytics.track).toHaveBeenCalledOnce();
+    expect(h.analytics.track).toHaveBeenCalledTimes(3);
     h.flow.stop();
   });
 
@@ -1326,4 +1328,20 @@ describe("the price step's view of the flow (#613 D)", () => {
     expect(h.controller.recheckAccess.mock.calls.length).toBeGreaterThan(asked);
     h.flow.stop();
   });
+});
+
+it("separates checkout timeouts from a slow response followed by a blocked tab", async () => {
+  for (const timeout of [true, false]) {
+    const h = harness({ tab: undefined });
+    h.checkout.createCheckout.mockImplementation(async () => {
+      h.advance(timeout ? 25_000 : 12_000);
+      return timeout ? { kind: "unavailable", timedOut: true } : { kind: "checkout-url", url: "https://checkout.invalid" };
+    });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    expect(h.analytics.track.mock.calls.filter(([name]) => name === "checkout_handoff").map(([, props]) => props.stage))
+      .toEqual(timeout ? ["timeout"] : ["slow", "url_ready", "tab_failed"]);
+    expect(h.state.purchase).toBe("failed");
+    h.flow.stop();
+  }
 });

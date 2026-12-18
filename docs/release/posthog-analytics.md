@@ -212,6 +212,15 @@ different surfaces, so label every insight with the definition it uses.
   carry the trigger from the corresponding opening.
 - **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
   or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
+- **Browser checkout handoff from 3.1.2.** Under existing usage sharing, Still Settings sends
+  `checkout_handoff` with only a fixed `stage` in addition to the usual event envelope.
+  `url_ready` means Still accepted a checkout response. `tab_opened` means the browser
+  created the tab. Neither proves the page loaded. `tab_failed` means no usable tab,
+  `timeout` means the creation deadline elapsed, and `slow` means a non-timeout answer
+  took at least eight seconds. A slow attempt can still open. Count each stage separately.
+  Chrome User activity and Firefox optional technicalAndInteraction cover these Still UI
+  actions. No extra hosts, identifiers, payment data, addresses or page contents are collected.
+  Keep the separate purchase-result consent checks below.
 - **Browser checkout.** `checkout_returned` reports `success` when a Settings page returns from
   a checkout it opened and Still confirms ownership and the paid result for that exact checkout.
   Other returns are `unknown`. `purchase_completed {purchase_origin: web, product: still-pro-v3}`

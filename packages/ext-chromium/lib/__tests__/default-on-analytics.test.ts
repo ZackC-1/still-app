@@ -168,11 +168,13 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
     await install(t);
     await t.send({ action: "track", name: "paywall_viewed", props: { trigger: "settings_card", where: "options" } });
     await t.send({ action: "track", name: "purchase_started", props: { purchase_origin: "web", product: "still-pro-v3" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.flushWhenReady();
-    expect(t.sent()).toEqual(expect.arrayContaining(["paywall_viewed", "purchase_started"]));
+    expect(t.sent()).toEqual(expect.arrayContaining(["paywall_viewed", "purchase_started", "checkout_handoff"]));
     await t.send({ action: "setSharing", enabled: false });
     t.fetch.mockClear();
     await t.send({ action: "track", name: "purchase_started", props: { purchase_origin: "web", product: "still-pro-v3" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.flushWhenReady();
     expect(t.fetch).not.toHaveBeenCalled();
   });
@@ -358,6 +360,7 @@ describe("V3 Firefox: follows the optional technicalAndInteraction permission", 
     const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: false });
     await install(t);
     await t.send({ action: "track", name: "opened", props: { where: "options" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.client.flush();
     expect(t.fetch).not.toHaveBeenCalled();
     expect(t.queue()).toEqual([]);

@@ -188,6 +188,9 @@ export const EVENT_SCHEMA = {
     product: ["still-pro-v3"],
     reason: ["network", "store_error", "not_allowed", "unknown"],
   },
+  checkout_handoff: {
+    stage: ["url_ready", "tab_opened", "tab_failed", "timeout", "slow"],
+  },
   checkout_returned: {
     outcome: ["success", "cancelled", "pending", "unknown"],
   },

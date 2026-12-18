@@ -105,3 +105,9 @@ describe("storeForSurface", () => {
     ]);
   });
 });
+
+it("accepts only fixed handoff stages without checkout details", () => {
+  expect(validateEvent("checkout_handoff", { stage: "timeout" })).toEqual({ stage: "timeout" });
+  expect(validateEvent("checkout_handoff", { stage: "https://example.invalid" })).toBeNull();
+  expect(validateEvent("checkout_handoff", { stage: "tab_opened", operation: "synthetic" })).toBeNull();
+});

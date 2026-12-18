@@ -275,3 +275,28 @@ describe("production Managed Payments transport", () => {
     expect(unsubscribe).toHaveBeenCalled();
   });
 });
+
+it("allows a 12s checkout and drops even a valid late response after the 25s deadline", async () => {
+  vi.useFakeTimers();
+  const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  try {
+    for (const delay of [12_000, 25_001]) {
+      const invoke = vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return { data: { checkout_url: "https://checkout.stripe.com/g/pay/cs_live_synthetic",
+          operation_id: "11111111-1111-4111-8111-111111111111", status: "session_bound" }, error: null };
+      });
+      const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,
+        { checkoutAdmission: { surface: "firefox_desktop", build: "3.1.2" } });
+      const result = port.createWebCheckout();
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(await result).toMatchObject(delay === 12_000 ? { kind: "checkout-url" } : { kind: "unavailable", timedOut: true });
+      expect(deadline).toHaveBeenLastCalledWith(25_000);
+      expect(invoke).toHaveBeenCalledOnce();
+    }
+  } finally { deadline.mockRestore(); vi.useRealTimers(); }
+});

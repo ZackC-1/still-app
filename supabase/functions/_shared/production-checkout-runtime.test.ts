@@ -293,7 +293,7 @@ Deno.test("switch redeployment refreshes a warmed checkout attribution gate in b
 // confirmation, provider call and database call one new checkout makes.
 type Composed = { runtime: ManagedCheckoutRequestDeps; counts: { auth: number; stripe: number; posts: number; revenuecat: number; sql: number };
   rpcCalls: string[]; logs: string[]; forgetOperation: () => void; committed: number[] };
-async function withComposed(options: { owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
+async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
   checkoutUrl?: () => string; lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch, originalLog = console.log;
   const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
@@ -347,7 +347,7 @@ async function withComposed(options: { owned?: boolean; confirmations?: number; 
     }
     if (url.startsWith("https://api.stripe.com")) {
       counts.stripe++;
-      if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.endsWith("/v1/account")) return respond({ object:"account",id:options.wrongMerchant ? "acct_other" : "acct_synthetic" });
       assert(operation);
       const session = { object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:HOLDER,
         metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",url:options.checkoutUrl?.() ?? CHECKOUT };
@@ -409,7 +409,8 @@ Deno.test("#612 an account that already owns Still Pro is refused before a new p
     const response = await handleProductionCheckout(await request(),c.runtime,false);
     assertEquals(response.status,409);
     assertEquals((await response.json()).error,"already_entitled");
-    assertEquals([c.counts.stripe,c.counts.posts],[0,0]);
+    // Only the merchant GET, with no customer data.
+    assertEquals([c.counts.stripe,c.counts.posts],[1,0]);
     assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
   });
 });
@@ -495,6 +496,7 @@ Deno.test("#612 create-web-checkout logs one timing line of step names and milli
     const summary = JSON.parse(lines[0]!);
     assertEquals(Object.keys(summary).sort(),["event","first_request","inner","status","steps","total_ms"]);
     assertEquals([summary.event,summary.status,typeof summary.total_ms,typeof summary.first_request],["checkout_timing",200,"number","boolean"]);
+    assertEquals(summary.inner["provider.merchant"].n,1);
     // Four top-level confirmations; the two inside the existing-purchase check are listed as inner.
     assertEquals([summary.steps["auth.confirm"].n,summary.inner["auth.confirm"].n],[4,2]);
     assertEquals([summary.steps["auth.jwt"].n,summary.steps["access.check"].n,summary.steps["provider.create"].n],[1,1,1]);
@@ -572,5 +574,13 @@ Deno.test("an open Stripe g/pay session resumes after an uncertain reply without
     const first = await (await handleProductionCheckout(await request(), c.runtime, false)).json();
     assertEquals(first.checkout_url, valid);
     assertEquals(first.status, "session_bound");
+  });
+});
+
+Deno.test("merchant mismatch leaves the operation unclaimed and retryable", async () => {
+  await withComposed({ wrongMerchant:true },async c => {
+    assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,502);
+    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.counts.posts,0);
   });
 });

@@ -222,6 +222,9 @@ export class ManagedCheckout {
     return ownership(await this.lineItems(sessionId, performance.now() + this.timeoutMs), this.config);
   }
 
+  // Check only our configured merchant. Never send a customer or operation.
+  verifyMerchant(): Promise<boolean> { return this.accountMatches(); }
+
   private async accountMatches(deadline?: number): Promise<boolean> {
     if (this.clock() < this.accountConfirmedUntil) return true;
     const account = object(await this.request("https://api.stripe.com/v1/account", { headers: this.stripeHeaders() }, false, deadline));

@@ -1107,8 +1107,8 @@ describe("observation and transport authority", () => {
 });
 
 describe("closed V3 catalogue", () => {
-  it("contains exactly 43 declared events and one canonical master producer", () => {
-    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(43);
+  it("contains exactly 44 declared events and one canonical master producer", () => {
+    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(44);
     expect(
       validateEvent("service_toggled", {
         service: "youtube",
