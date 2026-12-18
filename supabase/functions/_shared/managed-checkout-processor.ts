@@ -66,8 +66,10 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       // one-way claim already exists, so this can never dispatch another provider POST.
       const reclaim = await deps.operations.claimCreation(current.operation_id,current.holder,deps.configurationHash);
       if (!scoped(reclaim.operation,current.holder,deps) || reclaim.operation.stripe_session_id !== recovery.sessionId ||
-        reclaim.operation.paid_at !== null || ["refunded","closed_unpaid"].includes(reclaim.operation.status) || !fence.current()) return unavailable();
-      return statusResponse(reclaim.operation,{ checkout_url: recovery.checkoutUrl });
+        reclaim.operation.paid_at !== null || !["session_bound","recovery_required"].includes(reclaim.operation.status) || !fence.current()) return unavailable();
+      // A verified open Session can resume an uncertain operation. Keep the ledger
+      // unchanged and report the verified binding to clients that require session_bound.
+      return statusResponse({ ...reclaim.operation, status: "session_bound" },{ checkout_url: recovery.checkoutUrl });
     }
     if (recovery.paymentState === "payment_pending") return await confirmedStatus(fence, current);
     if (recovery.paymentState === "expired_unpaid") {

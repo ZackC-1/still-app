@@ -88,7 +88,7 @@ function freshCreationClaim(timestamp: number): boolean {
 }
 function checkoutUrl(value: unknown, id: string): value is string {
   return typeof value === "string" && value.length <= 4096 &&
-    new RegExp(`^https://checkout\\.stripe\\.com/c/pay/${id}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$`).test(value);
+    new RegExp(`^https://checkout\\.stripe\\.com/[cg]/pay/${id}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$`).test(value);
 }
 function session(value: unknown, operation: CheckoutOperation, mode: CheckoutMode, id?: string): JsonObject | null {
   const row = object(value);

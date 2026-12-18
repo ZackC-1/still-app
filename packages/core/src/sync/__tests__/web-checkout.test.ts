@@ -208,6 +208,25 @@ describe("production Managed Payments transport", () => {
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind:"observed",operationId,terminal:false });
     expect(invoke).toHaveBeenLastCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema:1,...admission,operation_id:operationId } }));
   });
+  it("accepts only the two Stripe paths for Chrome and Firefox with a bound live session", async () => {
+    for (const surface of ["chrome_desktop", "firefox_desktop"] as const) {
+      const invoke = vi.fn();
+      const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,
+        { checkoutAdmission: { surface, build: "3.1.1" } });
+      const g = url.replace("/c/pay/", "/g/pay/");
+      for (const link of [url, g + "#abc%2B"]) {
+        invoke.mockResolvedValue({ data: { operation_id: operationId, status: "session_bound", checkout_url: link } });
+        expect(await port.createWebCheckout()).toEqual({ kind: "checkout-url", url: link, operationId });
+      }
+      for (const link of [g.replace("/g/", "/x/"), g.replace("live_", "test_"),
+        g.replace(".com/", ".com.evil.test/"), g + "?redirect=other", g + "#bad/path"]) {
+        invoke.mockResolvedValue({ data: { operation_id: operationId, status: "session_bound", checkout_url: link } });
+        expect(await port.createWebCheckout()).toEqual({ kind: "unavailable" });
+      }
+      invoke.mockResolvedValue({ data: { operation_id: operationId, status: "recovery_required", checkout_url: g } });
+      expect(await port.createWebCheckout()).toEqual({ kind: "unavailable" });
+    }
+  });
   it("rejects test, legacy and lookalike URLs even with a valid operation", async () => {
     for (const checkout_url of ["https://checkout.stripe.com/c/pay/cs_test_synthetic", "https://pay.rev.cat/legacy",
       "https://checkout.stripe.com.evil.test/c/pay/cs_live_fake", url+"?redirect=other", "http://checkout.stripe.com/c/pay/cs_live_fake"]) {

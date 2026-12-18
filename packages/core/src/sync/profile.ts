@@ -259,8 +259,8 @@ function readManagedCheckoutResponse(value: unknown, sandbox: boolean, requested
   if (Object.keys(row).some(key => !["operation_id", "status", "checkout_url", "access"].includes(key)) ||
     !isAccessUUID(row.operation_id) || requestedOperation !== undefined && row.operation_id !== requestedOperation ||
     typeof row.status !== "string" || !MANAGED_CHECKOUT_STATES.has(row.status)) return null;
-  const checkoutUrl = sandbox ? /^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_test_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/
-    : /^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_live_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/;
+  const checkoutUrl = sandbox ? /^https:\/\/checkout\.stripe\.com\/[cg]\/pay\/cs_test_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/
+    : /^https:\/\/checkout\.stripe\.com\/[cg]\/pay\/cs_live_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/;
   if (Object.hasOwn(row, "checkout_url") && (row.status !== "session_bound" || typeof row.checkout_url !== "string" ||
     row.checkout_url.length > 4096 || !checkoutUrl.test(row.checkout_url))) return null;
   return { operationId: row.operation_id, status: row.status, ...(typeof row.checkout_url === "string" ? { url: row.checkout_url } : {}) };
