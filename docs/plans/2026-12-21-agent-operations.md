@@ -132,6 +132,13 @@ customer bought**.
 - Verification: a dry-run mode that validates without submitting; then one real submission when a
   version is due.
 - Dependencies: AMO credentials as environment secrets.
+- Status (21 Dec 2026): code complete on `claude/firefox-release-job`: `release-firefox.yml`
+  (`package-only`, `status`, `submit`), `scripts/release/firefox-package.mjs` (build job),
+  `firefox-release.mjs` (store job) and `firefox-amo.mjs` (AMO v5 client), with
+  `firefox-release.test.mjs` and `firefox-workflow.test.mjs` in `pnpm test:release`. `status` is the
+  read-only dry run; `submit` attaches the source in the same request that creates the version.
+  Remaining: merge, copy the public build values from `chrome-release` into `firefox-release`
+  variables, then a `package-only` and a `status` run; one real `submit` when a version is due.
 
 ### 5. Apple job
 

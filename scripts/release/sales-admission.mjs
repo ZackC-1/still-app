@@ -24,7 +24,8 @@
 // `check` runs in CI on every change (scripts/release/release.test.mjs). `live` must pass before a
 // package goes to any store: a list that is merged but not yet applied to production still refuses
 // every Buy. Every command that builds a store package asks it first and refuses: package.mjs
-// (Chrome and Firefox by hand), the Chrome release workflow before a store upload, and
+// (Chrome and Firefox by hand), the Chrome release workflow before a store upload, the Firefox
+// release workflow before a submission, and
 // apps/apple/scripts/archive.sh. `live` sends the same public question the apps send, with no
 // account, key or identifier, to the pinned production project (or to an https origin given as the
 // next argument). Only sync writes, to local release files. Nothing here talks to a store.

@@ -47,7 +47,7 @@ once a version ships.
 | V3 go-live | [V3 go-live runbook](v3-go-live-runbook.md): ordered, owner-verifiable checklist from release candidate to live in all three stores with real payments, including numbered read-backs, the open engineering gaps and the rollback map. |
 | Apple iOS/macOS + Safari | [Apple runbook](01-apple-app-store.md): submitted build provenance, free reviewer flow, legacy IAP presentation and manual release. |
 | Chrome desktop | [Chrome runbook](02-chrome-web-store.md): configured ZIP, free listing/privacy and public verification. Owner-approved, keyless upload and submission: [Chrome release workflow](chrome-publish-workflow.md). |
-| Firefox desktop | [Firefox runbook](03-firefox-amo.md): complete reproducible sources, consent declaration and publication boundary. |
+| Firefox desktop | [Firefox runbook](03-firefox-amo.md): complete reproducible sources, consent declaration and publication boundary. Agent-run upload and submission with the source attached: [Firefox release workflow](03-firefox-amo.md#releasing-a-new-version-the-firefox-release-workflow). |
 | Mobile Safari | [Mobile validation](06-mobile-blocking-validation.md): expected behavior and exact evidence boundaries. |
 | RevenueCat | [Retained infrastructure](04-revenuecat.md): identity/receipt/webhook continuity; paid gates remain disabled. |
 | Auth and reviewer access | [Account/reviewer reference](extension-purchase-deploy-checklist.md): OTP and private fixed-code configuration. |
