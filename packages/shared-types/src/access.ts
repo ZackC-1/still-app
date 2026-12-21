@@ -7,7 +7,14 @@ export type AccessKind = "paid_account" | "paid_apple_local" | "protected_local"
 export type AccessProvenance = "provider_verified" | "owner_attested_legacy_paid" | "legacy_free_verified" | "free_self_declaration";
 export const PAID_ACCESS_WINDOW_MS = 2_592_000_000;
 
-// A purchased package freezes at release. Do not derive this from future registry tiers.
+// Owner rule, 21 Dec 2026: everyone who has bought Still Pro (or the 1.x tier) gets every Pro
+// feature, including Pro features added later. Every feature marked "pro" in the feature registry
+// must be listed here; scripts/release/customer-protection.test.mjs fails otherwise.
+// Compatibility trap when adding one: an app verifies that every benefit in a signed proof is in its
+// own copy of this list (access-proof.ts), so an older app version rejects a proof naming a feature
+// it has never heard of and its paying user loses Pro. Grant a new feature only to app versions that
+// know it (or keep it out of the signed list until every supported version ships it), never by
+// signing it into proofs that older versions still read.
 export const STILL_PRO_V3_BENEFITS: readonly BenefitId[] = Object.freeze([
   "facebook.sponsored", "facebook.stories", "facebook.videos",
   "instagram.explore", "instagram.stories", "instagram.suggested", "instagram.threads",

@@ -138,8 +138,8 @@ with the code that proves it whenever practical.
   must never gate the free outcome. Both paid-tier flags remain disabled in shipped 2.x builds;
   preserve RevenueCat identity, historical entitlements, and purchase infrastructure.
 - Everyone who has already bought Still (Still Pro, or the 1.x paid tier, which restores as Still Pro
-  on sign-in) keeps lifetime access to all of the Still Pro features, whatever new pricing models
-  are added. No Pro feature may be removed from what a past buyer gets; tests in
+  on sign-in) keeps lifetime access to all of the Still Pro features, including Pro features added later,
+  whatever new pricing models are added. No Pro feature may be removed from what a past buyer gets; tests in
   `scripts/release/customer-protection.test.mjs` fail if one is. No job or agent may delete, archive, rename, remap or
   unmap a product, price or entitlement that a past purchase depends on, or take away an access
   right. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and

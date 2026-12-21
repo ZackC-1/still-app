@@ -5,7 +5,8 @@
     "No job may delete, archive, rename, remap or unmap anything listed here, or revoke an access right. New plans map onto an existing benefit and are appended here in the same change.",
     "Identifiers only. This repository is public: never add prices, counts, revenue, customer data or secrets.",
     "Checked by scripts/release/customer-protection.mjs (see its header for the plan shape).",
-    "Owner rule, 21 Dec 2026 (restated): everyone who has already bought keeps lifetime access to all of the Still Pro features. pro_features lists every Pro feature; none may ever be removed from what a past buyer gets."
+    "Owner rule, 21 Dec 2026 (restated): everyone who has already bought keeps lifetime access to all of the Still Pro features. pro_features lists every Pro feature; none may ever be removed from what a past buyer gets.",
+    "Owner, 21 Dec 2026: past buyers also get every Pro feature added in the future. Add each new Pro feature to pro_features and to STILL_PRO_V3_BENEFITS (see the compatibility note in packages/shared-types/src/access.ts)."
   ],
   "schema_version": 1,
   "benefits": [
