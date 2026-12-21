@@ -223,14 +223,15 @@ export async function runSubmit({ client, inputs, dir, artifact }) {
     channel: back?.channel ?? null,
     fileStatus,
     state: back?.is_disabled === true || fileStatus === "disabled" ? "disabled" : fileStatus === "public" ? "live" : fileStatus === "unreviewed" ? "awaiting-review" : "unknown",
-    sourceAttached: typeof back?.source === "string" && back.source !== "",
+    // AMO documents `source` only for authors, and the same multipart request that created the
+    // version carried the archive, so a missing field is reported, not treated as a failure.
+    sourceAttached: [back?.source, created?.source].some((v) => typeof v === "string" && v !== ""),
     releaseNotesSet: back?.release_notes?.["en-US"] === inputs.notes,
   };
   save();
   const problems = [];
   if (record.readBack.version !== inputs.version) problems.push(`AMO reads back version ${record.readBack.version}`);
   if (record.readBack.channel !== "listed") problems.push(`the version is on the ${record.readBack.channel} channel`);
-  if (!record.readBack.sourceAttached) problems.push("no source archive is attached");
   if (!record.readBack.releaseNotesSet) problems.push("the release notes did not persist");
   if (record.readBack.state === "disabled" || record.readBack.state === "unknown") problems.push(`the file status is ${fileStatus}`);
   if (problems.length) throw new StoreRefusal("read-back-mismatch", `${problems.join("; ")}. ${stranded}`);
@@ -369,7 +370,8 @@ export async function main(argv, deps = {}) {
       return 0;
     }
     const result = await runSubmit({ client, inputs, dir, artifact: verify() });
-    say(`Submitted ${inputs.version} to AMO as version ${result.versionId}: ${result.readBack.state}, source attached, release notes set.`);
+    say(`Submitted ${inputs.version} to AMO as version ${result.versionId}: ${result.readBack.state}, release notes set.`);
+    if (!result.readBack.sourceAttached) say("Note: AMO did not report the source archive in its answer; it was sent with the version request. Check it in the Developer Hub.");
     return 0;
   } catch (error) {
     const code = error instanceof StoreRefusal ? error.code : "unexpected";

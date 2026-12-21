@@ -397,8 +397,8 @@ test("an invalid, unfinished or mismatched upload never creates a version", asyn
   assert.equal(state.created, false);
 });
 
-test("a read-back without the source or the notes, or a failed notes edit, fails loudly and says not to resubmit", async () => {
-  for (const readBack of [{ source: null }, { release_notes: { "en-US": "something else" } }, { channel: "unlisted" }, { file: { status: "disabled" } }]) {
+test("a read-back without the notes, on the wrong channel or disabled, or a failed notes edit, fails loudly and says not to resubmit", async () => {
+  for (const readBack of [{ release_notes: { "en-US": "something else" } }, { channel: "unlisted" }, { file: { status: "disabled" } }]) {
     const { dir, digest, sourceDigest } = stagedPackage();
     writeFileSync(join(dir, "status.json"), JSON.stringify({ action: "proceed" }));
     const io = capture();
@@ -646,4 +646,13 @@ test("a Firefox submission is refused unless production's live sales policy admi
   assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve({ ...policy, salesEnabled: false }), only), ["sales are off at revision 7"]);
   assert.deepEqual(await liveSalesProblems("https://project.example", versions, serve({}, 503), only), ["the policy function answered 503"]);
   assert.throws(() => onlyOption(["--only", "firefox_android=3.2.0"]), /selling surface/, "Firefox for Android is not a selling surface");
+});
+
+test("a read-back that omits the source field still succeeds and prints a note to check the Developer Hub", async () => {
+  const { dir, digest, sourceDigest } = stagedPackage();
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ action: "proceed" }));
+  const io = capture();
+  const routes = submitRoutes({ readBack: { source: null } }).routes;
+  assert.equal(await main(["submit", "--dir", dir], { env: storeEnv("submit", digest, sourceDigest), fetchImpl: fakeAmo(routes, { allowWrites: true }).fetchImpl, root: fakeRoot(), clientOptions, ...io.deps }), 0);
+  assert.match(io.text(), /did not report the source archive/);
 });
