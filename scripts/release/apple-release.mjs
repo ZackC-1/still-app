@@ -41,7 +41,6 @@ import {
   createAscClient,
   decideSubmission,
   decideVersion,
-  EDITABLE_STATES,
   makeToken,
   OPEN_SUBMISSION_STATES,
   pickBuild,
@@ -51,6 +50,8 @@ import {
   redact,
   releasePlan,
   SALES_SURFACE,
+  SENT_STATES,
+  SENT_SUBMISSION_STATES,
   summarizeBuild,
   summarizeIap,
   summarizeSubmission,
@@ -259,8 +260,10 @@ export async function planSubmit({ client, inputs }) {
     if (decision.action !== "done") {
       const draft = submissions.find((s) => s.platform === platform && s.state === "READY_FOR_REVIEW" && !s.submittedDate);
       const itemsBySubmission = {};
-      if (draft) itemsBySubmission[draft.id] = (await client.list(`/v1/reviewSubmissions/${draft.id}/items`, { limit: 50 })).data;
-      submission = decideSubmission({ submissions, itemsBySubmission, versionId: decision.version?.id ?? null, platform });
+      // include=appStoreVersion is the documented way to see which version an item holds; an item
+      // without that linkage holds something else, and the draft is then refused.
+      if (draft) itemsBySubmission[draft.id] = (await client.list(`/v1/reviewSubmissions/${draft.id}/items`, { include: "appStoreVersion", limit: 50 })).data;
+      submission = decideSubmission({ submissions, itemsBySubmission, versionId: decision.version?.id ?? null, platform, mustHoldVersion: decision.action === "send" });
     }
     plans.push({ platform, build, decision, submission, release: releasePlan(platform, inputs.macRelease) });
   }
@@ -269,11 +272,19 @@ export async function planSubmit({ client, inputs }) {
 
 const ref = (type, id) => ({ data: { type, id } });
 
-/** Create or update the version, attach the build, set notes and release, submit; then read back. */
+/**
+ * Create or update the version, attach the build, set notes and release, submit; then read back.
+ * A version already in an unsent submission (action "send") is not edited: its notes, release type
+ * and phased release must already match, or the run stops before any write.
+ */
 async function applyPlatform({ client, inputs, plan, record }) {
   const { platform, build, release } = plan;
+  const sendOnly = plan.decision.action === "send";
+  const differs = (what) => new AppleRefusal("ready-version-differs", `${platform} ${inputs.version} is waiting to be sent for review with a different ${what}. Nothing was changed: send or edit it in App Store Connect, or run again with the same inputs.`);
   let versionId = plan.decision.version?.id ?? null;
-  if (plan.decision.action === "create") {
+  if (sendOnly) {
+    if (plan.decision.version.releaseType !== release.releaseType) throw differs("release type");
+  } else if (plan.decision.action === "create") {
     const created = await client.post("/v1/appStoreVersions", {
       data: {
         type: "appStoreVersions",
@@ -298,6 +309,7 @@ async function applyPlatform({ client, inputs, plan, record }) {
 
   const { data: localizations } = await client.list(`/v1/appStoreVersions/${versionId}/appStoreVersionLocalizations`, { limit: 200 });
   if (!localizations.length) throw new AppleRefusal("no-localizations", `${platform} ${inputs.version} has no localizations to hold the release notes`);
+  if (sendOnly && localizations.some((loc) => loc.attributes?.whatsNew !== inputs.notes)) throw differs("What's New text");
   let notesSet = 0;
   for (const loc of localizations) {
     if (loc.attributes?.whatsNew === inputs.notes) continue;
@@ -315,6 +327,7 @@ async function applyPlatform({ client, inputs, plan, record }) {
       if (!(error instanceof AppleRefusal && / answered 404/.test(error.message))) throw error;
     }
     if (!phased) {
+      if (sendOnly) throw differs("phased release (none is set)");
       await client.post("/v1/appStoreVersionPhasedReleases", {
         data: { type: "appStoreVersionPhasedReleases", attributes: { phasedReleaseState: "INACTIVE" }, relationships: { appStoreVersion: ref("appStoreVersions", versionId) } },
       });
@@ -351,11 +364,12 @@ async function readBack({ client, inputs, platform, versionId, submissionId, bui
   const v = await client.get(`/v1/appStoreVersions/${versionId}`, { include: "build" });
   const version = summarizeVersion(v.data, v.included ?? []);
   const submission = submissionId ? summarizeSubmission((await client.get(`/v1/reviewSubmissions/${submissionId}`)).data) : null;
+  // Only a version Apple has received (or approved) is a success; READY_FOR_REVIEW means not yet sent.
   const ok =
     version.buildId === buildId &&
     version.versionString === inputs.version &&
-    !EDITABLE_STATES.includes(version.state) &&
-    (submission === null || submission.state !== "READY_FOR_REVIEW");
+    SENT_STATES.includes(version.state) &&
+    (submission === null || SENT_SUBMISSION_STATES.includes(submission.state));
   return { platform, versionState: version.state, buildNumber: version.buildNumber, releaseType: version.releaseType, submissionState: submission?.state ?? null, ok };
 }
 

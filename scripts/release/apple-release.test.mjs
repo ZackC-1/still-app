@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { checkEnvironmentProtection } from "./chrome-release.mjs";
 import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, keyPath, main } from "./apple-release.mjs";
-import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decodeSubmissionItemId, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
+import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decideVersion, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
 
 const { privateKey: KEY_OBJECT, publicKey: PUBLIC_KEY } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const PRIVATE_KEY = KEY_OBJECT.export({ format: "pem", type: "pkcs8" }).toString();
@@ -71,7 +71,7 @@ const template = (method, path) =>
  * A small, stateful App Store Connect. It answers the documented paths with documented fields and
  * enforces "one open version per platform". `calls` records every request.
  */
-function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true } = {}) {
+function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false } = {}) {
   const state = {
     builds: builds ?? [
       { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
@@ -90,6 +90,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       { surface: "apple_macos_host", build: VERSION },
     ],
     salesEnabled,
+    failSubmitOnce,
     environment: {
       name: "apple-release",
       id: 42,
@@ -155,14 +156,30 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     }
     let m;
     if ((m = /^\/v1\/reviewSubmissions\/([^/]+)\/items$/.exec(path)) && method === "GET") {
+      // Relationship linkage appears only for the relationships asked for in include, as Apple serves it.
       const s = state.submissions.find((x) => x.id === m[1]);
-      return json(200, { data: s.items.map((i) => ({ type: "reviewSubmissionItems", id: Buffer.from(`${s.id}|${i.typeCode}|${i.entityId}`).toString("base64") })) });
+      const asked = list(q, "include") ?? [];
+      const kinds = { 6: ["appStoreVersion", "appStoreVersions"], 17: ["inAppPurchaseVersion", "inAppPurchaseVersions"] };
+      const data = s.items.map((i, n) => {
+        const [name, type] = kinds[i.typeCode];
+        return {
+          type: "reviewSubmissionItems",
+          id: i.opaque ? `opaque-item-${n}` : Buffer.from(`${s.id}|${i.typeCode}|${i.entityId}`).toString("base64"),
+          attributes: { state: "READY_FOR_REVIEW" },
+          relationships: asked.includes(name) ? { [name]: { data: { type, id: i.entityId } } } : {},
+        };
+      });
+      return json(200, { data });
     }
     if ((m = /^\/v1\/reviewSubmissions\/([^/]+)$/.exec(path))) {
       const s = state.submissions.find((x) => x.id === m[1]);
       if (method === "GET") return json(200, { data: submissionResource(s) });
       if (method === "PATCH") {
         assert.deepEqual(body, { data: { type: "reviewSubmissions", id: s.id, attributes: { submitted: true } } });
+        if (state.failSubmitOnce) {
+          state.failSubmitOnce = false;
+          return json(500, { errors: [{ code: "UNEXPECTED_ERROR", title: "try again" }] });
+        }
         s.state = "WAITING_FOR_REVIEW";
         s.submittedDate = "2026-12-21T12:00:00Z";
         for (const item of s.items) {
@@ -175,7 +192,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     if (method === "POST" && path === "/v1/appStoreVersions") {
       const { attributes, relationships } = body.data;
       assert.equal(relationships.app.data.id, APP.id);
-      if (state.versions.some((v) => v.platform === attributes.platform && ["PREPARE_FOR_SUBMISSION", "WAITING_FOR_REVIEW"].includes(v.state))) return json(409, { errors: [{ code: "STATE_ERROR", title: "open version" }] });
+      if (state.versions.some((v) => v.platform === attributes.platform && ["PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW"].includes(v.state))) return json(409, { errors: [{ code: "STATE_ERROR", title: "open version" }] });
       const v = { id: `ver-${attributes.platform}-${++counter}`, platform: attributes.platform, versionString: attributes.versionString, state: "PREPARE_FOR_SUBMISSION", releaseType: attributes.releaseType, buildId: relationships.build?.data?.id ?? null };
       state.versions.push(v);
       state.builds.find((b) => b.id === v.buildId).appStoreVersionId = v.id;
@@ -223,6 +240,8 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       const s = state.submissions.find((x) => x.id === body.data.relationships.reviewSubmission.data.id);
       s.items.push({ typeCode: 6, entityId: body.data.relationships.appStoreVersion.data.id });
       s.versionForReview = body.data.relationships.appStoreVersion.data.id;
+      // Apple: added to a submission, not yet sent.
+      state.versions.find((v) => v.id === s.versionForReview).state = "READY_FOR_REVIEW";
       return json(201, { data: { type: "reviewSubmissionItems", id: "item-new" } });
     }
     return json(404, { errors: [{ code: "NOT_FOUND", title: `no fake for ${method} ${path}` }] });
@@ -497,6 +516,55 @@ test("submit reuses an empty unsubmitted draft submission, and refuses one that 
   assert.equal(split.writes().length, 0);
 });
 
+test("a send that failed leaves the version READY_FOR_REVIEW; the rerun sends that draft, and only a sent version reads back green", async () => {
+  const world = makeWorld({ failSubmitOnce: true });
+  const first = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world });
+  assert.equal(first.code, 1);
+  assert.match(first.err, /STOP \(asc-error\)/);
+  const [draft] = world.state.submissions;
+  assert.deepEqual([world.state.versions[0].state, draft.state, draft.submittedDate], ["READY_FOR_REVIEW", "READY_FOR_REVIEW", null]);
+
+  const before = world.writes().length;
+  const dir = workDir();
+  const again = await run(["submit", "--dir", dir], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(world.writes().slice(before).map((c) => `${c.method} ${c.path}`), [`PATCH /v1/reviewSubmissions/${draft.id}`], "the rerun only sends the draft");
+  const items = world.ascCalls().find((c) => c.path === `/v1/reviewSubmissions/${draft.id}/items`);
+  assert.equal(items.query.include, "appStoreVersion");
+  const record = JSON.parse(readFileSync(join(dir, "submit.json"), "utf8"));
+  assert.deepEqual([record.platforms[0].action, record.platforms[0].readBack.versionState, record.platforms[0].readBack.submissionState], ["send", "WAITING_FOR_REVIEW", "WAITING_FOR_REVIEW"]);
+});
+
+test("a READY_FOR_REVIEW version is refused, with no write, when no draft holds it or its notes differ", async () => {
+  const ready = () => ({
+    versions: [{ id: "ver-ios", platform: "IOS", versionString: VERSION, state: "READY_FOR_REVIEW", releaseType: "AFTER_APPROVAL", buildId: "build-ios-18" }],
+    builds: [{ id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: "ver-ios" }],
+  });
+  // No unsent submission at all: before, this read back as done with nothing sent.
+  const orphan = makeWorld(ready());
+  const refused = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: orphan });
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.err, /STOP \(ready-version-without-draft\)/);
+  assert.equal(orphan.writes().length, 0);
+
+  const differs = makeWorld({ ...ready(), submissions: [{ id: "sub-draft", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, versionForReview: "ver-ios", items: [{ typeCode: 6, entityId: "ver-ios" }] }] });
+  differs.state.phased["ver-ios"] = "INACTIVE";
+  const stopped = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: differs });
+  assert.equal(stopped.code, 1, stopped.out);
+  assert.match(stopped.err, /STOP \(ready-version-differs\)/);
+  assert.equal(differs.writes().length, 0);
+});
+
+test("a new version never reuses a draft holding an item that is not proven to be it", async () => {
+  // One purchase item whose id does not decode: before, this draft was reused as if it held the
+  // version, the version item was never added and the purchase was sent alone.
+  const world = makeWorld({ submissions: [{ id: "sub-iap", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, items: [{ typeCode: 17, entityId: "iap-pro", opaque: true }] }] });
+  const result = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world });
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.err, /STOP \(draft-submission-has-other-items\)/);
+  assert.equal(world.writes().length, 0);
+});
+
 const refusalCases = [
   ["a version the production sales list does not admit", { policyBuilds: [{ surface: "apple_mobile_host", build: "3.1.0" }] }, "sales-not-admitted", { noAsc: true }],
   ["sales switched off", { salesEnabled: false }, "sales-not-admitted", { noAsc: true }],
@@ -601,13 +669,38 @@ test("a read-only client refuses every write, and no client sends a write outsid
   checkWrite("PATCH", "/v1/appStoreVersionLocalizations/x", { data: { type: "appStoreVersionLocalizations", id: "x", attributes: { whatsNew: "A lower price and fewer bugs." } } });
 });
 
-test("submission item ids decode as observed, and anything else reads as unknown", () => {
-  assert.deepEqual(decodeSubmissionItemId(Buffer.from("sub|6|ver").toString("base64")), { submissionId: "sub", typeCode: 6, entityId: "ver" });
-  assert.equal(decodeSubmissionItemId("not-base64-at-all"), null);
-  assert.throws(
-    () => decideSubmission({ submissions: [{ id: "s", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, versionForReviewId: null }], itemsBySubmission: { s: [{ id: "opaque" }] }, versionId: "v", platform: "IOS" }),
-    (e) => e.code === "draft-submission-has-other-items",
-  );
+test("a draft is reused only when proven empty or holding exactly this version, read from the documented relationship", () => {
+  const draft = (extra = {}) => ({ id: "s", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, versionForReviewId: null, ...extra });
+  const versionItem = (id) => ({ type: "reviewSubmissionItems", id: "opaque", relationships: { appStoreVersion: { data: { type: "appStoreVersions", id } } } });
+  const purchaseItem = { type: "reviewSubmissionItems", id: "opaque", relationships: { inAppPurchaseVersion: { data: { type: "inAppPurchaseVersions", id: "p" } } } };
+  const decide = (items, versionId, extra = {}, options = {}) => decideSubmission({ submissions: [draft(extra)], itemsBySubmission: { s: items }, versionId, platform: "IOS", ...options });
+  const refusesWith = (code) => (e) => e instanceof AppleRefusal && e.code === code;
+  // A new version (no id yet): only an empty draft. Before, a null versionForReviewId "matched" the null id
+  // and an item whose id did not decode was taken for this version, so someone else's item was sent.
+  assert.deepEqual(decide([], null).hasVersion, false);
+  assert.throws(() => decide([{ id: "opaque" }], null), refusesWith("draft-submission-has-other-items"));
+  assert.throws(() => decide([purchaseItem], null), refusesWith("draft-submission-has-other-items"));
+  assert.throws(() => decide([versionItem("v")], null), refusesWith("draft-submission-has-other-items"));
+  assert.throws(() => decide([], null, { versionForReviewId: "v-other" }), refusesWith("draft-submission-has-other-items"));
+  // An existing version: empty, or exactly this version.
+  assert.equal(decide([], "v").hasVersion, false);
+  assert.equal(decide([versionItem("v")], "v").hasVersion, true);
+  assert.equal(decide([versionItem("v")], "v", { versionForReviewId: "v" }).hasVersion, true);
+  assert.throws(() => decide([versionItem("v-other")], "v"), refusesWith("draft-submission-has-other-items"));
+  assert.throws(() => decide([{ id: Buffer.from("s|6|v").toString("base64") }], "v"), refusesWith("draft-submission-has-other-items"), "an undocumented id is not proof");
+  assert.throws(() => decide([versionItem("v"), purchaseItem], "v"), refusesWith("draft-submission-has-other-items"));
+  // A version already READY_FOR_REVIEW must be in the draft.
+  assert.throws(() => decide([], "v", {}, { mustHoldVersion: true }), refusesWith("ready-version-without-draft"));
+  assert.throws(() => decideSubmission({ submissions: [], itemsBySubmission: {}, versionId: "v", platform: "IOS", mustHoldVersion: true }), refusesWith("ready-version-without-draft"));
+  assert.equal(decide([versionItem("v")], "v", {}, { mustHoldVersion: true }).hasVersion, true);
+});
+
+test("READY_FOR_REVIEW is not done: it is sent when it holds this build, and refused with another build", () => {
+  const version = { id: "v", versionString: VERSION, state: "READY_FOR_REVIEW", buildId: "b", buildNumber: BUILD };
+  assert.equal(decideVersion({ versions: [version], versionString: VERSION, buildId: "b", platform: "IOS" }).action, "send");
+  assert.throws(() => decideVersion({ versions: [version], versionString: VERSION, buildId: "b2", platform: "IOS" }), (e) => e.code === "version-has-other-build");
+  for (const state of ["WAITING_FOR_REVIEW", "IN_REVIEW", "WAITING_FOR_EXPORT_COMPLIANCE", "PENDING_DEVELOPER_RELEASE", "READY_FOR_DISTRIBUTION", "READY_FOR_SALE"])
+    assert.equal(decideVersion({ versions: [{ ...version, state }], versionString: VERSION, buildId: "b", platform: "IOS" }).action, "done", state);
 });
 
 // ── Build check and experimental upload ─────────────────────────────────────────────────────────

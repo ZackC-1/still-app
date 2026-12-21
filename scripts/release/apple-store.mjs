@@ -25,13 +25,23 @@ export const MAX_TOKEN_SECONDS = 1200;
 export const TOKEN_SECONDS = 900;
 export const AUDIENCE = "appstoreconnect-v1";
 
-// Version states (AppVersionState). A version in an editable state can take a new build and notes.
+// Version states, as Apple's AppVersionState enum names them (the deprecated appStoreState, read only
+// when appVersionState is absent, uses AppStoreVersionState names; both are listed where they differ).
+// A version in an editable state can take a new build and notes.
 export const EDITABLE_STATES = Object.freeze(["PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"]);
-// Already handed to Apple: a rerun with the same build reports it, a different build refuses.
-export const SUBMITTED_STATES = Object.freeze(["WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_REVIEW", "WAITING_FOR_EXPORT_COMPLIANCE"]);
-export const APPROVED_STATES = Object.freeze(["PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE", "ACCEPTED", "PROCESSING_FOR_DISTRIBUTION", "READY_FOR_DISTRIBUTION"]);
+// Added to a review submission that has not been sent. Apple: you "indicated that you intend to submit
+// it for review, but haven't submitted it yet" (App Store Connect Help, App and submission statuses).
+// Nothing has reached App Review, so it is never "done".
+export const READY_STATE = "READY_FOR_REVIEW";
+// Handed to Apple: a rerun with the same build reports it, a different build refuses.
+export const SUBMITTED_STATES = Object.freeze(["WAITING_FOR_REVIEW", "IN_REVIEW", "WAITING_FOR_EXPORT_COMPLIANCE"]);
+export const APPROVED_STATES = Object.freeze(["PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE", "ACCEPTED", "PROCESSING_FOR_DISTRIBUTION", "READY_FOR_DISTRIBUTION", "PROCESSING_FOR_APP_STORE", "READY_FOR_SALE"]);
+// The only version states a finished submit may read back as.
+export const SENT_STATES = Object.freeze([...SUBMITTED_STATES, ...APPROVED_STATES]);
 // ReviewSubmission.Attributes.state values that mean the submission is still open.
 export const OPEN_SUBMISSION_STATES = Object.freeze(["READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "CANCELING", "COMPLETING"]);
+// ReviewSubmission states once sent to Apple, not rejected and not being canceled.
+export const SENT_SUBMISSION_STATES = Object.freeze(["WAITING_FOR_REVIEW", "IN_REVIEW", "COMPLETING", "COMPLETE"]);
 export const WHATS_NEW_MAX = 4000;
 
 export class AppleRefusal extends Error {
@@ -263,19 +273,11 @@ export function summarizeSubmission(submission) {
 }
 
 /**
- * A review submission item id has been observed to be base64 of "<submissionId>|<typeCode>|<entityId>",
- * with type code 6 for an app store version and 17 for an in-app purchase (docs/solutions/integration-issues/
- * asc-submission-silently-omits-first-iap.md). Apple does not document it, so a failure to decode is "unknown".
+ * The app store version a review submission item holds, read from its documented `appStoreVersion`
+ * relationship (List the Items in a Review Submission, with include=appStoreVersion). null when the
+ * item holds something else (a purchase, an event, a custom product page) or the linkage is absent.
  */
-export function decodeSubmissionItemId(id) {
-  try {
-    const parts = Buffer.from(String(id), "base64").toString("utf8").split("|");
-    if (parts.length !== 3 || !/^\d+$/.test(parts[1])) return null;
-    return { submissionId: parts[0], typeCode: Number(parts[1]), entityId: parts[2] };
-  } catch {
-    return null;
-  }
-}
+export const itemVersionId = (item) => relId(item, "appStoreVersion");
 
 /** Exactly one in-app purchase with this product id, or a refusal. */
 export function pickIap(iaps, productId) {
@@ -299,20 +301,24 @@ export function pickBuild({ builds, included, versionString, buildNumber, platfo
  * Decide what to do with the versions of one platform, before any write:
  *   { action: "create" }                         no version with this string, and nothing else open
  *   { action: "update", version }                an editable version with this string
+ *   { action: "send", version }                  this version and build sit in an unsent submission
+ *                                                (READY_FOR_REVIEW), for example after a failed send
  *   { action: "done", version, note }            already submitted or approved with this build
  * Throws AppleRefusal on anything ambiguous.
  */
 export function decideVersion({ versions, versionString, buildId, platform }) {
   const same = versions.filter((v) => v.versionString === versionString);
   if (same.length > 1) throw new AppleRefusal("version-ambiguous", `${same.length} ${platform} versions are named ${versionString}`);
-  const others = versions.filter((v) => v.versionString !== versionString && (EDITABLE_STATES.includes(v.state) || SUBMITTED_STATES.includes(v.state) || v.state === "PENDING_DEVELOPER_RELEASE" || v.state === "PENDING_APPLE_RELEASE"));
+  const others = versions.filter((v) => v.versionString !== versionString && (EDITABLE_STATES.includes(v.state) || v.state === READY_STATE || SUBMITTED_STATES.includes(v.state) || v.state === "PENDING_DEVELOPER_RELEASE" || v.state === "PENDING_APPLE_RELEASE"));
   if (same.length === 1) {
     const [version] = same;
-    if (EDITABLE_STATES.includes(version.state)) {
+    if (EDITABLE_STATES.includes(version.state) || version.state === READY_STATE) {
       if (others.length) throw new AppleRefusal("other-version-open", `${platform} ${others[0].versionString} is also open (${others[0].state}); resolve it in App Store Connect first`);
-      return { action: "update", version };
+      if (EDITABLE_STATES.includes(version.state)) return { action: "update", version };
+      if (version.buildId !== buildId) throw new AppleRefusal("version-has-other-build", `${platform} ${versionString} is waiting to be sent for review with build ${version.buildNumber ?? "unknown"}, not the requested build. Nothing was changed.`);
+      return { action: "send", version };
     }
-    if (SUBMITTED_STATES.includes(version.state) || APPROVED_STATES.includes(version.state)) {
+    if (SENT_STATES.includes(version.state)) {
       if (version.buildId !== buildId) throw new AppleRefusal("version-has-other-build", `${platform} ${versionString} is ${version.state} with build ${version.buildNumber ?? "unknown"}, not the requested build. Nothing was changed.`);
       return { action: "done", version, note: `${platform} ${versionString} is already ${version.state} with this build` };
     }
@@ -325,24 +331,34 @@ export function decideVersion({ versions, versionString, buildId, platform }) {
 /**
  * Decide which review submission to use for one platform:
  *   { action: "create" } | { action: "reuse", submission, hasVersion }
- * Only an unsubmitted draft (READY_FOR_REVIEW, no submittedDate) that is empty, or holds exactly this
- * version and nothing else, is reused. Any other open submission refuses: it may hold the in-app
- * purchase or another item (the July 2026 split submission).
+ * Only an unsubmitted draft (READY_FOR_REVIEW, no submittedDate) is reused, and only when it is proven
+ * empty, or holds exactly one item that is this version (versionId, never null) and nothing else.
+ * `items` are Apple's item resources read with include=appStoreVersion. Any other open submission
+ * refuses: it may hold the in-app purchase or another item (the July 2026 split submission).
+ * `mustHoldVersion` (a version already READY_FOR_REVIEW) accepts only the draft that holds it.
  */
-export function decideSubmission({ submissions, itemsBySubmission, versionId, platform }) {
+export function decideSubmission({ submissions, itemsBySubmission, versionId, platform, mustHoldVersion = false }) {
   const open = submissions.filter((s) => s.platform === platform && OPEN_SUBMISSION_STATES.includes(s.state));
-  if (!open.length) return { action: "create" };
+  const noDraft = () => new AppleRefusal("ready-version-without-draft", `${platform} version is waiting to be sent for review, but no unsent review submission holds only it. Open App Store Connect and decide; nothing was changed.`);
+  if (!open.length) {
+    if (mustHoldVersion) throw noDraft();
+    return { action: "create" };
+  }
   if (open.length > 1) throw new AppleRefusal("submission-ambiguous", `${open.length} ${platform} review submissions are open; resolve them in App Store Connect first`);
   const [submission] = open;
   if (submission.state !== "READY_FOR_REVIEW" || submission.submittedDate)
     throw new AppleRefusal("submission-open", `A ${platform} review submission is already ${submission.state}; nothing was changed`);
   const items = itemsBySubmission[submission.id] ?? [];
-  const decoded = items.map((item) => decodeSubmissionItemId(item.id));
-  const isOurs = (d) => d?.typeCode === 6 && d.entityId === versionId;
-  if (items.length === 0 && !submission.versionForReviewId) return { action: "reuse", submission, hasVersion: false };
-  if (items.length === 1 && (submission.versionForReviewId === versionId || isOurs(decoded[0])) && (decoded[0] === null || isOurs(decoded[0])))
-    return { action: "reuse", submission, hasVersion: true };
-  throw new AppleRefusal("draft-submission-has-other-items", `An unsubmitted ${platform} review submission holds ${items.length} other item(s), possibly the in-app purchase. Open it in App Store Connect and decide; nothing was changed.`);
+  const forReview = submission.versionForReviewId ?? null;
+  const othersRefusal = () => new AppleRefusal("draft-submission-has-other-items", `An unsubmitted ${platform} review submission holds ${items.length} item(s) that are not only this version, possibly the in-app purchase. Open it in App Store Connect and decide; nothing was changed.`);
+  if (forReview !== null && forReview !== versionId) throw othersRefusal();
+  if (items.length === 0 && forReview === null) {
+    if (mustHoldVersion) throw noDraft();
+    return { action: "reuse", submission, hasVersion: false };
+  }
+  if (versionId !== null && items.length === 1 && itemVersionId(items[0]) === versionId) return { action: "reuse", submission, hasVersion: true };
+  if (mustHoldVersion && items.length === 0) throw noDraft();
+  throw othersRefusal();
 }
 
 /** The release attributes per platform: iOS releases in phases after approval; Mac as asked. */

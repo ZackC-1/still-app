@@ -151,8 +151,9 @@ It stops, before any App Store Connect write, unless all of these hold:
 5. Exactly one build with that number and version exists per platform, it is `VALID`, and it has
    not expired.
 6. The platform has no other open version, and no open review submission other than an empty draft
-   or a draft that holds only this version. A draft holding anything else (for example the purchase)
-   stops the run.
+   or a draft that holds only this version. Which version an item holds is read from the documented
+   `appStoreVersion` relationship (`include=appStoreVersion`); a new version reuses only a draft that
+   is proven empty. A draft holding anything else (for example the purchase) stops the run.
 
 Then, per platform: it creates the version (or reuses the editable one with this version string),
 attaches the build, sets What's New in every existing language, sets the release (iPhone and iPad:
@@ -162,7 +163,15 @@ version state, the attached build and the submission state, and checks that `sti
 `APPROVED`.
 
 A rerun is safe: a platform already waiting for review with the same build is reported and left
-alone; one with a different build stops the run. The job never changes an in-app purchase, a price
+alone; one with a different build stops the run. A version in `READY_FOR_REVIEW` has been added to a
+draft submission but not sent (Apple's [status reference](https://developer.apple.com/help/app-store-connect/reference/app-and-submission-statuses)),
+for example when the final send failed. A rerun with the same inputs sends that draft and changes
+nothing else; different notes, release type or build stop it. The run passes only when the version
+reads back as received or approved by Apple (`WAITING_FOR_REVIEW`, `IN_REVIEW`,
+`WAITING_FOR_EXPORT_COMPLIANCE`, `PENDING_DEVELOPER_RELEASE`, `PENDING_APPLE_RELEASE`, `ACCEPTED`,
+`PROCESSING_FOR_DISTRIBUTION`, `READY_FOR_DISTRIBUTION`). A partial run (iPhone and iPad submitted,
+Mac failed) is recovered by running `submit` again with the same inputs: the submitted platform is
+reported and left alone, and the Mac continues. The job never changes an in-app purchase, a price
 or availability (the client refuses those writes), never touches `still_sync`, never cancels a
 review, never releases an approved version and never retries a write. Manual release of an approved
 Mac version, and pausing a phased release, stay in App Store Connect.
@@ -218,9 +227,10 @@ the token follows [Generating Tokens for API Requests](https://developer.apple.c
 | `POST /v1/reviewSubmissionItems` | [Create a Review Submission Item](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-reviewsubmissionitems) |
 | `PATCH /v1/reviewSubmissions/{id}` (`submitted: true`) | [Modify a Review Submission](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-reviewsubmissions-_id_) |
 
-Two details rest on observation rather than Apple's reference: a review submission item id decodes as
-`<submission>|<type code>|<entity>` (6 = version, 17 = purchase), used only to tell whether a draft
-holds anything else; and whether Apple fills `appStoreVersionForReview` on an unsubmitted draft.
+One detail rests on observation rather than Apple's reference: whether Apple fills
+`appStoreVersionForReview` on an unsubmitted draft. The job only uses it to refuse a draft that names
+another version. The item id's observed encoding (`<submission>|<type code>|<entity>`) is no longer
+read.
 
 ## Historical Apple procedures
 
