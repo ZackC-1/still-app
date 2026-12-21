@@ -150,12 +150,16 @@ export async function readProtection({ fetchImpl, env }) {
   return checkEnvironmentProtection({ environment: environment.json ?? null, branches }, EXPECTED.environment, { requireMainOnly: true });
 }
 
-/** Refuse unless production sells this version on the Apple surfaces asked for (the sales-admission live check). */
+/**
+ * Refuse unless production sells this version on the Apple surfaces asked for (the sales-admission
+ * live check). Always asked, whatever version.json's paidTier says: Apple sells still_pro_v3 in every
+ * shipped Apple version, so an unlisted version has every Buy refused.
+ */
 export async function assertSales({ inputs, versions, fetchImpl }) {
   const required = inputs.platforms.map((platform) => ({ surface: SALES_SURFACE[platform], build: inputs.version }));
-  const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, versions, fetchImpl, required);
+  const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, { ...versions, paidTier: true }, fetchImpl, required);
   if (problems.length) throw new AppleRefusal("sales-not-admitted", `Production cannot sell this version yet: ${problems.join("; ")}. ${adviceFor(problems)}`);
-  return versions.paidTier ? `production admits ${describeMissing(required)}` : "this release line does not sell, so it needs no admission";
+  return `production admits ${describeMissing(required)}`;
 }
 
 function writeJson(dir, name, value) {

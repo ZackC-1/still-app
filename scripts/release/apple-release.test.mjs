@@ -55,6 +55,8 @@ const submitEnv = (extra = {}) => ({
   ...extra,
 });
 
+const uploadEnv = (extra = {}) => ({ ...BASE_ENV, RELEASE_MODE: "build-upload", RELEASE_VERSION: VERSION, RELEASE_BUILD: BUILD, RELEASE_PLATFORMS: "both", ...extra });
+
 const PAID = { apple: VERSION, appleBuild: Number(BUILD), extension: "3.1.2", paidTier: true };
 const workDir = () => mkdtempSync(join(tmpdir(), "apple-release-test-"));
 
@@ -519,6 +521,28 @@ for (const [name, worldOptions, code, { noAsc = false } = {}] of refusalCases) {
   });
 }
 
+test("the sales check asks production even when version.json's paidTier is false, in sales, submit and build-check", async () => {
+  const free = { ...PAID, paidTier: false };
+  const unlisted = { policyBuilds: [{ surface: "apple_mobile_host", build: "3.1.0" }, { surface: "apple_macos_host", build: "3.1.0" }] };
+  for (const [argv, env] of [
+    [["sales"], submitEnv()],
+    [["submit", "--dir", workDir()], submitEnv()],
+    [["sales"], uploadEnv()],
+    [["build-check", "--dir", workDir()], uploadEnv()],
+  ]) {
+    const world = makeWorld(unlisted);
+    const result = await run(argv, { env, world, versions: free });
+    assert.equal(result.code, 1, `${argv[0]}: ${result.out}`);
+    assert.match(result.err, /STOP \(sales-not-admitted\)/);
+    assert.ok(world.calls.some((c) => c.path === "/functions/v1/product-policy"), "production was asked");
+    assert.equal(world.ascCalls().length, 0, "no App Store Connect request");
+  }
+  const listed = makeWorld();
+  const ok = await run(["sales"], { env: submitEnv(), world: listed, versions: free });
+  assert.equal(ok.code, 0, ok.err);
+  assert.match(ok.out, /production admits/);
+});
+
 test("submit refuses outside main even with every other input right", async () => {
   const world = makeWorld();
   const result = await run(["submit", "--dir", workDir()], { env: submitEnv({ GITHUB_REF: "refs/heads/claude/x" }), world });
@@ -587,8 +611,6 @@ test("submission item ids decode as observed, and anything else reads as unknown
 });
 
 // ── Build check and experimental upload ─────────────────────────────────────────────────────────
-
-const uploadEnv = (extra = {}) => ({ ...BASE_ENV, RELEASE_MODE: "build-upload", RELEASE_VERSION: VERSION, RELEASE_BUILD: BUILD, RELEASE_PLATFORMS: "both", ...extra });
 
 test("build-check refuses inputs that differ from version.json and skips builds already uploaded", async () => {
   const mismatch = await run(["build-check", "--dir", workDir()], { env: uploadEnv({ RELEASE_BUILD: "19" }), world: makeWorld() });
