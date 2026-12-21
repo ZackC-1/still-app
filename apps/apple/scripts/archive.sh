@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# archive.sh — archive the iOS app and export a signed App Store .ipa (U20), using an App Store
-# Connect API key so it runs unattended in CI once the key exists. Optionally uploads to App Store
-# Connect.
+# archive.sh — archive the iOS app and export a signed App Store .ipa (U20), or the Mac app and a
+# signed .pkg, using an App Store Connect API key so it runs unattended in CI once the key exists.
+# Optionally uploads to App Store Connect. The Apple release workflow's experimental build-upload
+# mode runs it once per platform (scripts/release/apple-release.mjs build-upload).
 #
 # Prerequisites (HUMAN, one-time — see README.md and docs/CONNECTIONS.md Tier 2):
 #   • Apple Developer Program active; the app's App ID has App Groups + Sign in with Apple + IAP.
@@ -21,7 +22,10 @@
 #   VITE_REVIEW_SIGNIN_EMAIL  the App Review sign-in address (owner-supplied, never committed); required.
 #                     Exported or in packages/app-webview/.env. The archive refuses without it, and
 #                     after the web build checks the built page carries it exactly once (count only).
-#   UPLOAD=1          also upload the .ipa to App Store Connect via altool
+#   UPLOAD=1          also upload the .ipa (or .pkg) to App Store Connect via altool. altool finds the
+#                     key by ASC_KEY_ID in ~/.appstoreconnect/private_keys (or ./private_keys).
+#   STILL_ARCHIVE_PLATFORM  ios (default) or macos. macos archives "Still (macOS)" and exports the
+#                     Mac App Store .pkg, which needs Mac App and Mac Installer Distribution signing.
 #
 set -euo pipefail
 
@@ -35,8 +39,15 @@ TEAM="${DEVELOPMENT_TEAM:-UM9HVDH3P3}"
 : "${ASC_ISSUER_ID:?set ASC_ISSUER_ID (App Store Connect API key issuer id)}"
 : "${ASC_KEY_PATH:?set ASC_KEY_PATH (path to AuthKey_*.p8)}"
 
-ARCHIVE="$BUILD_DIR/Still.xcarchive"
-EXPORT_DIR="$BUILD_DIR/export"
+case "${STILL_ARCHIVE_PLATFORM:-ios}" in
+  ios)
+    SCHEME="Still (iOS)"; DESTINATION="generic/platform=iOS"; ALTOOL_TYPE=ios; PACKAGE_GLOB='*.ipa'
+    ARCHIVE="$BUILD_DIR/Still.xcarchive"; EXPORT_DIR="$BUILD_DIR/export" ;;
+  macos)
+    SCHEME="Still (macOS)"; DESTINATION="generic/platform=macOS"; ALTOOL_TYPE=macos; PACKAGE_GLOB='*.pkg'
+    ARCHIVE="$BUILD_DIR/Still-macOS.xcarchive"; EXPORT_DIR="$BUILD_DIR/export-macos" ;;
+  *) echo "STILL_ARCHIVE_PLATFORM must be ios or macos" >&2; exit 1 ;;
+esac
 mkdir -p "$BUILD_DIR"
 
 # Refuse before building anything if the two web builds would disagree about cloud sync (U3-W4 P6).
@@ -88,11 +99,11 @@ echo "==> Building the Safari extension bundle…"
 echo "==> Writing production access trust into the Apple plists (restored on exit)…"
 node "$TRUST" apple-apply --backup "$TRUST_BACKUP" ${SERVER_GATE[@]+"${SERVER_GATE[@]}"}
 
-echo "==> Archiving Still (iOS)…"
+echo "==> Archiving $SCHEME…"
 cd "$PROJECT_DIR"
 xcodebuild archive \
-  -scheme "Still (iOS)" \
-  -destination 'generic/platform=iOS' \
+  -scheme "$SCHEME" \
+  -destination "$DESTINATION" \
   -archivePath "$ARCHIVE" \
   -allowProvisioningUpdates \
   -authenticationKeyPath "$ASC_KEY_PATH" \
@@ -100,7 +111,7 @@ xcodebuild archive \
   -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
   DEVELOPMENT_TEAM="$TEAM"
 
-echo "==> Exporting a signed App Store .ipa…"
+echo "==> Exporting a signed App Store package ($PACKAGE_GLOB)…"
 xcodebuild -exportArchive \
   -archivePath "$ARCHIVE" \
   -exportPath "$EXPORT_DIR" \
@@ -110,15 +121,16 @@ xcodebuild -exportArchive \
   -authenticationKeyID "$ASC_KEY_ID" \
   -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 
-IPA="$(/usr/bin/find "$EXPORT_DIR" -name '*.ipa' | head -1)"
+IPA="$(/usr/bin/find "$EXPORT_DIR" -name "$PACKAGE_GLOB" | head -1)"
+if [ -z "$IPA" ]; then echo "no $PACKAGE_GLOB was exported" >&2; exit 1; fi
 echo "==> Exported: $IPA"
 
 if [ "${UPLOAD:-0}" = "1" ]; then
   echo "==> Uploading to App Store Connect…"
-  xcrun altool --upload-app -f "$IPA" -t ios \
+  xcrun altool --upload-app -f "$IPA" -t "$ALTOOL_TYPE" \
     --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
   echo "==> Uploaded."
 else
-  echo "==> Skipping upload (set UPLOAD=1 to upload via altool, or drop the .ipa into Transporter)."
+  echo "==> Skipping upload (set UPLOAD=1 to upload via altool, or drop the package into Transporter)."
 fi
 echo "==> Done."
