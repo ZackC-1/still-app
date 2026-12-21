@@ -34,8 +34,8 @@ import { redact, StoreRefusal } from "./chrome-store.mjs";
 // empty means the release leaves it unset.
 export const REQUIRED_PUBLIC_KEYS = Object.freeze(["VITE_SUPABASE_URL", "VITE_SUPABASE_ANON_KEY", "VITE_POSTHOG_KEY", "VITE_POSTHOG_HOST"]);
 
-/** The public build values from the environment. Required ones must be present; empty optional ones are left unset. */
-export function collectPublicEnv(env) {
+/** The public build values from the environment (named for messages; Firefox passes firefox-release). Required ones must be present; empty optional ones are left unset. */
+export function collectPublicEnv(env, environmentName = "chrome-release") {
   const values = {};
   const missing = [];
   for (const key of PUBLIC_ENV_KEYS) {
@@ -43,7 +43,7 @@ export function collectPublicEnv(env) {
     if (value !== "") values[key] = value;
     else if (REQUIRED_PUBLIC_KEYS.includes(key)) missing.push(key);
   }
-  if (missing.length) throw new StoreRefusal("build-values-missing", `The chrome-release environment is missing ${missing.join(", ")}; refusing to build an unconfigured store package`);
+  if (missing.length) throw new StoreRefusal("build-values-missing", `The ${environmentName} environment is missing ${missing.join(", ")}; refusing to build an unconfigured store package`);
   return values;
 }
 

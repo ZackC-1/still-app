@@ -14,13 +14,97 @@ Publication does not certify every store-installed host/account journey. Preserv
 evidence and issue #153's remaining hosted lifecycle work; do not resubmit because an old audit row
 remains unverified.
 
+## Releasing a new version: the Firefox release workflow
+
+Since 21 Dec 2026 any agent (or person) with access to the repository publishes a new desktop
+version through `.github/workflows/release-firefox.yml`, with no owner click. It replaces uploading
+by hand in the AMO Developer Hub, which stays available as the fallback for any problem.
+
+Both jobs run on `main`, started by hand (**Run workflow** on the Actions tab, or
+`gh workflow run release-firefox.yml --ref main -f mode=... -f commit=... -f version=...`). Pushes,
+pull requests and merges never start it. The `build` job builds the Firefox package and the complete
+source archive from the named commit and prints both fingerprints; it holds no secret. The `store` job
+runs in the `firefox-release` environment, the only place the AMO API key and secret
+(`AMO_JWT_ISSUER`, `AMO_JWT_SECRET`) exist.
+
+| Mode | What happens | Touches AMO? |
+|---|---|---|
+| `package-only` (default) | Builds the commit, checks the packaged manifest and prints the package and source fingerprints (SHA-256). Both files are kept as the `firefox-package` run artifact. | No |
+| `status` | Also reads the add-on's listed versions and reports whether this version is `live`, `awaiting-review`, `disabled` or `absent`, and whether a submission would go ahead. | Reads only |
+| `submit` | Also uploads the package to the listed channel, waits for AMO's validator, creates the version with the source archive attached in the same request, sets the release notes (en-US) and reviewer notes, and reads the version back. | Yes |
+
+Inputs: `commit` (full 40-character SHA on `main`), `version` (`version.json` `extension` at that
+commit), `firefox_zip_sha256` (from a `package-only` run; required for `status` and `submit`),
+`release_notes` (required for `submit`; plain text, at most 500 characters, public on the listing, so
+no business numbers), `confirm_submit` (for `submit`, exactly `submit <version>`).
+
+A normal release:
+
+1. Bump `extension` in `version.json`, admit it on the sales list and merge
+   ([versioning and packages](versioning-and-packages.md),
+   [production sales policy](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships)).
+2. Run `package-only` with that commit and version. Copy the package fingerprint from the run summary
+   and test that exact zip from the `firefox-package` artifact.
+3. Run `status` with the same commit, version and fingerprint. It should report the version `absent`
+   and `proceed`.
+4. Run `submit` with the same inputs plus `release_notes` and `confirm_submit`. **Treat this as
+   publication:** AMO may approve a listed version automatically within minutes
+   ([AMO publication lesson](../solutions/conventions/amo-continue-can-publish-an-update.md)). That is
+   why the source archive goes up in the same request that creates the version.
+5. Read the run summary: the read-back shows the version's state, that the source is attached and that
+   the notes persisted. Run `status` later to see it move from `awaiting-review` to `live`.
+
+What the store job checks before it writes anything, and refuses with `STOP (<reason>)` otherwise:
+
+- the run is this workflow, started by hand, on `main`, in this repository (`run-context`);
+- `firefox-release` allows only `main` or protected branches, has no admin bypass, and any required
+  reviewer is the owner alone (`protection`; no reviewer is required since 21 Dec 2026);
+- the package and source are byte-for-byte what the build job fingerprinted and the package is the one
+  named in `firefox_zip_sha256` (`package-mismatch`);
+- the packaged manifest is `still@chartash.com` at the requested version and, while
+  `FIREFOX_ANDROID_RELEASE_DEFERRED` is true in `packages/ext-chromium/wxt.config.ts`, declares no
+  `gecko_android` (`android-deferred`), so AMO does not offer the version to Firefox for Android;
+- for `submit`, production's live sales policy admits `firefox_desktop` at this version
+  (`sales-admission.mjs live --only "firefox_desktop=<version>"`; "Production cannot sell this version
+  yet");
+- for `submit`, AMO has no such version (a re-run after a finished submission reports
+  `already-submitted` or `already-live` and writes nothing), nothing else is awaiting review
+  (`other-version-awaiting-review`), the version is higher than every listed one
+  (`version-not-higher`), and the validator accepts the upload (`upload-invalid`).
+
+It never disables or deletes a version, edits the listing, uses the unlisted channel or retries a
+write by itself. If a run stops after the version was created (`notes-failed`, `read-back-mismatch`),
+the message says so: do not run `submit` again for that version; finish the missing part in the
+Developer Hub. AMO never accepts the same version number twice.
+
+Every run that reaches the store job leaves a `firefox-release-receipt` artifact and a run summary:
+mode, version, commit, both fingerprints, what AMO reported, the upload and version identifiers and
+the outcome. No key, secret or token is ever written to it. The API reference the job follows is
+[AMO API v5: add-ons](https://mozilla.github.io/addons-server/topics/api/addons.html) and
+[authentication](https://mozilla.github.io/addons-server/topics/api/auth.html) (an HS256 JWT per
+request, at most four minutes long).
+
+`firefox-release` environment settings the workflow needs (Settings, Environments):
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` | The AMO API key and secret of an author of the add-on (already set). |
+| Variable | `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_POSTHOG_KEY`, `VITE_POSTHOG_HOST` | The public build values, the same as `chrome-release`. Required. |
+| Variable | `VITE_MODERN_SETTINGS_SYNC_ENABLED` | As in `chrome-release` (`true` for the 3.x paid line). |
+| Variable | `ACCESS_PROOF_SERVER_DIGESTS_JSON` | As in `chrome-release`; required once the release declares the paid tier. |
+
+Tests: `pnpm test:firefox-release` (also part of `pnpm test:release`, which CI runs) checks the
+workflow's structure and the scripts against an in-memory fake of AMO and GitHub. Nothing in the tests
+reaches the network; the first `status` run is the live proof of the AMO credentials.
+
 ## Artifact and manifest
 
 The Firefox target shares `packages/ext-chromium` with Chrome and builds to `dist/firefox-mv3`.
 It uses content-script Shorts redirection, without Chromium's DNR permission/rules.
 
 Before submitting a new version, confirm production will sell it:
-`node scripts/release/sales-admission.mjs live` must pass. See
+`node scripts/release/sales-admission.mjs live` must pass (the release workflow checks
+`firefox_desktop` for you). See
 [Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
 
 | Manifest field | Current source value |
@@ -62,7 +146,7 @@ keep `gecko_android`. Check the built `manifest.json` before upload.
 
 ## Complete source reproduction
 
-For a future authorized build:
+The release workflow builds and attaches the source archive itself. To reproduce by hand:
 
 ```bash
 pnpm install --frozen-lockfile

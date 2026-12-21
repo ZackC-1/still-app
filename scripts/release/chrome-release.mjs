@@ -80,9 +80,9 @@ export function checkRunContext(env) {
  * approval gate). If one is present it must still name exactly the owner, and GitHub itself holds
  * the job until that approval; no approval record is read or required here.
  */
-export function checkEnvironmentProtection({ environment, branches }) {
+export function checkEnvironmentProtection({ environment, branches }, environmentName = EXPECTED.environment) {
   const issues = [];
-  if (!environment || environment.name !== EXPECTED.environment || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
+  if (!environment || environment.name !== environmentName || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
   const rules = Array.isArray(environment.protection_rules) ? environment.protection_rules : [];
   const reviewers = rules.filter((r) => r?.type === "required_reviewers");
   const people = reviewers[0]?.reviewers;
