@@ -3,8 +3,8 @@
 // One workflow run deploys ONE exact change: a commit on main plus the exact list of pending
 // migration files. The plan job (no secrets) binds commit, file hashes, tooling and expected
 // migration history into a digest and replays the change on a throwaway database inside the
-// runner. The apply job (GitHub environment `supabase-production`, owner approval required)
-// re-derives the same digest, refuses unexpected hosted history, applies only the listed
+// runner. The apply job (GitHub environment `supabase-production`: main only, no admin bypass; no
+// owner approval since 21 Dec 2026) re-derives the same digest, refuses unexpected hosted history, applies only the listed
 // migrations with the pinned Supabase CLI and then runs read-only verification queries.
 // Before the secret step it also refuses if main moved and changed any planned file since dispatch.
 //
@@ -1524,10 +1524,20 @@ export function diffFacts(before, after) {
 
 // ── GitHub environment protection (read-only REST) ─────────────────────────────────────────────
 
+/**
+ * The production environment must be limited to main with no admin bypass (the run itself is
+ * separately required to be a manual dispatch on main by requireProductionContext). Agents run
+ * production operations without an owner click (owner decision, 21 Dec 2026), so a required-reviewer
+ * rule is optional and no approval record is required. A reviewer rule that is present must still
+ * name exactly the owner. `requireOwnerApproval` keeps the older per-run owner gate for callers that
+ * still want it (the read-only checks' per-run mode): the owner must be the required reviewer and
+ * every approval for this environment in this run must be the owner's.
+ */
 export function checkProtection({
   environment,
   branches,
   approvals,
+  requireOwnerApproval = false,
   ownerId = OWNER_REVIEWER_ID,
   name = ENVIRONMENT_NAME,
 }) {
@@ -1544,14 +1554,17 @@ export function checkProtection({
     ? environment.protection_rules
     : [];
   const reviewers = rules.filter((r) => r.type === "required_reviewers");
+  // With no reviewer rule (and no per-run gate asked for) only the branch and bypass checks apply.
+  const reviewerGate = reviewers.length > 0 || requireOwnerApproval;
   if (
-    reviewers.length !== 1 ||
-    reviewers[0].reviewers?.length !== 1 ||
-    reviewers[0].reviewers[0].type !== "User" ||
-    reviewers[0].reviewers[0].reviewer?.id !== ownerId
+    reviewerGate &&
+    (reviewers.length !== 1 ||
+      reviewers[0].reviewers?.length !== 1 ||
+      reviewers[0].reviewers[0].type !== "User" ||
+      reviewers[0].reviewers[0].reviewer?.id !== ownerId)
   ) {
     issues.push("required-reviewer-not-exactly-owner");
-  } else if (reviewers[0].prevent_self_review === true) {
+  } else if (reviewerGate && reviewers[0].prevent_self_review === true) {
     warnings.push(
       "prevent-self-review-on: the owner cannot approve a run they started",
     );
@@ -1571,7 +1584,7 @@ export function checkProtection({
   ) {
     issues.push("deployment-branches-not-main-only");
   }
-  if (approvals !== undefined) {
+  if (requireOwnerApproval) {
     const relevant = Array.isArray(approvals)
       ? approvals.filter((a) =>
           a.environments?.some((env) => env.id === environment.id),
@@ -1593,7 +1606,7 @@ export async function readProtection({
   repository,
   token,
   runId,
-  includeApprovals,
+  requireOwnerApproval = false,
   name = ENVIRONMENT_NAME,
 }) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(repository))) {
@@ -1620,17 +1633,24 @@ export async function readProtection({
   };
   const env = encodeURIComponent(name);
   const environment = await get(`/environments/${env}`);
-  if (!environment) return checkProtection({ environment: null, name });
+  if (!environment)
+    return checkProtection({ environment: null, requireOwnerApproval, name });
   const branches = await get(
     `/environments/${env}/deployment-branch-policies?per_page=100`,
   );
   let approvals;
-  if (includeApprovals) {
+  if (requireOwnerApproval) {
     if (!Number.isSafeInteger(Number(runId)) || Number(runId) < 1)
       throw new Refusal("input-invalid", "Bad run id");
     approvals = (await get(`/actions/runs/${Number(runId)}/approvals`)) ?? [];
   }
-  return checkProtection({ environment, branches, approvals, name });
+  return checkProtection({
+    environment,
+    branches,
+    approvals,
+    requireOwnerApproval,
+    name,
+  });
 }
 
 // ── Rendering (public, privacy-safe) ───────────────────────────────────────────────────────────
@@ -1641,7 +1661,7 @@ export function renderPlan(plan) {
     "",
     `- Commit: \`${plan.revision}\` (on main; workflow from \`${plan.workflowRevision}\`)`,
     `- Plan digest: \`${plan.digest}\``,
-    `- Approval environment: \`${plan.environment}\` (owner approval required before any secret is available)`,
+    `- Protected environment: \`${plan.environment}\` (main only, no admin bypass; the only place the secrets are available)`,
     `- Edge Functions: none`,
     `- Supabase CLI ${plan.cli.version}, download SHA-256 \`${plan.cli.tarballSha256}\``,
     `- Config: \`${plan.config.path}\` SHA-256 \`${plan.config.sha256}\`` +
@@ -2002,12 +2022,12 @@ export async function main(
     return 0;
   }
   if (command === "protection") {
-    const phase = option(args, "--phase");
+    // --phase plan|apply is still accepted; both phases check the same safeguards now that no
+    // owner approval is required.
     const result = await readProtection({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: phase === "apply",
     });
     const text = [
       `## GitHub protection for \`${ENVIRONMENT_NAME}\`: ${result.ok ? "verified" : "NOT verified"}`,

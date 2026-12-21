@@ -1,7 +1,7 @@
-// Four owner-approved operations that put Still's production purchase routes, their function
-// secrets, and the App Review sign-in route on the hosted project through the protected `Supabase
-// production deploy` workflow. Nothing here is done with the Supabase CLI or by hand, and every write
-// waits for the owner's approval.
+// Four operations that put Still's production purchase routes, their function secrets, and the App
+// Review sign-in route on the hosted project through the protected `Supabase production deploy`
+// workflow. Nothing here is done with the Supabase CLI or by hand, and every write runs only from
+// main, inside the protected environment, after a plan-only run (no owner approval since 21 Dec 2026).
 //
 //   1. purchase-functions                (mode apply)
 //      Deploys exactly the routes in PURCHASE_FUNCTIONS (qa-function-bundles.mjs), in that order:
@@ -12,7 +12,7 @@
 //      already at that source is left alone.
 //   2. purchase-functions-sync-settings  (mode apply)
 //      The same, for sync-settings alone. It serves the released 2.x apps' free sync, so it is a
-//      separate run with its own owner approval. Its gate also requires migration 0024 (the
+//      separate run with its own plan. Its gate also requires migration 0024 (the
 //      released-app settings guard) in the hosted history.
 //   3. purchase-secrets                  (mode apply; rotate to replace values)
 //      Copies GitHub environment secrets named PROD_<NAME> to the function secrets <NAME> that the
@@ -21,7 +21,7 @@
 //   4. review-signin-function            (mode apply)
 //      Deploys review-signin alone (verify_jwt false), the same way as sync-settings: a sealed
 //      single-file bundle from the planned commit, read back byte for byte, left alone if already at
-//      that source. Its own owner approval. It checks that REVIEW_SIGNIN_EMAIL, REVIEW_SIGNIN_CODE and
+//      that source. Its own run and plan. It checks that REVIEW_SIGNIN_EMAIL, REVIEW_SIGNIN_CODE and
 //      ENTITLEMENT_WRITER_DB_URL are set by name only. The Management API still sends a digest of
 //      every secret to the runner (over TLS); this operation drops those digests in memory without
 //      recording or comparing them, never sees or writes a value, and its preservation check
@@ -56,7 +56,6 @@ import {
   ENVIRONMENT_NAME,
   isLoopback,
   migrationsAt,
-  OWNER_REVIEWER_ID,
   parseDbUrl,
   parseHistory,
   readProtection,
@@ -636,9 +635,8 @@ export async function runPurchaseOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("purchase-owner-approval-missing");
+    if (!protection.ok) refuse("purchase-environment-protection-missing");
     await checkSource(plan, sourceDir);
     const conn = parseDbUrl(env.SUPABASE_DB_URL);
     assertQaTarget(plan.projectRef, conn);
@@ -1001,16 +999,13 @@ export function rehearsalApi(projectRef) {
     if (url === `${github}/environments/${envName}`) {
       return json(200, {
         id: 1, name: ENVIRONMENT_NAME, can_admins_bypass: false,
-        protection_rules: [{ type: "required_reviewers", prevent_self_review: false,
-          reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }] }],
+        // No required reviewer: the owner approval gate was removed on 21 Dec 2026.
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
       });
     }
     if (url === `${github}/environments/${envName}/deployment-branch-policies?per_page=100`) {
       return json(200, { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] });
-    }
-    if (url === `${github}/actions/runs/1/approvals`) {
-      return json(200, [{ state: "approved", user: { id: OWNER_REVIEWER_ID }, environments: [{ id: 1 }] }]);
     }
     return json(404, { message: "not found" });
   };

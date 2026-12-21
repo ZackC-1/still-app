@@ -744,7 +744,7 @@ test("purchase-secrets apply writes once, verifies digests, and no value or dige
   }
 });
 
-test("purchase-secrets refuses before any write without a narrow token, a value, or owner approval", async (t) => {
+test("purchase-secrets refuses before any write without a narrow token, a value, or the planned digest", async (t) => {
   const h = await harness(t);
   const values = syntheticStaged();
   const broad = await h.run(SECRETS_OP, { ...values, [SECRETS_TOKEN_ENV]: "broad-token" });

@@ -1,6 +1,6 @@
 name: Chrome Web Store release
 
-# Publishes Still to the Chrome Web Store, one owner-approved step at a time.
+# Publishes Still to the Chrome Web Store, one checked step at a time.
 #
 # Manual start only (workflow_dispatch), from main only. It never runs on push, pull request or
 # schedule, so merging changes to this file publishes nothing.
@@ -12,11 +12,10 @@ name: Chrome Web Store release
 #
 #   package  refuses a store-bound run whose version the production sales list does not admit,
 #            then builds the Chrome package for one commit on main and fingerprints it. It is bound to
-#            `chrome-release` only to read the public build values (by owner decision) and therefore
-#            waits for the owner's approval; it has NO id-token permission, so the npm packages it
-#            installs can never request a Google token.
-#   store    (every mode except package-only) waits for the owner's approval, rechecks the approval
-#            rules, verifies the package byte-for-byte, signs in keylessly read-only, checks that the
+#            `chrome-release` only to read the public build values (by owner decision); it has NO
+#            id-token permission, so the npm packages it installs can never request a Google token.
+#   store    (every mode except package-only) rechecks the environment safeguards (main only, no
+#            admin bypass; no owner approval since 21 Dec 2026), verifies the package byte-for-byte, signs in keylessly read-only, checks that the
 #            version is higher than the store's, and only then signs in with upload rights, uploads a
 #            draft, and submits for review only in upload-and-submit mode with the typed confirmation.
 #
@@ -129,7 +128,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode != 'package-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # The owner approves this job separately. Only after that does it see the Chrome identifiers.
+    # Only this job, inside chrome-release (main only, no admin bypass), sees the Chrome identifiers.
     environment: chrome-release
     permissions:
       contents: read
@@ -156,7 +155,7 @@ jobs:
           node-version: "22.23.3"
       - name: Check the inputs and that this is the real workflow on main
         run: node scripts/release/chrome-release.mjs check-inputs
-      - name: Confirm the owner approved and the safeguards are unchanged (read-only)
+      - name: Confirm the environment safeguards are unchanged (read-only)
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release/chrome-release.mjs protection

@@ -2,8 +2,8 @@
 
 This switches on per-device analytics identities for signed-in people (owner decision 50; ADR
 0004's V3 section; [PostHog runbook](posthog-analytics.md), "Per-device identities and device
-deletion"). Every change goes through the protected **Supabase production deploy** workflow and
-waits for the owner's approval. Nothing here is done with the Supabase CLI, in the Supabase
+deletion"). Every change goes through the protected **Supabase production deploy** workflow (main
+only, no admin bypass; no owner approval since 21 Dec 2026). Nothing here is done with the Supabase CLI, in the Supabase
 dashboard or in the SQL editor.
 
 The code is `scripts/backend/deploy/analytics-subjects.mjs`, with its pinned SQL in
@@ -62,10 +62,9 @@ Before starting, Claude:
    target the same project that receives the events. If PostHog makes a new key instead of editing
    the old one, the secret has to be replaced through a reviewed change first.
 
-Then, for each step, Claude starts the run with the command shown and sends the owner its link. The
-owner opens it, reads the plan in the summary, clicks **Review deployments**, ticks
-**supabase-production** and clicks **Approve and deploy**. Claude checks the closing record before
-starting the next step.
+Then, for each step, Claude runs it with `mode=plan-only` first and reads the plan in the summary,
+then starts the command shown. No owner click is needed (owner decision, 21 Dec 2026). Claude checks
+the closing record before starting the next step.
 
 | Step | What it does | Claude starts it with |
 |---|---|---|

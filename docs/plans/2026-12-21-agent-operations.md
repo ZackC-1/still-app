@@ -1,6 +1,6 @@
 ---
 title: "Agents can release and configure Still on every store and service without an owner gate"
-status: draft
+status: in progress
 date: 2026-12-21
 owner: "Claude (owner: Zack)"
 branch: "claude/agent-operations"
@@ -91,6 +91,11 @@ customer bought**.
   `scripts/release/customer-protection.mjs` and test, `AGENTS.md`.
 - Verification: unit tests for each refusal; a test that the registry covers every product in
   `ACCESS_PROVIDER_PRODUCTS_JSON` templates and `ACCESS_APPLE_PRODUCTS_JSON` examples.
+- Status (21 Dec 2026): code complete on `claude/agent-operations`; `customer-protection.test.mjs`
+  passes and runs in `pnpm test:release`. Live Stripe IDs are not committed: the Stripe items name
+  `PROD_STRIPE_PRODUCT_ID` / `PROD_STRIPE_PRICE_ID` and a job resolves them at run time. Unit 6 must
+  also allow more than one Stripe price in the runtime mapping (`stripeMappingsBoundTo` accepts only
+  the current `STRIPE_PRICE_ID`), or a price change would drop past Stripe buyers from the mapping.
 
 ### 2. Remove the owner gate, keep the other safeguards
 
@@ -104,6 +109,11 @@ customer bought**.
 - Verification: updated tests; one plan-only production deploy run and one Chrome `status` run
   succeed with no approval.
 - Dependencies: the environment change happens only after this code merges, or runs refuse.
+- Status (21 Dec 2026): code complete on `claude/agent-operations`; the checks accept both the
+  current owner-reviewer environments and environments with no reviewer, and no longer read an
+  approval record. The read-only checks environment (`supabase-readonly-checks`) keeps its per-run
+  owner gate (`requireOwnerApproval`). Remaining: merge, then the owner removes the reviewers, then
+  the two live verification runs.
 
 ### 3. Chrome job configuration
 

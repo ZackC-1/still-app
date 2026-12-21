@@ -435,7 +435,7 @@ test("redact covers tokens, bearer headers, item names and given values", () => 
   for (const value of [TOKEN, "abc.def", PUBLISHER, "secret-value"]) assert.ok(!text.includes(value), value);
 });
 
-// ---- inputs, run context and approvals ----
+// ---- inputs, run context and environment safeguards ----
 
 test("inputs: mode, commit, version, fingerprint and the typed confirmation are all checked", () => {
   const ok = { RELEASE_MODE: "upload", RELEASE_COMMIT: COMMIT, RELEASE_VERSION: "2.2.0", RELEASE_ZIP_SHA256: "f".repeat(64), RELEASE_CONFIRM_SUBMIT: "" };
@@ -483,23 +483,31 @@ function protectedEnvironment(overrides = {}) {
     ...overrides,
   };
 }
-const ownerApproval = { state: "approved", user: { id: EXPECTED.ownerId }, environments: [{ id: 99 }] };
+const unreviewed = (overrides = {}) => protectedEnvironment({ protection_rules: [{ type: "branch_policy" }], ...overrides });
 
-test("approval safeguards: owner-only review, no bypass, restricted branches, owner approved this run", () => {
-  assert.deepEqual(checkEnvironmentProtection({ environment: protectedEnvironment(), approvals: [ownerApproval, ownerApproval] }), []);
-  const mainOnly = protectedEnvironment({ deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } });
-  assert.deepEqual(checkEnvironmentProtection({ environment: mainOnly, branches: { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] }, approvals: [ownerApproval] }), []);
+test("environment safeguards: no admin bypass and main-only deployments; a reviewer rule is optional but owner-only", () => {
+  // No approval gate (owner decision, 21 Dec 2026): an environment with no required reviewer passes.
+  assert.deepEqual(checkEnvironmentProtection({ environment: unreviewed() }), []);
+  assert.deepEqual(checkEnvironmentProtection({ environment: protectedEnvironment({ protection_rules: [] }) }), []);
+  assert.deepEqual(checkEnvironmentProtection({ environment: protectedEnvironment({ protection_rules: undefined }) }), []);
+  // The environment as it is today, with the owner as the only reviewer, still passes, and no
+  // approval record is needed.
+  assert.deepEqual(checkEnvironmentProtection({ environment: protectedEnvironment() }), []);
+  const mainOnly = unreviewed({ deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } });
+  assert.deepEqual(checkEnvironmentProtection({ environment: mainOnly, branches: { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] } }), []);
   const cases = [
     [{ environment: null }, "environment-missing"],
-    [{ environment: protectedEnvironment({ can_admins_bypass: true }), approvals: [ownerApproval] }, "admin-bypass-not-disabled"],
-    [{ environment: protectedEnvironment({ protection_rules: [] }), approvals: [ownerApproval] }, "required-reviewer-not-exactly-owner"],
-    [{ environment: protectedEnvironment({ protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 1 } }] }] }), approvals: [ownerApproval] }, "required-reviewer-not-exactly-owner"],
-    [{ environment: protectedEnvironment({ protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: EXPECTED.ownerId } }, { type: "Team", reviewer: { id: 5 } }] }] }), approvals: [ownerApproval] }, "required-reviewer-not-exactly-owner"],
-    [{ environment: protectedEnvironment({ deployment_branch_policy: null }), approvals: [ownerApproval] }, "deployment-branches-not-restricted"],
-    [{ environment: mainOnly, branches: { total_count: 2, branch_policies: [{ name: "main" }, { name: "dev" }] }, approvals: [ownerApproval] }, "deployment-branches-not-restricted"],
-    [{ environment: protectedEnvironment(), approvals: [] }, "owner-approval-not-observed"],
-    [{ environment: protectedEnvironment(), approvals: [ownerApproval, { ...ownerApproval, user: { id: 7 } }] }, "owner-approval-not-observed"],
-    [{ environment: protectedEnvironment(), approvals: [{ ...ownerApproval, state: "rejected" }] }, "owner-approval-not-observed"],
+    [{ environment: unreviewed({ can_admins_bypass: true }) }, "admin-bypass-not-disabled"],
+    [{ environment: unreviewed({ can_admins_bypass: undefined }) }, "admin-bypass-not-disabled"],
+    [{ environment: protectedEnvironment({ can_admins_bypass: true }) }, "admin-bypass-not-disabled"],
+    [{ environment: protectedEnvironment({ protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 1 } }] }] }) }, "required-reviewer-not-exactly-owner"],
+    [{ environment: protectedEnvironment({ protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: EXPECTED.ownerId } }, { type: "Team", reviewer: { id: 5 } }] }] }) }, "required-reviewer-not-exactly-owner"],
+    [{ environment: protectedEnvironment({ protection_rules: [{ type: "required_reviewers", reviewers: [] }] }) }, "required-reviewer-not-exactly-owner"],
+    [{ environment: unreviewed({ deployment_branch_policy: null }) }, "deployment-branches-not-restricted"],
+    [{ environment: unreviewed({ deployment_branch_policy: { protected_branches: false, custom_branch_policies: false } }) }, "deployment-branches-not-restricted"],
+    [{ environment: mainOnly, branches: { total_count: 2, branch_policies: [{ name: "main" }, { name: "dev" }] } }, "deployment-branches-not-restricted"],
+    [{ environment: mainOnly, branches: { total_count: 1, branch_policies: [{ name: "release/*" }] } }, "deployment-branches-not-restricted"],
+    [{ environment: mainOnly, branches: { total_count: 1, branch_policies: [{ name: "main", type: "tag" }] } }, "deployment-branches-not-restricted"],
   ];
   for (const [args, issue] of cases) assert.ok(checkEnvironmentProtection(args).includes(issue), issue);
 });
@@ -510,15 +518,16 @@ test("a changed OIDC subject (repository rename or immutable subjects) is caught
     assert.deepEqual(checkSubjectCustomization(sub), ["oidc-subject-changed"], JSON.stringify(sub));
 });
 
-test("the protection command reads GitHub only, and refuses when the safeguards drifted", async () => {
-  const github = (environment, approvals, sub = { use_default: true, use_immutable_subject: false }) => {
+test("the protection command reads GitHub only, needs no approval record, and refuses when the safeguards drifted", async () => {
+  const github = (environment, sub = { use_default: true, use_immutable_subject: false }) => {
     const calls = [];
     const fetchImpl = async (url, init) => {
       calls.push({ url, method: init.method });
       assert.equal(init.method, "GET");
       assert.ok(url.startsWith("https://api.github.com/repos/ZackC-1/still-app/"), url);
       const path = url.slice("https://api.github.com/repos/ZackC-1/still-app".length);
-      const body = path === "/environments/chrome-release" ? environment : path === "/actions/runs/4242/approvals" ? approvals : path === "/actions/oidc/customization/sub" ? sub : undefined;
+      assert.ok(!path.includes("/approvals"), "no approval record is read");
+      const body = path === "/environments/chrome-release" ? environment : path === "/actions/oidc/customization/sub" ? sub : undefined;
       if (body === undefined) return new Response("{}", { status: 404 });
       if (body === "forbidden") return new Response("{}", { status: 403 });
       return new Response(JSON.stringify(body), { status: 200 });
@@ -527,21 +536,29 @@ test("the protection command reads GitHub only, and refuses when the safeguards 
   };
   const env = { ...RUN_ENV, RELEASE_MODE: "status", RELEASE_COMMIT: COMMIT, RELEASE_VERSION: "2.2.0", RELEASE_ZIP_SHA256: "a".repeat(64), GH_TOKEN: "ghs_testtoken123" };
   let io = capture();
-  assert.equal(await main(["protection"], { env, fetchImpl: github(protectedEnvironment(), [ownerApproval]).fetchImpl, ...io.deps }), 0, io.text());
+  assert.equal(await main(["protection"], { env, fetchImpl: github(unreviewed()).fetchImpl, ...io.deps }), 0, io.text());
+  assert.match(io.text(), /Release safeguards verified/);
   io = capture();
-  assert.equal(await main(["protection"], { env, fetchImpl: github(protectedEnvironment(), [ownerApproval], "forbidden").fetchImpl, ...io.deps }), 0, "an unreadable subject setting is left to Google");
+  assert.equal(await main(["protection"], { env, fetchImpl: github(protectedEnvironment()).fetchImpl, ...io.deps }), 0, "the owner-reviewer environment still passes");
+  io = capture();
+  assert.equal(await main(["protection"], { env, fetchImpl: github(unreviewed(), "forbidden").fetchImpl, ...io.deps }), 0, "an unreadable subject setting is left to Google");
   assert.match(io.text(), /could not be read/);
   io = capture();
-  assert.equal(await main(["protection"], { env, fetchImpl: github(protectedEnvironment({ can_admins_bypass: true }), [ownerApproval]).fetchImpl, ...io.deps }), 1);
+  assert.equal(await main(["protection"], { env, fetchImpl: github(unreviewed({ can_admins_bypass: true })).fetchImpl, ...io.deps }), 1);
   assert.match(io.err.join(""), /admin-bypass-not-disabled/);
   io = capture();
-  assert.equal(await main(["protection"], { env, fetchImpl: github(protectedEnvironment(), [ownerApproval], { use_default: true, use_immutable_subject: true }).fetchImpl, ...io.deps }), 1);
+  assert.equal(await main(["protection"], { env, fetchImpl: github(unreviewed({ deployment_branch_policy: null })).fetchImpl, ...io.deps }), 1);
+  assert.match(io.err.join(""), /deployment-branches-not-restricted/);
+  io = capture();
+  assert.equal(await main(["protection"], { env, fetchImpl: github(unreviewed(), { use_default: true, use_immutable_subject: true }).fetchImpl, ...io.deps }), 1);
   assert.match(io.err.join(""), /oidc-subject-changed/);
   io = capture();
-  assert.equal(await main(["protection"], { env, fetchImpl: github("forbidden", [ownerApproval]).fetchImpl, ...io.deps }), 1, "unreadable environment fails closed");
+  assert.equal(await main(["protection"], { env, fetchImpl: github("forbidden").fetchImpl, ...io.deps }), 1, "unreadable environment fails closed");
   assert.ok(!io.text().includes("ghs_testtoken123"));
   io = capture();
-  assert.equal(await main(["protection"], { env: { ...env, RELEASE_MODE: "package-only", RELEASE_ZIP_SHA256: "" }, fetchImpl: github(protectedEnvironment(), [ownerApproval]).fetchImpl, ...io.deps }), 1, "package-only never reaches the store job");
+  assert.equal(await main(["protection"], { env: { ...env, GITHUB_REF: "refs/heads/feature" }, fetchImpl: github(unreviewed()).fetchImpl, ...io.deps }), 1, "a run off main is refused");
+  io = capture();
+  assert.equal(await main(["protection"], { env: { ...env, RELEASE_MODE: "package-only", RELEASE_ZIP_SHA256: "" }, fetchImpl: github(unreviewed()).fetchImpl, ...io.deps }), 1, "package-only never reaches the store job");
 });
 
 // ---- package verification ----
@@ -550,7 +567,7 @@ test("the downloaded package must match its own sums, the build job and the owne
   const { dir, digest } = stagedPackage();
   const inputs = { version: "2.2.0", zipSha256: digest };
   assert.equal(verifyArtifact({ dir: join(dir, "package"), inputs, packageSha256: digest }).sha256, digest);
-  assert.throws(() => verifyArtifact({ dir: join(dir, "package"), inputs: { ...inputs, zipSha256: "0".repeat(64) }, packageSha256: digest }), /approved fingerprint/);
+  assert.throws(() => verifyArtifact({ dir: join(dir, "package"), inputs: { ...inputs, zipSha256: "0".repeat(64) }, packageSha256: digest }), /requested fingerprint/);
   assert.throws(() => verifyArtifact({ dir: join(dir, "package"), inputs, packageSha256: "0".repeat(64) }), /changed between/);
   assert.throws(() => verifyArtifact({ dir: join(dir, "package"), inputs: { ...inputs, version: "2.2.1" }, packageSha256: digest }), /missing/);
   writeFileSync(join(dir, "package", zipName("2.2.0")), "tampered");

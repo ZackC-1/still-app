@@ -1,15 +1,18 @@
 # Chrome Web Store release workflow
 
-`.github/workflows/release-chrome.yml` builds the Chrome package and, step by step and only with the
-owner's approval, puts it in the Chrome Web Store. It replaces uploading the zip by hand in the
+`.github/workflows/release-chrome.yml` builds the Chrome package and, step by step, puts it in the
+Chrome Web Store. Any agent or person with access to the repository can start it; no owner click is
+needed (owner decision, 21 Dec 2026). The checks below take the place of an approval. It replaces uploading the zip by hand in the
 dashboard, which stays available as the fallback for any problem.
 
 ## What it will and will not do
 
 - It starts only when someone presses **Run workflow** on the Actions tab, on `main`. Pushes, pull
   requests and merges never start it. Merging a change to the workflow publishes nothing.
-- Every run stops and waits for the owner's approval in the `chrome-release` environment. Runs that
-  touch the store wait twice: once to build, once more before signing in to Google.
+- Both jobs run in the `chrome-release` environment, which allows only `main` and has no admin
+  bypass. The store job checks those settings before it does anything (`protection`). It no longer
+  needs or reads an approval. If the environment still names the owner as a required reviewer,
+  GitHub waits for that approval as before and the run still works.
 - There is no stored password, key or refresh token. GitHub proves to Google that this exact workflow
   file, on `main`, in `chrome-release`, started by hand, is asking. Google then lends it a Chrome Web
   Store token for at most 15 minutes (5 minutes for read-only checks). If that sign-in fails, the run
@@ -40,12 +43,11 @@ mode), `confirm_submit`.
 ## A normal release
 
 1. Bump `extension` in `version.json` (see [versioning and packages](versioning-and-packages.md)) and merge.
-2. Run `package-only` with that commit and version. Approve the build. Copy the fingerprint from the run
-   summary and download the `chrome-package` artifact.
+2. Run `package-only` with that commit and version. Copy the fingerprint from the run summary and
+   download the `chrome-package` artifact.
 3. Test that exact zip (load it unpacked). The fingerprint names exactly what you tested; the build uses a
    fixed Node version, so a zip built on your own computer may have a different fingerprint.
-4. Run `upload` with the same commit, version and fingerprint. Approve the build, then approve the store
-   step. The package becomes a dashboard draft; nothing is sent for review. Before it builds, an
+4. Run `upload` with the same commit, version and fingerprint. The package becomes a dashboard draft; nothing is sent for review. Before it builds, an
    `upload` or `upload-and-submit` run asks production whether this version may sell Still Pro and
    stops with "Production cannot sell this version yet" when it may not. Apply the sales list first:
    [production sales policy](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
@@ -82,10 +84,15 @@ In GitHub **Settings, Environments, `chrome-release`, Environment variables** (v
 
 These are identifiers and public values, not credentials. GitHub shows a step's variables in the run log,
 and this repository's logs are public, so they will be visible there. None of them lets anyone publish:
-publishing needs the owner-approved run.
+publishing needs a run of this workflow on `main`, which Google checks before lending a token.
 
-Recommended (optional): set the environment's deployment branches to **Selected branches: main**. The
-workflow and Google already refuse anything but `main`; this adds a third lock.
+Required environment settings (the `protection` step refuses without them):
+
+- **Deployment branches and tags:** **Selected branches and tags** with only `main`, or **Protected
+  branches only**. The workflow and Google also refuse anything but `main`.
+- **Allow administrators to bypass configured protection rules:** off.
+- **Required reviewers:** none (owner decision, 21 Dec 2026). If reviewers are kept, the only reviewer
+  must be the owner.
 
 ## When a run stops
 
@@ -98,7 +105,7 @@ Every refusal starts with `STOP (<reason>)`. The common ones:
 | `commit-not-on-main` / `version-mismatch` | The commit is not on `main`, or its `version.json` says another version. |
 | `paid-flag-mismatch` | The commit's paid-tier flag (`PAID_TIER_ENABLED`) differs from the `paidTier` its `version.json` declares (a missing `paidTier` counts as false). Make them match on purpose, in one reviewed commit. |
 | `paid-flag-unknown` | The paid-tier flag could not be found exactly once in `packages/shared-types/src/entitlement.ts`. Restore the single declaration. |
-| `protection` | The approval rules changed (reviewer, admin bypass, branches) or someone other than the owner approved. Restore the rules. `oidc-subject-changed` means the repository was renamed or switched to GitHub's new token format, so Google's trust rule must be updated before any run can sign in. |
+| `protection` | The environment settings changed: admin bypass turned on, deployments allowed from a branch other than `main`, or a required reviewer other than the owner. Restore the settings above. `oidc-subject-changed` means the repository was renamed or switched to GitHub's new token format, so Google's trust rule must be updated before any run can sign in. |
 | `store-access-denied` | Keyless sign-in or the dashboard's service-account link is not working. There is no fallback: upload by hand while it is fixed. |
 | `version-not-higher` | The store already has this or a higher version. Bump the version. |
 | `other-version-in-review` / `staged-submission-exists` | Something else is in review or waiting. Decide in the dashboard; the workflow never cancels it. |
