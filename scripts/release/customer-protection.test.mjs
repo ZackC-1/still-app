@@ -185,3 +185,32 @@ test("protected identifiers are matched without regard to case, and padded ident
   assert.deepEqual(codes(one({ action: "delete", provider: "apple", kind: "product", identifier: " still_pro_v3" })), [INVALID]);
   assert.deepEqual(codes(one({ action: "remove_from_access_mapping", provider: "access_mapping", identifier: "STILL_SYNC_WEB" })), [CODE]);
 });
+
+// Owner rule, 21 Dec 2026: everyone who already bought keeps lifetime access to all of the Pro features.
+const proFeaturesInRegistry = () => {
+  const text = readFileSync(join(ROOT, "packages/shared-types/src/feature-registry.ts"), "utf8");
+  return [...text.matchAll(/"id":"([^"]+)"[^}]*"tier":"pro"/g)].map((m) => m[1]).sort();
+};
+const packageBenefits = () => {
+  const text = readFileSync(join(ROOT, "packages/shared-types/src/access.ts"), "utf8");
+  const body = /STILL_PRO_V3_BENEFITS[^=]*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/.exec(text)[1];
+  return [...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+};
+
+test("past buyers keep every Pro feature they bought: the paid package still grants each one", () => {
+  const sold = loadRegistry().benefits.find((b) => b.id === "still_pro_v3").pro_features;
+  assert.ok(Array.isArray(sold) && sold.length > 0);
+  const granted = packageBenefits();
+  for (const feature of sold) assert.ok(granted.includes(feature), `${feature} was sold as Still Pro and must stay in STILL_PRO_V3_BENEFITS`);
+});
+
+test("the paid package grants every feature marked Pro, so past buyers have all of the Pro features", () => {
+  // A new Pro feature that is not added to STILL_PRO_V3_BENEFITS would leave past buyers without it.
+  // If this fails, add the feature to the package (and to pro_features in the registry) or ask the owner first.
+  assert.deepEqual(proFeaturesInRegistry().filter((f) => !packageBenefits().includes(f)), []);
+  assert.deepEqual(proFeaturesInRegistry(), [...loadRegistry().benefits.find((b) => b.id === "still_pro_v3").pro_features].sort());
+});
+
+test("the 1.x purchase still restores as Still Pro", () => {
+  assert.equal(loadRegistry().benefits.find((b) => b.id === "still_sync").restored_as, "still_pro_v3");
+});

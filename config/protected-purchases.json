@@ -4,22 +4,38 @@
     "Owner rule, 21 Dec 2026: existing customers keep everything they bought for its full term; a lifetime purchase is for life, whatever new pricing models are added.",
     "No job may delete, archive, rename, remap or unmap anything listed here, or revoke an access right. New plans map onto an existing benefit and are appended here in the same change.",
     "Identifiers only. This repository is public: never add prices, counts, revenue, customer data or secrets.",
-    "Checked by scripts/release/customer-protection.mjs (see its header for the plan shape)."
+    "Checked by scripts/release/customer-protection.mjs (see its header for the plan shape).",
+    "Owner rule, 21 Dec 2026 (restated): everyone who has already bought keeps lifetime access to all of the Still Pro features. pro_features lists every Pro feature; none may ever be removed from what a past buyer gets."
   ],
   "schema_version": 1,
   "benefits": [
     {
       "id": "still_sync",
       "term": "lifetime",
-      "description": "The 1.x paid tier (Pro, one-time), removed from sale. Past buyers keep it for life.",
-      "server_access_product": "still_sync"
+      "description": "The 1.x paid tier (Pro, one-time), removed from sale. Signed-in past buyers get Still Pro, for life.",
+      "server_access_product": "still_sync",
+      "restored_as": "still_pro_v3"
     },
     {
       "id": "still_pro_v3",
       "term": "lifetime",
       "description": "Still Pro, the 3.0 one-time lifetime purchase.",
       "server_access_product": "still_pro_v3",
-      "granted_package": "still-pro-v3"
+      "granted_package": "still-pro-v3",
+      "pro_features": [
+        "facebook.sponsored",
+        "facebook.stories",
+        "facebook.videos",
+        "instagram.explore",
+        "instagram.stories",
+        "instagram.suggested",
+        "instagram.threads",
+        "youtube.autoplay",
+        "youtube.comments",
+        "youtube.endscreen",
+        "youtube.livechat",
+        "youtube.related"
+      ]
     }
   ],
   "items": [
@@ -53,14 +69,19 @@
       "provider": "revenuecat",
       "kind": "product",
       "identifier": "still_sync",
-      "stores": ["app_store", "mac_app_store"],
+      "stores": [
+        "app_store",
+        "mac_app_store"
+      ],
       "benefit": "still_sync"
     },
     {
       "provider": "revenuecat",
       "kind": "product",
       "identifier": "still_sync_web",
-      "stores": ["rc_billing"],
+      "stores": [
+        "rc_billing"
+      ],
       "benefit": "still_sync",
       "note": "Historical RevenueCat Web Billing product."
     },
@@ -68,7 +89,10 @@
       "provider": "revenuecat",
       "kind": "product",
       "identifier": "still_pro_v3",
-      "stores": ["app_store", "mac_app_store"],
+      "stores": [
+        "app_store",
+        "mac_app_store"
+      ],
       "benefit": "still_pro_v3"
     },
     {
@@ -78,7 +102,9 @@
       "identifier": null,
       "live_id_secret": "PROD_STRIPE_PRICE_ID",
       "retired_live_ids": [],
-      "stores": ["stripe"],
+      "stores": [
+        "stripe"
+      ],
       "benefit": "still_pro_v3",
       "note": "RevenueCat names an imported Stripe product by its Stripe price ID."
     },
