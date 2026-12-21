@@ -100,6 +100,128 @@ remain credited to their actual artifacts. Physical iPad testing is owner-accept
 issue #153 retains the hosted account-lifecycle/final-certification work. Do not restart the full
 Mac/iPhone test program because an old checklist is unchecked.
 
+## How an agent releases the Apple apps
+
+Agents release through the GitHub Actions workflow
+[`release-apple.yml`](../../.github/workflows/release-apple.yml), started by hand from `main`. It runs
+in the `apple-release` environment (main only, no admin bypass, no reviewer), which holds an App
+Store Connect key with the App Manager role. Agents never hold the key. The logic lives in
+[`apple-release.mjs`](../../scripts/release/apple-release.mjs) and
+[`apple-store.mjs`](../../scripts/release/apple-store.mjs), and their tests run in `pnpm test:release`.
+
+Not yet proven against Apple: no run has happened when this section was written. The first `status`
+run is the key check.
+
+| Mode | What it does | Writes |
+|---|---|---|
+| `status` | For iPhone/iPad and Mac: the newest versions with state, release type and attached build; the five newest builds with processing state; the `still_pro_v3` and `still_sync` purchase states; open review submissions | None |
+| `submit` | Submits one version and build for review (details below) | Version, notes, build, release type, phased release, review submission |
+| `iap-plan` | Lists every in-app purchase and runs the [customer-protection check](../../scripts/release/customer-protection.mjs) on an optional plan (JSON) | None |
+| `build-upload` | Experimental. Archives, exports and uploads on a macOS runner (details below) | Uploads a build |
+
+Start a run with `gh`, for example:
+
+```sh
+gh workflow run release-apple.yml --ref main -f mode=status
+gh workflow run release-apple.yml --ref main -f mode=submit -f version=3.1.3 -f build_number=18 \
+  -f platforms=both -f mac_release=manual -f release_notes="Fixes and improvements." \
+  -f confirm_submit="submit 3.1.3"
+gh run watch   # then read the run summary and the apple-release-receipt artifact
+```
+
+Inputs: `mode`, `version` (the marketing version exactly as the apps send it to the sales policy, such
+as `3.1.3`), `build_number`, `platforms` (`both`, `ios` or `macos`), `release_notes` (What's New, up to
+4,000 characters), `mac_release` (`manual` or `automatic`), `confirm_submit` (exactly `submit
+<version>`, submit only) and `iap_plan` (iap-plan only).
+
+### What `submit` checks and does
+
+It stops, before any App Store Connect write, unless all of these hold:
+
+1. The run is the real workflow on `main`, and the environment still has its safeguards.
+2. Production sells the version on each Apple surface asked for (`apple_mobile_host`,
+   `apple_macos_host`), the same question `node scripts/release/sales-admission.mjs live --only
+   apple_mobile_host=<version>` asks. It runs as its own step and again just before the first
+   App Store Connect call.
+3. App `6784061138` is `com.chartash.still`.
+4. `still_pro_v3` is `APPROVED`. The 3.0 launch went live while it was waiting for review, and a
+   first purchase must be reviewed together with an app version
+   ([the split submission](../solutions/integration-issues/asc-submission-silently-omits-first-iap.md)).
+   The job does not add a purchase to a submission; anything but `APPROVED` stops it.
+5. Exactly one build with that number and version exists per platform, it is `VALID`, and it has
+   not expired.
+6. The platform has no other open version, and no open review submission other than an empty draft
+   or a draft that holds only this version. A draft holding anything else (for example the purchase)
+   stops the run.
+
+Then, per platform: it creates the version (or reuses the editable one with this version string),
+attaches the build, sets What's New in every existing language, sets the release (iPhone and iPad:
+release after approval, phased over seven days; Mac: `MANUAL` or `AFTER_APPROVAL`), reads the version
+back, creates or reuses the review submission, adds the version and submits. It reads back the
+version state, the attached build and the submission state, and checks that `still_pro_v3` is still
+`APPROVED`.
+
+A rerun is safe: a platform already waiting for review with the same build is reported and left
+alone; one with a different build stops the run. The job never changes an in-app purchase, a price
+or availability (the client refuses those writes), never touches `still_sync`, never cancels a
+review, never releases an approved version and never retries a write. Manual release of an approved
+Mac version, and pausing a phased release, stay in App Store Connect.
+
+### Experimental `build-upload`
+
+It runs on a `macos-26` GitHub runner: the sales check, then `build-check` (the inputs must equal
+`version.json` `apple` and `appleBuild`; a platform whose build is already in App Store Connect is
+skipped), then `pnpm install`, then [`archive.sh`](../../apps/apple/scripts/archive.sh) once per
+platform with `UPLOAD=1`. The key is written to `~/.appstoreconnect/private_keys/AuthKey_<id>.p8`
+(owner-only permissions) after the install, passed to `xcodebuild -allowProvisioningUpdates
+-authenticationKey*` for automatic signing and to `xcrun altool --upload-app`, and removed when the
+step ends and again in an always-run step. `STILL_ARCHIVE_PLATFORM=macos` makes `archive.sh` archive
+`Still (macOS)` and export the Mac App Store `.pkg` with the same export options.
+
+Why experimental: cloud signing needs Apple's cloud-managed distribution certificates, which Apple
+ties to the Admin role or a signing permission. An App Manager key may be refused. The job then stops
+with `signing-refused`, uploads nothing, and the owner's Mac (`archive.sh` with local signing) stays
+the way to build. The Mac `.pkg` also needs installer signing, which no run has proven. While
+`archive.sh` runs, the key file and the workspace's npm packages are on the same machine; installing
+first keeps install scripts from seeing it, but build scripts that run inside the archive could.
+
+Environment values it needs (names only): secrets `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY`,
+`VITE_REVIEW_SIGNIN_EMAIL`; variables `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`,
+`VITE_POSTHOG_KEY`, `VITE_POSTHOG_HOST`, `VITE_MODERN_SETTINGS_SYNC_ENABLED`,
+`ACCESS_PROOF_SERVER_DIGESTS_JSON`. `status`, `submit` and `iap-plan` need only the three `ASC_*`
+secrets.
+
+### App Store Connect endpoints used
+
+All from Apple's [App Store Connect API reference](https://developer.apple.com/documentation/appstoreconnectapi);
+the token follows [Generating Tokens for API Requests](https://developer.apple.com/documentation/appstoreconnectapi/generating-tokens-for-api-requests)
+(ES256, `kid`, `iss`, `aud` `appstoreconnect-v1`, at most 20 minutes; the job uses 15).
+
+| Request | Reference |
+|---|---|
+| `GET /v1/apps/{id}` | [Read app information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_) |
+| `GET /v1/apps/{id}/appStoreVersions` | [List all app store versions for an app](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-appstoreversions) |
+| `GET /v1/appStoreVersions/{id}` | [Read app store version information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appstoreversions-_id_) |
+| `GET /v1/builds` | [List builds](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds) |
+| `GET /v1/apps/{id}/inAppPurchasesV2` | [List all In-App Purchases for an app](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-inapppurchasesv2) |
+| `GET /v1/reviewSubmissions` | [List Review Submissions for an App](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions) |
+| `GET /v1/reviewSubmissions/{id}` | [Read Review Submission Information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions-_id_) |
+| `GET /v1/reviewSubmissions/{id}/items` | [List the Items in a Review Submission](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions-_id_-items) |
+| `POST /v1/appStoreVersions` | [Create an app store version](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-appstoreversions) |
+| `PATCH /v1/appStoreVersions/{id}` | [Modify an app store version](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-appstoreversions-_id_) |
+| `PATCH /v1/appStoreVersions/{id}/relationships/build` | [Modify the build for an app store version](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-appstoreversions-_id_-relationships-build) |
+| `GET /v1/appStoreVersions/{id}/appStoreVersionLocalizations` | [List all app store version localizations](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appstoreversions-_id_-appstoreversionlocalizations) |
+| `PATCH /v1/appStoreVersionLocalizations/{id}` | [Modify an app store version localization](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-appstoreversionlocalizations-_id_) |
+| `GET /v1/appStoreVersions/{id}/appStoreVersionPhasedRelease` | [Read the phased release information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appstoreversions-_id_-appstoreversionphasedrelease) |
+| `POST /v1/appStoreVersionPhasedReleases` | [Create an app store version phased release](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-appstoreversionphasedreleases) |
+| `POST /v1/reviewSubmissions` | [Create a Review Submission](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-reviewsubmissions) |
+| `POST /v1/reviewSubmissionItems` | [Create a Review Submission Item](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-reviewsubmissionitems) |
+| `PATCH /v1/reviewSubmissions/{id}` (`submitted: true`) | [Modify a Review Submission](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-reviewsubmissions-_id_) |
+
+Two details rest on observation rather than Apple's reference: a review submission item id decodes as
+`<submission>|<type code>|<entity>` (6 = version, 17 = purchase), used only to tell whether a draft
+holds anything else; and whether Apple fills `appStoreVersionForReview` on an unsubmitted draft.
+
 ## Historical Apple procedures
 
 The complete [previous Apple runbook](../archive/pre-2.0-reference-refresh/docs/release/01-apple-app-store.md)

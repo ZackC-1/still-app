@@ -144,6 +144,16 @@ customer bought**.
 - Files: new workflow, new `scripts/release/apple-release.mjs` and test, `docs/release/01-apple-app-store.md`.
 - Verification: `status` run; a dry-run `iap` plan; first real use on the next release.
 - Dependencies: Apple key secrets.
+- Status (21 Dec 2026): code complete on `claude/apple-release-job`, not yet run against Apple. The
+  modes as built are `status`, `submit` (version, build, platforms, release notes, Mac release,
+  typed confirmation; the sales-admission live check, a VALID unexpired build and an APPROVED
+  `still_pro_v3` are required before any write), `iap-plan` (read-only: lists purchases and runs
+  the customer-protection check; creating purchases or price changes is left for a later change),
+  and an experimental `build-upload` that archives and uploads on a macOS runner with cloud signing,
+  which Apple may refuse for an App Manager key. Covered by `apple-release.test.mjs` and
+  `apple-workflow.test.mjs` in `pnpm test:release`. Remaining: the first `status` run (the key
+  check), then a real `submit` on the next Apple release; a first `build-upload` attempt to learn
+  whether cloud signing works with this key. See `docs/release/01-apple-app-store.md`.
 
 ### 6. Stripe catalog job
 
