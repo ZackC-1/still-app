@@ -35,7 +35,7 @@ async function verify(env, fetchImpl) {
   }
   if (mode === "per-run") {
     return readProtection({ fetchImpl, repository, token: env.GH_TOKEN,
-      runId: env.GITHUB_RUN_ID, includeApprovals: true, name: READONLY_ENVIRONMENT });
+      runId: env.GITHUB_RUN_ID, requireOwnerApproval: true, name: READONLY_ENVIRONMENT });
   }
   // No synthetic approval or relaxed production checker: standing mode has its own narrow proof.
   const environment = await get(`/environments/${READONLY_ENVIRONMENT}`);

@@ -2756,7 +2756,7 @@ export function renderOperationPlan(plan) {
     ...renderPlanInputs(plan),
     `- Commit: \`${plan.revision}\` (on main; workflow from \`${plan.workflowRevision}\`)`,
     `- Plan digest: \`${plan.digest}\``,
-    `- Approval environment: \`${plan.environment}\` (owner approval required before any secret is available)`,
+    `- Protected environment: \`${plan.environment}\` (main only, no admin bypass; the only place the secrets are available)`,
     "- This is an operation, not a migration: nothing is added to migration history, and no migration or function runs with it.",
     `- End state the job verifies: ${plan.effect}.`,
     plan.operationKind === ROLE_LOGIN

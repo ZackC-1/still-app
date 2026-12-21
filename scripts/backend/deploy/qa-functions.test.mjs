@@ -6,7 +6,6 @@ import {
   defaultExec,
   lintVerificationSql,
   makeGit,
-  OWNER_REVIEWER_ID,
   sha256,
 } from "./deploy.mjs";
 import {
@@ -134,7 +133,8 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
     },
   };
   const controls = {
-    approval: true,
+    // The environment as it is after the owner gate was removed (21 Dec 2026): no required reviewer.
+    adminBypass: false,
     postCount: 0,
     bodies: new Map(),
     unknown: false,
@@ -216,25 +216,13 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
           branch_policies: [{ name: "main", type: "branch" }],
         });
       }
-      if (url.endsWith("/approvals")) {
-        return json(
-          controls.approval
-            ? [{
-              state: "approved",
-              user: { id: OWNER_REVIEWER_ID },
-              environments: [{ id: 7 }],
-            }]
-            : [],
-        );
-      }
+      // No approval record is read any more; a request for one fails the test.
+      assert.ok(!url.endsWith("/approvals"), "approval record requested");
       return json({
         id: 7,
         name: "supabase-production",
-        can_admins_bypass: false,
-        protection_rules: [{
-          type: "required_reviewers",
-          reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }],
-        }],
+        can_admins_bypass: controls.adminBypass,
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: {
           custom_branch_policies: true,
           protected_branches: false,
@@ -517,7 +505,7 @@ test("fixed QA upload verifies all eight source bytes and preserves production, 
 
 for (
   const control of [
-    "approval",
+    "protection",
     "missingGate",
     "schemaMissing",
     "dependencyMissing",
@@ -533,7 +521,7 @@ for (
 ) {
   test(`QA ${control} failure stops before any upload`, async (t) => {
     const f = await fixture(t);
-    if (control === "approval") f.controls.approval = false;
+    if (control === "protection") f.controls.adminBypass = true;
     if (
       ["missingGate", "schemaMissing", "dependencyMissing"].includes(control)
     ) f.controls[control] = true;

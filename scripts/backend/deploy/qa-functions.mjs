@@ -580,9 +580,8 @@ export async function runQaFunctionOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("qa-owner-approval-missing");
+    if (!protection.ok) refuse("qa-environment-protection-missing");
     const git = makeGit(exec, cwd);
     await checkFreshness({ git, plan, tipRef: "refs/remotes/origin/main" });
     for (const file of plan.files) {

@@ -48,7 +48,7 @@
 //
 //   sourceDir  the exact-commit archive; holds QA_SECRETS_SQL paths and ROLE_FACTS (role-facts.sql).
 //   env        GITHUB_ACTIONS, RUNNER_ENVIRONMENT, GITHUB_EVENT_NAME, GITHUB_REF (production context),
-//              GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID (owner approval read-back),
+//              GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID (environment protection read-back),
 //              EXPECTED_PLAN_DIGEST, DEPLOY_MODE (must equal plan.mode),
 //              SUPABASE_PRODUCTION_PROJECT_REF, SUPABASE_DB_URL (postgres on the protected ref,
 //              direct or pooler; checked by assertQaTarget), SUPABASE_QA_SECRETS_ACCESS_TOKEN (a
@@ -842,9 +842,8 @@ export async function runQaSecretsOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("qa-secrets-owner-approval-missing");
+    if (!protection.ok) refuse("qa-secrets-environment-protection-missing");
     const files = await boundFiles(sourceDir);
     for (const file of files) {
       if (

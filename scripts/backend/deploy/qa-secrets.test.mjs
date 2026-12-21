@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   lintVerificationSql,
-  OWNER_REVIEWER_ID,
   sha256,
   stripComments,
 } from "./deploy.mjs";
@@ -340,7 +339,8 @@ async function harness(
   // name -> value (the fake keeps values to compute digests; the module never sees them back).
   const store = new Map(Object.entries(initialSecrets));
   const controls = {
-    approval: true,
+    // The environment as it is after the owner gate was removed (21 Dec 2026): no required reviewer.
+    adminBypass: false,
     psqlMajor: 16,
     postFailure: null,
     deleteFailure: null,
@@ -378,15 +378,8 @@ async function harness(
         return json({
           name: "supabase-production",
           id: 7,
-          can_admins_bypass: false,
-          protection_rules: [
-            {
-              type: "required_reviewers",
-              reviewers: [
-                { type: "User", reviewer: { id: OWNER_REVIEWER_ID } },
-              ],
-            },
-          ],
+          can_admins_bypass: controls.adminBypass,
+          protection_rules: [{ type: "branch_policy" }],
           deployment_branch_policy: {
             custom_branch_policies: true,
             protected_branches: false,
@@ -399,19 +392,8 @@ async function harness(
           branch_policies: [{ name: "main", type: "branch" }],
         });
       }
-      if (url.includes("/approvals")) {
-        return json(
-          controls.approval
-            ? [
-                {
-                  state: "approved",
-                  user: { id: OWNER_REVIEWER_ID },
-                  environments: [{ id: 7 }],
-                },
-              ]
-            : [],
-        );
-      }
+      // No approval record is read any more; a request for one fails the test.
+      assert.ok(!url.includes("/approvals"), "approval record requested");
       return json({}, 404);
     }
     assert.equal(url, `https://api.supabase.com/v1/projects/${REF}/secrets`);
@@ -852,7 +834,7 @@ test("readiness refusals stop before any write and before reading secrets", asyn
       "qa-target-invalid",
     ],
     [{ env: { GITHUB_REF: "refs/heads/feature" } }, "context-invalid"],
-    [{ controls: { approval: false } }, "qa-secrets-owner-approval-missing"],
+    [{ controls: { adminBypass: true } }, "qa-secrets-environment-protection-missing"],
     [{ controls: { psqlMajor: 14 } }, "qa-secrets-psql-too-old"],
     [{ roles: { [WRITER]: { missing: true } } }, "qa-role-missing"],
   ];

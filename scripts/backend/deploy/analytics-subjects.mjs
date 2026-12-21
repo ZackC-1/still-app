@@ -1,6 +1,7 @@
-// Four owner-approved operations that switch on Still's signed-in (per-device) analytics on the
-// hosted project, in order, through the protected `Supabase production deploy` workflow. Nothing
-// here is done with the Supabase CLI or by hand, and every write waits for the owner's approval.
+// Four operations that switch on Still's signed-in (per-device) analytics on the hosted project, in
+// order, through the protected `Supabase production deploy` workflow. Nothing here is done with the
+// Supabase CLI or by hand, and every write runs only from main inside the protected environment
+// (no owner approval since 21 Dec 2026).
 //
 //   1. analytics-subjects-secrets   (mode apply; rotate to recover or replace)
 //      Generates, in runner memory only: a password for still_analytics_eraser (migration 0017's
@@ -63,7 +64,6 @@ import {
   lintVerificationSql,
   migrationsAt,
   OPERATIONS_DIR,
-  OWNER_REVIEWER_ID,
   parseDbUrl,
   parseHistory,
   parseJsonArray,
@@ -801,9 +801,8 @@ export async function runAnalyticsOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("analytics-owner-approval-missing");
+    if (!protection.ok) refuse("analytics-environment-protection-missing");
     await checkSource(plan, sourceDir);
     if (plan.bundles) {
       try {
@@ -1361,7 +1360,7 @@ export function renderAnalyticsPlan(plan) {
     `- What it does: ${what}`,
     ...(gates
       ? ["- Refuses before any write unless: migration history holds 0017 and 0018 and 0018's check is clean; the \"Supabase settings rehearsal\" (GoTrue deletion) succeeded on this exact commit; and this step's own prerequisites hold (see docs/release/posthog-analytics.md)."]
-      : ["- No prerequisite gate beyond owner approval: this is the way back."]),
+      : ["- No prerequisite gate beyond the protected environment: this is the way back."]),
     `- Pinned SQL: ${Object.values(ANALYTICS_SQL).map((pin) => `\`${pin.path.split("/").at(-1)}\` \`${pin.sha256.slice(0, 12)}…\``).join(", ")}.`,
     ...(plan.bundles
       ? [`- Bundles: ${plan.bundles.functions.map((f) => `\`${f.name}\` \`${f.sha256.slice(0, 12)}…\``).join(", ")} (${plan.bundles.sources.length} bound source files).`]
@@ -1483,16 +1482,13 @@ export function rehearsalApi(projectRef) {
     if (url === `${github}/environments/${env}`) {
       return json(200, {
         id: 1, name: ENVIRONMENT_NAME, can_admins_bypass: false,
-        protection_rules: [{ type: "required_reviewers", prevent_self_review: false,
-          reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }] }],
+        // No required reviewer: the owner approval gate was removed on 21 Dec 2026.
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
       });
     }
     if (url === `${github}/environments/${env}/deployment-branch-policies?per_page=100`) {
       return json(200, { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] });
-    }
-    if (url === `${github}/actions/runs/1/approvals`) {
-      return json(200, [{ state: "approved", user: { id: OWNER_REVIEWER_ID }, environments: [{ id: 1 }] }]);
     }
     const runs = /\/actions\/workflows\/supabase-settings-rehearsal\.yml\/runs\?head_sha=([a-f0-9]{40})&/.exec(url);
     if (url.startsWith(github) && runs) {

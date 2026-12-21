@@ -16,7 +16,6 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   OPERATIONS_DIR,
-  OWNER_REVIEWER_ID,
   ENVIRONMENT_NAME,
   Refusal,
   TOOLING_PATHS,
@@ -150,7 +149,7 @@ export async function createSecretsOperationPlan({
 }
 
 /**
- * The protected apply: the module itself re-checks production context, owner approval, the plan
+ * The protected apply: the module itself re-checks production context, environment protection, the plan
  * digest, mode and target, and every pinned file in the exact-commit source, then writes.
  */
 export const runSecretsOperation = (options) => runQaSecretsOperation(options);
@@ -251,13 +250,8 @@ function rehearsalApi(projectRef) {
         id: environmentId,
         name: ENVIRONMENT_NAME,
         can_admins_bypass: false,
-        protection_rules: [
-          {
-            type: "required_reviewers",
-            prevent_self_review: false,
-            reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }],
-          },
-        ],
+        // No required reviewer: the owner approval gate was removed on 21 Dec 2026.
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: {
           custom_branch_policies: true,
           protected_branches: false,
@@ -271,14 +265,6 @@ function rehearsalApi(projectRef) {
         total_count: 1,
         branch_policies: [{ name: "main", type: "branch" }],
       });
-    if (url === `${github}/actions/runs/1/approvals`)
-      return reply(200, [
-        {
-          state: "approved",
-          user: { id: OWNER_REVIEWER_ID },
-          environments: [{ id: environmentId }],
-        },
-      ]);
     return reply(404);
   };
   return { store, calls, fetchImpl };

@@ -32,7 +32,7 @@ Every step names **Who**, **Where**, **Verify** and **Undo**, and carries one st
 | **Done** | Finished and recorded; re-check only if something changed. |
 | **Owner** | The owner does it in a portal or decides it. |
 | **Engineering** | A coding agent or engineer does it through a reviewed PR or a read-only check. |
-| **Owner approval** | Engineering starts a protected GitHub workflow run; the owner reads its plan and approves it. Agents never approve. |
+| **Owner approval** | Engineering starts a protected GitHub workflow run; the owner reads its plan and approves it. Agents never approve. Since 21 Dec 2026 (owner decision) these runs need no approval: engineering runs plan-only, then apply. |
 
 Portal steps are written click by click. Menu names follow each portal as of October 2026; if a label
 has moved, the ids and values are what matter. Each portal section ends with **It should look like**
@@ -188,7 +188,9 @@ All writes go through the protected **Supabase production deploy** workflow
 the dashboard SQL editor or a linked checkout against production. There is no automatic rollback; a
 failed apply is fixed forward with a reviewed change.
 
-**How the owner approves a run (every "Owner approval" step in this phase):**
+**How the owner approves a run (every "Owner approval" step in this phase):** historical. Since
+21 Dec 2026 the `supabase-production` environment has no required reviewer, so step 3 no longer
+applies; engineering runs plan-only, then apply, and reads the closing record.
 1. Open the run link engineering sends (GitHub, the repository, Actions, "Supabase production deploy").
 2. Open the **plan** job's summary. Check the commit, the operation name and, for migrations, the
    exact file names. Engineering always runs `mode=plan-only` first, then `mode=apply`.

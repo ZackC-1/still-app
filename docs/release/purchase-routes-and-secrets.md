@@ -3,7 +3,8 @@
 This puts the production purchase routes and their function secrets on the hosted project (V3
 go-live runbook steps 2.3 and 2.4, gap G3), and redeploys the App Review sign-in route
 `review-signin` (runbook step 2.7). Every change goes through the protected **Supabase
-production deploy** workflow and waits for the owner's approval. Nothing here is done with the
+production deploy** workflow (main only, no admin bypass; no owner approval since 21 Dec 2026).
+Nothing here is done with the
 Supabase CLI, in the Supabase dashboard or in the SQL editor.
 
 The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route lists are
@@ -159,14 +160,14 @@ Every operation follows the same three moves. Replace `<sha>` with the release c
 
 1. **Plan-only run (no approval, no secret, nothing written).** Engineering starts it and reads the
    plan in the run summary: the digest, the routes and their bundle hashes, or the secret names.
-2. **Owner approval.** Engineering starts the same command with `mode=apply` (or `rotate`) and sends
-   the owner its link. The owner opens it, reads the plan in the summary, clicks **Review
-   deployments**, ticks **supabase-production** and clicks **Approve and deploy**.
-3. **Apply.** The approved job re-derives the plan, refuses if it differs from the one shown, checks
+2. **Start the apply.** Engineering starts the same command with `mode=apply` (or `rotate`). No owner
+   click is needed (owner decision, 21 Dec 2026). If the environment still names the owner as a
+   required reviewer, GitHub waits for that approval as before.
+3. **Apply.** The job re-derives the plan, refuses if it differs from the one shown, checks
    that `main` has not changed a bound file, runs the gates, writes, verifies, and posts a closing
    record. Engineering reads the closing record before the next step.
 
-| Step | Plan-only (move 1) | Apply after owner approval (moves 2 and 3) | Check after |
+| Step | Plan-only (move 1) | Apply (moves 2 and 3) | Check after |
 |---|---|---|---|
 | 2.3 routes | `gh workflow run supabase-production-deploy.yml --ref main -f commit=<sha> -f operation=purchase-functions -f policy_mode=none -f mode=plan-only` | the same with `-f mode=apply` | V13: the closing record lists each route `created`, `deployed` or `unchanged`; the dashboard shows the new versions |
 | 2.3 sync-settings (separate) | `... -f operation=purchase-functions-sync-settings -f policy_mode=none -f mode=plan-only` | the same with `-f mode=apply` | DB-01 matches all migrations at the pinned commit (foundation through 0027; final analytics integration also 0028/0029); a released 2.1 app still syncs settings |

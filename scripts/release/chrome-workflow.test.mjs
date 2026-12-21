@@ -1,6 +1,6 @@
 // Structural guards for .github/workflows/release-chrome.yml. They parse the real YAML; they do not
-// prove GitHub's or Google's runtime behaviour (the owner's approval rules and Google's trust rule do
-// that). Each guard is checked against a deliberately broken copy too, so a guard that can never fail
+// prove GitHub's or Google's runtime behaviour (the environment's branch rules and Google's trust rule
+// do that). Each guard is checked against a deliberately broken copy too, so a guard that can never fail
 // is caught.
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
@@ -76,7 +76,7 @@ const checks = {
     assert.match(w.jobs.store.if, /inputs\.mode != 'package-only'/);
     assert.equal(w.jobs.store.needs, "package");
   },
-  "both jobs wait for the owner in chrome-release": (_t, w) => {
+  "both jobs run in the chrome-release environment": (_t, w) => {
     assert.equal(w.jobs.package.environment, "chrome-release");
     assert.equal(w.jobs.store.environment, "chrome-release");
   },
@@ -224,7 +224,7 @@ const BREAKS = [
   ["every job asserts main and manual start", (t) => t.replace("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'\n    runs-on", "if: github.event_name == 'workflow_dispatch'\n    runs-on")],
   ["only the store job may request an identity token", (t) => t.replace("    permissions:\n      contents: read\n    outputs:", "    permissions:\n      contents: read\n      id-token: write\n    outputs:")],
   ["only the store job may request an identity token", (t) => t.replace(" && inputs.mode != 'package-only'", "")],
-  ["both jobs wait for the owner in chrome-release", (t) => t.replace("    # The owner approves this job separately. Only after that does it see the Chrome identifiers.\n    environment: chrome-release\n", "")],
+  ["both jobs run in the chrome-release environment", (t) => t.replace("    # Only this job, inside chrome-release (main only, no admin bypass), sees the Chrome identifiers.\n    environment: chrome-release\n", "")],
   ["the build job never sees Chrome identifiers or Google sign-in", (t) => t.replace("          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}", "          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}\n          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}")],
   ["no secret, key file or OAuth refresh token anywhere (keyless only)", (t) => t.replace("          create_credentials_file: false\n          export_environment_variables: false\n      - name: Read", "          create_credentials_file: false\n          export_environment_variables: false\n          credentials_json: ${{ secrets.CWS_KEY }}\n      - name: Read")],
   ["no secret, key file or OAuth refresh token anywhere (keyless only)", (t) => t.replace("access_token_scopes: https://www.googleapis.com/auth/chromewebstore\n", "access_token_scopes: https://www.googleapis.com/auth/cloud-platform\n")],

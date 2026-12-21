@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The privileged half of the Chrome release workflow (.github/workflows/release-chrome.yml).
-// Every command here runs only after the owner has approved the run in the `chrome-release`
-// environment. Nothing in this file creates, stores or reads a key: the Google token arrives in
+// Every command here runs inside the `chrome-release` environment, on main, with no admin bypass.
+// Agents start releases without an owner click (owner decision, 21 Dec 2026); the safeguards are the
+// checks in this file and the workflow, not a person. Nothing in this file creates, stores or reads a key: the Google token arrives in
 // CWS_ACCESS_TOKEN from keyless sign-in, lives for minutes, and is never printed.
 //
 //   node scripts/release/chrome-release.mjs check-inputs
@@ -73,17 +74,19 @@ export function checkRunContext(env) {
 }
 
 /**
- * The approval environment must still require exactly the owner, with no admin bypass, and only
- * main (or protected branches, which the Google trust narrows to main anyway) may deploy to it.
- * When approvals are given, every approval for this environment in this run must be the owner's.
+ * The release environment must have no admin bypass, and only main (or protected branches, which
+ * the Google trust narrows to main anyway) may deploy to it; checkRunContext separately requires
+ * this run to be on main. A required-reviewer rule is optional (owner decision, 21 Dec 2026: no
+ * approval gate). If one is present it must still name exactly the owner, and GitHub itself holds
+ * the job until that approval; no approval record is read or required here.
  */
-export function checkEnvironmentProtection({ environment, branches, approvals }) {
+export function checkEnvironmentProtection({ environment, branches }) {
   const issues = [];
   if (!environment || environment.name !== EXPECTED.environment || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
   const rules = Array.isArray(environment.protection_rules) ? environment.protection_rules : [];
   const reviewers = rules.filter((r) => r?.type === "required_reviewers");
   const people = reviewers[0]?.reviewers;
-  if (reviewers.length !== 1 || !Array.isArray(people) || people.length !== 1 || people[0]?.type !== "User" || people[0]?.reviewer?.id !== EXPECTED.ownerId)
+  if (reviewers.length > 0 && (reviewers.length !== 1 || !Array.isArray(people) || people.length !== 1 || people[0]?.type !== "User" || people[0]?.reviewer?.id !== EXPECTED.ownerId))
     issues.push("required-reviewer-not-exactly-owner");
   if (environment.can_admins_bypass !== false) issues.push("admin-bypass-not-disabled");
   const policy = environment.deployment_branch_policy;
@@ -98,10 +101,6 @@ export function checkEnvironmentProtection({ environment, branches, approvals })
     allowed[0]?.name === "main" &&
     (allowed[0]?.type ?? "branch") === "branch";
   if (!protectedOnly && !mainOnly) issues.push("deployment-branches-not-restricted");
-  if (approvals !== undefined) {
-    const relevant = Array.isArray(approvals) ? approvals.filter((a) => a?.environments?.some((e) => e?.id === environment.id)) : [];
-    if (relevant.length < 1 || relevant.some((a) => a.state !== "approved" || a.user?.id !== EXPECTED.ownerId)) issues.push("owner-approval-not-observed");
-  }
   return issues;
 }
 
@@ -128,9 +127,7 @@ async function readProtection({ fetchImpl, env }) {
     return { json: await response.json() };
   };
   const environment = await get(`/environments/${EXPECTED.environment}`);
-  if (environment.unavailable) throw new StoreRefusal("github-unavailable", "GitHub approval settings could not be read");
-  const runId = Number(env.GITHUB_RUN_ID);
-  if (!Number.isSafeInteger(runId) || runId < 1) throw new StoreRefusal("run-context", "No run id");
+  if (environment.unavailable) throw new StoreRefusal("github-unavailable", "GitHub environment settings could not be read");
   let branches;
   const policy = environment.json?.deployment_branch_policy;
   if (policy?.custom_branch_policies === true) {
@@ -138,9 +135,7 @@ async function readProtection({ fetchImpl, env }) {
     if (result.unavailable) throw new StoreRefusal("github-unavailable", "GitHub branch rules could not be read");
     branches = result.json;
   }
-  const approvals = await get(`/actions/runs/${runId}/approvals`);
-  if (approvals.unavailable) throw new StoreRefusal("github-unavailable", "This run's approvals could not be read");
-  const issues = checkEnvironmentProtection({ environment: environment.json ?? null, branches, approvals: approvals.json ?? [] });
+  const issues = checkEnvironmentProtection({ environment: environment.json ?? null, branches });
   const warnings = [];
   const sub = await get("/actions/oidc/customization/sub");
   // Google enforces the subject itself; this read only turns a confusing sign-in failure into a clear
@@ -162,7 +157,7 @@ export function verifyArtifact({ dir, inputs, packageSha256 }) {
   if (sums.version !== inputs.version) throw new StoreRefusal("package-mismatch", `SHA256SUMS.json is for ${sums.version}, not ${inputs.version}`);
   if (sums.files?.[name]?.sha256 !== actual) throw new StoreRefusal("package-mismatch", "The package does not match its own SHA256SUMS.json");
   if (actual !== packageSha256) throw new StoreRefusal("package-mismatch", "The package changed between the build job and this job");
-  if (actual !== inputs.zipSha256) throw new StoreRefusal("package-mismatch", "The package does not match the approved fingerprint (chrome_zip_sha256)");
+  if (actual !== inputs.zipSha256) throw new StoreRefusal("package-mismatch", "The package does not match the requested fingerprint (chrome_zip_sha256)");
   return { bytes, sha256: actual };
 }
 
@@ -320,8 +315,8 @@ export async function main(argv, deps = {}) {
     if (command === "protection") {
       const { issues, warnings } = await readProtection({ fetchImpl, env });
       for (const w of warnings) say(`Note: ${w}`);
-      if (issues.length) throw new StoreRefusal("protection", `Release safeguards differ from what was approved: ${issues.join(", ")}`);
-      say("Approval safeguards verified: owner-only review, no admin bypass, restricted branches, owner approved this run.");
+      if (issues.length) throw new StoreRefusal("protection", `Release safeguards are not in place: ${issues.join(", ")}`);
+      say("Release safeguards verified: no admin bypass, main-only deployments, any required reviewer is the owner alone.");
       return 0;
     }
     if (command === "check-ids") {
