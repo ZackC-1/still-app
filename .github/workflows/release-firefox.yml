@@ -1,0 +1,204 @@
+name: Firefox Add-ons release
+
+# Publishes Still to addons.mozilla.org (AMO, add-on still-free-yourself, listed channel), one checked
+# step at a time.
+#
+# Manual start only (workflow_dispatch), from main only. It never runs on push, pull request or
+# schedule, so merging changes to this file publishes nothing.
+#
+#   build    builds the Firefox package and the complete source archive AMO requires from one commit
+#            on main, checks the packaged manifest (listed add-on id, version, no Firefox for Android
+#            while that is deferred) and fingerprints both. It is bound to `firefox-release` only to
+#            read the public build values; it references no secret, so the npm packages it installs
+#            never see the AMO credentials.
+#   store    (status and submit) rechecks the run and the environment safeguards (main only, no admin
+#            bypass, any reviewer is the owner alone), verifies both files byte-for-byte, refuses a
+#            submission of a version the production sales list does not admit, then reads AMO. Only in
+#            submit mode, with the typed confirmation, it uploads the package, waits for validation,
+#            creates the listed version with the source attached, sets the release notes and reads the
+#            version back.
+#
+# Never: disables or deletes a version, edits the listing, uses the unlisted channel, or retries an
+# upload or a version creation automatically. See docs/release/03-firefox-amo.md.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "package-only builds and fingerprints (no AMO); status reads AMO; submit uploads and creates the listed version"
+        required: true
+        default: package-only
+        type: choice
+        options:
+          - package-only
+          - status
+          - submit
+      commit:
+        description: "Full 40-character commit SHA on main to build"
+        required: true
+        type: string
+      version:
+        description: "Extension version at that commit (version.json 'extension'), e.g. 3.1.0"
+        required: true
+        type: string
+      firefox_zip_sha256:
+        description: "Package fingerprint printed by a package-only run (required for status and submit)"
+        required: false
+        default: ""
+        type: string
+      release_notes:
+        description: "Only for submit: short public release notes (en-US, at most 500 characters)"
+        required: false
+        default: ""
+        type: string
+      confirm_submit:
+        description: "Only for submit: type exactly 'submit <version>'"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-firefox
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and fingerprint the Firefox package and source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: firefox-release
+    permissions:
+      contents: read
+    outputs:
+      zip-sha256: ${{ steps.package.outputs.zip-sha256 }}
+      source-sha256: ${{ steps.package.outputs.source-sha256 }}
+    env:
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_COMMIT: ${{ inputs.commit }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_ZIP_SHA256: ${{ inputs.firefox_zip_sha256 }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+      RELEASE_CONFIRM_SUBMIT: ${{ inputs.confirm_submit }}
+    steps:
+      - name: Refuse anything but a manual start from main
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Exact Node version: the package fingerprint is byte-stable only for one Node release.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Use the pnpm version pinned in package.json
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack enable
+      - name: Check the inputs
+        run: node scripts/release/firefox-release.mjs check-inputs
+      - name: Build the named commit and fingerprint the Firefox package and source
+        id: package
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
+          VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
+          # Digests (never values) of the server's three public-side access-proof settings; required
+          # once the release declares the paid tier (see docs/release/versioning-and-packages.md).
+          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+        run: node scripts/release/firefox-package.mjs --out "$RUNNER_TEMP/firefox-package"
+      - name: Keep the package and source for the store job and for testing
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firefox-package
+          path: ${{ runner.temp }}/firefox-package
+          if-no-files-found: error
+          retention-days: 90
+
+  store:
+    name: Check AMO and (only if asked) submit the listed version
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode != 'package-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Only this job, inside firefox-release (main only, no admin bypass), sees the AMO credentials,
+    # and only in the two steps that call AMO.
+    environment: firefox-release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_COMMIT: ${{ inputs.commit }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_ZIP_SHA256: ${{ inputs.firefox_zip_sha256 }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+      RELEASE_CONFIRM_SUBMIT: ${{ inputs.confirm_submit }}
+      PACKAGE_ZIP_SHA256: ${{ needs.build.outputs.zip-sha256 }}
+      PACKAGE_SOURCE_SHA256: ${{ needs.build.outputs.source-sha256 }}
+    steps:
+      - name: Refuse anything but a manual start from main
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Check the inputs and that this is the real workflow on main
+        run: node scripts/release/firefox-release.mjs check-inputs
+      - name: Confirm the environment safeguards are unchanged (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/firefox-release.mjs protection
+      - name: Fetch the package and source the build job fingerprinted
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: firefox-package
+          path: ${{ runner.temp }}/firefox-release/package
+      - name: Verify both are byte-for-byte the approved files
+        run: node scripts/release/firefox-release.mjs verify-artifact --dir "$RUNNER_TEMP/firefox-release"
+      # A version the production sales list does not admit has every Buy refused (3.0.1, December
+      # 2026). One public question to the pinned production project, no account, key or identifier.
+      - name: Refuse a submission of a version production cannot sell
+        if: inputs.mode == 'submit'
+        run: node scripts/release/sales-admission.mjs live --only "firefox_desktop=$RELEASE_VERSION"
+      - name: Check the AMO credentials before any request
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node scripts/release/firefox-release.mjs check-credentials
+      - name: Read AMO's versions and decide (read-only)
+        id: status
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node scripts/release/firefox-release.mjs status --dir "$RUNNER_TEMP/firefox-release"
+      - name: Upload, create the listed version with its source, set the notes, read back
+        if: inputs.mode == 'submit' && steps.status.outputs.action == 'proceed'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node scripts/release/firefox-release.mjs submit --dir "$RUNNER_TEMP/firefox-release"
+      - name: Closing record (always; no secret)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node scripts/release/firefox-release.mjs receipt --dir "$RUNNER_TEMP/firefox-release"
+      - name: Keep the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firefox-release-receipt
+          path: ${{ runner.temp }}/firefox-release/receipt.json
+          if-no-files-found: ignore
+          retention-days: 90
