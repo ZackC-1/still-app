@@ -122,7 +122,11 @@ export function checkRunContext(env) {
   if (problems.length) throw new AppleRefusal("run-context", `Refusing to run: ${problems.join("; ")}`);
 }
 
-/** Read the environment's rules through GitHub's API and apply the shared release-environment check. */
+/**
+ * Read the environment's rules through GitHub's API and apply the shared release-environment check
+ * in its strict form: a custom branch policy listing exactly main. Protected-branches mode refuses,
+ * because nothing outside GitHub narrows who can use Apple's key.
+ */
 export async function readProtection({ fetchImpl, env }) {
   const base = `https://api.github.com/repos/${EXPECTED.repository}`;
   const get = async (path) => {
@@ -143,7 +147,7 @@ export async function readProtection({ fetchImpl, env }) {
     if (result.unavailable) throw new AppleRefusal("github-unavailable", "GitHub branch rules could not be read");
     branches = result.json;
   }
-  return checkEnvironmentProtection({ environment: environment.json ?? null, branches }, EXPECTED.environment);
+  return checkEnvironmentProtection({ environment: environment.json ?? null, branches }, EXPECTED.environment, { requireMainOnly: true });
 }
 
 /** Refuse unless production sells this version on the Apple surfaces asked for (the sales-admission live check). */
@@ -625,7 +629,7 @@ export async function main(argv, deps = {}) {
     if (command === "protection") {
       const issues = await readProtection({ fetchImpl, env });
       if (issues.length) throw new AppleRefusal("protection", `Release safeguards are not in place: ${issues.join(", ")}`);
-      say("Release safeguards verified: no admin bypass, main-only deployments, any required reviewer is the owner alone.");
+      say("Release safeguards verified: no admin bypass, deployments only from a branch policy that lists main alone, any required reviewer is the owner alone.");
       return 0;
     }
     const versions = deps.versions ?? readVersions();

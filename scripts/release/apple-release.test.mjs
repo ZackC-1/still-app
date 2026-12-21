@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
+import { checkEnvironmentProtection } from "./chrome-release.mjs";
 import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, keyPath, main } from "./apple-release.mjs";
 import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decodeSubmissionItemId, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
 
@@ -331,7 +332,7 @@ test("a run that is not the release-apple workflow on main refuses before any re
   }
 });
 
-test("protection: main-only, no admin bypass, the apple-release environment", async () => {
+test("protection: a custom branch policy listing exactly main, no admin bypass, the apple-release environment", async () => {
   const env = { ...BASE_ENV, RELEASE_MODE: "status", GH_TOKEN: "ghs_testtoken" };
   assert.equal((await run(["protection"], { env, world: makeWorld() })).code, 0);
   const cases = [
@@ -339,6 +340,9 @@ test("protection: main-only, no admin bypass, the apple-release environment", as
     (w) => (w.state.environment.name = "chrome-release"),
     (w) => (w.state.branches = { total_count: 2, branch_policies: [{ name: "main" }, { name: "dev" }] }),
     (w) => (w.state.environment.protection_rules = [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 1 } }] }]),
+    // Protected-branches mode: Chrome accepts it (Google's trust narrows it to main); Apple's key has no such second check.
+    (w) => (w.state.environment.deployment_branch_policy = { protected_branches: true, custom_branch_policies: false }),
+    (w) => (w.state.branches = { total_count: 1, branch_policies: [{ name: "main", type: "tag" }] }),
   ];
   for (const breakIt of cases) {
     const world = makeWorld();
@@ -348,6 +352,14 @@ test("protection: main-only, no admin bypass, the apple-release environment", as
     assert.match(result.err, /STOP \(protection\)/);
     assert.ok(!result.err.includes("ghs_testtoken"));
   }
+});
+
+test("the strict protection check is Apple's alone; Chrome and Firefox keep accepting protected branches", () => {
+  const environment = { name: "apple-release", id: 42, can_admins_bypass: false, protection_rules: [], deployment_branch_policy: { protected_branches: true, custom_branch_policies: false } };
+  assert.deepEqual(checkEnvironmentProtection({ environment }, "apple-release"), []);
+  assert.deepEqual(checkEnvironmentProtection({ environment }, "apple-release", { requireMainOnly: true }), ["deployment-branches-not-main-only"]);
+  const mainOnly = { ...environment, deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } };
+  assert.deepEqual(checkEnvironmentProtection({ environment: mainOnly, branches: { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] } }, "apple-release", { requireMainOnly: true }), []);
 });
 
 // ── Status ──────────────────────────────────────────────────────────────────────────────────────
