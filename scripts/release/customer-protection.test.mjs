@@ -1,0 +1,165 @@
+// Customer protection: past buyers keep what they bought. These tests use the committed registry,
+// so removing a protected item from config/protected-purchases.json fails here too.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  ACTIONS,
+  CODE,
+  checkCoverage,
+  checkPlan,
+  identifiersFromSources,
+  identifiersFromTemplates,
+  INVALID,
+  loadRegistry,
+  resolveRegistry,
+  ROOT,
+  templateFiles,
+  validateRegistry,
+} from "./customer-protection.mjs";
+
+const registry = loadRegistry();
+// Synthetic IDs only: real Stripe IDs are never committed.
+const LIVE_PRICE = "price_SyntheticLive0001";
+const LIVE_PRODUCT = "prod_SyntheticLive0001";
+const live = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT });
+const codes = (result) => result.refusals.map((r) => r.code);
+const one = (action, reg = live) => checkPlan({ actions: [action] }, reg);
+
+test("the registry lists every product, entitlement and store identifier customers have bought", () => {
+  assert.deepEqual(validateRegistry(registry), []);
+  const has = (provider, kind, identifier) =>
+    registry.items.some((i) => i.provider === provider && i.kind === kind && (i.identifier === identifier || i.logical_name === identifier));
+  assert.ok(has("apple", "product", "still_sync"));
+  assert.ok(has("apple", "product", "still_pro_v3"));
+  assert.ok(has("revenuecat", "entitlement", "still_sync"));
+  assert.ok(has("revenuecat", "entitlement", "still_pro_v3"));
+  assert.ok(has("revenuecat", "product", "still_sync"));
+  assert.ok(has("revenuecat", "product", "still_sync_web"));
+  assert.ok(has("revenuecat", "product", "still_pro_v3"));
+  assert.ok(has("stripe", "product", "still_pro_v3_stripe_product"));
+  assert.ok(has("stripe", "price", "still_pro_v3_stripe_price"));
+  assert.deepEqual(registry.benefits.map((b) => [b.id, b.term]), [["still_sync", "lifetime"], ["still_pro_v3", "lifetime"]]);
+});
+
+test("the registry holds identifiers only: no numbers, no committed Stripe IDs", () => {
+  const text = readFileSync(join(ROOT, "config", "protected-purchases.json"), "utf8");
+  assert.doesNotMatch(text, /"(price|prod|sk|rk|pk)_[A-Za-z0-9]{8,}"/);
+  assert.ok(validateRegistry({ ...registry, items: [...registry.items, { ...registry.items[0], identifier: "x", price: 199 }] }).some((p) => /numbers are not allowed/.test(p)));
+  for (const item of registry.items.filter((i) => i.identifier === null)) assert.match(item.live_id_secret, /^PROD_STRIPE_(PRICE|PRODUCT)_ID$/);
+});
+
+test("deleting, archiving, renaming, remapping or unmapping a registered item is refused", () => {
+  const cases = [
+    { action: "delete", provider: "apple", kind: "product", identifier: "still_sync" },
+    { action: "archive", provider: "apple", kind: "product", identifier: "still_pro_v3" },
+    { action: "rename", provider: "revenuecat", kind: "product", identifier: "still_sync_web", new_identifier: "still_web" },
+    { action: "remap_entitlement", provider: "revenuecat", kind: "product", identifier: "still_sync", to_entitlement: "still_pro_v3" },
+    { action: "remove_from_access_mapping", provider: "access_mapping", identifier: "still_sync" },
+    { action: "remove_from_access_mapping", provider: "access_mapping", identifier: "still_sync_web" },
+    { action: "delete", provider: "revenuecat", kind: "entitlement", identifier: "still_pro_v3" },
+    { action: "archive", provider: "stripe", kind: "price", identifier: LIVE_PRICE },
+    { action: "archive", provider: "stripe", kind: "product", identifier: LIVE_PRODUCT },
+    { action: "delete", provider: "revenuecat", kind: "product", identifier: LIVE_PRICE },
+    { action: "remove_from_access_mapping", identifier: LIVE_PRICE },
+  ];
+  for (const action of cases) {
+    const result = one(action);
+    assert.equal(result.ok, false, JSON.stringify(action));
+    assert.deepEqual(codes(result), [CODE], JSON.stringify(action));
+    assert.equal(result.refusals[0].action_index, 0);
+  }
+});
+
+test("revoking an access right is always refused", () => {
+  assert.deepEqual(codes(one({ action: "revoke_access", identifier: "anything" })), [CODE]);
+  assert.deepEqual(codes(one({ action: "revoke_access" })), [CODE]);
+});
+
+test("a retired Stripe price stays protected after the active price changes", () => {
+  const withRetired = structuredClone(live);
+  withRetired.items.find((i) => i.provider === "stripe" && i.kind === "price").retired_live_ids.push("price_SyntheticOld0001");
+  assert.deepEqual(codes(one({ action: "archive", provider: "stripe", kind: "price", identifier: "price_SyntheticOld0001" }, withRetired)), [CODE]);
+});
+
+test("without the live Stripe IDs, destructive Stripe actions are refused because the target cannot be ruled out", () => {
+  const unresolved = resolveRegistry(registry, {});
+  assert.deepEqual(codes(one({ action: "archive", provider: "stripe", kind: "price", identifier: "price_Unrelated0001" }, unresolved)), [CODE]);
+  assert.deepEqual(codes(one({ action: "delete", provider: "stripe", kind: "product", identifier: "prod_Unrelated0001" }, unresolved)), [CODE]);
+  assert.deepEqual(codes(one({ action: "delete", provider: "revenuecat", kind: "product", identifier: "price_Unrelated0001" }, unresolved)), [CODE]);
+  assert.match(one({ action: "archive", provider: "stripe", kind: "price", identifier: "price_Unrelated0001" }, unresolved).refusals[0].reason, /PROD_STRIPE_PRICE_ID is not set/);
+});
+
+test("destructive actions on items that were never sold are allowed", () => {
+  assert.equal(one({ action: "archive", provider: "stripe", kind: "price", identifier: "price_NeverSold0001" }).ok, true);
+  assert.equal(one({ action: "delete", provider: "revenuecat", kind: "offering", identifier: "spring_test" }).ok, true);
+  assert.equal(one({ action: "rename", provider: "apple", kind: "product", identifier: "draft_product", new_identifier: "other" }).ok, true);
+});
+
+test("a new product must map onto an existing benefit and already be appended to the registry", () => {
+  // Not registered yet: refused until the same change appends it.
+  const draft = { action: "add_product", provider: "apple", kind: "product", identifier: "still_pro_lifetime_2027", benefit: "still_pro_v3" };
+  assert.deepEqual(codes(one(draft)), [CODE]);
+  assert.match(one(draft).refusals[0].reason, /append it under benefit still_pro_v3/);
+  // Appended under the same benefit: allowed.
+  const appended = structuredClone(live);
+  appended.items.push({ provider: "apple", kind: "product", identifier: "still_pro_lifetime_2027", benefit: "still_pro_v3" });
+  assert.equal(one(draft, appended).ok, true);
+  // A benefit that does not exist: refused, even if registered.
+  assert.deepEqual(codes(one({ ...draft, benefit: "still_pro_yearly" }, appended)), [CODE]);
+  assert.deepEqual(codes(one({ ...draft, benefit: undefined }, appended)), [CODE]);
+  // Registered under a different benefit: refused (a product never moves between benefits).
+  assert.deepEqual(codes(one({ action: "add_product", provider: "apple", kind: "product", identifier: "still_sync", benefit: "still_pro_v3" })), [CODE]);
+  // A Stripe price is registered by logical name before Stripe assigns its ID.
+  const stripe = structuredClone(live);
+  stripe.items.push({ provider: "stripe", kind: "price", logical_name: "still_pro_v3_price_2027", identifier: null, live_id_secret: "PROD_STRIPE_PRICE_ID", benefit: "still_pro_v3" });
+  assert.equal(one({ action: "add_price", provider: "stripe", kind: "price", logical_name: "still_pro_v3_price_2027", benefit: "still_pro_v3" }, stripe).ok, true);
+});
+
+test("only registered items may be added to the access mapping", () => {
+  assert.equal(one({ action: "add_to_access_mapping", identifier: "still_sync_web" }).ok, true);
+  assert.equal(one({ action: "add_to_access_mapping", identifier: LIVE_PRICE }).ok, true);
+  assert.deepEqual(codes(one({ action: "add_to_access_mapping", identifier: "unregistered" })), [CODE]);
+});
+
+test("adding and presenting actions pass; unknown actions and malformed plans fail closed", () => {
+  for (const action of ["set_active_price", "attach_to_offering", "update_display"]) assert.equal(one({ action, provider: "stripe", identifier: LIVE_PRICE }).ok, true, action);
+  assert.deepEqual(codes(one({ action: "detach_from_entitlement", identifier: "still_sync" })), [INVALID]);
+  assert.deepEqual(codes(one({ action: "delete", provider: "paypal", identifier: "x" })), [INVALID]);
+  assert.deepEqual(codes(one({ action: "delete", provider: "apple" })), [INVALID]);
+  assert.deepEqual(codes(checkPlan(null, live)), [INVALID]);
+  assert.deepEqual(codes(checkPlan({ actions: "delete" }, live)), [INVALID]);
+  assert.ok(ACTIONS.includes("remove_from_access_mapping"));
+});
+
+test("every action in a plan is checked and each refusal names its position", () => {
+  const result = checkPlan(
+    { actions: [
+      { action: "set_active_price", provider: "stripe", identifier: "price_New0001" },
+      { action: "archive", provider: "stripe", kind: "price", identifier: LIVE_PRICE },
+      { action: "remove_from_access_mapping", identifier: "still_sync" },
+    ] },
+    live,
+  );
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.refusals.map((r) => [r.code, r.action_index]), [[CODE, 1], [CODE, 2]]);
+});
+
+test("the registry covers every product the access code, the Apple catalog and the product-list templates name", () => {
+  const sources = identifiersFromSources((p) => readFileSync(join(ROOT, p), "utf8"));
+  const templates = identifiersFromTemplates(templateFiles());
+  // The sources must actually be read: both legacy and current products appear.
+  for (const id of ["still_sync", "still_sync_web", "still_pro_v3"]) assert.ok(sources.some((f) => f.identifier === id), id);
+  assert.ok(templates.length > 0, "at least one ACCESS_*_PRODUCTS_JSON template was read");
+  assert.deepEqual(checkCoverage(registry, [...sources, ...templates]), []);
+});
+
+test("the coverage check reports a product the registry does not list", () => {
+  const found = identifiersFromTemplates([
+    ["example.env", 'ACCESS_PROVIDER_PRODUCTS_JSON=[{"product_id":"p","app_id":"a","store_identifier":"still_pro_yearly","entitlement_lookup_key":"still_pro_v3","store":"app_store"}]'],
+    ["example2.env", 'ACCESS_APPLE_PRODUCTS_JSON=[{"bundleId":"com.example","appAppleId":1,"productId":"still_new_iap"}]'],
+    ["example3.env", 'ACCESS_PROVIDER_PRODUCTS_JSON=[{"product_id":"p","app_id":"a","store":"stripe","store_identifier":"price_Any","entitlement_lookup_key":"still_pro_v3","benefit_product":"still_pro_v3"}]'],
+  ]);
+  assert.deepEqual(checkCoverage(registry, found).map((m) => m.identifier), ["still_pro_yearly", "still_new_iap"]);
+});

@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+// Customer protection: no job may take away anything an existing customer bought.
+//
+// Owner rule, 21 Dec 2026: existing customers keep everything they bought for its full term (a
+// lifetime purchase is for life), whatever new pricing models are added. The registry of what has
+// been sold is config/protected-purchases.json (identifiers only; the repository is public).
+//
+// Every job that changes a store, payment or access catalog builds a plan first and passes it to
+// checkPlan() before any write. A refusal has the code "customer-protection" (or "plan-invalid" for
+// a plan this check cannot read) and the job must stop.
+//
+//   node scripts/release/customer-protection.mjs check-plan --plan <plan.json>
+//   node scripts/release/customer-protection.mjs coverage
+//
+// Plan shape (JSON):
+//
+//   { "actions": [ { "action": "<name>", "provider": "apple|revenuecat|stripe|access_mapping",
+//                    "kind": "product|price|entitlement|offering|package", "identifier": "<id>", ... } ] }
+//
+// Actions:
+//   delete, archive, rename (+ new_identifier), remap_entitlement (+ to_entitlement),
+//   remove_from_access_mapping   refused when the target is in the registry
+//   revoke_access                always refused: a job never takes an access right away
+//   add_product, add_price       (+ benefit, and identifier or logical_name) allowed only when the
+//                                benefit already exists and the registry at this commit already
+//                                lists the new item under that same benefit
+//   add_to_access_mapping        allowed only for an item already in the registry
+//   set_active_price, attach_to_offering, update_display
+//                                allowed: they add or present, and remove nothing
+// Any other action is refused as plan-invalid, so a new kind of change must be added here first.
+//
+// Stripe IDs are not committed. A registry item with "identifier": null names the GitHub secret
+// that holds its live ID ("live_id_secret"); resolveRegistry() fills it in from the environment at
+// run time. If that secret is absent, every destructive Stripe action of that kind is refused,
+// because the check cannot prove the target is not the protected one.
+
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+export const REGISTRY_PATH = join(ROOT, "config", "protected-purchases.json");
+export const CODE = "customer-protection";
+export const INVALID = "plan-invalid";
+
+export const PROVIDERS = Object.freeze(["apple", "revenuecat", "stripe", "access_mapping"]);
+export const KINDS = Object.freeze(["product", "price", "entitlement", "offering", "package"]);
+export const DESTRUCTIVE = Object.freeze(["delete", "archive", "rename", "remap_entitlement", "remove_from_access_mapping"]);
+export const ADDITIONS = Object.freeze(["add_product", "add_price"]);
+export const HARMLESS = Object.freeze(["set_active_price", "attach_to_offering", "update_display"]);
+export const ACTIONS = Object.freeze([...DESTRUCTIVE, "revoke_access", ...ADDITIONS, "add_to_access_mapping", ...HARMLESS]);
+
+const SECRET_NAME = /^PROD_[A-Z0-9_]+$/;
+const ID = /^[A-Za-z0-9_$.-]{1,128}$/;
+
+export function loadRegistry(path = REGISTRY_PATH) {
+  const registry = JSON.parse(readFileSync(path, "utf8"));
+  const problems = validateRegistry(registry);
+  if (problems.length) throw new Error(`Invalid customer-protection registry: ${problems.join("; ")}`);
+  return registry;
+}
+
+/** Shape checks, including that nothing but identifiers is recorded (the repository is public). */
+export function validateRegistry(registry) {
+  const problems = [];
+  if (!registry || typeof registry !== "object") return ["registry is not an object"];
+  if (registry.schema_version !== 1) problems.push("schema_version must be 1");
+  const benefits = Array.isArray(registry.benefits) ? registry.benefits : [];
+  if (!benefits.length) problems.push("benefits must be a non-empty list");
+  const benefitIds = new Set();
+  for (const b of benefits) {
+    if (!b || typeof b.id !== "string" || !ID.test(b.id)) problems.push("a benefit has no valid id");
+    else if (benefitIds.has(b.id)) problems.push(`benefit ${b.id} is listed twice`);
+    else benefitIds.add(b.id);
+    if (b?.term !== "lifetime") problems.push(`benefit ${b?.id} must state term "lifetime" (the only term sold so far)`);
+  }
+  const items = Array.isArray(registry.items) ? registry.items : [];
+  if (!items.length) problems.push("items must be a non-empty list");
+  const seen = new Set();
+  for (const item of items) {
+    const label = `${item?.provider}:${item?.kind}:${item?.identifier ?? item?.logical_name}`;
+    if (!PROVIDERS.includes(item?.provider) || item.provider === "access_mapping") problems.push(`${label}: unknown provider`);
+    if (!KINDS.includes(item?.kind)) problems.push(`${label}: unknown kind`);
+    if (!benefitIds.has(item?.benefit)) problems.push(`${label}: benefit is not registered`);
+    if (item?.identifier === null) {
+      if (typeof item.logical_name !== "string" || !ID.test(item.logical_name)) problems.push(`${label}: an item without an identifier needs a logical_name`);
+      if (typeof item.live_id_secret !== "string" || !SECRET_NAME.test(item.live_id_secret)) problems.push(`${label}: an item without an identifier needs live_id_secret (a PROD_* secret name)`);
+    } else if (typeof item?.identifier !== "string" || !ID.test(item.identifier)) problems.push(`${label}: identifier must be a string or null`);
+    if (item?.retired_live_ids !== undefined && (!Array.isArray(item.retired_live_ids) || item.retired_live_ids.some((id) => typeof id !== "string" || !ID.test(id))))
+      problems.push(`${label}: retired_live_ids must be a list of identifiers`);
+    if (seen.has(label)) problems.push(`${label}: listed twice`);
+    seen.add(label);
+  }
+  // Identifiers only: a number anywhere but schema_version would be a price, a count or revenue.
+  const walk = (value, path) => {
+    if (typeof value === "number" && path !== "schema_version") problems.push(`${path}: numbers are not allowed (identifiers only)`);
+    else if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${path}[${i}]`));
+    else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) walk(v, path ? `${path}.${k}` : k);
+  };
+  walk(registry, "");
+  return problems;
+}
+
+/** Copy of the registry with each live Stripe ID filled in from its secret, when the secret is set. */
+export function resolveRegistry(registry, env = {}) {
+  const copy = structuredClone(registry);
+  for (const item of copy.items) {
+    if (item.identifier === null && item.live_id_secret) {
+      const value = String(env[item.live_id_secret] ?? "").trim();
+      if (value && ID.test(value)) item.resolved_identifier = value;
+    }
+  }
+  return copy;
+}
+
+/** Every identifier an item answers to: its committed id, live id, retired live ids and logical name. */
+function namesOf(item) {
+  return [item.identifier, item.resolved_identifier, item.logical_name, ...(item.retired_live_ids ?? [])].filter((n) => typeof n === "string" && n);
+}
+
+function isUnresolvedLiveItem(item) {
+  return item.identifier === null && !item.resolved_identifier;
+}
+
+function providerMatches(action, item) {
+  // The access mapping names store products and entitlements of every provider.
+  if (action.provider === undefined || action.provider === "access_mapping" || action.action === "remove_from_access_mapping") return true;
+  return action.provider === item.provider;
+}
+
+/** Registered items (and benefits) that a destructive action would touch. */
+function protectedTargets(action, registry) {
+  const id = action.identifier;
+  const hits = [];
+  for (const benefit of registry.benefits) {
+    const names = [benefit.id, benefit.server_access_product, benefit.granted_package].filter(Boolean);
+    if (names.includes(id)) hits.push(`benefit ${benefit.id}`);
+  }
+  for (const item of registry.items) {
+    if (!providerMatches(action, item)) continue;
+    if (namesOf(item).includes(id)) {
+      hits.push(`${item.provider} ${item.kind} ${item.identifier ?? item.logical_name}`);
+      continue;
+    }
+    // A live Stripe ID this run cannot see might be exactly the target: refuse rather than guess.
+    if (isUnresolvedLiveItem(item)) {
+      const stripeTarget =
+        item.provider === "stripe"
+          ? action.provider === "stripe" && (action.kind === undefined || action.kind === item.kind)
+          : action.store === "stripe" || /^price_/.test(String(id));
+      if (stripeTarget) hits.push(`${item.provider} ${item.kind} ${item.logical_name} (live ID unknown: ${item.live_id_secret} is not set)`);
+    }
+  }
+  return hits;
+}
+
+function refusal(code, index, action, reason) {
+  return { code, action_index: index, action: action?.action ?? null, identifier: action?.identifier ?? action?.logical_name ?? null, reason };
+}
+
+/**
+ * Check a proposed plan against the registry. Pure: no file, network or environment access (pass
+ * the result of resolveRegistry() to protect live Stripe IDs). Returns { ok, refusals }.
+ */
+export function checkPlan(plan, registry) {
+  const refusals = [];
+  if (!plan || typeof plan !== "object" || !Array.isArray(plan.actions)) {
+    return { ok: false, refusals: [refusal(INVALID, null, null, "The plan must be an object with an actions list")] };
+  }
+  plan.actions.forEach((action, index) => {
+    if (!action || typeof action !== "object" || !ACTIONS.includes(action.action)) {
+      refusals.push(refusal(INVALID, index, action, `Unknown action ${JSON.stringify(action?.action)}; add it to customer-protection.mjs before any job uses it`));
+      return;
+    }
+    if (action.provider !== undefined && !PROVIDERS.includes(action.provider)) {
+      refusals.push(refusal(INVALID, index, action, `Unknown provider ${JSON.stringify(action.provider)}`));
+      return;
+    }
+    if (action.action === "revoke_access") {
+      refusals.push(refusal(CODE, index, action, "A job never revokes an access right; customers keep what they bought for its full term"));
+      return;
+    }
+    if (DESTRUCTIVE.includes(action.action)) {
+      if (typeof action.identifier !== "string" || !action.identifier) {
+        refusals.push(refusal(INVALID, index, action, `${action.action} needs the identifier it changes`));
+        return;
+      }
+      const hits = protectedTargets(action, registry);
+      if (hits.length)
+        refusals.push(refusal(CODE, index, action, `${action.action} would touch what past customers bought: ${hits.join(", ")}`));
+      return;
+    }
+    if (ADDITIONS.includes(action.action)) {
+      const name = action.identifier ?? action.logical_name;
+      if (typeof name !== "string" || !name) {
+        refusals.push(refusal(INVALID, index, action, `${action.action} needs an identifier or logical_name`));
+        return;
+      }
+      if (!registry.benefits.some((b) => b.id === action.benefit)) {
+        refusals.push(refusal(CODE, index, action, `${action.action} must map onto an existing benefit (${registry.benefits.map((b) => b.id).join(", ")}), not ${JSON.stringify(action.benefit)}`));
+        return;
+      }
+      const same = registry.items.filter((item) => (action.provider === undefined || item.provider === action.provider) && namesOf(item).includes(name));
+      if (same.some((item) => item.benefit !== action.benefit)) {
+        refusals.push(refusal(CODE, index, action, `${name} is already registered under another benefit; a product never moves between benefits`));
+        return;
+      }
+      if (!same.length)
+        refusals.push(refusal(CODE, index, action, `${name} is not in config/protected-purchases.json; append it under benefit ${action.benefit} in the same change`));
+      return;
+    }
+    if (action.action === "add_to_access_mapping") {
+      const known = registry.items.some((item) => namesOf(item).includes(action.identifier));
+      if (!known) refusals.push(refusal(CODE, index, action, `${action.identifier} is not registered; register it before it can grant access`));
+    }
+  });
+  return { ok: refusals.length === 0, refusals };
+}
+
+// ── Coverage: every product the server or apps recognise must be registered ───────────────────────
+
+const SOURCES = Object.freeze({
+  revenuecat: "supabase/functions/_shared/revenuecat-access.ts",
+  apple: "supabase/functions/_shared/apple-access.ts",
+  catalog: "apps/apple/StillKit/Sources/StillKit/ApplePurchaseCatalog.swift",
+});
+
+const literals = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+
+/** Product and entitlement identifiers named by the access-mapping code and the Apple catalog. */
+export function identifiersFromSources(read) {
+  const found = [];
+  const rc = read(SOURCES.revenuecat);
+  for (const field of ["store_identifier", "entitlement_lookup_key", "benefit_product"])
+    for (const m of rc.matchAll(new RegExp(`readonly ${field}:\\s*([^;]+);`, "g")))
+      for (const id of literals(m[1])) found.push({ source: SOURCES.revenuecat, field, identifier: id });
+  const apple = read(SOURCES.apple);
+  for (const m of apple.matchAll(/productId:\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)/g))
+    for (const id of literals(m[1])) found.push({ source: SOURCES.apple, field: "productId", identifier: id });
+  const catalog = read(SOURCES.catalog);
+  for (const m of catalog.matchAll(/(productID|entitlementID):\s*"([^"]+)"/g)) found.push({ source: SOURCES.catalog, field: m[1], identifier: m[2] });
+  return found;
+}
+
+const TEMPLATE = /(?:STILL_QA_SANDBOX_)?ACCESS_(?:PROVIDER|APPLE)_PRODUCTS_JSON\s*[=:]\s*['"`]?(\[.*\])/;
+
+/** Identifiers in ACCESS_PROVIDER_PRODUCTS_JSON / ACCESS_APPLE_PRODUCTS_JSON templates and examples. */
+export function identifiersFromTemplates(files) {
+  const found = [];
+  for (const [path, text] of files) {
+    for (const line of text.split("\n")) {
+      const m = TEMPLATE.exec(line);
+      if (!m) continue;
+      let list;
+      try {
+        // The match may run past the array's end into closing quotes or a comma; trim back to "]".
+        list = JSON.parse(m[1].slice(0, m[1].lastIndexOf("]") + 1));
+      } catch {
+        found.push({ source: path, field: "unreadable", identifier: line.trim().slice(0, 80) });
+        continue;
+      }
+      for (const entry of Array.isArray(list) ? list : []) {
+        // Stripe store identifiers are live price IDs, covered by the live-ID items (never committed).
+        if (entry?.store !== "stripe" && typeof entry?.store_identifier === "string")
+          found.push({ source: path, field: "store_identifier", identifier: entry.store_identifier });
+        for (const field of ["entitlement_lookup_key", "benefit_product", "productId"])
+          if (typeof entry?.[field] === "string") found.push({ source: path, field, identifier: entry[field] });
+      }
+    }
+  }
+  return found;
+}
+
+const isTestPath = (path) =>
+  /(^|\/)(tests?|fixtures|__tests__)\//.test(path) || /\.test\.|_test\.|\.spec\./.test(path) || path.startsWith("docs/release/history/") || path.startsWith("docs/build/");
+
+/** Tracked, non-test files that could hold a product-list template. */
+export function templateFiles(root = ROOT) {
+  const listed = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean);
+  const files = [];
+  for (const path of listed) {
+    if (isTestPath(path) || !/\.(mjs|js|ts|json|sh|ya?ml|toml|md)$|(^|\/)\.env[^/]*$|\.env\.example$/.test(path)) continue;
+    let text;
+    try {
+      text = readFileSync(join(root, path), "utf8");
+    } catch {
+      continue;
+    }
+    if (TEMPLATE.test(text)) files.push([path, text]);
+  }
+  return files;
+}
+
+/** Returns the found identifiers that the registry does not list. Empty means covered. */
+export function checkCoverage(registry, found) {
+  const known = new Set();
+  for (const b of registry.benefits) for (const n of [b.id, b.server_access_product, b.granted_package]) if (n) known.add(n);
+  for (const item of registry.items) for (const n of namesOf(item)) known.add(n);
+  return found.filter((f) => !known.has(f.identifier));
+}
+
+export function main(argv = process.argv.slice(2), env = process.env, out = process.stdout) {
+  const [command, ...args] = argv;
+  const registry = loadRegistry();
+  if (command === "check-plan") {
+    const at = args.indexOf("--plan");
+    if (at < 0 || !args[at + 1]) throw new Error("check-plan needs --plan <file>");
+    const result = checkPlan(JSON.parse(readFileSync(args[at + 1], "utf8")), resolveRegistry(registry, env));
+    out.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (command === "coverage") {
+    const found = [...identifiersFromSources((p) => readFileSync(join(ROOT, p), "utf8")), ...identifiersFromTemplates(templateFiles())];
+    const missing = checkCoverage(registry, found);
+    out.write(missing.length ? `Not in config/protected-purchases.json:\n${missing.map((m) => `- ${m.identifier} (${m.field} in ${m.source})`).join("\n")}\n` : `Registry covers all ${found.length} product references.\n`);
+    return missing.length ? 1 : 0;
+  }
+  throw new Error("Usage: customer-protection.mjs check-plan --plan <file> | coverage");
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main();
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 2;
+  }
+}

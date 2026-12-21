@@ -137,6 +137,12 @@ with the code that proves it whenever practical.
   $9.99 one-time lifetime, approved in D514) is the only separately approved purchase, and it
   must never gate the free outcome. Both paid-tier flags remain disabled in shipped 2.x builds;
   preserve RevenueCat identity, historical entitlements, and purchase infrastructure.
+- Existing customers keep everything they bought for its full term, whatever new pricing models
+  are added. A lifetime purchase is for life. No job or agent may delete, archive, rename, remap or
+  unmap a product, price or entitlement that a past purchase depends on, or take away an access
+  right. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and
+  is added to [`config/protected-purchases.json`](config/protected-purchases.json) in the same
+  change. Payment and store jobs check every plan with `scripts/release/customer-protection.mjs`.
 - Mobile support means websites opened in Safari on iPhone and iPad. Firefox on Android is deferred
   to a later update; its code paths stay, but no release copy promises it. Still does not block
   short-form video inside native YouTube, Instagram, Facebook, or TikTok apps.
