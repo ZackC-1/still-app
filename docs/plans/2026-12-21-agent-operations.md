@@ -150,6 +150,13 @@ customer bought**.
 - Change: `payments-catalog.yml` operation `stripe`: create a product or price, switch the active
   price, update `PROD_STRIPE_PRICE_ID` through the existing `purchase-secrets` rotate path. Old
   prices are never deleted (Stripe keeps them; past buyers' access is tied to the registry).
+- Before any price switch: the server today recognises exactly one Stripe price
+  (`stripeMappingsBoundTo` in `supabase/functions/_shared/revenuecat-access.ts`), and the
+  customer-protection check refuses `set_active_price` until that changes. This unit makes the
+  server accept every retired live price too, keeps those IDs in a secret
+  (`PROD_STRIPE_RETIRED_PRICE_IDS`, never committed) that `resolveRegistry` reads, and makes the
+  `purchase-secrets` rotation of `STRIPE_PRICE_ID` refuse unless the outgoing price is already in that
+  list. Then `set_active_price` is allowed only with the outgoing price named and listed.
 - Files: new workflow, new `scripts/release/payments-catalog.mjs` and test.
 - Verification: plan-only output; first apply when a price change is decided.
 - Dependencies: restricted Stripe key secret.
@@ -181,10 +188,11 @@ customer bought**.
   and states, per metric, the difference, its confidence interval and whether it is significant,
   plus how many more weeks a test needs at current volume.
 - Primary metrics are early funnel steps with enough volume (offer seen per install, Buy tapped per
-  offer seen, sign-in completed); purchase per install is a secondary metric. At about 120 iPhone
-  installs a week, detecting a change in purchase rate from 2% to 4% of installs needs about 1,100
-  installs per variant (about 19 weeks for a two-variant test); a change in offer-seen rate from 13%
-  to 30% needs about 90 per variant (under 2 weeks). Reports must say which case applies.
+  offer seen, sign-in completed); purchase per install is a secondary metric. Rare outcomes need far
+  larger samples than common ones (a two-proportion test at 95% confidence and 80% power), so at
+  Still's install volume a purchase-rate test can take months while an offer-seen test can finish in
+  weeks. Each report states the sample it has, the sample it needs and the weeks remaining at current
+  volume. Business figures stay in private reports, never in this repository.
 - Price tests on Apple use separate in-app purchase products mapped to the same benefit (unit 1
   registry), never a change to an existing product.
 - Files: `packages/core/src/analytics/events.ts`, the paywall hosts, new
@@ -206,7 +214,7 @@ customer bought**.
    on the production sales list.
 2. Given a plan that archives the Stripe price a past customer paid, when the Stripe job plans it,
    then the job refuses with `customer-protection`.
-3. Given a new $19.99 lifetime price, when the Stripe job applies it, then new checkouts use it and a
+3. Given a new lifetime price, when the Stripe job applies it, then new checkouts use it and a
    past buyer's access is unchanged.
 4. Given a request to remove `still_sync` from the access mapping, when any job plans it, then the
    job refuses.

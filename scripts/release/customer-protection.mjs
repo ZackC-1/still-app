@@ -25,8 +25,15 @@
 //                                benefit already exists and the registry at this commit already
 //                                lists the new item under that same benefit
 //   add_to_access_mapping        allowed only for an item already in the registry
-//   set_active_price, attach_to_offering, update_display
+//   set_active_price             refused for now: the server recognises exactly one Stripe price
+//                                (stripeMappingsBoundTo), so switching it would stop recognising past
+//                                web buyers. Plan unit 6 lifts this with a protected list of retired
+//                                live price IDs kept in a secret, never in this public repository.
+//   attach_to_offering, update_display
 //                                allowed: they add or present, and remove nothing
+// Destructive actions must name a known provider, and (outside the access mapping) a known kind.
+// Identifiers must be plain identifiers and are compared without regard to case, so a trimmed or
+// re-cased form of a protected identifier is still protected.
 // Any other action is refused as plan-invalid, so a new kind of change must be added here first.
 //
 // Stripe IDs are not committed. A registry item with "identifier": null names the GitHub secret
@@ -48,8 +55,8 @@ export const PROVIDERS = Object.freeze(["apple", "revenuecat", "stripe", "access
 export const KINDS = Object.freeze(["product", "price", "entitlement", "offering", "package"]);
 export const DESTRUCTIVE = Object.freeze(["delete", "archive", "rename", "remap_entitlement", "remove_from_access_mapping"]);
 export const ADDITIONS = Object.freeze(["add_product", "add_price"]);
-export const HARMLESS = Object.freeze(["set_active_price", "attach_to_offering", "update_display"]);
-export const ACTIONS = Object.freeze([...DESTRUCTIVE, "revoke_access", ...ADDITIONS, "add_to_access_mapping", ...HARMLESS]);
+export const HARMLESS = Object.freeze(["attach_to_offering", "update_display"]);
+export const ACTIONS = Object.freeze([...DESTRUCTIVE, "revoke_access", "set_active_price", ...ADDITIONS, "add_to_access_mapping", ...HARMLESS]);
 
 const SECRET_NAME = /^PROD_[A-Z0-9_]+$/;
 const ID = /^[A-Za-z0-9_$.-]{1,128}$/;
@@ -116,8 +123,12 @@ export function resolveRegistry(registry, env = {}) {
 
 /** Every identifier an item answers to: its committed id, live id, retired live ids and logical name. */
 function namesOf(item) {
-  return [item.identifier, item.resolved_identifier, item.logical_name, ...(item.retired_live_ids ?? [])].filter((n) => typeof n === "string" && n);
+  return [item.identifier, item.resolved_identifier, item.logical_name, ...(item.retired_live_ids ?? [])]
+    .filter((n) => typeof n === "string" && n)
+    .map((n) => n.toLowerCase());
 }
+
+const norm = (id) => String(id).toLowerCase();
 
 function isUnresolvedLiveItem(item) {
   return item.identifier === null && !item.resolved_identifier;
@@ -131,10 +142,10 @@ function providerMatches(action, item) {
 
 /** Registered items (and benefits) that a destructive action would touch. */
 function protectedTargets(action, registry) {
-  const id = action.identifier;
+  const id = norm(action.identifier);
   const hits = [];
   for (const benefit of registry.benefits) {
-    const names = [benefit.id, benefit.server_access_product, benefit.granted_package].filter(Boolean);
+    const names = [benefit.id, benefit.server_access_product, benefit.granted_package].filter(Boolean).map(norm);
     if (names.includes(id)) hits.push(`benefit ${benefit.id}`);
   }
   for (const item of registry.items) {
@@ -147,7 +158,7 @@ function protectedTargets(action, registry) {
     if (isUnresolvedLiveItem(item)) {
       const stripeTarget =
         item.provider === "stripe"
-          ? action.provider === "stripe" && (action.kind === undefined || action.kind === item.kind)
+          ? (action.provider === "stripe" && action.kind === item.kind) || action.provider === "access_mapping"
           : action.store === "stripe" || /^price_/.test(String(id));
       if (stripeTarget) hits.push(`${item.provider} ${item.kind} ${item.logical_name} (live ID unknown: ${item.live_id_secret} is not set)`);
     }
@@ -177,13 +188,25 @@ export function checkPlan(plan, registry) {
       refusals.push(refusal(INVALID, index, action, `Unknown provider ${JSON.stringify(action.provider)}`));
       return;
     }
+    if (action.action === "set_active_price") {
+      refusals.push(refusal(CODE, index, action, "Switching the live Stripe price would stop the server recognising past web buyers (it accepts one price); build plan unit 6 first"));
+      return;
+    }
     if (action.action === "revoke_access") {
       refusals.push(refusal(CODE, index, action, "A job never revokes an access right; customers keep what they bought for its full term"));
       return;
     }
     if (DESTRUCTIVE.includes(action.action)) {
-      if (typeof action.identifier !== "string" || !action.identifier) {
-        refusals.push(refusal(INVALID, index, action, `${action.action} needs the identifier it changes`));
+      if (typeof action.identifier !== "string" || !ID.test(action.identifier)) {
+        refusals.push(refusal(INVALID, index, action, `${action.action} needs the plain identifier it changes`));
+        return;
+      }
+      if (!PROVIDERS.includes(action.provider)) {
+        refusals.push(refusal(INVALID, index, action, `${action.action} must name its provider (${PROVIDERS.join(", ")})`));
+        return;
+      }
+      if (action.provider !== "access_mapping" && !KINDS.includes(action.kind)) {
+        refusals.push(refusal(INVALID, index, action, `${action.action} must name its kind (${KINDS.join(", ")})`));
         return;
       }
       const hits = protectedTargets(action, registry);
@@ -201,7 +224,7 @@ export function checkPlan(plan, registry) {
         refusals.push(refusal(CODE, index, action, `${action.action} must map onto an existing benefit (${registry.benefits.map((b) => b.id).join(", ")}), not ${JSON.stringify(action.benefit)}`));
         return;
       }
-      const same = registry.items.filter((item) => (action.provider === undefined || item.provider === action.provider) && namesOf(item).includes(name));
+      const same = registry.items.filter((item) => (action.provider === undefined || item.provider === action.provider) && namesOf(item).includes(norm(name)));
       if (same.some((item) => item.benefit !== action.benefit)) {
         refusals.push(refusal(CODE, index, action, `${name} is already registered under another benefit; a product never moves between benefits`));
         return;
@@ -211,7 +234,7 @@ export function checkPlan(plan, registry) {
       return;
     }
     if (action.action === "add_to_access_mapping") {
-      const known = registry.items.some((item) => namesOf(item).includes(action.identifier));
+      const known = typeof action.identifier === "string" && registry.items.some((item) => namesOf(item).includes(norm(action.identifier)));
       if (!known) refusals.push(refusal(CODE, index, action, `${action.identifier} is not registered; register it before it can grant access`));
     }
   });
@@ -295,9 +318,9 @@ export function templateFiles(root = ROOT) {
 /** Returns the found identifiers that the registry does not list. Empty means covered. */
 export function checkCoverage(registry, found) {
   const known = new Set();
-  for (const b of registry.benefits) for (const n of [b.id, b.server_access_product, b.granted_package]) if (n) known.add(n);
+  for (const b of registry.benefits) for (const n of [b.id, b.server_access_product, b.granted_package]) if (n) known.add(norm(n));
   for (const item of registry.items) for (const n of namesOf(item)) known.add(n);
-  return found.filter((f) => !known.has(f.identifier));
+  return found.filter((f) => !known.has(norm(f.identifier)));
 }
 
 export function main(argv = process.argv.slice(2), env = process.env, out = process.stdout) {

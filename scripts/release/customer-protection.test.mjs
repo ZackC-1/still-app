@@ -62,7 +62,7 @@ test("deleting, archiving, renaming, remapping or unmapping a registered item is
     { action: "archive", provider: "stripe", kind: "price", identifier: LIVE_PRICE },
     { action: "archive", provider: "stripe", kind: "product", identifier: LIVE_PRODUCT },
     { action: "delete", provider: "revenuecat", kind: "product", identifier: LIVE_PRICE },
-    { action: "remove_from_access_mapping", identifier: LIVE_PRICE },
+    { action: "remove_from_access_mapping", provider: "access_mapping", identifier: LIVE_PRICE },
   ];
   for (const action of cases) {
     const result = one(action);
@@ -124,7 +124,7 @@ test("only registered items may be added to the access mapping", () => {
 });
 
 test("adding and presenting actions pass; unknown actions and malformed plans fail closed", () => {
-  for (const action of ["set_active_price", "attach_to_offering", "update_display"]) assert.equal(one({ action, provider: "stripe", identifier: LIVE_PRICE }).ok, true, action);
+  for (const action of ["attach_to_offering", "update_display"]) assert.equal(one({ action, provider: "stripe", identifier: LIVE_PRICE }).ok, true, action);
   assert.deepEqual(codes(one({ action: "detach_from_entitlement", identifier: "still_sync" })), [INVALID]);
   assert.deepEqual(codes(one({ action: "delete", provider: "paypal", identifier: "x" })), [INVALID]);
   assert.deepEqual(codes(one({ action: "delete", provider: "apple" })), [INVALID]);
@@ -136,9 +136,9 @@ test("adding and presenting actions pass; unknown actions and malformed plans fa
 test("every action in a plan is checked and each refusal names its position", () => {
   const result = checkPlan(
     { actions: [
-      { action: "set_active_price", provider: "stripe", identifier: "price_New0001" },
+      { action: "update_display", provider: "stripe", identifier: "price_New0001" },
       { action: "archive", provider: "stripe", kind: "price", identifier: LIVE_PRICE },
-      { action: "remove_from_access_mapping", identifier: "still_sync" },
+      { action: "remove_from_access_mapping", provider: "access_mapping", identifier: "still_sync" },
     ] },
     live,
   );
@@ -162,4 +162,26 @@ test("the coverage check reports a product the registry does not list", () => {
     ["example3.env", 'ACCESS_PROVIDER_PRODUCTS_JSON=[{"product_id":"p","app_id":"a","store":"stripe","store_identifier":"price_Any","entitlement_lookup_key":"still_pro_v3","benefit_product":"still_pro_v3"}]'],
   ]);
   assert.deepEqual(checkCoverage(registry, found).map((m) => m.identifier), ["still_pro_yearly", "still_new_iap"]);
+});
+
+test("switching the live Stripe price is refused until the server accepts more than one price", () => {
+  assert.deepEqual(codes(one({ action: "set_active_price", provider: "stripe", kind: "price", identifier: "price_NewSynthetic0001" })), [CODE]);
+});
+
+test("destructive actions must name a known provider and kind, so the live-ID guard cannot be skipped", () => {
+  const unresolved = resolveRegistry(loadRegistry(), {});
+  for (const action of [
+    { action: "archive", identifier: "prod_Synthetic0001" },
+    { action: "archive", kind: "product", identifier: "prod_Synthetic0001" },
+    { action: "archive", provider: "stripe", kind: "Product", identifier: "prod_Synthetic0001" },
+    { action: "archive", provider: "stripe", kind: "prices", identifier: "price_Synthetic0001" },
+  ])
+    assert.deepEqual(codes(one(action, unresolved)), [INVALID], JSON.stringify(action));
+  assert.deepEqual(codes(one({ action: "remove_from_access_mapping", provider: "access_mapping", identifier: "price_Synthetic0001" }, unresolved)), [CODE]);
+});
+
+test("protected identifiers are matched without regard to case, and padded identifiers are refused", () => {
+  assert.deepEqual(codes(one({ action: "delete", provider: "apple", kind: "product", identifier: "Still_Pro_V3" })), [CODE]);
+  assert.deepEqual(codes(one({ action: "delete", provider: "apple", kind: "product", identifier: " still_pro_v3" })), [INVALID]);
+  assert.deepEqual(codes(one({ action: "remove_from_access_mapping", provider: "access_mapping", identifier: "STILL_SYNC_WEB" })), [CODE]);
 });
