@@ -11,7 +11,7 @@
     {
       "id": "still_sync",
       "term": "lifetime",
-      "description": "The 2.x paid tier, removed from sale. Past buyers keep it for life.",
+      "description": "The 1.x paid tier (Pro, one-time), removed from sale. Past buyers keep it for life.",
       "server_access_product": "still_sync"
     },
     {
