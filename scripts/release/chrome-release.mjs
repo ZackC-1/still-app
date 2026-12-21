@@ -78,11 +78,12 @@ export function checkRunContext(env) {
  * the Google trust narrows to main anyway) may deploy to it; checkRunContext separately requires
  * this run to be on main. A required-reviewer rule is optional (owner decision, 21 Dec 2026: no
  * approval gate). If one is present it must still name exactly the owner, and GitHub itself holds
- * the job until that approval; no approval record is read or required here.
+ * the job until that approval; no approval record is read or required here. The Apple release
+ * workflow applies the same rule to its own environment by passing `name`.
  */
-export function checkEnvironmentProtection({ environment, branches }) {
+export function checkEnvironmentProtection({ environment, branches }, name = EXPECTED.environment) {
   const issues = [];
-  if (!environment || environment.name !== EXPECTED.environment || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
+  if (!environment || environment.name !== name || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
   const rules = Array.isArray(environment.protection_rules) ? environment.protection_rules : [];
   const reviewers = rules.filter((r) => r?.type === "required_reviewers");
   const people = reviewers[0]?.reviewers;

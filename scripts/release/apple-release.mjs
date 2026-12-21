@@ -1,0 +1,671 @@
+#!/usr/bin/env node
+// The privileged half of the Apple release workflow (.github/workflows/release-apple.yml). Every
+// command runs inside the `apple-release` environment, on main, with no admin bypass. Agents start
+// runs without an owner click (owner decision, 21 Dec 2026); the safeguards are the checks here and
+// in the workflow, not a person.
+//
+//   node scripts/release/apple-release.mjs check-inputs
+//   node scripts/release/apple-release.mjs protection
+//   node scripts/release/apple-release.mjs sales                       production must sell the version
+//   node scripts/release/apple-release.mjs status       --dir <work>   read-only
+//   node scripts/release/apple-release.mjs iap-plan     --dir <work>   read-only
+//   node scripts/release/apple-release.mjs submit       --dir <work>
+//   node scripts/release/apple-release.mjs build-check  --dir <work>   read-only (before build-upload)
+//   node scripts/release/apple-release.mjs build-upload --dir <work>   experimental, macOS runner
+//   node scripts/release/apple-release.mjs cleanup                     removes the key file
+//   node scripts/release/apple-release.mjs receipt      --dir <work>
+//
+// Inputs come only from environment variables (never from command-line text built by the workflow):
+//   RELEASE_MODE, RELEASE_VERSION, RELEASE_BUILD, RELEASE_PLATFORMS, RELEASE_NOTES,
+//   RELEASE_MAC_RELEASE, RELEASE_CONFIRM_SUBMIT, RELEASE_IAP_PLAN
+//   ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY (App Manager key), GH_TOKEN, GitHub's GITHUB_* values
+//
+// It never changes an in-app purchase, a price or availability, never cancels a submission, never
+// releases an approved version, and never retries a write. Public logs carry identifiers and states only.
+
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
+import { checkEnvironmentProtection } from "./chrome-release.mjs";
+import { checkPlan, loadRegistry, resolveRegistry } from "./customer-protection.mjs";
+import { adviceFor, describeMissing, liveSalesProblems } from "./sales-admission.mjs";
+import { readVersions, ROOT } from "./version.mjs";
+import {
+  APP,
+  AppleRefusal,
+  checkKeyValues,
+  createAscClient,
+  decideSubmission,
+  decideVersion,
+  EDITABLE_STATES,
+  makeToken,
+  OPEN_SUBMISSION_STATES,
+  pickBuild,
+  pickIap,
+  PLATFORMS,
+  readPrivateKey,
+  redact,
+  releasePlan,
+  SALES_SURFACE,
+  summarizeBuild,
+  summarizeIap,
+  summarizeSubmission,
+  summarizeVersion,
+  WHATS_NEW_MAX,
+} from "./apple-store.mjs";
+
+export const EXPECTED = Object.freeze({
+  repository: "ZackC-1/still-app",
+  repositoryId: "1278502679",
+  ownerId: 257643931,
+  environment: "apple-release",
+  workflowPath: ".github/workflows/release-apple.yml",
+  ref: "refs/heads/main",
+});
+export const MODES = Object.freeze(["status", "submit", "iap-plan", "build-upload"]);
+export const PLATFORM_CHOICES = Object.freeze(["both", "ios", "macos"]);
+export const MAC_RELEASE_CHOICES = Object.freeze(["manual", "automatic"]);
+// Apple marketing versions as the apps send them to the sales policy: 3.1 or 3.1.3.
+const APPLE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?$/;
+const BUILD_NUMBER = /^[1-9]\d{0,8}$/;
+const PLAN_MAX = 20_000;
+
+/** Validate the dispatch inputs. Returns them normalized; throws AppleRefusal on anything off. */
+export function checkInputs(env) {
+  const mode = env.RELEASE_MODE ?? "";
+  if (!MODES.includes(mode)) throw new AppleRefusal("input-invalid", `mode must be one of ${MODES.join(", ")}`);
+  const version = env.RELEASE_VERSION ?? "";
+  const build = env.RELEASE_BUILD ?? "";
+  const needsBuild = mode === "submit" || mode === "build-upload";
+  if ((needsBuild || version !== "") && !APPLE_VERSION.test(version)) throw new AppleRefusal("input-invalid", "version must be the marketing version, like 3.1.3 (or 3.1)");
+  if ((needsBuild || build !== "") && !BUILD_NUMBER.test(build)) throw new AppleRefusal("input-invalid", "build_number must be the App Store build number, a whole number like 18");
+  const platformChoice = env.RELEASE_PLATFORMS || "both";
+  if (!PLATFORM_CHOICES.includes(platformChoice)) throw new AppleRefusal("input-invalid", `platforms must be one of ${PLATFORM_CHOICES.join(", ")}`);
+  const platforms = platformChoice === "both" ? [PLATFORMS.ios, PLATFORMS.macos] : [PLATFORMS[platformChoice]];
+  const macRelease = env.RELEASE_MAC_RELEASE || "manual";
+  if (!MAC_RELEASE_CHOICES.includes(macRelease)) throw new AppleRefusal("input-invalid", `mac_release must be one of ${MAC_RELEASE_CHOICES.join(", ")}`);
+  const notes = String(env.RELEASE_NOTES ?? "").replace(/\r\n/g, "\n").trim();
+  if (mode === "submit") {
+    if (!notes) throw new AppleRefusal("input-invalid", "release_notes is required to submit (it becomes What's New in every language)");
+    if (notes.length > WHATS_NEW_MAX) throw new AppleRefusal("input-invalid", `release_notes must be at most ${WHATS_NEW_MAX} characters`);
+    if ([...notes].some((c) => (c < " " && c !== "\n" && c !== "\t") || c === "\u007f")) throw new AppleRefusal("input-invalid", "release_notes contains control characters");
+  }
+  const confirm = env.RELEASE_CONFIRM_SUBMIT ?? "";
+  if (mode === "submit" && confirm !== `submit ${version}`) throw new AppleRefusal("input-invalid", `To submit for review, type exactly: submit ${version}`);
+  if (mode !== "submit" && confirm !== "") throw new AppleRefusal("input-invalid", "confirm_submit is only used with submit; leave it empty");
+  const planText = env.RELEASE_IAP_PLAN ?? "";
+  if (mode !== "iap-plan" && planText !== "") throw new AppleRefusal("input-invalid", "iap_plan is only used with iap-plan; leave it empty");
+  let plan = null;
+  if (planText !== "") {
+    if (planText.length > PLAN_MAX) throw new AppleRefusal("input-invalid", `iap_plan must be at most ${PLAN_MAX} characters`);
+    try {
+      plan = JSON.parse(planText);
+    } catch {
+      throw new AppleRefusal("input-invalid", "iap_plan must be JSON (see scripts/release/customer-protection.mjs for the plan shape)");
+    }
+  }
+  return { mode, version, build, platformChoice, platforms, macRelease, notes, confirm, plan };
+}
+
+/** The run must be the real workflow, started by hand, on main, in this repository. */
+export function checkRunContext(env) {
+  const problems = [];
+  if (env.GITHUB_EVENT_NAME !== "workflow_dispatch") problems.push("not started by hand (workflow_dispatch)");
+  if (env.GITHUB_REF !== EXPECTED.ref) problems.push("not running on main");
+  if (env.GITHUB_REPOSITORY !== EXPECTED.repository || env.GITHUB_REPOSITORY_ID !== EXPECTED.repositoryId) problems.push("not the Still repository");
+  if (env.GITHUB_REPOSITORY_OWNER_ID !== String(EXPECTED.ownerId)) problems.push("repository owner differs");
+  if (env.GITHUB_WORKFLOW_REF !== `${EXPECTED.repository}/${EXPECTED.workflowPath}@${EXPECTED.ref}`) problems.push("not the release-apple workflow on main");
+  if (problems.length) throw new AppleRefusal("run-context", `Refusing to run: ${problems.join("; ")}`);
+}
+
+/** Read the environment's rules through GitHub's API and apply the shared release-environment check. */
+export async function readProtection({ fetchImpl, env }) {
+  const base = `https://api.github.com/repos/${EXPECTED.repository}`;
+  const get = async (path) => {
+    const response = await fetchImpl(`${base}${path}`, {
+      method: "GET",
+      redirect: "error",
+      headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(env.GH_TOKEN ? { Authorization: `Bearer ${env.GH_TOKEN}` } : {}) },
+    });
+    if (response.status === 404) return { missing: true };
+    if (!response.ok) return { unavailable: response.status };
+    return { json: await response.json() };
+  };
+  const environment = await get(`/environments/${EXPECTED.environment}`);
+  if (environment.unavailable) throw new AppleRefusal("github-unavailable", "GitHub environment settings could not be read");
+  let branches;
+  if (environment.json?.deployment_branch_policy?.custom_branch_policies === true) {
+    const result = await get(`/environments/${EXPECTED.environment}/deployment-branch-policies?per_page=100`);
+    if (result.unavailable) throw new AppleRefusal("github-unavailable", "GitHub branch rules could not be read");
+    branches = result.json;
+  }
+  return checkEnvironmentProtection({ environment: environment.json ?? null, branches }, EXPECTED.environment);
+}
+
+/** Refuse unless production sells this version on the Apple surfaces asked for (the sales-admission live check). */
+export async function assertSales({ inputs, versions, fetchImpl }) {
+  const required = inputs.platforms.map((platform) => ({ surface: SALES_SURFACE[platform], build: inputs.version }));
+  const problems = await liveSalesProblems(PRODUCTION_SUPABASE_ORIGIN, versions, fetchImpl, required);
+  if (problems.length) throw new AppleRefusal("sales-not-admitted", `Production cannot sell this version yet: ${problems.join("; ")}. ${adviceFor(problems)}`);
+  return versions.paidTier ? `production admits ${describeMissing(required)}` : "this release line does not sell, so it needs no admission";
+}
+
+function writeJson(dir, name, value) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, name), JSON.stringify(value, null, 2) + "\n");
+}
+const readJson = (path) => (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null);
+
+async function readApp(client) {
+  const body = await client.get(`/v1/apps/${APP.id}`);
+  const bundleId = body?.data?.attributes?.bundleId;
+  if (bundleId !== APP.bundleId) throw new AppleRefusal("app-mismatch", `App ${APP.id} has bundle ${bundleId ?? "unknown"}, not ${APP.bundleId}`);
+  return bundleId;
+}
+
+async function readVersionsFor(client, platforms) {
+  const { data, included } = await client.list(`/v1/apps/${APP.id}/appStoreVersions`, { "filter[platform]": platforms, include: "build", limit: 200 });
+  return data.map((v) => summarizeVersion(v, included));
+}
+
+async function readOpenSubmissions(client, platforms) {
+  const { data } = await client.list("/v1/reviewSubmissions", { "filter[app]": APP.id, "filter[platform]": platforms, "filter[state]": OPEN_SUBMISSION_STATES, include: "appStoreVersionForReview", limit: 50 });
+  return data.map(summarizeSubmission);
+}
+
+/** Read-only overview: versions, latest builds, the Still Pro purchase and open review submissions. */
+export async function runStatus({ client, dir, log }) {
+  const bundleId = await readApp(client);
+  const platforms = [PLATFORMS.ios, PLATFORMS.macos];
+  const versions = await readVersionsFor(client, platforms);
+  const result = { app: APP.id, bundleId, platforms: {}, iaps: [], openSubmissions: [] };
+  for (const platform of platforms) {
+    const recent = versions
+      .filter((v) => v.platform === platform)
+      .sort((a, b) => String(b.createdDate).localeCompare(String(a.createdDate)))
+      .slice(0, 3);
+    const body = await client.get("/v1/builds", { "filter[app]": APP.id, "filter[preReleaseVersion.platform]": platform, sort: "-uploadedDate", include: "preReleaseVersion", limit: 5 });
+    const builds = (body?.data ?? []).map((b) => summarizeBuild(b, body?.included ?? []));
+    result.platforms[platform] = { versions: recent, builds };
+    for (const v of recent) log(`${platform} version ${v.versionString}: ${v.state}, release ${v.releaseType}, build ${v.buildNumber ?? "none"}`);
+    for (const b of builds) log(`${platform} build ${b.versionString} (${b.buildNumber}): ${b.processingState}${b.expired ? ", expired" : ""}, uploaded ${b.uploadedDate ?? "unknown"}`);
+  }
+  const { data: iaps } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": [APP.iapProductId, APP.historicalIapProductId], limit: 200 });
+  result.iaps = iaps.map(summarizeIap);
+  for (const iap of result.iaps) log(`In-app purchase ${iap.productId}: ${iap.state}`);
+  if (!result.iaps.some((i) => i.productId === APP.iapProductId)) log(`Warning: ${APP.iapProductId} was not found`);
+  result.openSubmissions = await readOpenSubmissions(client, platforms);
+  if (!result.openSubmissions.length) log("Open review submissions: none");
+  for (const s of result.openSubmissions) log(`Open review submission ${s.id} (${s.platform}): ${s.state}${s.submittedDate ? `, submitted ${s.submittedDate}` : ", not submitted"}`);
+  writeJson(dir, "status.json", result);
+  return result;
+}
+
+/** Read-only: list the in-app purchases and check an optional plan against the customer-protection registry. */
+export async function runIapPlan({ client, inputs, dir, env, log, registry = loadRegistry() }) {
+  await readApp(client);
+  const { data } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { limit: 200 });
+  const iaps = data.map(summarizeIap);
+  for (const iap of iaps) log(`In-app purchase ${iap.productId} (${iap.type}): ${iap.state}`);
+  let check = null;
+  if (inputs.plan !== null) {
+    check = checkPlan(inputs.plan, resolveRegistry(registry, env));
+    log(`Customer-protection check: ${check.ok ? "allowed" : "refused"}`);
+    for (const r of check.refusals) log(`  ${r.code} at action ${r.action_index}: ${r.reason}`);
+  } else log("No plan given; nothing to check. This mode never writes.");
+  writeJson(dir, "iap-plan.json", { iaps, check });
+  if (check && !check.ok) throw new AppleRefusal("customer-protection", "The plan would take away something a customer bought (see the refusals above). Nothing was changed.");
+  return { iaps, check };
+}
+
+/** Every check that needs no write, for every platform, before the first write. */
+export async function planSubmit({ client, inputs }) {
+  await readApp(client);
+  const { data: iapData } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": APP.iapProductId, limit: 200 });
+  const iap = pickIap(iapData, APP.iapProductId);
+  // The 3.0 launch went live while this purchase was still waiting for review. Adding a purchase to
+  // a submission is not automated here, so anything but APPROVED stops the run before any write.
+  if (iap.state !== "APPROVED")
+    throw new AppleRefusal("iap-not-approved", `${APP.iapProductId} is ${iap.state}, not APPROVED. Submitting the app now could ship it without a purchasable Still Pro. Resolve the purchase in App Store Connect (it must be reviewed together with an app version the first time), then run again. Nothing was changed.`);
+  const versions = await readVersionsFor(client, inputs.platforms);
+  const submissions = await readOpenSubmissions(client, inputs.platforms);
+  const plans = [];
+  for (const platform of inputs.platforms) {
+    const body = await client.list("/v1/builds", {
+      "filter[app]": APP.id,
+      "filter[version]": inputs.build,
+      "filter[preReleaseVersion.version]": inputs.version,
+      "filter[preReleaseVersion.platform]": platform,
+      include: "preReleaseVersion,appStoreVersion",
+      limit: 10,
+    });
+    const build = pickBuild({ builds: body.data, included: body.included, versionString: inputs.version, buildNumber: inputs.build, platform });
+    const decision = decideVersion({ versions: versions.filter((v) => v.platform === platform), versionString: inputs.version, buildId: build.id, platform });
+    if (build.appStoreVersionId && build.appStoreVersionId !== decision.version?.id)
+      throw new AppleRefusal("build-attached-elsewhere", `${platform} build ${inputs.build} is already attached to another version`);
+    let submission = { action: "skip" };
+    if (decision.action !== "done") {
+      const draft = submissions.find((s) => s.platform === platform && s.state === "READY_FOR_REVIEW" && !s.submittedDate);
+      const itemsBySubmission = {};
+      if (draft) itemsBySubmission[draft.id] = (await client.list(`/v1/reviewSubmissions/${draft.id}/items`, { limit: 50 })).data;
+      submission = decideSubmission({ submissions, itemsBySubmission, versionId: decision.version?.id ?? null, platform });
+    }
+    plans.push({ platform, build, decision, submission, release: releasePlan(platform, inputs.macRelease) });
+  }
+  return { iap, plans };
+}
+
+const ref = (type, id) => ({ data: { type, id } });
+
+/** Create or update the version, attach the build, set notes and release, submit; then read back. */
+async function applyPlatform({ client, inputs, plan, record }) {
+  const { platform, build, release } = plan;
+  let versionId = plan.decision.version?.id ?? null;
+  if (plan.decision.action === "create") {
+    const created = await client.post("/v1/appStoreVersions", {
+      data: {
+        type: "appStoreVersions",
+        attributes: { platform, versionString: inputs.version, releaseType: release.releaseType },
+        relationships: { app: ref("apps", APP.id), build: ref("builds", build.id) },
+      },
+    });
+    versionId = created?.data?.id;
+    if (!versionId) throw new AppleRefusal("asc-unexpected", `Creating the ${platform} version returned no id`);
+    record.steps.push("version created");
+  } else {
+    if (plan.decision.version.releaseType !== release.releaseType) {
+      await client.patch(`/v1/appStoreVersions/${versionId}`, { data: { type: "appStoreVersions", id: versionId, attributes: { releaseType: release.releaseType } } });
+      record.steps.push("release type set");
+    }
+    if (plan.decision.version.buildId !== build.id) {
+      await client.patch(`/v1/appStoreVersions/${versionId}/relationships/build`, ref("builds", build.id));
+      record.steps.push("build attached");
+    }
+  }
+  record.versionId = versionId;
+
+  const { data: localizations } = await client.list(`/v1/appStoreVersions/${versionId}/appStoreVersionLocalizations`, { limit: 200 });
+  if (!localizations.length) throw new AppleRefusal("no-localizations", `${platform} ${inputs.version} has no localizations to hold the release notes`);
+  let notesSet = 0;
+  for (const loc of localizations) {
+    if (loc.attributes?.whatsNew === inputs.notes) continue;
+    await client.patch(`/v1/appStoreVersionLocalizations/${loc.id}`, { data: { type: "appStoreVersionLocalizations", id: loc.id, attributes: { whatsNew: inputs.notes } } });
+    notesSet += 1;
+  }
+  record.localizations = localizations.map((l) => l.attributes?.locale ?? l.id);
+  record.steps.push(`release notes set in ${notesSet} of ${localizations.length} languages`);
+
+  if (release.phased) {
+    let phased = null;
+    try {
+      phased = (await client.get(`/v1/appStoreVersions/${versionId}/appStoreVersionPhasedRelease`))?.data ?? null;
+    } catch (error) {
+      if (!(error instanceof AppleRefusal && / answered 404/.test(error.message))) throw error;
+    }
+    if (!phased) {
+      await client.post("/v1/appStoreVersionPhasedReleases", {
+        data: { type: "appStoreVersionPhasedReleases", attributes: { phasedReleaseState: "INACTIVE" }, relationships: { appStoreVersion: ref("appStoreVersions", versionId) } },
+      });
+      record.steps.push("phased release turned on");
+    } else if (phased.attributes?.phasedReleaseState !== "INACTIVE") {
+      throw new AppleRefusal("phased-release-state", `${platform} phased release is ${phased.attributes?.phasedReleaseState}, not INACTIVE`);
+    }
+  }
+
+  // Read the version back before submitting: the right build and release type, still editable.
+  const before = await client.get(`/v1/appStoreVersions/${versionId}`, { include: "build" });
+  const check = summarizeVersion(before.data, before.included ?? []);
+  if (check.buildId !== build.id || check.versionString !== inputs.version || check.releaseType !== release.releaseType)
+    throw new AppleRefusal("readback-mismatch", `${platform} ${inputs.version} reads back with build ${check.buildNumber ?? "none"} and release ${check.releaseType}; not submitting`);
+
+  let submissionId = plan.submission.submission?.id ?? null;
+  if (plan.submission.action === "create") {
+    const created = await client.post("/v1/reviewSubmissions", { data: { type: "reviewSubmissions", attributes: { platform }, relationships: { app: ref("apps", APP.id) } } });
+    submissionId = created?.data?.id;
+    if (!submissionId) throw new AppleRefusal("asc-unexpected", `Creating the ${platform} review submission returned no id`);
+    record.steps.push("review submission created");
+  }
+  record.submissionId = submissionId;
+  if (!(plan.submission.action === "reuse" && plan.submission.hasVersion)) {
+    await client.post("/v1/reviewSubmissionItems", { data: { type: "reviewSubmissionItems", relationships: { reviewSubmission: ref("reviewSubmissions", submissionId), appStoreVersion: ref("appStoreVersions", versionId) } } });
+    record.steps.push("version added to the submission");
+  }
+  await client.patch(`/v1/reviewSubmissions/${submissionId}`, { data: { type: "reviewSubmissions", id: submissionId, attributes: { submitted: true } } });
+  record.steps.push("submitted for review");
+}
+
+/** Read back what Apple now holds for one platform. */
+async function readBack({ client, inputs, platform, versionId, submissionId, buildId }) {
+  const v = await client.get(`/v1/appStoreVersions/${versionId}`, { include: "build" });
+  const version = summarizeVersion(v.data, v.included ?? []);
+  const submission = submissionId ? summarizeSubmission((await client.get(`/v1/reviewSubmissions/${submissionId}`)).data) : null;
+  const ok =
+    version.buildId === buildId &&
+    version.versionString === inputs.version &&
+    !EDITABLE_STATES.includes(version.state) &&
+    (submission === null || submission.state !== "READY_FOR_REVIEW");
+  return { platform, versionState: version.state, buildNumber: version.buildNumber, releaseType: version.releaseType, submissionState: submission?.state ?? null, ok };
+}
+
+export async function runSubmit({ client, inputs, dir, log }) {
+  if (inputs.mode !== "submit" || inputs.confirm !== `submit ${inputs.version}`) throw new AppleRefusal("mode", "Submitting needs mode submit and the typed confirmation");
+  const record = { iapState: null, platforms: [] };
+  const save = () => writeJson(dir, "submit.json", record);
+  const { iap, plans } = await planSubmit({ client, inputs });
+  record.iapState = iap.state;
+  for (const plan of plans) log(`${plan.platform}: build ${plan.build.buildNumber} is VALID; version ${plan.decision.action}; submission ${plan.submission.action}`);
+  save();
+  for (const plan of plans) {
+    const entry = { platform: plan.platform, action: plan.decision.action, buildId: plan.build.id, buildNumber: plan.build.buildNumber, versionId: plan.decision.version?.id ?? null, submissionId: null, steps: [], readBack: null };
+    record.platforms.push(entry);
+    try {
+      if (plan.decision.action === "done") entry.steps.push(plan.decision.note);
+      else await applyPlatform({ client, inputs, plan, record: entry });
+    } finally {
+      save();
+    }
+    entry.readBack = await readBack({ client, inputs, platform: plan.platform, versionId: entry.versionId, submissionId: entry.submissionId, buildId: plan.build.id });
+    save();
+    log(`${plan.platform} ${inputs.version} (${entry.readBack.buildNumber}): ${entry.readBack.versionState}; submission ${entry.readBack.submissionState ?? "none"}; ${entry.steps.join(", ")}`);
+    if (!entry.readBack.ok) throw new AppleRefusal("readback-mismatch", `${plan.platform} does not read back as submitted with build ${plan.build.buildNumber}; check App Store Connect`);
+  }
+  const { data } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": APP.iapProductId, limit: 200 });
+  record.iapStateAfter = pickIap(data, APP.iapProductId).state;
+  save();
+  if (record.iapStateAfter !== "APPROVED") throw new AppleRefusal("iap-not-approved", `${APP.iapProductId} now reads ${record.iapStateAfter}; check App Store Connect before the review completes`);
+  return record;
+}
+
+/** Before an upload: the inputs match version.json, and skip platforms whose build is already in App Store Connect. */
+export async function runBuildCheck({ client, inputs, versions, dir, log }) {
+  if (inputs.version !== versions.apple || inputs.build !== String(versions.appleBuild))
+    throw new AppleRefusal("version-mismatch", `This commit builds ${versions.apple} (${versions.appleBuild}) from version.json, not ${inputs.version} (${inputs.build})`);
+  await readApp(client);
+  const pending = [];
+  const uploaded = [];
+  for (const platform of inputs.platforms) {
+    const body = await client.list("/v1/builds", { "filter[app]": APP.id, "filter[version]": inputs.build, "filter[preReleaseVersion.platform]": platform, include: "preReleaseVersion", limit: 10 });
+    const same = body.data.map((b) => summarizeBuild(b, body.included)).filter((b) => b.buildNumber === inputs.build && b.platform === platform);
+    if (same.some((b) => b.versionString !== inputs.version))
+      throw new AppleRefusal("build-number-used", `${platform} build number ${inputs.build} is already used by another version; bump appleBuild in version.json`);
+    if (same.length) {
+      uploaded.push(platform);
+      log(`${platform} ${inputs.version} (${inputs.build}) is already in App Store Connect (${same[0].processingState}); it will not be uploaded again`);
+    } else pending.push(platform);
+  }
+  writeJson(dir, "build-check.json", { pending, uploaded });
+  log(pending.length ? `To build and upload: ${pending.join(", ")}` : "Every requested build is already uploaded; nothing to build");
+  return { pending, uploaded };
+}
+
+export const keyPath = (keyId, home = homedir()) => join(home, ".appstoreconnect", "private_keys", `AuthKey_${keyId}.p8`);
+
+// xcodebuild and altool messages that mean Apple refused to sign or provision with this key.
+const SIGNING_REFUSED = [/cloud signing/i, /no signing certificate/i, /no profiles for/i, /requires a provisioning profile/i, /doesn'?t include signing certificate/i, /provisioning profile .* doesn'?t/i, /not permitted to .*certificate/i, /no account for team/i, /code ?sign(ing)? error/i, /errSecInternalComponent/i];
+const UPLOAD_REFUSED = [/ERROR ITMS-\d+/, /Failed to upload/i, /UPLOAD FAILED/i];
+
+/** Classify a failed archive.sh run from its output: signing refused, upload refused, or other. */
+export function classifyBuildFailure(lines) {
+  const text = lines.join("\n");
+  if (SIGNING_REFUSED.some((p) => p.test(text)))
+    return new AppleRefusal("signing-refused", "Apple refused to sign or provision with this key. Cloud signing with an App Manager key may not be allowed (Apple ties cloud-managed distribution certificates to Admin or a signing permission). Build on the owner's Mac with apps/apple/scripts/archive.sh instead; see docs/release/01-apple-app-store.md.");
+  if (UPLOAD_REFUSED.some((p) => p.test(text))) return new AppleRefusal("upload-refused", "App Store Connect refused the upload (see the ITMS error above). Nothing was submitted.");
+  return new AppleRefusal("build-failed", "The archive or export failed (see the output above). Nothing was uploaded for this platform.");
+}
+
+function defaultRunArchive({ env, onLine }) {
+  return new Promise((resolveRun) => {
+    const child = spawn("bash", [join(ROOT, "apps/apple/scripts/archive.sh")], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+    let buffered = "";
+    const feed = (chunk) => {
+      buffered += chunk.toString("utf8");
+      const parts = buffered.split("\n");
+      buffered = parts.pop();
+      for (const line of parts) onLine(line);
+    };
+    child.stdout.on("data", feed);
+    child.stderr.on("data", feed);
+    child.on("close", (code) => {
+      if (buffered) onLine(buffered);
+      resolveRun(code ?? 1);
+    });
+    child.on("error", () => resolveRun(1));
+  });
+}
+
+/**
+ * Experimental: archive, export and upload each pending platform with apps/apple/scripts/archive.sh,
+ * using the App Store Connect key for automatic (cloud) signing. The key is written to the one place
+ * altool reads it, readable only by this user, and removed when this command ends.
+ */
+export async function runBuildUpload({ inputs, env, dir, log, runArchive = defaultRunArchive, home = homedir() }) {
+  const check = readJson(join(dir, "build-check.json"));
+  if (!check || !Array.isArray(check.pending)) throw new AppleRefusal("build-check-missing", "Run build-check first");
+  const pending = check.pending.filter((p) => inputs.platforms.includes(p));
+  const record = { platforms: [] };
+  if (!pending.length) {
+    writeJson(dir, "build-upload.json", record);
+    log("Nothing to upload");
+    return record;
+  }
+  checkKeyValues({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY });
+  const path = keyPath(env.ASC_KEY_ID, home);
+  const digestsPath = join(dir, "server-digests.json");
+  mkdirSync(join(home, ".appstoreconnect", "private_keys"), { recursive: true, mode: 0o700 });
+  const pem = String(env.ASC_PRIVATE_KEY).includes("\n") ? String(env.ASC_PRIVATE_KEY).trim() : String(env.ASC_PRIVATE_KEY).trim().replace(/\\n/g, "\n");
+  readPrivateKey(pem);
+  writeFileSync(path, pem + "\n", { mode: 0o600 });
+  chmodSync(path, 0o600);
+  try {
+    if (env.ACCESS_PROOF_SERVER_DIGESTS_JSON) writeFileSync(digestsPath, env.ACCESS_PROOF_SERVER_DIGESTS_JSON);
+    for (const platform of pending) {
+      const entry = { platform, artifact: null, sha256: null, uploaded: false, outcome: null };
+      record.platforms.push(entry);
+      const childEnv = { ...env };
+      for (const name of ["ASC_PRIVATE_KEY", "GH_TOKEN", "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) delete childEnv[name];
+      Object.assign(childEnv, {
+        ASC_KEY_PATH: path,
+        UPLOAD: "1",
+        STILL_ARCHIVE_PLATFORM: platform === PLATFORMS.ios ? "ios" : "macos",
+        STILL_BUILD_DIR: join(dir, `build-${platform}`),
+        DEVELOPMENT_TEAM: APP.team,
+        ...(env.ACCESS_PROOF_SERVER_DIGESTS_JSON ? { ACCESS_SERVER_DIGESTS_FILE: digestsPath } : {}),
+      });
+      const tail = [];
+      const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL];
+      const code = await runArchive({
+        env: childEnv,
+        onLine: (line) => {
+          const clean = redact(line, secrets);
+          tail.push(clean);
+          if (tail.length > 400) tail.shift();
+          log(clean.slice(0, 1000));
+          const exported = /^==> Exported: (.+\.(ipa|pkg))$/.exec(line.trim());
+          if (exported) entry.artifact = exported[1];
+        },
+      });
+      if (code !== 0) {
+        const failure = classifyBuildFailure(tail);
+        entry.outcome = failure.code;
+        writeJson(dir, "build-upload.json", record);
+        throw failure;
+      }
+      if (!entry.artifact || !existsSync(entry.artifact)) throw new AppleRefusal("artifact-missing", `${platform}: archive.sh finished but no exported package was found`);
+      entry.sha256 = createHash("sha256").update(readFileSync(entry.artifact)).digest("hex");
+      entry.artifact = entry.artifact.split("/").pop();
+      entry.uploaded = true;
+      entry.outcome = "uploaded";
+      writeJson(dir, "build-upload.json", record);
+      log(`${platform} ${inputs.version} (${inputs.build}) uploaded: ${entry.artifact} ${entry.sha256}. Apple processes it next; run status to see it become VALID.`);
+    }
+  } finally {
+    rmSync(path, { force: true });
+    rmSync(digestsPath, { force: true });
+  }
+  return record;
+}
+
+/** A closing record with an allowlist of fields: identifiers, states and outcomes only. */
+export function buildReceipt({ inputs, dir, outcome }) {
+  const submit = readJson(join(dir, "submit.json"));
+  const status = readJson(join(dir, "status.json"));
+  const iapPlan = readJson(join(dir, "iap-plan.json"));
+  const buildCheck = readJson(join(dir, "build-check.json"));
+  const upload = readJson(join(dir, "build-upload.json"));
+  return {
+    mode: inputs?.mode ?? null,
+    version: inputs?.version || null,
+    build: inputs?.build || null,
+    platforms: inputs?.platforms ?? null,
+    macRelease: inputs?.mode === "submit" ? inputs.macRelease : null,
+    status: status && {
+      platforms: Object.fromEntries(Object.entries(status.platforms ?? {}).map(([p, v]) => [p, { versions: v.versions?.map((x) => ({ versionString: x.versionString, state: x.state, buildNumber: x.buildNumber })), latestBuild: v.builds?.[0] ? { versionString: v.builds[0].versionString, buildNumber: v.builds[0].buildNumber, processingState: v.builds[0].processingState } : null }])),
+      iaps: status.iaps?.map((i) => ({ productId: i.productId, state: i.state })),
+      openSubmissions: status.openSubmissions?.map((s) => ({ id: s.id, platform: s.platform, state: s.state })),
+    },
+    iapPlan: iapPlan && { iaps: iapPlan.iaps?.map((i) => ({ productId: i.productId, state: i.state })), allowed: iapPlan.check ? iapPlan.check.ok : null },
+    submit: submit && {
+      iapState: submit.iapState,
+      iapStateAfter: submit.iapStateAfter ?? null,
+      platforms: submit.platforms?.map((p) => ({ platform: p.platform, action: p.action, buildNumber: p.buildNumber, versionId: p.versionId, submissionId: p.submissionId, steps: p.steps, readBack: p.readBack })),
+    },
+    buildCheck: buildCheck && { pending: buildCheck.pending, uploaded: buildCheck.uploaded },
+    buildUpload: upload && { platforms: upload.platforms?.map((p) => ({ platform: p.platform, artifact: p.artifact, sha256: p.sha256, uploaded: p.uploaded, outcome: p.outcome })) },
+    outcome: outcome || "unknown",
+    finishedAt: new Date().toISOString(),
+  };
+}
+
+function summaryMarkdown(receipt) {
+  const rows = [
+    ["Mode", receipt.mode],
+    ["Version", receipt.version ? `${receipt.version}${receipt.build ? ` (${receipt.build})` : ""}` : "not given"],
+    ["Platforms", receipt.platforms?.join(", ")],
+  ];
+  for (const p of receipt.submit?.platforms ?? []) rows.push([`${p.platform} submission`, p.readBack ? `${p.readBack.versionState}, build ${p.readBack.buildNumber}, review ${p.readBack.submissionState ?? "none"}` : `stopped after: ${p.steps.join(", ") || "nothing"}`]);
+  if (receipt.submit) rows.push(["Still Pro purchase", `${receipt.submit.iapState ?? "unread"}${receipt.submit.iapStateAfter ? ` then ${receipt.submit.iapStateAfter}` : ""}`]);
+  for (const p of receipt.buildUpload?.platforms ?? []) rows.push([`${p.platform} upload`, `${p.outcome}${p.sha256 ? `, ${p.artifact} ${p.sha256}` : ""}`]);
+  if (receipt.iapPlan) rows.push(["Plan check", receipt.iapPlan.allowed === null ? "no plan given" : receipt.iapPlan.allowed ? "allowed" : "refused"]);
+  rows.push(["Job outcome", receipt.outcome]);
+  return `## Apple App Store release\n\n| | |\n|---|---|\n${rows.map(([k, v]) => `| ${k} | ${String(v ?? "").replace(/\|/g, "/").replace(/\n/g, " ")} |`).join("\n")}\n`;
+}
+
+function argValue(argv, flag) {
+  const i = argv.indexOf(flag);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
+
+const COMMANDS = Object.freeze({
+  "check-inputs": { dir: false, modes: MODES },
+  protection: { dir: false, modes: MODES },
+  sales: { dir: false, modes: ["submit", "build-upload"] },
+  status: { dir: true, modes: ["status"] },
+  "iap-plan": { dir: true, modes: ["iap-plan"] },
+  submit: { dir: true, modes: ["submit"] },
+  "build-check": { dir: true, modes: ["build-upload"] },
+  "build-upload": { dir: true, modes: ["build-upload"] },
+  cleanup: { dir: false, modes: MODES },
+  receipt: { dir: true, modes: MODES },
+});
+
+/**
+ * Run one command. `deps` lets tests supply env, fetch, version.json values, a fake archive runner
+ * and output sinks. Returns the exit code; never throws.
+ */
+export async function main(argv, deps = {}) {
+  const env = deps.env ?? process.env;
+  const out = deps.stdout ?? ((s) => process.stdout.write(s));
+  const err = deps.stderr ?? ((s) => process.stderr.write(s));
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  const secrets = [env.ASC_PRIVATE_KEY, env.GH_TOKEN, env.VITE_REVIEW_SIGNIN_EMAIL];
+  const say = (line) => out(redact(line, secrets) + "\n");
+  const [command, ...rest] = argv;
+  try {
+    const spec = COMMANDS[command];
+    if (!spec) throw new AppleRefusal("usage", `usage: apple-release.mjs <${Object.keys(COMMANDS).join("|")}> [--dir <work>]`);
+    const dirArg = argValue(rest, "--dir");
+    if (!(rest.length === 0 || (rest.length === 2 && rest[0] === "--dir" && dirArg && !dirArg.startsWith("--")))) throw new AppleRefusal("usage", "Only --dir <work> is accepted");
+    if (spec.dir && !dirArg) throw new AppleRefusal("usage", "--dir is required");
+    const dir = dirArg && resolve(dirArg);
+
+    if (command === "cleanup") {
+      if (env.ASC_KEY_ID && /^[A-Z0-9]{10}$/.test(env.ASC_KEY_ID)) rmSync(keyPath(env.ASC_KEY_ID, deps.home), { force: true });
+      say("Key file removed (if it existed).");
+      return 0;
+    }
+    if (command === "receipt") {
+      let inputs = null;
+      try {
+        inputs = checkInputs(env);
+      } catch {
+        // A receipt is still written for a run whose inputs were refused.
+      }
+      const receipt = buildReceipt({ inputs, dir, outcome: env.JOB_STATUS });
+      const text = JSON.stringify(receipt, null, 2) + "\n";
+      const markdown = summaryMarkdown(receipt);
+      for (const secret of secrets) if (typeof secret === "string" && secret.length >= 4 && (text.includes(secret) || markdown.includes(secret))) throw new AppleRefusal("receipt-leak", "The receipt would contain a secret value; not written");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "receipt.json"), text);
+      if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, markdown);
+      say(`Receipt written: ${receipt.outcome}`);
+      return 0;
+    }
+
+    const inputs = checkInputs(env);
+    checkRunContext(env);
+    if (!spec.modes.includes(inputs.mode)) throw new AppleRefusal("mode", `${command} is not part of mode ${inputs.mode}`);
+    if (command === "check-inputs") {
+      say(`Inputs accepted: ${inputs.mode}${inputs.version ? ` ${inputs.version}` : ""}${inputs.build ? ` (${inputs.build})` : ""} for ${inputs.platforms.join(", ")}`);
+      return 0;
+    }
+    if (command === "protection") {
+      const issues = await readProtection({ fetchImpl, env });
+      if (issues.length) throw new AppleRefusal("protection", `Release safeguards are not in place: ${issues.join(", ")}`);
+      say("Release safeguards verified: no admin bypass, main-only deployments, any required reviewer is the owner alone.");
+      return 0;
+    }
+    const versions = deps.versions ?? readVersions();
+    if (command === "sales") {
+      say(`Sales check: ${await assertSales({ inputs, versions, fetchImpl })}.`);
+      return 0;
+    }
+
+    const now = deps.now ?? Date.now;
+    checkKeyValues({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY });
+    const tokenFor = () => makeToken({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY, now: now() });
+    if (command === "status") {
+      await runStatus({ client: createAscClient({ fetchImpl, tokenFor, readOnly: true }), dir, log: say });
+      return 0;
+    }
+    if (command === "iap-plan") {
+      await runIapPlan({ client: createAscClient({ fetchImpl, tokenFor, readOnly: true }), inputs, dir, env, log: say, ...(deps.registry ? { registry: deps.registry } : {}) });
+      return 0;
+    }
+    if (command === "build-check") {
+      await assertSales({ inputs, versions, fetchImpl });
+      await runBuildCheck({ client: createAscClient({ fetchImpl, tokenFor, readOnly: true }), inputs, versions, dir, log: say });
+      return 0;
+    }
+    if (command === "build-upload") {
+      await runBuildUpload({ inputs, env, dir, log: say, ...(deps.runArchive ? { runArchive: deps.runArchive } : {}), ...(deps.home ? { home: deps.home } : {}) });
+      return 0;
+    }
+    // submit: the sales check again, immediately before the first App Store Connect call.
+    await assertSales({ inputs, versions, fetchImpl });
+    await runSubmit({ client: createAscClient({ fetchImpl, tokenFor, readOnly: false }), inputs, dir, log: say });
+    say(`Submitted ${inputs.version} (${inputs.build}) for review on ${inputs.platforms.join(", ")}.`);
+    return 0;
+  } catch (error) {
+    const code = error instanceof AppleRefusal ? error.code : "unexpected";
+    err(redact(`STOP (${code}): ${error?.message ?? error}`, secrets).slice(0, 1200) + "\n");
+    return 1;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}

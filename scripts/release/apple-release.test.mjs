@@ -1,0 +1,680 @@
+// Tests for the Apple release scripts. No network: App Store Connect, GitHub and the production sales
+// policy are in-memory fakes, and the global fetch is replaced with one that throws, so a forgotten
+// injection fails loudly instead of reaching Apple. The signing key is generated per run.
+import assert from "node:assert/strict";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
+import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, keyPath, main } from "./apple-release.mjs";
+import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decodeSubmissionItemId, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
+
+const { privateKey: KEY_OBJECT, publicKey: PUBLIC_KEY } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const PRIVATE_KEY = KEY_OBJECT.export({ format: "pem", type: "pkcs8" }).toString();
+const ISSUER = "11111111-2222-4333-8444-555555555555";
+const KEY_ID = "TESTKEY123";
+const VERSION = "3.1.3";
+const BUILD = "18";
+const NOTES = "Fixes and a lower price for nothing, in plain words.";
+
+let realFetch;
+before(() => {
+  realFetch = globalThis.fetch;
+  globalThis.fetch = () => {
+    throw new Error("network access in a test");
+  };
+});
+after(() => {
+  globalThis.fetch = realFetch;
+});
+
+const BASE_ENV = Object.freeze({
+  GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_REF: "refs/heads/main",
+  GITHUB_REPOSITORY: EXPECTED.repository,
+  GITHUB_REPOSITORY_ID: EXPECTED.repositoryId,
+  GITHUB_REPOSITORY_OWNER_ID: String(EXPECTED.ownerId),
+  GITHUB_WORKFLOW_REF: `${EXPECTED.repository}/${EXPECTED.workflowPath}@${EXPECTED.ref}`,
+  ASC_ISSUER_ID: ISSUER,
+  ASC_KEY_ID: KEY_ID,
+  ASC_PRIVATE_KEY: PRIVATE_KEY,
+});
+
+const submitEnv = (extra = {}) => ({
+  ...BASE_ENV,
+  RELEASE_MODE: "submit",
+  RELEASE_VERSION: VERSION,
+  RELEASE_BUILD: BUILD,
+  RELEASE_PLATFORMS: "both",
+  RELEASE_NOTES: NOTES,
+  RELEASE_MAC_RELEASE: "manual",
+  RELEASE_CONFIRM_SUBMIT: `submit ${VERSION}`,
+  ...extra,
+});
+
+const PAID = { apple: VERSION, appleBuild: Number(BUILD), extension: "3.1.2", paidTier: true };
+const workDir = () => mkdtempSync(join(tmpdir(), "apple-release-test-"));
+
+// Every endpoint template any test reaches; the last test checks the full list was exercised.
+const HITS = new Set();
+const template = (method, path) =>
+  `${method} ${path
+    .replace(/^\/v1\/apps\/\d+/, "/v1/apps/{id}")
+    .replace(/^\/v1\/(appStoreVersions|appStoreVersionLocalizations|reviewSubmissions)\/[^/]+/, "/v1/$1/{id}")}`;
+
+/**
+ * A small, stateful App Store Connect. It answers the documented paths with documented fields and
+ * enforces "one open version per platform". `calls` records every request.
+ */
+function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true } = {}) {
+  const state = {
+    builds: builds ?? [
+      { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
+      { id: "build-mac-18", platform: "MAC_OS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
+    ],
+    versions: versions.map((v) => ({ ...v })),
+    localizations: {},
+    phased: {},
+    submissions: submissions.map((s) => ({ ...s, items: [...(s.items ?? [])] })),
+    iaps: [
+      { id: "iap-pro", productId: APP.iapProductId, name: "Still Pro", type: "NON_CONSUMABLE", state: iapState },
+      { id: "iap-sync", productId: APP.historicalIapProductId, name: "Still Sync", type: "NON_CONSUMABLE", state: "DEVELOPER_REMOVED_FROM_SALE" },
+    ],
+    policyBuilds: policyBuilds ?? [
+      { surface: "apple_mobile_host", build: VERSION },
+      { surface: "apple_macos_host", build: VERSION },
+    ],
+    salesEnabled,
+    environment: {
+      name: "apple-release",
+      id: 42,
+      can_admins_bypass: false,
+      protection_rules: [{ type: "branch_policy" }],
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+    },
+    branches: { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] },
+  };
+  for (const v of state.versions) state.localizations[v.id] ??= [{ id: `loc-${v.id}-en`, locale: "en-US", whatsNew: "old" }];
+  const calls = [];
+  let counter = 0;
+  const json = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const versionResource = (v) => ({
+    type: "appStoreVersions",
+    id: v.id,
+    attributes: { platform: v.platform, versionString: v.versionString, appVersionState: v.state, releaseType: v.releaseType, createdDate: v.createdDate ?? "2026-12-01T00:00:00Z" },
+    relationships: { build: { data: v.buildId ? { type: "builds", id: v.buildId } : null } },
+  });
+  const buildIncluded = (id) => {
+    const b = state.builds.find((x) => x.id === id);
+    return b ? [{ type: "builds", id: b.id, attributes: { version: b.buildNumber } }] : [];
+  };
+  const buildResource = (b) => ({
+    type: "builds",
+    id: b.id,
+    attributes: { version: b.buildNumber, processingState: b.processingState, expired: b.expired, uploadedDate: "2026-12-20T00:00:00Z" },
+    relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: `pre-${b.id}` } }, appStoreVersion: { data: b.appStoreVersionId ? { type: "appStoreVersions", id: b.appStoreVersionId } : null } },
+  });
+  const submissionResource = (s) => ({
+    type: "reviewSubmissions",
+    id: s.id,
+    attributes: { platform: s.platform, state: s.state, submittedDate: s.submittedDate ?? null },
+    relationships: { appStoreVersionForReview: { data: s.versionForReview ? { type: "appStoreVersions", id: s.versionForReview } : null } },
+  });
+  const list = (q, key) => (q.get(key) ? q.get(key).split(",") : null);
+
+  function asc(method, path, q, body) {
+    if (method === "GET" && path === `/v1/apps/${APP.id}`) return json(200, { data: { type: "apps", id: APP.id, attributes: { bundleId: APP.bundleId, name: "Still" } } });
+    if (method === "GET" && path === `/v1/apps/${APP.id}/appStoreVersions`) {
+      const platforms = list(q, "filter[platform]");
+      const data = state.versions.filter((v) => !platforms || platforms.includes(v.platform));
+      return json(200, { data: data.map(versionResource), included: data.flatMap((v) => buildIncluded(v.buildId)), links: {} });
+    }
+    if (method === "GET" && path === "/v1/builds") {
+      const versionFilter = q.get("filter[version]");
+      const pre = q.get("filter[preReleaseVersion.version]");
+      const platform = q.get("filter[preReleaseVersion.platform]");
+      const data = state.builds.filter((b) => (!versionFilter || b.buildNumber === versionFilter) && (!pre || b.versionString === pre) && (!platform || b.platform === platform));
+      return json(200, { data: data.map(buildResource), included: data.map((b) => ({ type: "preReleaseVersions", id: `pre-${b.id}`, attributes: { version: b.versionString, platform: b.platform } })) });
+    }
+    if (method === "GET" && path === `/v1/apps/${APP.id}/inAppPurchasesV2`) {
+      const ids = list(q, "filter[productId]");
+      const data = state.iaps.filter((i) => !ids || ids.includes(i.productId));
+      return json(200, { data: data.map((i) => ({ type: "inAppPurchases", id: i.id, attributes: { productId: i.productId, name: i.name, inAppPurchaseType: i.type, state: i.state } })) });
+    }
+    if (method === "GET" && path === "/v1/reviewSubmissions") {
+      assert.equal(q.get("filter[app]"), APP.id);
+      const states = list(q, "filter[state]");
+      const platforms = list(q, "filter[platform]");
+      const data = state.submissions.filter((s) => (!states || states.includes(s.state)) && (!platforms || platforms.includes(s.platform)));
+      return json(200, { data: data.map(submissionResource) });
+    }
+    let m;
+    if ((m = /^\/v1\/reviewSubmissions\/([^/]+)\/items$/.exec(path)) && method === "GET") {
+      const s = state.submissions.find((x) => x.id === m[1]);
+      return json(200, { data: s.items.map((i) => ({ type: "reviewSubmissionItems", id: Buffer.from(`${s.id}|${i.typeCode}|${i.entityId}`).toString("base64") })) });
+    }
+    if ((m = /^\/v1\/reviewSubmissions\/([^/]+)$/.exec(path))) {
+      const s = state.submissions.find((x) => x.id === m[1]);
+      if (method === "GET") return json(200, { data: submissionResource(s) });
+      if (method === "PATCH") {
+        assert.deepEqual(body, { data: { type: "reviewSubmissions", id: s.id, attributes: { submitted: true } } });
+        s.state = "WAITING_FOR_REVIEW";
+        s.submittedDate = "2026-12-21T12:00:00Z";
+        for (const item of s.items) {
+          const v = state.versions.find((x) => x.id === item.entityId);
+          if (v) v.state = "WAITING_FOR_REVIEW";
+        }
+        return json(200, { data: submissionResource(s) });
+      }
+    }
+    if (method === "POST" && path === "/v1/appStoreVersions") {
+      const { attributes, relationships } = body.data;
+      assert.equal(relationships.app.data.id, APP.id);
+      if (state.versions.some((v) => v.platform === attributes.platform && ["PREPARE_FOR_SUBMISSION", "WAITING_FOR_REVIEW"].includes(v.state))) return json(409, { errors: [{ code: "STATE_ERROR", title: "open version" }] });
+      const v = { id: `ver-${attributes.platform}-${++counter}`, platform: attributes.platform, versionString: attributes.versionString, state: "PREPARE_FOR_SUBMISSION", releaseType: attributes.releaseType, buildId: relationships.build?.data?.id ?? null };
+      state.versions.push(v);
+      state.builds.find((b) => b.id === v.buildId).appStoreVersionId = v.id;
+      state.localizations[v.id] = [
+        { id: `loc-${v.id}-en`, locale: "en-US", whatsNew: "" },
+        { id: `loc-${v.id}-de`, locale: "de-DE", whatsNew: "" },
+      ];
+      return json(201, { data: versionResource(v) });
+    }
+    if ((m = /^\/v1\/appStoreVersions\/([^/]+)\/relationships\/build$/.exec(path)) && method === "PATCH") {
+      const v = state.versions.find((x) => x.id === m[1]);
+      v.buildId = body.data.id;
+      state.builds.find((b) => b.id === v.buildId).appStoreVersionId = v.id;
+      return json(204);
+    }
+    if ((m = /^\/v1\/appStoreVersions\/([^/]+)\/appStoreVersionLocalizations$/.exec(path)) && method === "GET")
+      return json(200, { data: state.localizations[m[1]].map((l) => ({ type: "appStoreVersionLocalizations", id: l.id, attributes: { locale: l.locale, whatsNew: l.whatsNew } })) });
+    if ((m = /^\/v1\/appStoreVersions\/([^/]+)\/appStoreVersionPhasedRelease$/.exec(path)) && method === "GET") {
+      const p = state.phased[m[1]];
+      return json(200, { data: p ? { type: "appStoreVersionPhasedReleases", id: `phased-${m[1]}`, attributes: { phasedReleaseState: p } } : null });
+    }
+    if ((m = /^\/v1\/appStoreVersions\/([^/]+)$/.exec(path))) {
+      const v = state.versions.find((x) => x.id === m[1]);
+      if (method === "GET") return json(200, { data: versionResource(v), included: buildIncluded(v.buildId) });
+      if (method === "PATCH") {
+        Object.assign(v, { releaseType: body.data.attributes.releaseType ?? v.releaseType });
+        return json(200, { data: versionResource(v) });
+      }
+    }
+    if ((m = /^\/v1\/appStoreVersionLocalizations\/([^/]+)$/.exec(path)) && method === "PATCH") {
+      const loc = Object.values(state.localizations).flat().find((l) => l.id === m[1]);
+      loc.whatsNew = body.data.attributes.whatsNew;
+      return json(200, { data: { type: "appStoreVersionLocalizations", id: loc.id, attributes: { whatsNew: loc.whatsNew } } });
+    }
+    if (method === "POST" && path === "/v1/appStoreVersionPhasedReleases") {
+      state.phased[body.data.relationships.appStoreVersion.data.id] = body.data.attributes.phasedReleaseState;
+      return json(201, { data: { type: "appStoreVersionPhasedReleases", id: "phased-new", attributes: body.data.attributes } });
+    }
+    if (method === "POST" && path === "/v1/reviewSubmissions") {
+      const s = { id: `sub-${body.data.attributes.platform}-${++counter}`, platform: body.data.attributes.platform, state: "READY_FOR_REVIEW", submittedDate: null, items: [] };
+      state.submissions.push(s);
+      return json(201, { data: submissionResource(s) });
+    }
+    if (method === "POST" && path === "/v1/reviewSubmissionItems") {
+      const s = state.submissions.find((x) => x.id === body.data.relationships.reviewSubmission.data.id);
+      s.items.push({ typeCode: 6, entityId: body.data.relationships.appStoreVersion.data.id });
+      s.versionForReview = body.data.relationships.appStoreVersion.data.id;
+      return json(201, { data: { type: "reviewSubmissionItems", id: "item-new" } });
+    }
+    return json(404, { errors: [{ code: "NOT_FOUND", title: `no fake for ${method} ${path}` }] });
+  }
+
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const method = init.method ?? "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, host: url.host, path: url.pathname, query: Object.fromEntries(url.searchParams), body, auth: init.headers?.Authorization ?? null });
+    if (`${url.protocol}//${url.host}` === PRODUCTION_SUPABASE_ORIGIN) {
+      assert.equal(url.pathname, "/functions/v1/product-policy");
+      return json(200, { environment: "production", revision: 9, salesEnabled: state.salesEnabled, builds: state.policyBuilds });
+    }
+    if (url.host === "api.github.com") {
+      if (url.pathname.endsWith("/environments/apple-release")) return json(200, state.environment);
+      if (url.pathname.endsWith("/deployment-branch-policies")) return json(200, state.branches);
+      return json(404, {});
+    }
+    assert.equal(url.host, "api.appstoreconnect.apple.com", `unexpected host ${url.host}`);
+    assert.match(init.headers.Authorization, /^Bearer eyJ[\w-]+\.[\w-]+\.[\w-]+$/);
+    assert.equal(init.redirect, "error");
+    HITS.add(template(method, url.pathname));
+    return asc(method, url.pathname, url.searchParams, body);
+  };
+  const ascCalls = () => calls.filter((c) => c.host === "api.appstoreconnect.apple.com");
+  const writes = () => ascCalls().filter((c) => c.method !== "GET");
+  return { state, calls, ascCalls, writes, fetchImpl };
+}
+
+async function run(argv, { env, world, versions = PAID, ...deps }) {
+  const out = [];
+  const err = [];
+  const code = await main(argv, { env, fetchImpl: world.fetchImpl, versions, stdout: (s) => out.push(s), stderr: (s) => err.push(s), ...deps });
+  return { code, out: out.join(""), err: err.join("") };
+}
+
+// ── Token ───────────────────────────────────────────────────────────────────────────────────────
+
+test("the token is an ES256 JWT with kid, iss, aud appstoreconnect-v1 and a lifetime of at most 20 minutes", () => {
+  const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const token = makeToken({ issuerId: ISSUER, keyId: KEY_ID, privateKey: PRIVATE_KEY, now });
+  const [h, p, s] = token.split(".");
+  const header = JSON.parse(Buffer.from(h, "base64url"));
+  const payload = JSON.parse(Buffer.from(p, "base64url"));
+  assert.deepEqual(header, { alg: "ES256", kid: KEY_ID, typ: "JWT" });
+  assert.deepEqual(Object.keys(payload).sort(), ["aud", "exp", "iat", "iss"]);
+  assert.equal(payload.iss, ISSUER);
+  assert.equal(payload.aud, "appstoreconnect-v1");
+  assert.equal(payload.iat, now / 1000);
+  assert.ok(payload.exp - payload.iat <= MAX_TOKEN_SECONDS && payload.exp > payload.iat);
+  const signature = Buffer.from(s, "base64url");
+  assert.equal(signature.length, 64, "raw r||s, not DER");
+  assert.ok(verify("sha256", Buffer.from(`${h}.${p}`), { key: PUBLIC_KEY, dsaEncoding: "ieee-p1363" }, signature));
+});
+
+test("the token refuses a long lifetime, a malformed key ID or issuer, and a key that is not P-256", () => {
+  const base = { issuerId: ISSUER, keyId: KEY_ID, privateKey: PRIVATE_KEY };
+  assert.throws(() => makeToken({ ...base, lifetimeSeconds: 1201 }), (e) => e.code === "key-invalid");
+  assert.throws(() => makeToken({ ...base, keyId: "short" }), (e) => e.code === "key-invalid");
+  assert.throws(() => makeToken({ ...base, issuerId: "not-a-uuid" }), (e) => e.code === "key-invalid");
+  assert.throws(() => makeToken({ ...base, privateKey: "" }), (e) => e.code === "key-invalid");
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  assert.throws(() => makeToken({ ...base, privateKey: rsa }), (e) => e.code === "key-invalid");
+  // A secret pasted with literal \n sequences still works.
+  assert.ok(makeToken({ ...base, privateKey: PRIVATE_KEY.trim().replace(/\n/g, "\\n") }).startsWith("eyJ"));
+});
+
+test("redact removes tokens, bearer headers and private keys", () => {
+  const token = makeToken({ issuerId: ISSUER, keyId: KEY_ID, privateKey: PRIVATE_KEY });
+  const text = redact(`a ${token} b Bearer ${token} c ${PRIVATE_KEY} d`, []);
+  assert.ok(!text.includes(token) && !text.includes("BEGIN PRIVATE KEY") && !text.includes(PRIVATE_KEY.split("\n")[1]));
+});
+
+// ── Inputs, run context and environment ─────────────────────────────────────────────────────────
+
+test("inputs: submit needs version, build, notes and the typed confirmation; extras belong to their modes", () => {
+  assert.deepEqual(checkInputs(submitEnv()).platforms, ["IOS", "MAC_OS"]);
+  assert.deepEqual(checkInputs(submitEnv({ RELEASE_PLATFORMS: "macos" })).platforms, ["MAC_OS"]);
+  const bad = [
+    { RELEASE_CONFIRM_SUBMIT: "submit 3.1.2" },
+    { RELEASE_NOTES: "  " },
+    { RELEASE_NOTES: "x".repeat(4001) },
+    { RELEASE_NOTES: "bell\u0007 in the notes" },
+    { RELEASE_VERSION: "3.1.3-beta", RELEASE_CONFIRM_SUBMIT: "submit 3.1.3-beta" },
+    { RELEASE_BUILD: "018" },
+    { RELEASE_BUILD: "" },
+    { RELEASE_PLATFORMS: "tvos" },
+    { RELEASE_MAC_RELEASE: "phased" },
+    { RELEASE_IAP_PLAN: "{}" },
+  ];
+  for (const extra of bad) assert.throws(() => checkInputs(submitEnv(extra)), (e) => e.code === "input-invalid", JSON.stringify(extra));
+  assert.throws(() => checkInputs({ RELEASE_MODE: "status", RELEASE_CONFIRM_SUBMIT: "submit 3.1.3" }), (e) => e.code === "input-invalid");
+  assert.throws(() => checkInputs({ RELEASE_MODE: "iap-plan", RELEASE_IAP_PLAN: "not json" }), (e) => e.code === "input-invalid");
+  assert.throws(() => checkInputs({ RELEASE_MODE: "release" }), (e) => e.code === "input-invalid");
+  assert.equal(checkInputs({ RELEASE_MODE: "status" }).mode, "status");
+});
+
+test("a run that is not the release-apple workflow on main refuses before any request", async () => {
+  for (const extra of [{ GITHUB_REF: "refs/heads/feature" }, { GITHUB_EVENT_NAME: "push" }, { GITHUB_WORKFLOW_REF: `${EXPECTED.repository}/.github/workflows/other.yml@refs/heads/main` }, { GITHUB_REPOSITORY_ID: "1" }]) {
+    assert.throws(() => checkRunContext({ ...BASE_ENV, ...extra }), (e) => e.code === "run-context");
+    for (const command of ["status", "protection"]) {
+      const world = makeWorld();
+      const result = await run([command, ...(command === "status" ? ["--dir", workDir()] : [])], { env: { ...BASE_ENV, RELEASE_MODE: "status", ...extra }, world });
+      assert.equal(result.code, 1);
+      assert.match(result.err, /STOP \(run-context\)/);
+      assert.equal(world.calls.length, 0);
+    }
+  }
+});
+
+test("protection: main-only, no admin bypass, the apple-release environment", async () => {
+  const env = { ...BASE_ENV, RELEASE_MODE: "status", GH_TOKEN: "ghs_testtoken" };
+  assert.equal((await run(["protection"], { env, world: makeWorld() })).code, 0);
+  const cases = [
+    (w) => (w.state.environment.can_admins_bypass = true),
+    (w) => (w.state.environment.name = "chrome-release"),
+    (w) => (w.state.branches = { total_count: 2, branch_policies: [{ name: "main" }, { name: "dev" }] }),
+    (w) => (w.state.environment.protection_rules = [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 1 } }] }]),
+  ];
+  for (const breakIt of cases) {
+    const world = makeWorld();
+    breakIt(world);
+    const result = await run(["protection"], { env, world });
+    assert.equal(result.code, 1);
+    assert.match(result.err, /STOP \(protection\)/);
+    assert.ok(!result.err.includes("ghs_testtoken"));
+  }
+});
+
+// ── Status ──────────────────────────────────────────────────────────────────────────────────────
+
+test("status reads versions, builds, the Still Pro purchase and open submissions, and never writes", async () => {
+  const world = makeWorld({
+    versions: [{ id: "ver-old", platform: "IOS", versionString: "3.1.0", state: "READY_FOR_DISTRIBUTION", releaseType: "AFTER_APPROVAL", buildId: "build-ios-18" }],
+    submissions: [{ id: "sub-open", platform: "MAC_OS", state: "WAITING_FOR_REVIEW", submittedDate: "2026-12-20T00:00:00Z" }],
+  });
+  const dir = workDir();
+  const result = await run(["status", "--dir", dir], { env: { ...BASE_ENV, RELEASE_MODE: "status" }, world });
+  assert.equal(result.code, 0, result.err);
+  assert.equal(world.writes().length, 0);
+  assert.match(result.out, /IOS version 3\.1\.0: READY_FOR_DISTRIBUTION, release AFTER_APPROVAL, build 18/);
+  assert.match(result.out, /MAC_OS build 3\.1\.3 \(18\): VALID/);
+  assert.match(result.out, /In-app purchase still_pro_v3: APPROVED/);
+  assert.match(result.out, /Open review submission sub-open \(MAC_OS\): WAITING_FOR_REVIEW/);
+  assert.ok(!result.out.includes(PRIVATE_KEY.split("\n")[1]) && !result.out.includes("eyJ"));
+  const status = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+  assert.equal(status.bundleId, APP.bundleId);
+  const versionsCall = world.ascCalls().find((c) => c.path.endsWith("/appStoreVersions"));
+  assert.equal(versionsCall.query["filter[platform]"], "IOS,MAC_OS");
+  assert.equal(versionsCall.query.include, "build");
+  assert.equal((await run(["receipt", "--dir", dir], { env: { ...BASE_ENV, RELEASE_MODE: "status", JOB_STATUS: "success" }, world })).code, 0);
+  const receipt = readFileSync(join(dir, "receipt.json"), "utf8");
+  assert.ok(!receipt.includes(PRIVATE_KEY.split("\n")[1]) && !receipt.includes(ISSUER));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── Submit ──────────────────────────────────────────────────────────────────────────────────────
+
+test("submit creates both versions, attaches the build, sets notes and release, submits and reads back", async () => {
+  const world = makeWorld();
+  const dir = workDir();
+  const result = await run(["submit", "--dir", dir], { env: submitEnv(), world });
+  assert.equal(result.code, 0, result.err);
+  const writes = world.writes().map((c) => `${c.method} ${template(c.method, c.path).split(" ")[1]}`);
+  assert.deepEqual(writes, [
+    "POST /v1/appStoreVersions",
+    "PATCH /v1/appStoreVersionLocalizations/{id}",
+    "PATCH /v1/appStoreVersionLocalizations/{id}",
+    "POST /v1/appStoreVersionPhasedReleases",
+    "POST /v1/reviewSubmissions",
+    "POST /v1/reviewSubmissionItems",
+    "PATCH /v1/reviewSubmissions/{id}",
+    "POST /v1/appStoreVersions",
+    "PATCH /v1/appStoreVersionLocalizations/{id}",
+    "PATCH /v1/appStoreVersionLocalizations/{id}",
+    "POST /v1/reviewSubmissions",
+    "POST /v1/reviewSubmissionItems",
+    "PATCH /v1/reviewSubmissions/{id}",
+  ]);
+  const created = world.writes().filter((c) => c.path === "/v1/appStoreVersions");
+  assert.deepEqual(created.map((c) => [c.body.data.attributes.platform, c.body.data.attributes.versionString, c.body.data.attributes.releaseType, c.body.data.relationships.build.data.id]), [
+    ["IOS", VERSION, "AFTER_APPROVAL", "build-ios-18"],
+    ["MAC_OS", VERSION, "MANUAL", "build-mac-18"],
+  ]);
+  assert.deepEqual(world.writes().find((c) => c.path === "/v1/appStoreVersionPhasedReleases").body.data.attributes, { phasedReleaseState: "INACTIVE" });
+  for (const loc of Object.values(world.state.localizations).flat()) assert.equal(loc.whatsNew, NOTES);
+  assert.deepEqual(world.state.versions.map((v) => [v.platform, v.state, v.buildId]), [
+    ["IOS", "WAITING_FOR_REVIEW", "build-ios-18"],
+    ["MAC_OS", "WAITING_FOR_REVIEW", "build-mac-18"],
+  ]);
+  // The sales policy was asked before the first App Store Connect request.
+  const firstPolicy = world.calls.findIndex((c) => c.path === "/functions/v1/product-policy");
+  const firstAsc = world.calls.findIndex((c) => c.host === "api.appstoreconnect.apple.com");
+  assert.ok(firstPolicy >= 0 && firstPolicy < firstAsc);
+  // No write ever touched a purchase.
+  assert.ok(world.writes().every((c) => !/inAppPurchase/i.test(c.path)));
+  const record = JSON.parse(readFileSync(join(dir, "submit.json"), "utf8"));
+  assert.deepEqual(record.platforms.map((p) => [p.platform, p.readBack.versionState, p.readBack.buildNumber, p.readBack.submissionState]), [
+    ["IOS", "WAITING_FOR_REVIEW", BUILD, "WAITING_FOR_REVIEW"],
+    ["MAC_OS", "WAITING_FOR_REVIEW", BUILD, "WAITING_FOR_REVIEW"],
+  ]);
+  assert.equal(record.iapStateAfter, "APPROVED");
+
+  // A second run finds both already submitted with this build and writes nothing.
+  const before = world.writes().length;
+  const again = await run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+  assert.equal(again.code, 0, again.err);
+  assert.equal(world.writes().length, before);
+  assert.match(again.out, /already WAITING_FOR_REVIEW with this build/);
+
+  assert.equal((await run(["receipt", "--dir", dir], { env: submitEnv({ JOB_STATUS: "success" }), world })).code, 0);
+  const receipt = JSON.parse(readFileSync(join(dir, "receipt.json"), "utf8"));
+  assert.equal(receipt.submit.platforms.length, 2);
+  assert.ok(!JSON.stringify(receipt).includes(NOTES), "release notes stay out of the receipt");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("submit with automatic Mac release on Mac only sets AFTER_APPROVAL and no phased release", async () => {
+  const world = makeWorld();
+  const result = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "macos", RELEASE_MAC_RELEASE: "automatic" }), world });
+  assert.equal(result.code, 0, result.err);
+  assert.equal(world.writes().find((c) => c.path === "/v1/appStoreVersions").body.data.attributes.releaseType, "AFTER_APPROVAL");
+  assert.ok(!world.writes().some((c) => c.path === "/v1/appStoreVersionPhasedReleases"));
+  const policyCall = world.calls.find((c) => c.path === "/functions/v1/product-policy");
+  assert.ok(policyCall);
+});
+
+test("submit reuses the editable version: switches the build and release type, keeps notes already set", async () => {
+  const world = makeWorld({
+    versions: [{ id: "ver-ios", platform: "IOS", versionString: VERSION, state: "PREPARE_FOR_SUBMISSION", releaseType: "MANUAL", buildId: "build-ios-17" }],
+    builds: [
+      { id: "build-ios-17", platform: "IOS", versionString: VERSION, buildNumber: "17", processingState: "VALID", expired: false, appStoreVersionId: "ver-ios" },
+      { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
+    ],
+  });
+  world.state.localizations["ver-ios"] = [{ id: "loc-en", locale: "en-US", whatsNew: NOTES }];
+  world.state.phased["ver-ios"] = "INACTIVE";
+  const result = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(
+    world.writes().map((c) => `${c.method} ${c.path}`),
+    ["PATCH /v1/appStoreVersions/ver-ios", "PATCH /v1/appStoreVersions/ver-ios/relationships/build", "POST /v1/reviewSubmissions", "POST /v1/reviewSubmissionItems", `PATCH /v1/reviewSubmissions/${world.state.submissions[0].id}`],
+  );
+  assert.deepEqual(world.writes()[0].body, { data: { type: "appStoreVersions", id: "ver-ios", attributes: { releaseType: "AFTER_APPROVAL" } } });
+  assert.deepEqual(world.writes()[1].body, { data: { type: "builds", id: "build-ios-18" } });
+});
+
+test("submit reuses an empty unsubmitted draft submission, and refuses one that holds another item", async () => {
+  const empty = makeWorld({ submissions: [{ id: "sub-draft", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null }] });
+  const ok = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: empty });
+  assert.equal(ok.code, 0, ok.err);
+  assert.ok(!empty.writes().some((c) => c.path === "/v1/reviewSubmissions" && c.method === "POST"));
+  assert.ok(empty.writes().some((c) => c.path === "/v1/reviewSubmissions/sub-draft" && c.method === "PATCH"));
+
+  // A draft holding the in-app purchase (type 17): the July 2026 split. Refuse, change nothing.
+  const split = makeWorld({ submissions: [{ id: "sub-iap", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, items: [{ typeCode: 17, entityId: "iap-pro" }] }] });
+  const refused = await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: split });
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /STOP \(draft-submission-has-other-items\)/);
+  assert.equal(split.writes().length, 0);
+});
+
+const refusalCases = [
+  ["a version the production sales list does not admit", { policyBuilds: [{ surface: "apple_mobile_host", build: "3.1.0" }] }, "sales-not-admitted", { noAsc: true }],
+  ["sales switched off", { salesEnabled: false }, "sales-not-admitted", { noAsc: true }],
+  ["a build still processing", { builds: [{ id: "b", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "PROCESSING", expired: false }, { id: "m", platform: "MAC_OS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }] }, "build-not-processed"],
+  ["an expired build", { builds: [{ id: "b", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: true }, { id: "m", platform: "MAC_OS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }] }, "build-expired"],
+  ["a missing Mac build", { builds: [{ id: "b", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }] }, "build-missing"],
+  ["Still Pro waiting for review", { iapState: "WAITING_FOR_REVIEW" }, "iap-not-approved"],
+  ["Still Pro ready to submit", { iapState: "READY_TO_SUBMIT" }, "iap-not-approved"],
+  ["another version open on iOS", { versions: [{ id: "v-other", platform: "IOS", versionString: "3.1.2", state: "PREPARE_FOR_SUBMISSION", releaseType: "MANUAL", buildId: null }] }, "other-version-open"],
+  ["this version in review with another build", { versions: [{ id: "v-same", platform: "IOS", versionString: VERSION, state: "WAITING_FOR_REVIEW", releaseType: "AFTER_APPROVAL", buildId: "b-old" }], builds: [{ id: "b-old", platform: "IOS", versionString: VERSION, buildNumber: "17", processingState: "VALID", expired: false }, { id: "b", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }, { id: "m", platform: "MAC_OS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }] }, "version-has-other-build"],
+  ["a submission already waiting on Mac", { submissions: [{ id: "s", platform: "MAC_OS", state: "WAITING_FOR_REVIEW", submittedDate: "2026-12-20T00:00:00Z" }] }, "submission-open"],
+];
+
+for (const [name, worldOptions, code, { noAsc = false } = {}] of refusalCases) {
+  test(`submit refuses ${name} and writes nothing`, async () => {
+    const world = makeWorld(worldOptions);
+    const result = await run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+    assert.equal(result.code, 1, result.out);
+    assert.match(result.err, new RegExp(`STOP \\(${code}\\)`));
+    assert.equal(world.writes().length, 0);
+    if (noAsc) assert.equal(world.ascCalls().length, 0, "no App Store Connect request before the sales check passes");
+  });
+}
+
+test("submit refuses outside main even with every other input right", async () => {
+  const world = makeWorld();
+  const result = await run(["submit", "--dir", workDir()], { env: submitEnv({ GITHUB_REF: "refs/heads/claude/x" }), world });
+  assert.equal(result.code, 1);
+  assert.equal(world.calls.length, 0);
+});
+
+// ── In-app purchase plan ────────────────────────────────────────────────────────────────────────
+
+test("iap-plan lists purchases and runs the customer-protection check, reading only", async () => {
+  const env = { ...BASE_ENV, RELEASE_MODE: "iap-plan" };
+  const none = makeWorld();
+  const listed = await run(["iap-plan", "--dir", workDir()], { env, world: none });
+  assert.equal(listed.code, 0, listed.err);
+  assert.match(listed.out, /In-app purchase still_sync \(NON_CONSUMABLE\): DEVELOPER_REMOVED_FROM_SALE/);
+  assert.match(listed.out, /No plan given/);
+
+  const harmful = makeWorld();
+  const plan = JSON.stringify({ actions: [{ action: "delete", provider: "apple", kind: "product", identifier: "still_sync" }] });
+  const refused = await run(["iap-plan", "--dir", workDir()], { env: { ...env, RELEASE_IAP_PLAN: plan }, world: harmful });
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /customer-protection at action 0/);
+  assert.match(refused.err, /STOP \(customer-protection\)/);
+  assert.equal(harmful.writes().length, 0);
+
+  const harmless = makeWorld();
+  const okPlan = JSON.stringify({ actions: [{ action: "update_display", provider: "apple", kind: "product", identifier: "still_pro_v3" }] });
+  const ok = await run(["iap-plan", "--dir", workDir()], { env: { ...env, RELEASE_IAP_PLAN: okPlan }, world: harmless });
+  assert.equal(ok.code, 0, ok.err);
+  assert.match(ok.out, /Customer-protection check: allowed/);
+  assert.equal(harmless.writes().length, 0);
+});
+
+// ── Client guards ───────────────────────────────────────────────────────────────────────────────
+
+test("a read-only client refuses every write, and no client sends a write outside the allowlist", async () => {
+  const world = makeWorld();
+  const tokenFor = () => makeToken({ issuerId: ISSUER, keyId: KEY_ID, privateKey: PRIVATE_KEY });
+  const reader = createAscClient({ fetchImpl: world.fetchImpl, tokenFor, readOnly: true });
+  await assert.rejects(reader.post("/v1/reviewSubmissions", {}), (e) => e.code === "read-only");
+  const writer = createAscClient({ fetchImpl: world.fetchImpl, tokenFor, readOnly: false });
+  await assert.rejects(writer.patch("/v1/inAppPurchasesV2/iap-sync", { data: {} }), (e) => e.code === "write-not-allowed");
+  await assert.rejects(writer.get("https://example.com/v1/apps"), (e) => e.code === "asc-origin");
+  assert.equal(world.writes().length, 0);
+  const refused = [
+    ["POST", "/v1/inAppPurchaseSubmissions", { data: {} }],
+    ["PATCH", "/v1/inAppPurchasesV2/x", { data: {} }],
+    ["POST", "/v1/inAppPurchasePriceSchedules", { data: {} }],
+    ["DELETE", "/v1/appStoreVersions/x", undefined],
+    ["PATCH", "/v1/reviewSubmissions/x", { data: { type: "reviewSubmissions", id: "x", attributes: { canceled: true } } }],
+    ["PATCH", "/v1/reviewSubmissions/x", { data: { type: "reviewSubmissions", id: "x", attributes: { submitted: false } } }],
+    ["PATCH", "/v1/appStoreVersions/x", { data: { type: "appStoreVersions", id: "x", relationships: { inAppPurchases: { data: [] } } } }],
+  ];
+  for (const [method, path, body] of refused) assert.throws(() => checkWrite(method, path, body), (e) => e instanceof AppleRefusal && e.code === "write-not-allowed", `${method} ${path}`);
+  // Release notes may say "price" in plain text.
+  checkWrite("PATCH", "/v1/appStoreVersionLocalizations/x", { data: { type: "appStoreVersionLocalizations", id: "x", attributes: { whatsNew: "A lower price and fewer bugs." } } });
+});
+
+test("submission item ids decode as observed, and anything else reads as unknown", () => {
+  assert.deepEqual(decodeSubmissionItemId(Buffer.from("sub|6|ver").toString("base64")), { submissionId: "sub", typeCode: 6, entityId: "ver" });
+  assert.equal(decodeSubmissionItemId("not-base64-at-all"), null);
+  assert.throws(
+    () => decideSubmission({ submissions: [{ id: "s", platform: "IOS", state: "READY_FOR_REVIEW", submittedDate: null, versionForReviewId: null }], itemsBySubmission: { s: [{ id: "opaque" }] }, versionId: "v", platform: "IOS" }),
+    (e) => e.code === "draft-submission-has-other-items",
+  );
+});
+
+// ── Build check and experimental upload ─────────────────────────────────────────────────────────
+
+const uploadEnv = (extra = {}) => ({ ...BASE_ENV, RELEASE_MODE: "build-upload", RELEASE_VERSION: VERSION, RELEASE_BUILD: BUILD, RELEASE_PLATFORMS: "both", ...extra });
+
+test("build-check refuses inputs that differ from version.json and skips builds already uploaded", async () => {
+  const mismatch = await run(["build-check", "--dir", workDir()], { env: uploadEnv({ RELEASE_BUILD: "19" }), world: makeWorld() });
+  assert.equal(mismatch.code, 1);
+  assert.match(mismatch.err, /STOP \(version-mismatch\)/);
+
+  const world = makeWorld({ builds: [{ id: "b", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false }] });
+  const dir = workDir();
+  const result = await run(["build-check", "--dir", dir], { env: uploadEnv(), world });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "build-check.json"), "utf8")), { pending: ["MAC_OS"], uploaded: ["IOS"] });
+  assert.equal(world.writes().length, 0);
+
+  const used = makeWorld({ builds: [{ id: "b", platform: "MAC_OS", versionString: "3.1.0", buildNumber: BUILD, processingState: "VALID", expired: false }] });
+  const reused = await run(["build-check", "--dir", workDir()], { env: uploadEnv(), world: used });
+  assert.equal(reused.code, 1);
+  assert.match(reused.err, /STOP \(build-number-used\)/);
+
+  const unlisted = makeWorld({ policyBuilds: [] });
+  const refused = await run(["build-check", "--dir", workDir()], { env: uploadEnv(), world: unlisted });
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /STOP \(sales-not-admitted\)/);
+  assert.equal(unlisted.ascCalls().length, 0);
+});
+
+test("build-upload writes the key only for archive.sh, hides it from the child, records the package and removes the key", async () => {
+  const home = mkdtempSync(join(tmpdir(), "apple-home-"));
+  const dir = workDir();
+  writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS", "MAC_OS"], uploaded: [] }));
+  const seen = [];
+  const runArchive = async ({ env, onLine }) => {
+    const path = keyPath(KEY_ID, home);
+    seen.push({ platform: env.STILL_ARCHIVE_PLATFORM, keyPath: env.ASC_KEY_PATH, mode: statSync(path).mode & 0o777, hasPrivateKey: "ASC_PRIVATE_KEY" in env, upload: env.UPLOAD, digests: env.ACCESS_SERVER_DIGESTS_FILE });
+    const pkg = join(dir, `Still-${env.STILL_ARCHIVE_PLATFORM}.${env.STILL_ARCHIVE_PLATFORM === "ios" ? "ipa" : "pkg"}`);
+    writeFileSync(pkg, `bytes for ${env.STILL_ARCHIVE_PLATFORM}`);
+    onLine(`==> Exported: ${pkg}`);
+    return 0;
+  };
+  const env = uploadEnv({ ACCESS_PROOF_SERVER_DIGESTS_JSON: "[]", VITE_REVIEW_SIGNIN_EMAIL: "review@example.invalid" });
+  const result = await run(["build-upload", "--dir", dir], { env, world: makeWorld(), runArchive, home });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(seen.map((s) => [s.platform, s.keyPath, s.mode, s.hasPrivateKey, s.upload, Boolean(s.digests)]), [
+    ["ios", keyPath(KEY_ID, home), 0o600, false, "1", true],
+    ["macos", keyPath(KEY_ID, home), 0o600, false, "1", true],
+  ]);
+  assert.ok(!existsSync(keyPath(KEY_ID, home)), "key removed");
+  const record = JSON.parse(readFileSync(join(dir, "build-upload.json"), "utf8"));
+  assert.deepEqual(record.platforms.map((p) => [p.platform, p.artifact, p.uploaded, /^[0-9a-f]{64}$/.test(p.sha256)]), [
+    ["IOS", "Still-ios.ipa", true, true],
+    ["MAC_OS", "Still-macos.pkg", true, true],
+  ]);
+  rmSync(home, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("build-upload stops with a clear message when Apple refuses cloud signing, and still removes the key", async () => {
+  const home = mkdtempSync(join(tmpdir(), "apple-home-"));
+  const dir = workDir();
+  writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS"], uploaded: [] }));
+  const runArchive = async ({ onLine }) => {
+    onLine('error: exportArchive: Cloud signing permission error. You haven\'t been given access to cloud-managed distribution certificates.');
+    return 70;
+  };
+  const result = await run(["build-upload", "--dir", dir], { env: uploadEnv({ RELEASE_PLATFORMS: "ios" }), world: makeWorld(), runArchive, home });
+  assert.equal(result.code, 1);
+  assert.match(result.err, /STOP \(signing-refused\)/);
+  assert.match(result.err, /owner's Mac/);
+  assert.ok(!existsSync(keyPath(KEY_ID, home)));
+  assert.equal(classifyBuildFailure(["ERROR ITMS-90189: Redundant Binary Upload"]).code, "upload-refused");
+  assert.equal(classifyBuildFailure(["** ARCHIVE FAILED **"]).code, "build-failed");
+  const cleanup = await run(["cleanup"], { env: uploadEnv(), world: makeWorld(), home });
+  assert.equal(cleanup.code, 0);
+  rmSync(home, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── Coverage of the documented endpoints ────────────────────────────────────────────────────────
+
+test("every App Store Connect endpoint the job uses was answered by a stub in these tests", () => {
+  const expected = [
+    "GET /v1/apps/{id}",
+    "GET /v1/apps/{id}/appStoreVersions",
+    "GET /v1/apps/{id}/inAppPurchasesV2",
+    "GET /v1/builds",
+    "GET /v1/reviewSubmissions",
+    "GET /v1/reviewSubmissions/{id}",
+    "GET /v1/reviewSubmissions/{id}/items",
+    "GET /v1/appStoreVersions/{id}",
+    "GET /v1/appStoreVersions/{id}/appStoreVersionLocalizations",
+    "GET /v1/appStoreVersions/{id}/appStoreVersionPhasedRelease",
+    "POST /v1/appStoreVersions",
+    "PATCH /v1/appStoreVersions/{id}",
+    "PATCH /v1/appStoreVersions/{id}/relationships/build",
+    "PATCH /v1/appStoreVersionLocalizations/{id}",
+    "POST /v1/appStoreVersionPhasedReleases",
+    "POST /v1/reviewSubmissions",
+    "POST /v1/reviewSubmissionItems",
+    "PATCH /v1/reviewSubmissions/{id}",
+  ];
+  assert.deepEqual([...HITS].sort(), [...expected].sort());
+});

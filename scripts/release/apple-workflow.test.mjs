@@ -1,0 +1,204 @@
+// Structural guards for .github/workflows/release-apple.yml. They parse the real YAML; they do not
+// prove GitHub's or Apple's runtime behaviour (the environment's branch rules do that, and
+// apple-release.mjs rechecks them). Each guard is also run against a deliberately broken copy, so a
+// guard that can never fail is caught.
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { parsers } from "prettier/plugins/yaml";
+import { PUBLIC_ENV_KEYS } from "./package.mjs";
+
+const WORKFLOWS = new URL("../../.github/workflows/", import.meta.url);
+const FILE = "release-apple.yml";
+const PINNED = /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/;
+const ALLOWED_ACTIONS = [
+  "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+  "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+  "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+];
+const KEY_SECRETS = { ASC_ISSUER_ID: "${{ secrets.ASC_ISSUER_ID }}", ASC_KEY_ID: "${{ secrets.ASC_KEY_ID }}", ASC_PRIVATE_KEY: "${{ secrets.ASC_PRIVATE_KEY }}" };
+
+// Same plain-data YAML reader as chrome-workflow.test.mjs: no anchors, no tags.
+function value(node) {
+  assert.equal(node.anchor ?? null, null);
+  assert.equal(node.tag ?? null, null);
+  if (node.type === "mapping" || node.type === "flowMapping") return Object.fromEntries(node.children.map(({ children: [k, v] }) => [value(k), value(v)]));
+  if (node.type === "sequence" || node.type === "flowSequence") return node.children.map(value);
+  if (["plain", "quoteDouble", "quoteSingle", "blockLiteral", "blockFolded"].includes(node.type)) return node.value;
+  if (["mappingKey", "mappingValue", "sequenceItem", "flowSequenceItem", "documentBody"].includes(node.type)) {
+    assert.ok(node.children.length <= 1);
+    return node.children.length ? value(node.children[0]) : null;
+  }
+  assert.fail(`Unsupported workflow node: ${node.type}`);
+}
+
+const parse = async (text) => value((await parsers.yaml.parse(text)).children[0].children[1]);
+async function load() {
+  const text = await readFile(new URL(FILE, WORKFLOWS), "utf8");
+  return { text, workflow: await parse(text) };
+}
+const steps = (job) => job.steps ?? [];
+const runText = (job) => steps(job).map((s) => s.run ?? "").join("\n");
+const command = (s) => /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ?? null;
+const at = (job, name) => steps(job).findIndex((s) => command(s) === name);
+
+const checks = {
+  "starts only by hand, read-only by default": (_t, w) => {
+    assert.deepEqual(Object.keys(w.on), ["workflow_dispatch"]);
+    const inputs = w.on.workflow_dispatch.inputs;
+    assert.equal(inputs.mode.default, "status");
+    assert.deepEqual(inputs.mode.options, ["status", "submit", "iap-plan", "build-upload"]);
+    assert.deepEqual(inputs.platforms.options, ["both", "ios", "macos"]);
+    assert.deepEqual(inputs.mac_release.options, ["manual", "automatic"]);
+    assert.equal(inputs.mac_release.default, "manual");
+  },
+  "no default token permissions; serialized runs": (_t, w) => {
+    assert.deepEqual(w.permissions, {});
+    assert.deepEqual(w.concurrency, { group: "release-apple", "cancel-in-progress": "false" });
+  },
+  "every job asserts main and manual start, in the apple-release environment": (_t, w) => {
+    assert.deepEqual(Object.keys(w.jobs).sort(), ["build-upload", "connect"]);
+    for (const job of Object.values(w.jobs)) {
+      assert.match(job.if, /github\.event_name == 'workflow_dispatch'/);
+      assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
+      assert.match(steps(job)[0].run, /test "\$GITHUB_REF" = refs\/heads\/main/);
+      assert.equal(job.environment, "apple-release");
+      assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
+    }
+    assert.match(w.jobs.connect.if, /inputs\.mode != 'build-upload'/);
+    assert.match(w.jobs["build-upload"].if, /inputs\.mode == 'build-upload'/);
+  },
+  "every action is pinned to a full commit, and only three actions are used": (_t, w) => {
+    const used = new Set();
+    for (const job of Object.values(w.jobs))
+      for (const s of steps(job))
+        if (s.uses) {
+          assert.match(s.uses, PINNED, s.uses);
+          used.add(s.uses);
+        }
+    assert.deepEqual([...used].sort(), [...ALLOWED_ACTIONS].sort());
+  },
+  "inputs reach scripts only through environment variables": (t, w) => {
+    for (const job of Object.values(w.jobs)) assert.ok(!/\$\{\{/.test(runText(job)), "expression inside run");
+    assert.ok(!t.includes("github.event."));
+  },
+  "the key reaches only the steps that call App Store Connect": (_t, w) => {
+    const keySteps = { connect: ["status", "iap-plan", "submit"], "build-upload": ["build-check", "build-upload"] };
+    for (const [name, job] of Object.entries(w.jobs)) {
+      assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped, not job-wide");
+      for (const s of steps(job)) {
+        const holds = JSON.stringify(s.env ?? {}).includes("ASC_PRIVATE_KEY");
+        assert.equal(holds, keySteps[name].includes(command(s)), `${s.name} key exposure`);
+        if (holds) for (const [k, v] of Object.entries(KEY_SECRETS)) assert.equal(s.env[k], v);
+      }
+    }
+  },
+  "the sales check runs before submitting and before building": (_t, w) => {
+    const connect = w.jobs.connect;
+    const sales = at(connect, "sales");
+    assert.ok(sales > at(connect, "protection") && sales < at(connect, "submit"));
+    assert.equal(steps(connect)[sales].if, "inputs.mode == 'submit'");
+    assert.equal(steps(connect)[at(connect, "submit")].if, "inputs.mode == 'submit'");
+    const build = w.jobs["build-upload"];
+    const buildSales = at(build, "sales");
+    assert.ok(buildSales > at(build, "protection") && buildSales < at(build, "build-check") && at(build, "build-check") < at(build, "build-upload"));
+    assert.equal(steps(build)[buildSales].if, undefined, "the build job always asks");
+  },
+  "protection is checked with the run token before any key step": (_t, w) => {
+    for (const job of Object.values(w.jobs)) {
+      const p = at(job, "protection");
+      assert.ok(p > 0);
+      assert.deepEqual(steps(job)[p].env, { GH_TOKEN: "${{ github.token }}" });
+      const firstKey = steps(job).findIndex((s) => JSON.stringify(s.env ?? {}).includes("ASC_PRIVATE_KEY"));
+      assert.ok(p < firstKey);
+    }
+  },
+  "the build job installs before the key is on disk, and always removes it": (_t, w) => {
+    const build = w.jobs["build-upload"];
+    const installs = steps(build).flatMap((s, i) => (/\bpnpm install\b/.test(s.run ?? "") ? [i] : []));
+    assert.equal(installs.length, 1);
+    assert.ok(installs[0] > at(build, "build-check") && installs[0] < at(build, "build-upload"));
+    const cleanup = steps(build)[at(build, "cleanup")];
+    assert.equal(cleanup.if, "always()");
+    assert.deepEqual(cleanup.env, { ASC_KEY_ID: "${{ secrets.ASC_KEY_ID }}" });
+    assert.ok(at(build, "cleanup") > at(build, "build-upload"));
+    assert.ok(!runText(w.jobs.connect).includes("pnpm"), "the connect job installs nothing");
+  },
+  "the build step gets exactly the public build values, the review address and the digests": (_t, w) => {
+    const step = steps(w.jobs["build-upload"])[at(w.jobs["build-upload"], "build-upload")];
+    const expected = [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON", "VITE_REVIEW_SIGNIN_EMAIL", ...Object.keys(KEY_SECRETS)];
+    assert.deepEqual(Object.keys(step.env).sort(), [...expected].sort());
+    for (const key of [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) assert.equal(step.env[key], `\${{ vars.${key} }}`);
+    assert.equal(step.env.VITE_REVIEW_SIGNIN_EMAIL, "${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}");
+  },
+  "nothing silences failures or turns on debug output": (t) => {
+    for (const forbidden of ["continue-on-error", "set -x", "ACTIONS_STEP_DEBUG", "ACTIONS_RUNNER_DEBUG", "::stop-commands::"]) assert.ok(!t.includes(forbidden), forbidden);
+  },
+  "checkouts keep no credentials and use the dispatched main commit": (_t, w) => {
+    for (const job of Object.values(w.jobs)) {
+      const co = steps(job).filter((s) => String(s.uses).startsWith("actions/checkout@"));
+      assert.equal(co.length, 1);
+      assert.equal(co[0].with["persist-credentials"], "false");
+      assert.equal(co[0].with.ref, "${{ github.sha }}");
+    }
+  },
+  "a closing record is always written": (_t, w) => {
+    for (const job of Object.values(w.jobs)) {
+      const receipt = steps(job)[at(job, "receipt")];
+      assert.equal(receipt.if, "always()");
+      assert.deepEqual(receipt.env, { JOB_STATUS: "${{ job.status }}" });
+    }
+  },
+};
+
+for (const [name, check] of Object.entries(checks)) {
+  test(`release-apple workflow: ${name}`, async () => {
+    const { text, workflow } = await load();
+    check(text, workflow);
+  });
+}
+
+test("no other workflow can reach apple-release or the App Store Connect key", async () => {
+  for (const name of await readdir(WORKFLOWS)) {
+    if (name === FILE || !/\.ya?ml$/.test(name)) continue;
+    const text = await readFile(new URL(name, WORKFLOWS), "utf8");
+    for (const forbidden of ["apple-release", "ASC_PRIVATE_KEY", "ASC_KEY_ID", "ASC_ISSUER_ID", "appstoreconnect"]) assert.ok(!text.includes(forbidden), `${name} mentions ${forbidden}`);
+  }
+});
+
+const BREAKS = [
+  ["starts only by hand, read-only by default", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
+  ["starts only by hand, read-only by default", (t) => t.replace("        default: status\n", "        default: submit\n")],
+  ["no default token permissions; serialized runs", (t) => t.replace("permissions: {}", "permissions:\n  contents: write")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'build-upload'", "if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-upload'")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("    runs-on: macos-26\n    timeout-minutes: 120\n    environment: apple-release\n", "    runs-on: macos-26\n    timeout-minutes: 120\n")],
+  ["every action is pinned to a full commit, and only three actions are used", (t) => t.replace("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", "actions/setup-node@v7")],
+  ["inputs reach scripts only through environment variables", (t) => t.replace('run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/apple-release"', 'run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/${{ inputs.version }}"')],
+  ["the key reaches only the steps that call App Store Connect", (t) => t.replace("          JOB_STATUS: ${{ job.status }}\n        run: node scripts/release/apple-release.mjs receipt", "          JOB_STATUS: ${{ job.status }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs receipt")],
+  ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n    steps:", "      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n    steps:")],
+  ["the sales check runs before submitting and before building", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/apple-release.mjs sales", "        if: inputs.mode == 'status'\n        run: node scripts/release/apple-release.mjs sales")],
+  ["the sales check runs before submitting and before building", (t) => t.replace("      - name: Refuse a version production cannot sell\n        run: node scripts/release/apple-release.mjs sales\n", "")],
+  ["protection is checked with the run token before any key step", (t) => t.replace("      - name: Confirm the environment safeguards are unchanged (read-only)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node scripts/release/apple-release.mjs protection\n      # A version", "      # A version")],
+  ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Remove the key file (always)\n        if: always()\n", "      - name: Remove the key file (always)\n")],
+  ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Install the workspace (before the key exists on disk)\n        run: pnpm install --frozen-lockfile\n", "").replace("      - name: Remove the key file (always)\n", "      - name: Install after the key\n        run: pnpm install --frozen-lockfile\n      - name: Remove the key file (always)\n")],
+  ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}", "          VITE_REVIEW_SIGNIN_EMAIL: ${{ vars.VITE_REVIEW_SIGNIN_EMAIL }}")],
+  ["nothing silences failures or turns on debug output", (t) => t.replace("        if: inputs.mode == 'submit'\n        env:", "        if: inputs.mode == 'submit'\n        continue-on-error: true\n        env:")],
+  ["checkouts keep no credentials and use the dispatched main commit", (t) => t.replace("persist-credentials: false", "persist-credentials: true")],
+  ["a closing record is always written", (t) => t.replace("      - name: Closing record (always; no secret)\n        if: always()\n", "      - name: Closing record (always; no secret)\n")],
+];
+
+test("every workflow guard fails on a copy broken the way it guards against", async () => {
+  const { text } = await load();
+  for (const [name, breakIt] of BREAKS) {
+    const broken = breakIt(text);
+    assert.notEqual(broken, text, `break for "${name}" did not apply`);
+    checks[name](text, await parse(text));
+    let failed = false;
+    try {
+      checks[name](broken, await parse(broken));
+    } catch {
+      failed = true;
+    }
+    assert.ok(failed, `guard "${name}" did not catch its break`);
+  }
+});
