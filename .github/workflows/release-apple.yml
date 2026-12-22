@@ -1,0 +1,264 @@
+name: Apple App Store release
+
+# Reads App Store Connect, submits a version of Still for review, and (experimentally) builds and
+# uploads it, one checked step at a time.
+#
+# Manual start only (workflow_dispatch), from main only. It never runs on push, pull request or
+# schedule, so merging changes to this file submits nothing. Every job runs in the `apple-release`
+# environment (main only, no admin bypass, no reviewer since 21 Dec 2026), which holds the App Store
+# Connect App Manager key as ASC_ISSUER_ID, ASC_KEY_ID and ASC_PRIVATE_KEY.
+#
+#   status        read-only: versions per platform with state and build, latest builds, the Still Pro
+#                 in-app purchase, open review submissions. Use it to check the key.
+#   submit        refuses unless production sells the version on the Apple surfaces, the build is
+#                 processed and not expired, and still_pro_v3 is APPROVED; then creates or reuses the
+#                 version, sets What's New in every language, attaches the build, sets the release
+#                 (iOS phased after approval; Mac manual or automatic), submits, and reads it back.
+#   iap-plan      read-only: lists the in-app purchases and runs the customer-protection check on a plan.
+#   build-upload  experimental, macOS runner: builds the web bundles with no key anywhere on the
+#                 machine, then archives, exports and uploads with archive.sh and the key (cloud
+#                 signing), writing the key file just before xcodebuild and removing it after each
+#                 platform. Apple may refuse cloud signing for an App Manager key; the job then
+#                 stops with signing-refused and the owner's Mac remains the way to build.
+#
+# Never: changes an in-app purchase, price or availability, cancels a review, releases an approved
+# version, or retries a write. See docs/release/01-apple-app-store.md.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "status reads; submit sends a version for review; iap-plan checks a purchase plan (no writes); build-upload archives and uploads (experimental)"
+        required: true
+        default: status
+        type: choice
+        options:
+          - status
+          - submit
+          - iap-plan
+          - build-upload
+      version:
+        description: "Marketing version as the apps send it, e.g. 3.1.3 (submit and build-upload)"
+        required: false
+        default: ""
+        type: string
+      build_number:
+        description: "App Store build number, e.g. 18 (submit and build-upload)"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Which apps"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - ios
+          - macos
+      release_notes:
+        description: "What's New text for every language (submit only)"
+        required: false
+        default: ""
+        type: string
+      mac_release:
+        description: "Mac release after approval: manual waits for a release click; automatic releases on approval. iOS always releases in phases after approval."
+        required: true
+        default: manual
+        type: choice
+        options:
+          - manual
+          - automatic
+      confirm_submit:
+        description: "Only for submit: type exactly 'submit <version>'"
+        required: false
+        default: ""
+        type: string
+      iap_plan:
+        description: "Only for iap-plan: a customer-protection plan as JSON (optional)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-apple
+  cancel-in-progress: false
+
+jobs:
+  connect:
+    name: Read or submit through App Store Connect
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode != 'build-upload'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: apple-release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_BUILD: ${{ inputs.build_number }}
+      RELEASE_PLATFORMS: ${{ inputs.platforms }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+      RELEASE_MAC_RELEASE: ${{ inputs.mac_release }}
+      RELEASE_CONFIRM_SUBMIT: ${{ inputs.confirm_submit }}
+      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}
+    steps:
+      - name: Refuse anything but a manual start from main
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Check the inputs and that this is the real workflow on main
+        run: node scripts/release/apple-release.mjs check-inputs
+      - name: Confirm the environment safeguards are unchanged (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/apple-release.mjs protection
+      # A version the production sales list does not admit has every Buy refused (3.0.1, December 2026).
+      # One public question to the pinned production project, no account, key or identifier.
+      - name: Refuse a version production cannot sell
+        if: inputs.mode == 'submit'
+        run: node scripts/release/apple-release.mjs sales
+      - name: Read App Store Connect (read-only)
+        if: inputs.mode == 'status'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/apple-release"
+      - name: List in-app purchases and check the plan (read-only)
+        if: inputs.mode == 'iap-plan'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs iap-plan --dir "$RUNNER_TEMP/apple-release"
+      - name: Submit for App Review and read back
+        if: inputs.mode == 'submit'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs submit --dir "$RUNNER_TEMP/apple-release"
+      - name: Closing record (always; no secret)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node scripts/release/apple-release.mjs receipt --dir "$RUNNER_TEMP/apple-release"
+      - name: Keep the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apple-release-receipt
+          path: ${{ runner.temp }}/apple-release/receipt.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  build-upload:
+    name: Archive, export and upload (experimental)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'build-upload'
+    runs-on: macos-26
+    timeout-minutes: 120
+    environment: apple-release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_BUILD: ${{ inputs.build_number }}
+      RELEASE_PLATFORMS: ${{ inputs.platforms }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+      RELEASE_MAC_RELEASE: ${{ inputs.mac_release }}
+      RELEASE_CONFIRM_SUBMIT: ${{ inputs.confirm_submit }}
+      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}
+    steps:
+      - name: Refuse anything but a manual start from main
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Use the pnpm version pinned in package.json
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack enable
+      - name: Check the inputs and that this is the real workflow on main
+        run: node scripts/release/apple-release.mjs check-inputs
+      - name: Confirm the environment safeguards are unchanged (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/apple-release.mjs protection
+      - name: Refuse a version production cannot sell
+        run: node scripts/release/apple-release.mjs sales
+      # Before anything is installed: version.json must match the inputs, and builds already in App
+      # Store Connect are skipped.
+      - name: Check the version and what App Store Connect already has (read-only)
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs build-check --dir "$RUNNER_TEMP/apple-release"
+      - name: Install the workspace (before the key exists on disk)
+        run: pnpm install --frozen-lockfile
+      # The web build tooling runs here, in a step without the key, before any key file exists.
+      - name: Build the web bundles (no key in this step or on disk)
+        env:
+          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
+          VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
+          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"
+      - name: Show the Xcode in use
+        run: xcodebuild -version
+      # archive.sh checks the bundles built above without rebuilding them, then asks for the key; the
+      # key file exists only from then until that platform's upload ends.
+      - name: Archive, export and upload with archive.sh
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
+          VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
+          # Digests (never values) of the server's three public-side access-proof settings.
+          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+        run: node scripts/release/apple-release.mjs build-upload --dir "$RUNNER_TEMP/apple-release"
+      - name: Remove the key file (always)
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: node scripts/release/apple-release.mjs cleanup
+      - name: Closing record (always; no secret)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node scripts/release/apple-release.mjs receipt --dir "$RUNNER_TEMP/apple-release"
+      - name: Keep the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apple-release-receipt
+          path: ${{ runner.temp }}/apple-release/receipt.json
+          if-no-files-found: ignore
+          retention-days: 90

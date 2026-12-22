@@ -79,8 +79,12 @@ export function checkRunContext(env) {
  * this run to be on main. A required-reviewer rule is optional (owner decision, 21 Dec 2026: no
  * approval gate). If one is present it must still name exactly the owner, and GitHub itself holds
  * the job until that approval; no approval record is read or required here.
+ *
+ * `requireMainOnly` refuses the protected-branches mode and accepts only a custom policy that lists
+ * exactly main. The Apple release workflow passes it: Apple's key has no second check like Google's
+ * trust, so "any protected branch" would let another protected branch reach the key.
  */
-export function checkEnvironmentProtection({ environment, branches }, environmentName = EXPECTED.environment) {
+export function checkEnvironmentProtection({ environment, branches }, environmentName = EXPECTED.environment, { requireMainOnly = false } = {}) {
   const issues = [];
   if (!environment || environment.name !== environmentName || !Number.isSafeInteger(environment.id)) return ["environment-missing"];
   const rules = Array.isArray(environment.protection_rules) ? environment.protection_rules : [];
@@ -100,7 +104,7 @@ export function checkEnvironmentProtection({ environment, branches }, environmen
     allowed.length === 1 &&
     allowed[0]?.name === "main" &&
     (allowed[0]?.type ?? "branch") === "branch";
-  if (!protectedOnly && !mainOnly) issues.push("deployment-branches-not-restricted");
+  if (requireMainOnly ? !mainOnly : !protectedOnly && !mainOnly) issues.push(requireMainOnly ? "deployment-branches-not-main-only" : "deployment-branches-not-restricted");
   return issues;
 }
 
