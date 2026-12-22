@@ -39,6 +39,7 @@ obvious deal. Experiments measure what helps, using early-funnel metrics so resu
 | Past buyers | Lifetime access to every Pro feature forever, enforced by `config/protected-purchases.json` and `scripts/release/customer-protection.mjs`. Never weakened. |
 | Experiments | Run them on the paywall; Claude reports statistically significant results. |
 | Mockup comments (21 Dec 2026, canvas) | Plans listed monthly, yearly, lifetime (lifetime last, still preselected and marked Best value). Copy says what Still Pro blocks. Keep the free Shorts and Reels switches on every Settings card. Say "Free blocking of short videos keeps working". Apple legal line: "Yearly and monthly renew automatically unless canceled via the App Store settings." Change plan when someone switches, automatically wherever the store allows. |
+| Setup copy (22 Dec 2026, canvas) | Apple welcome, two lines: “Still removes distractions like YouTube Shorts, Instagram + Facebook Reels and TikTok from Safari.” then “Still does not function inside your YouTube, Instagram, Facebook or TikTok apps.” Safari step subheading: “To use Still in Safari:”, with app and menu names in bold. No usage-data question during setup: sharing stays on by default with the Settings switch (ADR 0004). |
 
 ## Context and evidence
 
@@ -389,3 +390,10 @@ gate passing. No sales, download or conversion numbers go in any of them.
   “Try without an account”, as purchases do (ADR 0005); (2) four shipped strings say “No
   subscription” or “One-time purchase … No subscription” (Apple Settings Still Pro card and the
   browser purchase page lede) and must change in the same release that adds the plans.
+- 22 Dec 2026: owner's setup-copy comments applied to the canvas (welcome text, Safari step
+  subheading, bold names). The “Help improve Still?” screen was shown by mistake: the 3.1 Apple apps
+  skip it (no approved purposes are wired), so setup is three steps; the canvas now matches. Open
+  copy point: the Safari step says “allow it on YouTube, Instagram, Facebook and TikTok” in place of
+  “every website”, which mirrors Safari’s “Always Allow on Every Website” button; confirm the iOS 27
+  Settings wording on a device before release. Mac setup and the in-app help text use the same
+  strings and change with them.
