@@ -435,3 +435,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
 - 22 Dec 2026: owner wording: the free-blocking line is “Free blocking of short video always works
   for free.” on every surface (replaces “Free blocking of short videos keeps working.”). Browser
   welcome trial button second line: “No payment required”.
+- 22 Dec 2026: owner: remove the rating invitation ("Enjoying Still?", Rate Still / Not now) from the
+  Chrome and Firefox popup. Removed from the canvas. Open: whether the Apple apps' review prompt
+  (`RatingPrompt.swift`) goes too. The browser Still Pro card no longer has the "Sign in with your
+  email first" line.
