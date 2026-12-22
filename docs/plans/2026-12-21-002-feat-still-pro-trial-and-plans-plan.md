@@ -448,4 +448,4 @@ gate passing. No sales, download or conversion numbers go in any of them.
 - 22 Dec 2026: owner: the browser Still Pro page shows each service's logo in line before its
   "Blocking Options" heading, as the Apple Still Pro screen does. The plans sheet buy button is full
   width and centered. The browser day-31 card shows Get Still Pro with a See plans link (Restore
-  purchase kept, owner asked).
+  purchase kept; the owner has not yet said whether it stays).
