@@ -82,7 +82,7 @@ Still Pro sells one $9.99 lifetime product, and sales are near zero. The owner a
 
 - R15. The owner can see, per person and in funnels, each offer view by placement, each offer click, trial sign-in, trial start or refusal, plan selection, checkout start, completion, failure and cancellation, restore, and Manage Subscriptions opens.
 - R16. The owner can see daily totals of trials started, trials ended unconverted, trials converted, purchases by term, renewals, auto-renew cancellations, expiries, billing failures and refunds.
-- R17. The owner can run experiments E1 (end-of-setup offer holdout) and E2 (paywall emphasis) and read a significance report, with the plan order and lifetime preselection kept in every variant.
+- R17. Experiments E1 (end-of-setup offer holdout) and E2 (paywall emphasis) run one after the other with no owner action: each ends at its planned sample with a significant result (winner kept for everyone) or after 8 weeks (normal version kept), then E2 starts; the owner gets a weekly summary. Plan order and lifetime preselection stay in every variant.
 - R18. The privacy policy, ADR 0004, Apple privacy manifests and label, Chrome privacy tab and Firefox data-collection manifest describe exactly the data the new tracking sends.
 
 **Compatibility and safety**
@@ -140,7 +140,7 @@ Recorded 22 Dec 2026 from the owner's own answers in chat. The implementing sess
 - Turn on `TRIAL_ENABLED` before the first store submission.
 - Upload builds, submit to the App Store, Chrome Web Store and Firefox, and release when approved, with Apple phased over 7 days.
 - Turn on the Apple backup trial and resubmit if App Review rejects the account trial.
-- Start experiment E1 after release, then E2 after E1 ends.
+- Start experiment E1 after release. A weekly job ends E1 at its planned sample with a significant result and keeps the winner for everyone, or after 8 weeks keeps the normal version, then starts E2 under the same rules (owner, 22 Dec: "Yes, add it").
 - Approved copy: every line in Appendix A1, including the four added for states the canvas did not show, the shorter consent line and "You’ve used your free trial."; Restore purchase stays on the browser day-31 card.
 
 Never, whatever the approval: change, archive or remove anything a past buyer relies on, or change the $9.99 lifetime price.
@@ -284,6 +284,7 @@ flowchart TB
 | U18 | Chrome and Firefox Still Pro | `packages/ext-chromium/entrypoints/*`, `lib/browser-pro*.ts` | U13 |
 | U19 | Analytics schema, producers, privacy | `analytics/events.ts`, `client.ts`, `docs/privacy.html`, privacy manifests | U13 |
 | U20 | Experiments, dashboards, lifecycle importer | `scripts/analytics/*`, `docs/release/posthog-analytics.md` | U9, U19 |
+| U24 | Weekly experiment job | `scripts/analytics/experiment-manager.mjs`, `.github/workflows/experiment-manager.yml` | U20 |
 | U23 | Publishing packet and owner review | a private review page, `docs/release/store-listing-copy.md`, `docs/privacy.html` | PR2 merged |
 | U22 | Release preparation | `scripts/release/sales-list.mjs`, versions, store copy | PR2, U23 |
 
@@ -750,6 +751,27 @@ This group is a separate PR because it cannot merge until PR1 is deployed: today
   - A missing day fails the scheduled job instead of publishing zero.
 - **Verification:** script tests pass; config and importer run in plan mode with no writes.
 
+### U24. Weekly experiment job
+
+- **Goal:** run E1 then E2 to completion and tell the owner the results, with no owner action.
+- **Requirements:** R17; KTD14.
+- **Dependencies:** U20.
+- **Files:** `scripts/analytics/experiment-manager.mjs` (new), `scripts/analytics/experiment-manager.test.mjs` (new), `.github/workflows/experiment-manager.yml` (new, weekly, `posthog-config` environment with `POSTHOG_CONFIG_KEY`), `docs/release/posthog-analytics.md`.
+- **Approach:**
+  1. Each week, run the U20 experiment report for the running experiment.
+  2. When the planned sample is reached and the primary metric is significant with the guardrail not worse, end the experiment and ship the winning variant to everyone; if 8 weeks pass first, end it and keep the control.
+  3. When E1 has ended, start E2 with the same rules; after E2 ends, stop.
+  4. Change only the two experiments and their flags; never products, prices or other flags.
+  5. Write the weekly summary (state, sample so far, result) to a text card on a private PostHog dashboard, and keep one GitHub issue with a status line and no figures, because the repository is public.
+- **Test scenarios:**
+  - Below the planned sample, the job changes nothing and the summary says "no winner yet".
+  - At the planned sample with a significant winner and a healthy guardrail, the job ships the winner and starts E2.
+  - A significant winner with a worse guardrail keeps the control.
+  - After 8 weeks with no winner, the job keeps the control and starts E2.
+  - After E2 ends, the job makes no further changes.
+  - The job refuses to touch any flag not owned by E1 or E2.
+- **Verification:** script tests pass; a dry run against PostHog reports the planned action and writes nothing.
+
 ### PR3: Release preparation
 
 Waits on: PR2, merge order only; and production state, needed before this group can start: the new products exist in App Store Connect, Stripe and RevenueCat (created by U21's jobs under Owner Approvals).
@@ -815,6 +837,7 @@ This group is a separate PR because it cannot start until the products exist in 
 - `TRIAL_ENABLED` is on before the first store submission, and every new version is on the sales list before it is submitted.
 - Dead-end and experimental code from abandoned approaches is removed from the diff.
 - ADR 0008 is merged and the origin plan points to this plan.
+- The U24 weekly job is scheduled and its dry run shows the right next action.
 - U0 showed every ability ok before code started, and the owner approved the U23 packet before any store submission.
 
 ## Operational Notes
@@ -827,7 +850,7 @@ The implementing session runs these itself under Owner Approvals, in this order:
 4. Merge PR2; build every client; send the U23 publishing packet and wait for the owner's yes.
 5. Publish the approved packet, bump versions onto the sales list, turn on `TRIAL_ENABLED`, and submit to every store. Verify through the App Store Connect API that both subscriptions are in review with the version.
 6. Release when approved: Chrome and Firefox at once, Apple phased over 7 days. If App Review rejects the account trial, turn on the backup and resubmit.
-7. Start E1 after release, then E2 after E1 ends; watch the purchase watch and the daily lifecycle dashboard for the first week and report to the owner.
+7. Start E1 after release and turn on the U24 weekly job, which runs E1 and then E2 to the end; watch the purchase watch and the daily lifecycle dashboard for the first week and report to the owner.
 
 ---
 
