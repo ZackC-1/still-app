@@ -116,6 +116,15 @@ const checks = {
     assert.equal(steps(store)[sales].env, undefined);
     assert.equal(store.env.RELEASE_VERSION, "${{ inputs.version }}");
   },
+  "a submission passes the purchase gate after the sales check and before any AMO request": (_t, w) => {
+    const store = w.jobs.store;
+    const sales = steps(store).findIndex((s) => /sales-admission\.mjs live/.test(s.run ?? ""));
+    const gate = steps(store).findIndex((s) => (s.run ?? "").trim() === 'node scripts/release/purchase-gate.mjs check --surface "firefox_desktop=$RELEASE_VERSION"');
+    assert.ok(gate > sales && gate < indexOfRun(store, /check-credentials/), "the gate must come after the sales check and before the first AMO step");
+    assert.equal(steps(store)[gate].if, "inputs.mode == 'submit'");
+    assert.equal(steps(store)[gate].env, undefined, "the gate holds no AMO secret");
+    assert.equal(steps(store).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
+  },
   "submit needs submit mode and a cleared status in this run": (_t, w) => {
     const submit = steps(w.jobs.store).find((s) => /firefox-release\.mjs submit/.test(s.run ?? ""));
     assert.equal(submit.if, "inputs.mode == 'submit' && steps.status.outputs.action == 'proceed'");
@@ -182,6 +191,8 @@ const BREAKS = [
   ["the AMO secrets reach only the three AMO steps, through step env", (t) => t.replace("      PACKAGE_ZIP_SHA256: ${{ needs.build.outputs.zip-sha256 }}\n", "      PACKAGE_ZIP_SHA256: ${{ needs.build.outputs.zip-sha256 }}\n      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}\n")],
   ["the AMO secrets reach only the three AMO steps, through step env", (t) => t.replace("          JOB_STATUS: ${{ job.status }}\n", "          JOB_STATUS: ${{ job.status }}\n          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}\n")],
   ["the store job checks run, protection and the exact files before any AMO request", (t) => t.replace("        run: node scripts/release/firefox-release.mjs protection\n", "        if: inputs.mode == 'submit'\n        run: node scripts/release/firefox-release.mjs protection\n")],
+  ["a submission passes the purchase gate after the sales check and before any AMO request", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/purchase-gate.mjs", "        if: inputs.mode == 'status'\n        run: node scripts/release/purchase-gate.mjs")],
+  ["a submission passes the purchase gate after the sales check and before any AMO request", (t) => t.replace("          # Full history: the purchase gate reads every shipped sales-policy grammar from git.\n          fetch-depth: 0\n", "")],
   ["a submission stops before any AMO request when production cannot sell the version", (t) => t.replace('live --only "firefox_desktop=$RELEASE_VERSION"', 'live --only "chrome_desktop=$RELEASE_VERSION"')],
   ["a submission stops before any AMO request when production cannot sell the version", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/sales-admission.mjs", "        if: inputs.mode == 'status'\n        run: node scripts/release/sales-admission.mjs")],
   ["submit needs submit mode and a cleared status in this run", (t) => t.replace("if: inputs.mode == 'submit' && steps.status.outputs.action == 'proceed'", "if: inputs.mode == 'submit'")],

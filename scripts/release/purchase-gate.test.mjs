@@ -21,9 +21,11 @@ import {
   checkShippedGrammars,
   checkStripe,
   checkoutRouteConfigured,
+  combineReceipts,
   committedSalesBody,
   denoParsers,
   grammarVerdict,
+  liveStripeIds,
   loadTsGrammar,
   main,
   parseArgs,
@@ -287,6 +289,11 @@ const stripeRoute = (overrides = {}) => (url) => {
   return { status: 404, body: { error: { type: "invalid_request_error" } } };
 };
 
+test("the live Stripe IDs come from the catalog names first, then the deploy's staged names", () => {
+  assert.deepEqual(liveStripeIds({ STRIPE_LIVE_PRICE_ID: "price_A", PROD_STRIPE_PRICE_ID: "price_B", PROD_STRIPE_PRODUCT_ID: "prod_B", STRIPE_RETIRED_PRICE_IDS: "price_C, price_D" }), { price: "price_A", product: "prod_B", retired: ["price_C", "price_D"] });
+  assert.deepEqual(liveStripeIds({ PROD_STRIPE_RETIRED_PRICE_IDS: '["price_E"]' }), { price: "", product: "", retired: ["price_E"] });
+});
+
 test("stripe is skipped without its key or the configured IDs", async () => {
   assert.equal((await checkStripe({ env: {}, fetcher: fakeFetch(stripeRoute()), registry })).status, "skipped");
   assert.equal((await checkStripe({ env: { STRIPE_CATALOG_KEY: STRIPE_KEY }, fetcher: fakeFetch(stripeRoute()), registry })).status, "skipped");
@@ -519,4 +526,24 @@ test("the gate script stays within Node built-ins and the release scripts", () =
   for (const [, spec] of text.matchAll(/^import .* from "([^"]+)";$/gm)) assert.ok(spec.startsWith("node:") || spec.startsWith("./"), spec);
   assert.ok(!/console\.log\(.*(?:KEY|SECRET)/.test(text));
   execFileSync(process.execPath, ["--check", join(ROOT, "scripts/release/purchase-gate.mjs")]);
+});
+
+test("combine merges the parts of one run and refuses a missing, refused or unexpected part", async () => {
+  const dir = mkdtempSync(join(work, "parts-"));
+  const part = (name, outcome, checks = [{ name: "stripe", status: "pass", codes: [] }]) => writeFileSync(join(dir, `${name}.json`), JSON.stringify({ schema: 1, tool: "purchase-gate", outcome, checks }));
+  part("gate", "passed");
+  part("providers", "passed");
+  assert.deepEqual(combineReceipts(dir, ["gate", "providers", "apple"]).parts, { gate: "passed", providers: "passed", apple: "missing" });
+  part("apple", "passed");
+  const ok = combineReceipts(dir, ["gate", "providers", "apple"]);
+  assert.equal(ok.outcome, "passed");
+  assert.equal(ok.checks.length, 3);
+  part("apple", "refused", [{ name: "apple-iap", status: "fail", codes: ["apple-iap-not-approved"] }]);
+  assert.equal(combineReceipts(dir, ["gate", "providers", "apple"]).outcome, "refused");
+  part("apple", "passed");
+  writeFileSync(join(dir, "stray.json"), "{}");
+  assert.equal(combineReceipts(dir, ["gate", "providers", "apple"]).outcome, "refused");
+  const out = sink();
+  assert.equal(await main(["combine", "--dir", dir, "--expect", "gate,providers,apple", "--out", join(dir, "..", "combined.json")], { out }), 1);
+  assert.equal(await main(["combine"], { out: sink(), err: sink() }), 2);
 });

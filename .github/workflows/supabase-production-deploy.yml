@@ -28,6 +28,7 @@ name: Supabase production deploy
 #                       its rehearsal proves the effect and that no other role or data changed.
 #   apply (environment supabase-production: main only, no admin bypass, no owner approval since
 #                       21 Dec 2026): re-derives the same digest,
+#                       runs the purchase gate for the purchase and production sales operations,
 #                       refuses unexpected hosted history, applies only the listed migrations (or
 #                       the one operation), then runs read-only verification queries and fails loudly.
 # No automatic rollback. Failures stop and need a reviewed fix-forward (see deploy.mjs); an
@@ -151,7 +152,7 @@ jobs:
         with:
           node-version: "22"
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
-        if: inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'review-signin-function'
+        if: inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'
         with:
           deno-version: "2.8.3"
       - name: Bind the exact change (commit on main, file hashes, expected history)
@@ -232,7 +233,7 @@ jobs:
         with:
           node-version: "22"
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
-        if: inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'review-signin-function'
+        if: inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'
         with:
           deno-version: "2.8.3"
       - name: Confirm environment protection (read-only)
@@ -264,6 +265,30 @@ jobs:
         run: |
           git fetch --no-tags --prune origin +refs/heads/main:refs/remotes/origin/main
           node scripts/backend/deploy/deploy.mjs freshness --plan "$RUNNER_TEMP/deploy-plan.json" --main-ref refs/remotes/origin/main
+      # The purchase gate (docs/release/purchase-gate.md), before any write: a purchase operation or
+      # the production sales policy must not stop a sale on any shipped client or unmap a product a
+      # past buyer owns. Read-only. It receives no token or credential, only the staged mapping and
+      # product identifiers, which the server's own parsers dry-run (no value is printed). The live
+      # sales list is advisory for the purchase operations, which do not change it; the sales policy
+      # operation checks the body it is about to publish instead of the live one.
+      - name: Purchase gate before a purchase or sales-policy change (read-only)
+        if: inputs.operation == 'production-sales-policy' || inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')
+        env:
+          PROD_ACCESS_PROVIDER_PRODUCTS_JSON: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_ACCESS_PROVIDER_PRODUCTS_JSON || '' }}
+          PROD_ACCESS_APPLE_PRODUCTS_JSON: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_ACCESS_APPLE_PRODUCTS_JSON || '' }}
+          PROD_STRIPE_PRICE_ID: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_STRIPE_PRICE_ID || '' }}
+          PROD_STRIPE_PRODUCT_ID: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_STRIPE_PRODUCT_ID || '' }}
+          PROD_STRIPE_API_VERSION: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_STRIPE_API_VERSION || '' }}
+          PROD_STRIPE_ACCOUNT_ID: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_STRIPE_ACCOUNT_ID || '' }}
+          PROD_REVENUECAT_PROJECT_ID: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_REVENUECAT_PROJECT_ID || '' }}
+          PROD_WEB_RETURN_ORIGIN: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_WEB_RETURN_ORIGIN || '' }}
+          PROD_WEB_RETURN_PATHS_JSON: ${{ (inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')) && secrets.PROD_WEB_RETURN_PATHS_JSON || '' }}
+        run: |
+          if [ "$DEPLOY_OPERATION" = production-sales-policy ]; then
+            node scripts/release/purchase-gate.mjs check --surface server --sales-source proposed --sales-mode "$DEPLOY_POLICY_MODE"
+          else
+            node scripts/release/purchase-gate.mjs check --surface server --advisory sales-list --proposed-mappings-env PROD_
+          fi
       - name: Apply exactly the planned migrations or operation, then verify read-only
         id: apply
         timeout-minutes: 10

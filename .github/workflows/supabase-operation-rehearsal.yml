@@ -25,6 +25,9 @@ on:
       - "supabase/config.toml"
       - ".github/workflows/supabase-operation-rehearsal.yml"
       - ".github/workflows/supabase-production-deploy.yml"
+  # The purchase gate (purchase-gate.yml) starts this rehearsal on main after catalog, secret
+  # and portal changes, which touch none of the paths above.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,7 +38,7 @@ concurrency:
 
 jobs:
   operation-rehearsal:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:

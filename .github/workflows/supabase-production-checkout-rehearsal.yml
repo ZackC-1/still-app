@@ -19,6 +19,9 @@ on:
       - "scripts/backend/deploy/verify/0026*"
       - "scripts/backend/deploy/verify/0027*"
       - ".github/workflows/supabase-production-checkout-rehearsal.yml"
+  # The purchase gate (purchase-gate.yml) starts this rehearsal on main after catalog, secret
+  # and portal changes, which touch none of the paths above.
+  workflow_dispatch:
 
 permissions:
   contents: read

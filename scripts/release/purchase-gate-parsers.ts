@@ -68,7 +68,7 @@ export function checkProposed(input: unknown): ParserCheck[] {
 
 if (import.meta.main) {
   const text = await new Response(Deno.stdin.readable).text();
-  let input: unknown = null;
+  let input: unknown;
   try {
     input = JSON.parse(text);
   } catch {

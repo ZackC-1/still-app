@@ -27,8 +27,10 @@
 //   access-mappings   the customer-protection coverage check, and, for proposed values, the server's
 //                     own parsers (purchase-gate-parsers.ts under Deno) plus "every registered product
 //                     is still mapped".
-//   stripe            read-only, needs STRIPE_CATALOG_KEY: the configured price and product exist and
-//                     are active, and every registered retired price is still retrievable.
+//   stripe            read-only, needs STRIPE_CATALOG_KEY and the live IDs (STRIPE_LIVE_PRICE_ID,
+//                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS): the configured price
+//                     and product exist and are active, and every registered retired price is still
+//                     retrievable.
 //   revenuecat        read-only, needs REVENUECAT_CATALOG_KEY: every registered product is attached to
 //                     its entitlement.
 //   apple-iap         read-only, needs ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY: still_pro_v3 is
@@ -43,7 +45,7 @@
 // See docs/release/purchase-gate.md.
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -486,15 +488,28 @@ async function readJson(fetcher, url, headers) {
   }
 }
 
+/**
+ * The live Stripe IDs, which are never committed. Catalog jobs hold them as STRIPE_LIVE_PRICE_ID,
+ * STRIPE_LIVE_PRODUCT_ID and STRIPE_RETIRED_PRICE_IDS (payments-catalog environment); the production
+ * deploy holds the same values as its PROD_* staged secrets, which only that workflow may name.
+ */
+export function liveStripeIds(env) {
+  const pick = (...names) => names.map((n) => String(env[n] ?? "").trim()).find(Boolean) ?? "";
+  return {
+    price: pick("STRIPE_LIVE_PRICE_ID", "PROD_STRIPE_PRICE_ID"),
+    product: pick("STRIPE_LIVE_PRODUCT_ID", "PROD_STRIPE_PRODUCT_ID"),
+    retired: listOf(pick("STRIPE_RETIRED_PRICE_IDS", "PROD_STRIPE_RETIRED_PRICE_IDS")),
+  };
+}
+
 const STRIPE_ID = { price: /^price_[A-Za-z0-9]{1,200}$/, prod: /^prod_[A-Za-z0-9]{1,200}$/ };
 
 /** https://docs.stripe.com/api/prices/retrieve and https://docs.stripe.com/api/products/retrieve */
 export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
   const key = String(env.STRIPE_CATALOG_KEY ?? "").trim();
   if (!key) return skipped("stripe", "STRIPE_CATALOG_KEY is not set");
-  const price = String(env.PROD_STRIPE_PRICE_ID ?? "").trim();
-  const product = String(env.PROD_STRIPE_PRODUCT_ID ?? "").trim();
-  if (!price || !product) return skipped("stripe", "PROD_STRIPE_PRICE_ID and PROD_STRIPE_PRODUCT_ID are not both set");
+  const { price, product, retired: retiredFromEnv } = liveStripeIds(env);
+  if (!price || !product) return skipped("stripe", "STRIPE_LIVE_PRICE_ID and STRIPE_LIVE_PRODUCT_ID are not both set");
   const problems = [];
   if (!STRIPE_ID.price.test(price) || !STRIPE_ID.prod.test(product)) return result("stripe", [problem("stripe-config-invalid", "the configured Stripe price or product ID is not a Stripe ID")]);
   const headers = { Authorization: `Bearer ${key}`, ...(stripeVersion ? { "Stripe-Version": stripeVersion } : {}) };
@@ -515,7 +530,7 @@ export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
   const priceItem = registry.items.find((i) => i.provider === "stripe" && i.kind === "price");
   const productItem = registry.items.find((i) => i.provider === "stripe" && i.kind === "product");
   const products = new Set([product, ...(productItem?.retired_live_ids ?? [])]);
-  const retired = [...new Set([...(priceItem?.retired_live_ids ?? []), ...listOf(env.PROD_STRIPE_RETIRED_PRICE_IDS)])].filter((id) => id !== price);
+  const retired = [...new Set([...(priceItem?.retired_live_ids ?? []), ...retiredFromEnv])].filter((id) => id !== price);
   for (const [index, id] of retired.entries()) {
     const label = `retired price ${index + 1} of ${retired.length}`;
     if (!STRIPE_ID.price.test(id)) {
@@ -566,7 +581,7 @@ export async function checkRevenueCat({ env, fetcher, registry }) {
   const project = encodeURIComponent(candidates[0].id);
   const entitlements = await rcList(fetcher, `/v2/projects/${project}/entitlements?limit=100`, headers);
   if (entitlements.error) return result("revenuecat", [problem("revenuecat-unreadable", `entitlements could not be listed (${entitlements.error})`)]);
-  const stripePrice = String(env.PROD_STRIPE_PRICE_ID ?? "").trim();
+  const stripePrice = liveStripeIds(env).price;
   const attached = new Map();
   let checked = 0;
   for (const item of registry.items) {
@@ -574,7 +589,7 @@ export async function checkRevenueCat({ env, fetcher, registry }) {
     const lookup = registry.items.find((e) => e.provider === "revenuecat" && e.kind === "entitlement" && e.benefit === item.benefit)?.identifier;
     const ids = item.identifier ? [item.identifier] : [...(stripePrice ? [stripePrice] : []), ...(item.retired_live_ids ?? [])];
     const label = (id) => (item.identifier ? id : `${item.logical_name}${id === stripePrice ? "" : " (retired)"}`);
-    if (!item.identifier && !stripePrice) problems.push(problem("revenuecat-config-missing", `${item.logical_name} cannot be checked: PROD_STRIPE_PRICE_ID is not set`));
+    if (!item.identifier && !stripePrice) problems.push(problem("revenuecat-config-missing", `${item.logical_name} cannot be checked: STRIPE_LIVE_PRICE_ID is not set`));
     if (!lookup) {
       problems.push(problem("revenuecat-entitlement-missing", `no registered entitlement for benefit ${item.benefit}`));
       continue;
@@ -669,9 +684,13 @@ export function parseArgs(argv) {
       else throw new UsageError(`unknown surface ${surface} (${[...Object.keys(SALES_SURFACES), "apple", "server"].join(", ")})`);
       if (extra.length || (build !== undefined && !BUILD_PATTERN.test(build))) throw new UsageError("--surface takes <surface> or <surface>=<version>");
       i += 1;
-    } else if (flag === "--proposed-sales-body") (options.proposedSalesBody = value(i, flag)), (i += 1);
-    else if (flag === "--proposed-mappings") (options.proposedMappings = value(i, flag)), (i += 1);
-    else if (flag === "--proposed-mappings-env") {
+    } else if (flag === "--proposed-sales-body") {
+      options.proposedSalesBody = value(i, flag);
+      i += 1;
+    } else if (flag === "--proposed-mappings") {
+      options.proposedMappings = value(i, flag);
+      i += 1;
+    } else if (flag === "--proposed-mappings-env") {
       options.proposedMappingsEnv = value(i, flag);
       if (!/^[A-Z][A-Z0-9_]*_$/.test(options.proposedMappingsEnv)) throw new UsageError("--proposed-mappings-env takes a prefix such as PROD_");
       i += 1;
@@ -689,8 +708,10 @@ export function parseArgs(argv) {
     } else if (flag === "--advisory") {
       options.advisory.push(value(i, flag));
       i += 1;
-    } else if (flag === "--receipt") (options.receipt = value(i, flag)), (i += 1);
-    else if (flag === "--offline") options.offline = true;
+    } else if (flag === "--receipt") {
+      options.receipt = value(i, flag);
+      i += 1;
+    } else if (flag === "--offline") options.offline = true;
     else throw new UsageError(`unknown option ${flag}`);
   }
   for (const name of [...(options.only ?? []), ...options.advisory]) if (!CHECKS.includes(name)) throw new UsageError(`unknown check ${name} (${CHECKS.join(", ")})`);
@@ -730,7 +751,7 @@ export async function runGate(options, deps = {}) {
   if (needBodies) {
     if (!options.offline) liveBytes = await fetcher.liveBody(deps.origin ?? PRODUCTION_SUPABASE_ORIGIN);
     if (!options.proposedSalesBody) {
-      let revision = 1;
+      let revision;
       try {
         revision = JSON.parse(new TextDecoder().decode(liveBytes ?? new Uint8Array())).revision + 1 || 1;
       } catch {
@@ -776,7 +797,7 @@ export async function runGate(options, deps = {}) {
       coverage: deps.coverage ?? defaultCoverage(root),
       proposed,
       runParsers: deps.runParsers ?? denoParsers(root),
-      retiredPriceIds: listOf(env.PROD_STRIPE_RETIRED_PRICE_IDS),
+      retiredPriceIds: liveStripeIds(env).retired,
     });
   });
   await guard("stripe", () => checkStripe({ env, fetcher, registry, stripeVersion: deps.stripeVersion ?? serverStripeVersion(root) }));
@@ -814,9 +835,49 @@ export function render(results) {
   return lines.join("\n");
 }
 
+/**
+ * Merge the per-job receipts of one gate workflow run (each written with --receipt <dir>/<part>.json)
+ * into one closing record. A part that is missing, unreadable or refused makes the run refused.
+ */
+export function combineReceipts(dir, expected) {
+  const parts = {};
+  const checks = [];
+  for (const part of expected) {
+    const file = join(dir, `${part}.json`);
+    let receipt;
+    try {
+      receipt = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+    } catch {
+      receipt = null;
+    }
+    if (receipt?.tool !== "purchase-gate" || !Array.isArray(receipt.checks)) {
+      parts[part] = "missing";
+      continue;
+    }
+    parts[part] = receipt.outcome === "passed" ? "passed" : "refused";
+    for (const c of receipt.checks) checks.push({ part, name: String(c.name), status: String(c.status), codes: (c.codes ?? []).map(String) });
+  }
+  const extra = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json") && !expected.includes(f.slice(0, -5))) : [];
+  const outcome = Object.values(parts).every((p) => p === "passed") && !extra.length ? "passed" : "refused";
+  return { schema: 1, tool: "purchase-gate", outcome, parts, checks };
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const out = deps.out ?? process.stdout;
   const err = deps.err ?? process.stderr;
+  if (argv[0] === "combine") {
+    const at = (flag) => argv[argv.indexOf(flag) + 1];
+    if (!argv.includes("--dir") || !argv.includes("--out") || !argv.includes("--expect")) {
+      err.write("usage: purchase-gate.mjs combine --dir <dir> --expect <part>[,<part>] --out <file>\n");
+      return 2;
+    }
+    const combined = combineReceipts(at("--dir"), at("--expect").split(","));
+    writeFileSync(at("--out"), `${JSON.stringify(combined, null, 2)}\n`);
+    for (const [part, state] of Object.entries(combined.parts)) out.write(`purchase-gate: ${part}: ${state}\n`);
+    for (const c of combined.checks) out.write(`purchase-gate: ${c.part}/${c.name}: ${c.status}${c.codes.length ? ` (${c.codes.join(", ")})` : ""}\n`);
+    out.write(`purchase-gate: ${combined.outcome}\n`);
+    return combined.outcome === "passed" ? 0 : 1;
+  }
   let options;
   try {
     options = parseArgs(argv);

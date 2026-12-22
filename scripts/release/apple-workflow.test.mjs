@@ -39,7 +39,8 @@ async function load() {
 }
 const steps = (job) => job.steps ?? [];
 const runText = (job) => steps(job).map((s) => s.run ?? "").join("\n");
-const command = (s) => /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ?? null;
+const command = (s) => /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ?? (/purchase-gate\.mjs check /.test(s.run ?? "") ? "purchase-gate" : null);
+const GATE_RUN = 'node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"';
 const at = (job, name) => steps(job).findIndex((s) => command(s) === name);
 
 const checks = {
@@ -83,7 +84,7 @@ const checks = {
     assert.ok(!t.includes("github.event."));
   },
   "the key reaches only the steps that call App Store Connect": (_t, w) => {
-    const keySteps = { connect: ["status", "iap-plan", "submit"], "build-upload": ["build-check", "build-upload"] };
+    const keySteps = { connect: ["status", "iap-plan", "purchase-gate", "submit"], "build-upload": ["purchase-gate", "build-check", "build-upload"] };
     for (const [name, job] of Object.entries(w.jobs)) {
       assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped, not job-wide");
       for (const s of steps(job)) {
@@ -103,6 +104,20 @@ const checks = {
     const buildSales = at(build, "sales");
     assert.ok(buildSales > at(build, "protection") && buildSales < at(build, "build-check") && at(build, "build-check") < at(build, "build-upload"));
     assert.equal(steps(build)[buildSales].if, undefined, "the build job always asks");
+  },
+  "the purchase gate runs after the sales check, before submitting and before building": (_t, w) => {
+    const connect = w.jobs.connect;
+    const gate = at(connect, "purchase-gate");
+    assert.ok(gate > at(connect, "sales") && gate < at(connect, "submit"));
+    assert.equal(steps(connect)[gate].if, "inputs.mode == 'submit'");
+    assert.equal(steps(connect)[gate].run, GATE_RUN);
+    const build = w.jobs["build-upload"];
+    const buildGate = at(build, "purchase-gate");
+    assert.ok(buildGate > at(build, "sales") && buildGate < at(build, "build-check"));
+    assert.equal(steps(build)[buildGate].if, undefined, "the build job always asks");
+    assert.equal(steps(build)[buildGate].run, GATE_RUN);
+    // The gate reads every shipped grammar from git, so both checkouts keep full history.
+    for (const job of [connect, build]) assert.equal(steps(job).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
   },
   "protection is checked with the run token before any key step": (_t, w) => {
     for (const job of Object.values(w.jobs)) {
@@ -170,11 +185,51 @@ for (const [name, check] of Object.entries(checks)) {
   });
 }
 
-test("no other workflow can reach apple-release or the App Store Connect key", async () => {
+/**
+ * The one other reader: purchase-gate.yml's apple job, which reads still_pro_v3's state and nothing
+ * else. It runs on main only, with a read-only token, and the key reaches exactly one step whose
+ * command is the read-only apple-iap check.
+ */
+export function checkGateAppleReader(text, w) {
+  const readers = Object.entries(w.jobs).filter(([, job]) => JSON.stringify(job).includes("apple-release") || JSON.stringify(job).includes("ASC_"));
+  assert.deepEqual(readers.map(([name]) => name), ["apple"]);
+  const job = w.jobs.apple;
+  assert.equal(job.environment, "apple-release");
+  assert.deepEqual(job.permissions, { contents: "read" });
+  assert.equal(job.if, "github.ref == 'refs/heads/main'");
+  assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."));
+  const holders = steps(job).filter((s) => JSON.stringify(s.env ?? {}).includes("ASC_"));
+  assert.equal(holders.length, 1);
+  assert.deepEqual(holders[0].env, KEY_SECRETS);
+  assert.match(holders[0].run, /node scripts\/release\/purchase-gate\.mjs check --only apple-iap --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
+  assert.ok(!text.includes("appstoreconnect"));
+  for (const forbidden of ["continue-on-error", "set -x", "ACTIONS_STEP_DEBUG"]) assert.ok(!text.includes(forbidden), forbidden);
+}
+
+test("no other workflow can reach apple-release or the App Store Connect key, except the read-only purchase gate", async () => {
   for (const name of await readdir(WORKFLOWS)) {
     if (name === FILE || !/\.ya?ml$/.test(name)) continue;
     const text = await readFile(new URL(name, WORKFLOWS), "utf8");
+    if (name === "purchase-gate.yml") {
+      checkGateAppleReader(text, await parse(text));
+      continue;
+    }
     for (const forbidden of ["apple-release", "ASC_PRIVATE_KEY", "ASC_KEY_ID", "ASC_ISSUER_ID", "appstoreconnect"]) assert.ok(!text.includes(forbidden), `${name} mentions ${forbidden}`);
+  }
+});
+
+test("the purchase gate's Apple reader check fails on a copy that widens it", async () => {
+  const text = await readFile(new URL("purchase-gate.yml", WORKFLOWS), "utf8");
+  const breaks = [
+    (t) => t.replace("node scripts/release/purchase-gate.mjs check --only apple-iap", "node scripts/release/purchase-gate.mjs check --only apple-iap,stripe"),
+    (t) => t.replace("    environment: apple-release\n    permissions:\n      contents: read\n", "    environment: apple-release\n    permissions:\n      contents: write\n"),
+    (t) => t.replace("          node-version: \"22.23.3\"\n      - name: Read the in-app purchase state (GET only)", "          node-version: \"22.23.3\"\n      - name: Extra\n        env:\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: echo hi\n      - name: Read the in-app purchase state (GET only)"),
+  ];
+  checkGateAppleReader(text, await parse(text));
+  for (const breakIt of breaks) {
+    const broken = breakIt(text);
+    assert.notEqual(broken, text);
+    await assert.rejects(async () => checkGateAppleReader(broken, await parse(broken)));
   }
 });
 
@@ -190,6 +245,8 @@ const BREAKS = [
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n    steps:", "      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n    steps:")],
   ["the sales check runs before submitting and before building", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/apple-release.mjs sales", "        if: inputs.mode == 'status'\n        run: node scripts/release/apple-release.mjs sales")],
   ["the sales check runs before submitting and before building", (t) => t.replace("      - name: Refuse a version production cannot sell\n        run: node scripts/release/apple-release.mjs sales\n", "")],
+  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate)\n        if: inputs.mode == 'status'\n")],
+  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("          # Full history: the purchase gate reads every shipped sales-policy grammar from git.\n          fetch-depth: 0\n", "")],
   ["protection is checked with the run token before any key step", (t) => t.replace("      - name: Confirm the environment safeguards are unchanged (read-only)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node scripts/release/apple-release.mjs protection\n      # A version", "      # A version")],
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Remove the key file (always)\n        if: always()\n", "      - name: Remove the key file (always)\n")],
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Install the workspace (before the key exists on disk)\n        run: pnpm install --frozen-lockfile\n", "").replace("      - name: Remove the key file (always)\n", "      - name: Install after the key\n        run: pnpm install --frozen-lockfile\n      - name: Remove the key file (always)\n")],

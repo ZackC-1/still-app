@@ -1,0 +1,219 @@
+name: Purchase gate
+
+# Checks, read-only, that nothing an agent changed stops Still Pro from selling or takes access away
+# from a past buyer. Run it before and after any release, price, catalog, secret or portal change.
+# See docs/release/purchase-gate.md for every check, refusal code and what is skipped without keys.
+#
+# Manual start (workflow_dispatch) or reuse from another workflow on main (workflow_call). Never runs
+# on push, pull request or schedule. Every job reads only: no store, payment, catalog or database
+# value is changed by this workflow, and the only POST it sends is the anonymous checkout probe,
+# which the route refuses (401) before any code runs.
+#
+#   gate        no environment, no secret: production sales list and its cap, every shipped
+#               client's sales-policy grammar against the live and committed bodies, customer
+#               protection coverage, and the anonymous checkout probe.
+#   providers   payments-catalog environment: Stripe (restricted key STRIPE_CATALOG_KEY) and
+#               RevenueCat (REVENUECAT_CATALOG_KEY, v2), each SKIPPED when its key is absent.
+#   apple       apple-release environment, read-only: still_pro_v3 must be APPROVED.
+#   rehearsals  starts the Supabase rehearsal workflows on main, whatever files changed.
+#   receipt     always: one closing record of every check's outcome and refusal code.
+#
+# Public logs: identifiers and outcomes only; live payment IDs, keys and provider answers are never
+# printed.
+on:
+  workflow_dispatch:
+    inputs:
+      surface:
+        description: "Optional surface whose version must be admitted, e.g. chrome_desktop=3.1.2, apple, server (empty for none)"
+        required: false
+        default: ""
+        type: string
+      dispatch_rehearsals:
+        description: "Also start every Supabase rehearsal workflow on main"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      surface:
+        required: false
+        default: ""
+        type: string
+      dispatch_rehearsals:
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: purchase-gate
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Sales list, shipped clients, mappings and checkout route
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GATE_SURFACE: ${{ inputs.surface }}
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Run the purchase gate (read-only; no secret)
+        run: |
+          mkdir -p "$RUNNER_TEMP/purchase-gate"
+          set --
+          if [ -n "$GATE_SURFACE" ]; then set -- --surface "$GATE_SURFACE"; fi
+          node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --receipt "$RUNNER_TEMP/purchase-gate/gate.json" "$@"
+      - name: Keep this part of the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: purchase-gate-part-gate
+          path: ${{ runner.temp }}/purchase-gate/gate.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  providers:
+    name: Stripe and RevenueCat catalog (read-only)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: payments-catalog
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Read the Stripe and RevenueCat catalogs (GET only)
+        env:
+          STRIPE_CATALOG_KEY: ${{ secrets.STRIPE_CATALOG_KEY }}
+          STRIPE_LIVE_PRICE_ID: ${{ secrets.STRIPE_LIVE_PRICE_ID }}
+          STRIPE_LIVE_PRODUCT_ID: ${{ secrets.STRIPE_LIVE_PRODUCT_ID }}
+          STRIPE_RETIRED_PRICE_IDS: ${{ secrets.STRIPE_RETIRED_PRICE_IDS }}
+          REVENUECAT_CATALOG_KEY: ${{ secrets.REVENUECAT_CATALOG_KEY }}
+          REVENUECAT_PROJECT_ID: ${{ vars.REVENUECAT_PROJECT_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/purchase-gate"
+          node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --receipt "$RUNNER_TEMP/purchase-gate/providers.json"
+      - name: Keep this part of the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: purchase-gate-part-providers
+          path: ${{ runner.temp }}/purchase-gate/providers.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  apple:
+    name: Still Pro in-app purchase state (read-only)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: apple-release
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Read the in-app purchase state (GET only)
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/purchase-gate"
+          node scripts/release/purchase-gate.mjs check --only apple-iap --receipt "$RUNNER_TEMP/purchase-gate/apple.json"
+      - name: Keep this part of the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: purchase-gate-part-apple
+          path: ${{ runner.temp }}/purchase-gate/apple.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  rehearsals:
+    name: Start every Supabase rehearsal on main
+    if: github.ref == 'refs/heads/main' && inputs.dispatch_rehearsals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - name: Dispatch the rehearsal workflows (they run on main, with no environment or secret)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for workflow in \
+            supabase-operation-rehearsal.yml \
+            supabase-production-checkout-rehearsal.yml \
+            supabase-purchase-functions-rehearsal.yml \
+            supabase-qa-functions-rehearsal.yml \
+            supabase-security-rehearsal.yml \
+            supabase-settings-rehearsal.yml; do
+            gh workflow run "$workflow" --ref main
+            echo "started $workflow on main"
+          done
+
+  receipt:
+    name: Closing record
+    needs: [gate, providers, apple]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Fetch every part
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: purchase-gate-part-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/purchase-gate/parts
+      - name: Combine (always; no secret)
+        run: node scripts/release/purchase-gate.mjs combine --dir "$RUNNER_TEMP/purchase-gate/parts" --expect gate,providers,apple --out "$RUNNER_TEMP/purchase-gate/receipt.json"
+      - name: Keep the closing record
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: purchase-gate-receipt
+          path: ${{ runner.temp }}/purchase-gate/receipt.json
+          if-no-files-found: ignore
+          retention-days: 90

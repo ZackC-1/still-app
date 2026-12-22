@@ -112,6 +112,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          # Full history: the purchase gate reads every shipped sales-policy grammar from git.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -127,6 +129,15 @@ jobs:
       - name: Refuse a version production cannot sell
         if: inputs.mode == 'submit'
         run: node scripts/release/apple-release.mjs sales
+      # Every shipped client must still be able to buy after this release, and still_pro_v3 must be
+      # APPROVED (read-only App Store Connect GET). docs/release/purchase-gate.md
+      - name: Refuse a submission while anything would stop purchases (purchase gate)
+        if: inputs.mode == 'submit'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"
       - name: Read App Store Connect (read-only)
         if: inputs.mode == 'status'
         env:
@@ -205,6 +216,12 @@ jobs:
         run: node scripts/release/apple-release.mjs protection
       - name: Refuse a version production cannot sell
         run: node scripts/release/apple-release.mjs sales
+      - name: Refuse an upload while anything would stop purchases (purchase gate)
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"
       # Before anything is installed: version.json must match the inputs, and builds already in App
       # Store Connect are skipped.
       - name: Check the version and what App Store Connect already has (read-only)
