@@ -60,8 +60,7 @@ const uploadEnv = (extra = {}) => ({ ...BASE_ENV, RELEASE_MODE: "build-upload", 
 const PAID = { apple: VERSION, appleBuild: Number(BUILD), extension: "3.1.2", paidTier: true };
 const workDir = () => mkdtempSync(join(tmpdir(), "apple-release-test-"));
 
-// Every endpoint template any test reaches; the last test checks the full list was exercised.
-const HITS = new Set();
+// Endpoint templates, for the coverage test (which drives its own runs and passes `hits`).
 const template = (method, path) =>
   `${method} ${path
     .replace(/^\/v1\/apps\/\d+/, "/v1/apps/{id}")
@@ -71,7 +70,7 @@ const template = (method, path) =>
  * A small, stateful App Store Connect. It answers the documented paths with documented fields and
  * enforces "one open version per platform". `calls` records every request.
  */
-function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false } = {}) {
+function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false, hits = null } = {}) {
   const state = {
     builds: builds ?? [
       { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
@@ -264,7 +263,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     assert.equal(url.host, "api.appstoreconnect.apple.com", `unexpected host ${url.host}`);
     assert.match(init.headers.Authorization, /^Bearer eyJ[\w-]+\.[\w-]+\.[\w-]+$/);
     assert.equal(init.redirect, "error");
-    HITS.add(template(method, url.pathname));
+    hits?.add(template(method, url.pathname));
     return asc(method, url.pathname, url.searchParams, body);
   };
   const ascCalls = () => calls.filter((c) => c.host === "api.appstoreconnect.apple.com");
@@ -872,7 +871,24 @@ test("archive.sh asks for the key only after every check and web step, and the p
 
 // ── Coverage of the documented endpoints ────────────────────────────────────────────────────────
 
-test("every App Store Connect endpoint the job uses was answered by a stub in these tests", () => {
+test("every App Store Connect endpoint the job uses is answered by a stub", async () => {
+  const hits = new Set();
+  // Read-only status, a fresh submit on both platforms (create path), an editable version with
+  // another build (update path) and a failed send then its rerun (the draft's items).
+  assert.equal((await run(["status", "--dir", workDir()], { env: { ...BASE_ENV, RELEASE_MODE: "status" }, world: makeWorld({ hits }) })).code, 0);
+  assert.equal((await run(["submit", "--dir", workDir()], { env: submitEnv(), world: makeWorld({ hits }) })).code, 0);
+  const editable = makeWorld({
+    hits,
+    versions: [{ id: "ver-ios", platform: "IOS", versionString: VERSION, state: "PREPARE_FOR_SUBMISSION", releaseType: "MANUAL", buildId: "build-ios-17" }],
+    builds: [
+      { id: "build-ios-17", platform: "IOS", versionString: VERSION, buildNumber: "17", processingState: "VALID", expired: false, appStoreVersionId: "ver-ios" },
+      { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
+    ],
+  });
+  assert.equal((await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: editable })).code, 0);
+  const retry = makeWorld({ hits, failSubmitOnce: true });
+  assert.equal((await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: retry })).code, 1);
+  assert.equal((await run(["submit", "--dir", workDir()], { env: submitEnv({ RELEASE_PLATFORMS: "ios" }), world: retry })).code, 0);
   const expected = [
     "GET /v1/apps/{id}",
     "GET /v1/apps/{id}/appStoreVersions",
@@ -893,5 +909,5 @@ test("every App Store Connect endpoint the job uses was answered by a stub in th
     "POST /v1/reviewSubmissionItems",
     "PATCH /v1/reviewSubmissions/{id}",
   ];
-  assert.deepEqual([...HITS].sort(), [...expected].sort());
+  assert.deepEqual([...hits].sort(), [...expected].sort());
 });
