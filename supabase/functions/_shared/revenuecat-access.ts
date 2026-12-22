@@ -28,6 +28,8 @@ export type AccessProductMapping = LegacyAccessProductMapping | StripeAccessProd
 const ID = /^[A-Za-z0-9_-]{1,96}$/;
 const STRIPE_STORE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Distinct entitlement reads allowed in one getRights call; Still maps at most two lookup keys. */
+/** Further pages of one entitlement's product list (100 products each) read before giving up. */
+const MAX_PRODUCT_PAGES = 5;
 const MAX_ENTITLEMENT_READS = 4;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 // RevenueCat v2 reports App Store and RevenueCat Billing lifetime products as one_time or
@@ -220,6 +222,14 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
     // call, under the same deadline, and never more than MAX_ENTITLEMENT_READS distinct entitlements.
     // A failed or malformed read is transient (null → unavailable), never absence.
     const entitlements = new Map<string, Record<string, unknown>>();
+    // The embedded product list is paginated: RevenueCat documents its `next_page` as the URL of the
+    // next page of the entitlement's products ("If not present / null, there is no next page"), served
+    // by GET /projects/{project_id}/entitlements/{entitlement_id}/products (limit 1 to 100, default 20).
+    // https://www.revenuecat.com/docs/api-v2/entitlement. Every Stripe Price ever sold keeps a product on
+    // the Pro entitlement, so the list grows with each price change and must be read to its end. Pages
+    // are followed only on that exact path, under the same deadline, for at most MAX_PRODUCT_PAGES.
+    const productsPath = (id: string) => `/v2/projects/${this.project}/entitlements/${encodeURIComponent(id)}/products`;
+    const lastPage = (list: Record<string, unknown>) => list.next_page === null || list.next_page === undefined;
     const readEntitlement = async (id: string): Promise<Record<string, unknown> | null> => {
       const known = entitlements.get(id);
       if (known) return known;
@@ -231,9 +241,28 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
       const body: unknown = await response.json();
       if (!object(body) || body.object !== "entitlement" || body.id !== id || body.project_id !== this.project ||
           body.state !== "active" || !object(body.products) || body.products.object !== "list" ||
-          body.products.next_page !== null || !Array.isArray(body.products.items)) return null;
-      entitlements.set(id, body);
-      return body;
+          !(lastPage(body.products) || typeof body.products.next_page === "string") || !Array.isArray(body.products.items)) return null;
+      const items: unknown[] = [...body.products.items];
+      let page: Record<string, unknown> = body.products;
+      const seen = new Set<string>();
+      for (let pages = 0; !lastPage(page); pages++) {
+        if (pages >= MAX_PRODUCT_PAGES) return null;
+        const url = new URL(page.next_page as string, "https://api.revenuecat.com");
+        if (url.origin !== "https://api.revenuecat.com" || url.pathname !== productsPath(id) || url.username || url.password || url.hash ||
+            seen.has(url.search)) return null;
+        seen.add(url.search);
+        url.searchParams.set("limit", "100");
+        const next = await fetch(url.href, { headers: { Authorization: `Bearer ${this.secret}` }, signal, redirect: "error" });
+        if (!next.ok) return null;
+        const list: unknown = await next.json();
+        if (!object(list) || list.object !== "list" || !Array.isArray(list.items) || list.items.length > 100 ||
+            !(lastPage(list) || typeof list.next_page === "string")) return null;
+        items.push(...list.items);
+        page = list;
+      }
+      const complete = { ...body, products: { ...body.products, items, next_page: null } };
+      entitlements.set(id, complete);
+      return complete;
     };
     try {
       for (let page = 0; page < 4; page++) {

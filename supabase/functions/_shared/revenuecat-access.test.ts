@@ -482,7 +482,9 @@ Deno.test("a failed, malformed or mismatched entitlement read is transient, neve
     () => Response.json({ ...good(), products: [good().products.items] }),
     () => Response.json({ ...good(), products: { ...good().products, object: "product" } }),
     () => Response.json({ ...good(), products: { ...good().products, next_page: "/v2/projects/proj-still/entitlements/x/products?starting_after=y" } }),
-    () => Response.json({ ...good(), products: { ...good().products, next_page: undefined } }),
+    // A next page outside this entitlement's product list is never followed.
+    () => Response.json({ ...good(), products: { ...good().products, next_page: "https://evil.test/v2/projects/proj-still/entitlements/entlProFixture01/products" } }),
+    () => Response.json({ ...good(), products: { ...good().products, next_page: 42 } }),
     () => Response.json({ ...good(), products: { ...good().products, items: null } }),
     () => Promise.reject(new DOMException("timed out", "TimeoutError")),
   ];
@@ -490,6 +492,46 @@ Deno.test("a failed, malformed or mismatched entitlement read is transient, neve
     const access = await withFetch(fakeRevenueCat({ object: "list", next_page: null, items: [stripePurchase()] }, body),
       () => new HttpRevenueCatAccessClient("synthetic-secret", "proj-still", [STRIPE_MAPPING]).getRights(HOLDER, "sandbox"));
     assertEquals(access, { status: "unavailable" }, String(index));
+  }
+});
+Deno.test("an entitlement's product list that pages is read to its end; a later page's product still grants", async () => {
+  // Product pages as RevenueCat serves them: GET /entitlements/{id}/products, next_page per page.
+  const page = (n: number) => `/v2/projects/proj-still/entitlements/${ENT_PRO}/products?starting_after=p${n}`;
+  const filler = (n: number) => Array.from({ length: 20 }, (_, i) => product(`filler-${n}-${i}`, MAPPING.app_id, `old_price_${n}_${i}`, null));
+  const first = { ...catalog()[ENT_PRO]!, products: { object: "list", items: filler(0), next_page: page(1), url: `/v2/projects/proj-still/entitlements/${ENT_PRO}/products` } };
+  const pages: Record<string, unknown> = {
+    [page(1)]: { object: "list", items: filler(1), next_page: page(2), url: "" },
+    [page(2)]: { object: "list", items: [stripeProduct(catalog())], next_page: null, url: "" },
+  };
+  const calls: string[] = [];
+  const fake = ((input: string, init?: RequestInit) => {
+    calls.push(input);
+    const url = new URL(input);
+    if (url.pathname === `/v2/projects/proj-still/entitlements/${ENT_PRO}/products`) {
+      assertEquals(url.searchParams.get("limit"), "100");
+      assertEquals((init?.headers as Record<string, string>).Authorization, "Bearer synthetic-secret");
+      url.searchParams.delete("limit");
+      return Promise.resolve(Response.json(pages[url.pathname + url.search]));
+    }
+    return fakeRevenueCat({ object: "list", next_page: null, items: [stripePurchase()] }, () => Response.json(first))(input, init);
+  }) as typeof fetch;
+  const access = await withFetch(fake, () => new HttpRevenueCatAccessClient("synthetic-secret", "proj-still", [STRIPE_MAPPING]).getRights(HOLDER, "sandbox"));
+  assertEquals(access.status === "verified" && [access.complete, access.rights.map(right => right.product)], [true, ["still_pro_v3"]]);
+  assertEquals(calls.length, 4);
+  // RevenueCat documents an absent next_page as the last page, like null.
+  const absent = { ...catalog()[ENT_PRO]! } as Record<string, unknown>;
+  absent.products = { object: "list", items: catalog()[ENT_PRO]!.products.items, url: "" };
+  const verified = await withFetch(fakeRevenueCat({ object: "list", next_page: null, items: [stripePurchase()] }, () => Response.json(absent)),
+    () => new HttpRevenueCatAccessClient("synthetic-secret", "proj-still", [STRIPE_MAPPING]).getRights(HOLDER, "sandbox"));
+  assertEquals(verified.status === "verified" && verified.rights.length, 1);
+  // A page that fails, loops or never ends is transient (unavailable), never absence.
+  for (const broken of [
+    { [page(1)]: { object: "list", items: [], next_page: page(1), url: "" } },
+    { [page(1)]: { object: "error" } },
+    Object.fromEntries(Array.from({ length: 8 }, (_, n) => [page(n + 1), { object: "list", items: [], next_page: page(n + 2), url: "" }])),
+  ]) {
+    Object.keys(pages).forEach(key => delete pages[key]); Object.assign(pages, broken);
+    assertEquals(await withFetch(fake, () => new HttpRevenueCatAccessClient("synthetic-secret", "proj-still", [STRIPE_MAPPING]).getRights(HOLDER, "sandbox")), { status: "unavailable" });
   }
 });
 Deno.test("a product missing from the entitlement's product list never grants", async () => {
