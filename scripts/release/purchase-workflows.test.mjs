@@ -1,0 +1,175 @@
+// Structural guards for .github/workflows/purchase-gate.yml and purchase-watch.yml. They parse the
+// real YAML; GitHub's runtime (environment branch rules) is not proven here. Each guard also runs
+// against a copy broken the way it guards against, so a guard that can never fail is caught.
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { parsers } from "prettier/plugins/yaml";
+
+const WORKFLOWS = new URL("../../.github/workflows/", import.meta.url);
+const PINNED = /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/;
+
+function value(node) {
+  assert.equal(node.anchor ?? null, null);
+  assert.equal(node.tag ?? null, null);
+  if (node.type === "mapping" || node.type === "flowMapping") return Object.fromEntries(node.children.map(({ children: [k, v] }) => [value(k), value(v)]));
+  if (node.type === "sequence" || node.type === "flowSequence") return node.children.map(value);
+  if (["plain", "quoteDouble", "quoteSingle", "blockLiteral", "blockFolded"].includes(node.type)) return node.value;
+  if (["mappingKey", "mappingValue", "sequenceItem", "flowSequenceItem", "documentBody"].includes(node.type)) {
+    assert.ok(node.children.length <= 1);
+    return node.children.length ? value(node.children[0]) : null;
+  }
+  assert.fail(`Unsupported workflow node: ${node.type}`);
+}
+const parse = async (text) => value((await parsers.yaml.parse(text)).children[0].children[1]);
+const steps = (job) => job.steps ?? [];
+const runText = (job) => steps(job).map((s) => s.run ?? "").join("\n");
+const secretSteps = (job) => steps(job).filter((s) => JSON.stringify(s).includes("secrets."));
+
+const common = {
+  "every action is pinned to a full commit": (_t, w) => {
+    for (const job of Object.values(w.jobs)) for (const s of steps(job)) if (s.uses) assert.match(s.uses, PINNED, s.uses);
+  },
+  "every job runs on main only, with no default token permissions": (_t, w) => {
+    assert.deepEqual(w.permissions, {});
+    for (const job of Object.values(w.jobs)) assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
+  },
+  "inputs reach scripts only through environment variables": (t, w) => {
+    for (const job of Object.values(w.jobs)) assert.ok(!/\$\{\{/.test(runText(job)), "expression inside run");
+    assert.ok(!t.includes("github.event."));
+  },
+  "nothing silences failures, writes code or asks for an identity token": (t) => {
+    for (const forbidden of ["continue-on-error", "set -x", "ACTIONS_STEP_DEBUG", "id-token", "contents: write", "pull_request_target", "persist-credentials: true"]) assert.ok(!t.includes(forbidden), forbidden);
+  },
+};
+
+const GATE = {
+  ...common,
+  "starts by hand or from another workflow, never on push, pull request or schedule": (_t, w) => {
+    assert.deepEqual(Object.keys(w.on), ["workflow_dispatch", "workflow_call"]);
+    assert.deepEqual(Object.keys(w.on.workflow_dispatch.inputs), ["surface", "dispatch_rehearsals"]);
+    assert.deepEqual(Object.keys(w.jobs), ["gate", "providers", "apple", "rehearsals", "receipt"]);
+  },
+  "the gate job holds no secret and runs every secret-free check with full history": (_t, w) => {
+    const gate = w.jobs.gate;
+    assert.equal(gate.environment, undefined);
+    assert.deepEqual(gate.permissions, { contents: "read" });
+    assert.ok(!JSON.stringify(gate).includes("secrets."), "no secret anywhere in the gate job");
+    assert.equal(steps(gate).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
+    assert.match(runText(gate), /purchase-gate\.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --receipt "\$RUNNER_TEMP\/purchase-gate\/gate\.json" "\$@"/);
+  },
+  "provider keys reach one read-only step in payments-catalog": (_t, w) => {
+    const job = w.jobs.providers;
+    assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped");
+    assert.equal(job.environment, "payments-catalog");
+    assert.deepEqual(job.permissions, { contents: "read" });
+    const holders = secretSteps(job);
+    assert.equal(holders.length, 1);
+    assert.deepEqual(holders[0].env, {
+      STRIPE_CATALOG_KEY: "${{ secrets.STRIPE_CATALOG_KEY }}",
+      STRIPE_LIVE_PRICE_ID: "${{ secrets.STRIPE_LIVE_PRICE_ID }}",
+      STRIPE_LIVE_PRODUCT_ID: "${{ secrets.STRIPE_LIVE_PRODUCT_ID }}",
+      STRIPE_RETIRED_PRICE_IDS: "${{ secrets.STRIPE_RETIRED_PRICE_IDS }}",
+      REVENUECAT_CATALOG_KEY: "${{ secrets.REVENUECAT_CATALOG_KEY }}",
+      REVENUECAT_PROJECT_ID: "${{ vars.REVENUECAT_PROJECT_ID }}",
+    });
+    assert.match(holders[0].run, /purchase-gate\.mjs check --only stripe,revenuecat --receipt/);
+  },
+  "only the apple job reads the App Store Connect key, for the apple-iap check alone": (_t, w) => {
+    const job = w.jobs.apple;
+    assert.equal(job.environment, "apple-release");
+    assert.deepEqual(job.permissions, { contents: "read" });
+    const holders = secretSteps(job);
+    assert.equal(holders.length, 1);
+    assert.deepEqual(Object.keys(holders[0].env).sort(), ["ASC_ISSUER_ID", "ASC_KEY_ID", "ASC_PRIVATE_KEY"]);
+    assert.match(holders[0].run, /purchase-gate\.mjs check --only apple-iap --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
+    for (const [name, job2] of Object.entries(w.jobs)) if (name !== "apple") assert.ok(!JSON.stringify(job2).includes("ASC_") && job2.environment !== "apple-release", name);
+  },
+  "only the rehearsal dispatcher may write, and only to start workflows": (_t, w) => {
+    const job = w.jobs.rehearsals;
+    assert.deepEqual(job.permissions, { actions: "write" });
+    assert.ok(!JSON.stringify(job).includes("secrets."));
+    assert.match(job.if, /inputs\.dispatch_rehearsals/);
+    assert.ok(!/gh (api|run cancel|run delete|secret|variable|release|pr|issue)/.test(runText(job)));
+    for (const [name, other] of Object.entries(w.jobs)) if (name !== "rehearsals") assert.ok(!JSON.stringify(other.permissions ?? {}).includes("write"), name);
+  },
+  "the closing record always combines every part": (_t, w) => {
+    const job = w.jobs.receipt;
+    assert.deepEqual(job.needs, ["gate", "providers", "apple"]);
+    assert.match(job.if, /^always\(\) && /);
+    assert.equal(secretSteps(job).length, 0);
+    assert.match(runText(job), /purchase-gate\.mjs combine --dir "\$RUNNER_TEMP\/purchase-gate\/parts" --expect gate,providers,apple --out/);
+    assert.equal(steps(job).at(-1).with.name, "purchase-gate-receipt");
+    assert.equal(steps(job).at(-1).if, "always()");
+  },
+};
+
+const WATCH = {
+  ...common,
+  "runs every 6 hours and by hand": (_t, w) => {
+    assert.deepEqual(Object.keys(w.on), ["schedule", "workflow_dispatch"]);
+    assert.deepEqual(w.on.schedule, [{ cron: "17 */6 * * *" }]);
+    assert.deepEqual(Object.keys(w.jobs), ["watch"]);
+  },
+  "the PostHog key reaches one step; the token may only write issues": (_t, w) => {
+    const job = w.jobs.watch;
+    assert.equal(job.environment, "posthog-config");
+    assert.deepEqual(job.permissions, { contents: "read", issues: "write" });
+    const holders = secretSteps(job);
+    assert.equal(holders.length, 1);
+    assert.deepEqual(holders[0].env, { POSTHOG_AGENT_KEY: "${{ secrets.POSTHOG_AGENT_KEY }}", GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" });
+    assert.match(holders[0].run, /purchase-watch\.mjs run --dry-run/);
+    assert.match(holders[0].run, /purchase-watch\.mjs run\n/);
+  },
+};
+
+const GATE_BREAKS = [
+  ["starts by hand or from another workflow, never on push, pull request or schedule", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
+  ["the gate job holds no secret and runs every secret-free check with full history", (t) => t.replace("      GATE_SURFACE: ${{ inputs.surface }}", "      GATE_SURFACE: ${{ inputs.surface }}\n      LEAK: ${{ secrets.STRIPE_CATALOG_KEY }}")],
+  ["provider keys reach one read-only step in payments-catalog", (t) => t.replace("    environment: payments-catalog\n", "")],
+  ["only the apple job reads the App Store Connect key, for the apple-iap check alone", (t) => t.replace("check --only apple-iap --receipt", "check --only apple-iap,stripe --receipt")],
+  ["only the rehearsal dispatcher may write, and only to start workflows", (t) => t.replace("    environment: payments-catalog\n    permissions:\n      contents: read\n", "    environment: payments-catalog\n    permissions:\n      contents: read\n      actions: write\n")],
+  ["the closing record always combines every part", (t) => t.replace("needs: [gate, providers, apple]", "needs: [gate, providers]")],
+  ["every action is pinned to a full commit", (t) => t.replace("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", "actions/setup-node@v7")],
+  ["every job runs on main only, with no default token permissions", (t) => t.replace("    if: github.ref == 'refs/heads/main' && inputs.dispatch_rehearsals", "    if: inputs.dispatch_rehearsals")],
+  ["inputs reach scripts only through environment variables", (t) => t.replace('set -- --surface "$GATE_SURFACE"', "set -- --surface ${{ inputs.surface }}")],
+];
+const WATCH_BREAKS = [
+  ["runs every 6 hours and by hand", (t) => t.replace('cron: "17 */6 * * *"', 'cron: "17 */12 * * *"')],
+  ["the PostHog key reaches one step; the token may only write issues", (t) => t.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n")],
+];
+
+for (const [file, checks, breaks] of [["purchase-gate.yml", GATE, GATE_BREAKS], ["purchase-watch.yml", WATCH, WATCH_BREAKS]]) {
+  for (const [name, check] of Object.entries(checks)) {
+    test(`${file}: ${name}`, async () => {
+      const text = await readFile(new URL(file, WORKFLOWS), "utf8");
+      check(text, await parse(text));
+    });
+  }
+  test(`${file}: every guard fails on a copy broken the way it guards against`, async () => {
+    const text = await readFile(new URL(file, WORKFLOWS), "utf8");
+    for (const [name, breakIt] of breaks) {
+      const broken = breakIt(text);
+      assert.notEqual(broken, text, `break for "${name}" did not apply`);
+      let failed = false;
+      try {
+        checks[name](broken, await parse(broken));
+      } catch {
+        failed = true;
+      }
+      assert.ok(failed, `"${name}" did not catch its break`);
+    }
+  });
+}
+
+test("the gate dispatches every Supabase rehearsal, and each one accepts workflow_dispatch", async () => {
+  const gate = await parse(await readFile(new URL("purchase-gate.yml", WORKFLOWS), "utf8"));
+  const dispatched = [...runText(gate.jobs.rehearsals).matchAll(/(supabase-[a-z-]+-rehearsal\.yml)/g)].map((m) => m[1]);
+  const present = (await readdir(WORKFLOWS)).filter((n) => /^supabase-.*-rehearsal\.yml$/.test(n)).sort();
+  assert.deepEqual([...dispatched].sort(), present);
+  for (const name of present) {
+    const w = await parse(await readFile(new URL(name, WORKFLOWS), "utf8"));
+    assert.ok(Object.hasOwn(w.on, "workflow_dispatch"), `${name} cannot be dispatched`);
+    for (const job of Object.values(w.jobs)) if (job.if) assert.match(job.if, /workflow_dispatch/, `${name} skips a dispatched run`);
+  }
+});
