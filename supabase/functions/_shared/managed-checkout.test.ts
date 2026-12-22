@@ -1,4 +1,4 @@
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { ManagedCheckout, type ManagedCheckoutConfig } from "./managed-checkout.ts";
 
 const OP = { operationId: "22222222-2222-2222-2222-222222222222", holderId: "11111111-1111-1111-1111-111111111111" };
@@ -244,18 +244,121 @@ Deno.test("a Session must carry exactly the Price and amount recorded on its ope
   assertEquals(await priced(SWITCHED, { price: OLD, amount: 999 }).client.recoverCheckout(at(OLD, 1000), ID), { status: "unknown", sessionId: ID });
 });
 
-Deno.test("a new checkout uses the active Price, and a Price whose Stripe amount differs from configuration is caught before payment", async () => {
+Deno.test("a new checkout uses the active Price; a create reply at another amount is expired, never handed out, so the claim does not strand", async () => {
   const f = priced(SWITCHED, { price: NEW, amount: 1500 }, false);
   assertEquals(await f.client.createCheckout(at(NEW, 1500), Date.now()), { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
   assertEquals((f.calls.find(call => call.init.method === "POST")!.init.body as URLSearchParams).get("line_items[0][price]"), NEW);
   assertEquals(f.client.activePrice, { priceId: NEW, amountMinor: 1500, currency: "usd" });
-  // Configured 1500 but the Stripe Price charges 999: no checkout URL is returned.
-  const mismatch = priced(SWITCHED, { price: NEW, amount: 999 }, false);
-  assertEquals(await mismatch.client.createCheckout(at(NEW, 1500), Date.now()), { status: "unknown" });
+  // Configured 1500 but the Stripe Price charges 999 (the pre-claim verifyActivePrice check normally
+  // stops this first): no checkout URL; the Session is expired and reported expired_unpaid, so the
+  // operation closes unpaid instead of holding the account's one open checkout forever.
+  const mismatch = closable(SWITCHED, { price: NEW, amount: 999 });
+  assertEquals(await mismatch.client.createCheckout(at(NEW, 1500), Date.now()), { status: "recovered", sessionId: ID, paymentState: "expired_unpaid" });
+  assertEquals(mismatch.calls.filter(call => call.init.method === "POST").map(call => call.url), [STRIPE_SESSIONS, `${STRIPE_SESSIONS}/${ID}/expire`]);
   // A recorded Price other than the active one is refused before any provider request.
   const stale = priced(SWITCHED, { price: OLD, amount: 999 }, false);
   assertEquals(await stale.client.createCheckout(at(OLD, 999), Date.now()), { status: "unavailable" });
   assertEquals(stale.calls.length, 0);
+});
+
+const STRIPE_SESSIONS = "https://api.stripe.com/v1/checkout/sessions";
+/** A provider whose Session (this operation's own) is at `line`, and which honours POST .../expire. */
+function closable(config: ManagedCheckoutConfig, line: { price: string; amount: number }, state: "open" | "expired" | "paid" | "pending" = "open",
+  options: { linesFail?: boolean; expireFails?: boolean } = {}) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const started = Date.now();
+  let status = state === "paid" || state === "pending" ? "complete" : state;
+  const items = { object: "list", has_more: false, data: [{ object: "item", quantity: 1, currency: "usd", amount_subtotal: line.amount, amount_total: line.amount,
+    price: { object: "price", id: line.price, currency: "usd", unit_amount: line.amount, type: "one_time", recurring: null, livemode: true,
+      product: { object: "product", id: config.productId, livemode: true } } }] };
+  const session = () => ({ object: "checkout.session", id: ID, livemode: true, mode: "payment", managed_payments: { enabled: true },
+    client_reference_id: OP.holderId, metadata: { operation_id: OP.operationId }, currency: "usd", amount_subtotal: line.amount, amount_total: line.amount,
+    payment_intent: "pi_Fixture", created: Math.floor(started / 1000), status, payment_status: state === "paid" ? "paid" : "unpaid",
+    url: status === "open" ? `https://checkout.stripe.com/c/pay/${ID}` : null });
+  const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
+    const target = String(url);
+    calls.push({ url: target, init });
+    if (target.endsWith("/expire")) {
+      if (options.expireFails) return Promise.resolve(new Response("{}", { status: 500 }));
+      if (status === "open") status = "expired";
+      return Promise.resolve(new Response(JSON.stringify(session())));
+    }
+    if (target.includes("/line_items?") && options.linesFail) return Promise.resolve(new Response("{}", { status: 503 }));
+    const payload = target.endsWith("/account") ? { object: "account", id: config.stripeAccountId } : target.includes("/line_items?") ? items :
+      init.method === "POST" ? { ...session(), line_items: items } :
+      target.includes("/sessions?") ? { object: "list", url: "/v1/checkout/sessions", has_more: false, data: [session()] } : session();
+    return Promise.resolve(new Response(JSON.stringify(payload)));
+  }) as typeof fetch;
+  return { client: new ManagedCheckout(config, fetcher), calls, started };
+}
+
+Deno.test("an operation whose recorded Price disagrees with its Session resolves: unpaid closes, paid is never granted", async () => {
+  const expiredUnpaid = { status: "recovered", sessionId: ID, paymentState: "expired_unpaid" } as const;
+  // Recorded at 1500 (a wrong STRIPE_PRICE_AMOUNT_MINOR), Stripe charges 999. Open: expired first, then closed.
+  const open = closable(SWITCHED, { price: NEW, amount: 999 });
+  assertEquals(await open.client.recoverCheckout(at(NEW, 1500), ID), expiredUnpaid);
+  assertEquals(open.calls.filter(call => call.init.method === "POST").map(call => call.url), [`${STRIPE_SESSIONS}/${ID}/expire`]);
+  // Found by the creation-window search too (no Session bound yet).
+  const found = closable(SWITCHED, { price: NEW, amount: 999 });
+  assertEquals(await found.client.recoverUnknownCheckout(at(NEW, 1500), found.started), expiredUnpaid);
+  // Already expired (for example by Stripe after 24 hours): closed without any write.
+  const expired = closable(SWITCHED, { price: NEW, amount: 999 }, "expired");
+  assertEquals(await expired.client.recoverCheckout(at(NEW, 1500), ID), expiredUnpaid);
+  assertEquals(expired.calls.some(call => call.init.method === "POST"), false);
+  // A Price that is neither active nor retired, on an operation without a recorded Price, closes the same way.
+  assertEquals(await closable(SWITCHED, { price: "price_SyntheticUnknown", amount: 999 }).client.recoverCheckout({ ...OP, price: null }, ID), expiredUnpaid);
+  // Paid or pending at a mismatched Price: never fulfilled and never closed (an operator refunds it).
+  for (const state of ["paid", "pending"] as const) {
+    const f = closable(SWITCHED, { price: NEW, amount: 999 }, state);
+    assertEquals(await f.client.recoverCheckout(at(NEW, 1500), ID), { status: "unknown", sessionId: ID }, state);
+    assertEquals(await f.client.trackCompletedPurchase(at(NEW, 1500), ID), { status: "unavailable" }, state);
+    assertEquals(f.calls.some(call => call.init.method === "POST"), false, state);
+  }
+  // A transient line-item failure is not a mismatch: a matching open Session is never expired for it.
+  const flaky = closable(SWITCHED, { price: NEW, amount: 1500 }, "open", { linesFail: true });
+  assertEquals(await flaky.client.recoverCheckout(at(NEW, 1500), ID), { status: "unknown", sessionId: ID });
+  assertEquals(flaky.calls.some(call => call.init.method === "POST"), false);
+  // An expiry the provider does not confirm stays unknown and is retried later.
+  assertEquals(await closable(SWITCHED, { price: NEW, amount: 999 }, "open", { expireFails: true }).client.recoverCheckout(at(NEW, 1500), ID), { status: "unknown", sessionId: ID });
+  // A matching Session is untouched.
+  assertEquals(await closable(SWITCHED, { price: NEW, amount: 1500 }).client.recoverCheckout(at(NEW, 1500), ID),
+    { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+});
+
+Deno.test("the active Price is read from Stripe before a claim and must match configuration exactly; a match is reused for ten minutes", async () => {
+  let now = 0, price: Record<string, unknown> = {};
+  const calls: string[] = [];
+  const fetcher = ((url: string | URL | Request) => {
+    calls.push(String(url));
+    return Promise.resolve(new Response(JSON.stringify({ object: "price", id: NEW, active: true, livemode: true, type: "one_time", recurring: null,
+      currency: "usd", unit_amount: 1500, product: SWITCHED.productId, ...price })));
+  }) as typeof fetch;
+  const client = new ManagedCheckout(SWITCHED, fetcher, 8000, () => now);
+  const original = console.error, logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => { logged.push(args); };
+  try {
+    for (const patch of [{ unit_amount: 999 }, { unit_amount: "1500" }, { currency: "eur" }, { active: false }, { livemode: false },
+      { type: "recurring" }, { recurring: { interval: "month" } }, { product: "prod_Other" }, { product: { id: "prod_Other" } }, { id: OLD }, { object: "product" }]) {
+      price = patch;
+      assertEquals(await client.verifyActivePrice(), false, JSON.stringify(patch));
+    }
+    // Fixed reasons only, never an amount or ID.
+    assertEquals(logged.map(args => (args[1] as { reason: string }).reason).slice(0, 3), ["amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR", "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR", "currency"]);
+    assert(!JSON.stringify(logged).includes(NEW) && !JSON.stringify(logged).includes("999"));
+  } finally { console.error = original; }
+  assertEquals(calls.length, 11); // A failed check is never remembered.
+  assertEquals(calls[0], `https://api.stripe.com/v1/prices/${NEW}`);
+  price = { product: { object: "product", id: SWITCHED.productId } };
+  assertEquals(await client.verifyActivePrice(), true);
+  price = {};
+  now = 10 * 60_000 - 1;
+  assertEquals(await client.verifyActivePrice(), true);
+  assertEquals(calls.length, 12); // Reused inside the window.
+  now = 10 * 60_000 + 1;
+  price = { unit_amount: 999 };
+  console.error = () => {};
+  try { assertEquals(await client.verifyActivePrice(), false); } finally { console.error = original; }
+  assertEquals(calls.length, 13);
 });
 
 Deno.test("a refund of a retired-Price purchase is read with that Price, for comparison with the operation", async () => {

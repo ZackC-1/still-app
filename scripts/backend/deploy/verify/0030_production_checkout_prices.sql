@@ -3,7 +3,8 @@ with expected(signature,body_md5,is_definer,allowed_role) as (values
  ('private.production_checkout_price(uuid)','b18b1f985c439eeeec17376dda8c1f38',false,'none'),
  ('public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text)','1d9049a3e5ce22ddae26f764a0a61e04',true,'still_entitlement_writer'),
  ('public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text)','648594a3e8733692a6e754c90a833c5b',true,'still_entitlement_writer'),
- ('public.production_read_priced_checkout_operation(uuid,uuid)','1f4f019e8b61c0403ed28c395c7f1979',true,'still_entitlement_writer')
+ ('public.production_read_priced_checkout_operation(uuid,uuid)','1f4f019e8b61c0403ed28c395c7f1979',true,'still_entitlement_writer'),
+ ('public.production_adopt_checkout_binding(text,text)','2c2c00d3a00726b9690ad2865418cb4e',true,'still_entitlement_writer')
 ), routines as (
  select e.*,p.* from expected e left join pg_catalog.pg_proc p on p.oid=pg_catalog.to_regprocedure(e.signature)
 ), issues(code) as (
@@ -32,6 +33,18 @@ with expected(signature,body_md5,is_definer,allowed_role) as (values
   or (select md5(prosrc) from pg_catalog.pg_proc where oid=to_regprocedure('public.production_claim_checkout_with_analytics(uuid,uuid,text,text,text,text)')) is distinct from '7b0ee89d26a0e3fd26f05e19ddff1b8b'
   or (select md5(prosrc) from pg_catalog.pg_proc where oid=to_regprocedure('public.production_prepare_checkout_operation(uuid,uuid,text,text,text)')) is distinct from '7b578eabab3c3d2bd0fe5598cf8c614c'
   or (select md5(prosrc) from pg_catalog.pg_proc where oid=to_regprocedure('public.production_read_checkout_operation(uuid,uuid)')) is distinct from '381e90dc15fff01d55acad2d639982c1'
+ union all select 'bindings_table_missing_or_unprotected' where not exists(select 1 from pg_catalog.pg_class where oid=to_regclass('private.production_checkout_bindings') and relrowsecurity
+  and relowner=(select oid from pg_catalog.pg_roles where rolname='postgres'))
+ union all select 'unexpected_bindings_grant' from pg_catalog.pg_class c cross join lateral pg_catalog.aclexplode(coalesce(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+  where c.oid=to_regclass('private.production_checkout_bindings') and a.grantee<>c.relowner
+ union all select 'unexpected_bindings_policy_or_trigger' where exists(select 1 from pg_catalog.pg_policy where polrelid=to_regclass('private.production_checkout_bindings'))
+  or exists(select 1 from pg_catalog.pg_trigger where tgrelid=to_regclass('private.production_checkout_bindings') and not tgisinternal)
+ union all select 'unexpected_bindings_columns' where (select array_agg(attname::text order by attname) from pg_catalog.pg_attribute
+  where attrelid=to_regclass('private.production_checkout_bindings') and attnum>0 and not attisdropped)
+  is distinct from array['adopted_at','configuration_hash']::text[]
+ union all select 'bindings_constraints' where not exists(select 1 from pg_catalog.pg_constraint where conrelid=to_regclass('private.production_checkout_bindings') and contype='c' and convalidated
+  and conname='production_checkout_bindings_configuration_hash_check')
+  or not exists(select 1 from pg_catalog.pg_constraint where conrelid=to_regclass('private.production_checkout_bindings') and contype='p')
  union all select 'migration_version' where not exists(select 1 from supabase_migrations.schema_migrations where version='0030')
 )
 select coalesce(json_agg(distinct code order by code),'[]'::json) as issues from issues;

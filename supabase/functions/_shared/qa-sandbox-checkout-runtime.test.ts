@@ -372,6 +372,7 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
       assertEquals(new Headers(init?.headers).get("Stripe-Version"),"2026-09-30.endive");
       assertEquals(new Headers(init?.headers).get("Authorization"),"Bearer sk_test_synthetic123");
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.endsWith("/v1/prices/price_synthetic")) return respond({ object:"price",id:"price_synthetic",active:true,livemode:false,type:"one_time",recurring:null,currency:"usd",unit_amount:999,product:"prod_synthetic" });
       if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:false,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
       if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:false,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
       assert(operation);

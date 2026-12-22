@@ -2,7 +2,7 @@
 // database proof. Synthetic accounts, fingerprints and Stripe IDs only; no provider traffic.
 import { assertEquals, assertRejects } from "@std/assert";
 import { connection } from "./synthetic_settings_helpers.ts";
-import { PgPurchaseOperationStore } from "../functions/_shared/purchase-operation-store.ts";
+import { adoptProductionCheckoutBinding, PgPurchaseOperationStore } from "../functions/_shared/purchase-operation-store.ts";
 
 const url = Deno.env.get("STILL_PRODUCTION_CHECKOUT_TEST_DATABASE_URL");
 const HASH = "1".repeat(64), LEGACY = "2".repeat(64), PASSWORD = "production-checkout-prices-synthetic-only";
@@ -43,13 +43,16 @@ Deno.test({ name: "production checkout prices: recorded once by the winning clai
 
     // Role isolation: only the production writer may call the new RPCs; nobody reads the table directly.
     for (const signature of ["public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text)",
-      "public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text)", "public.production_read_priced_checkout_operation(uuid,uuid)"]) {
+      "public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text)", "public.production_read_priced_checkout_operation(uuid,uuid)",
+      "public.production_adopt_checkout_binding(text,text)"]) {
       for (const role of ["anon", "authenticated", "service_role", "still_qa_sandbox_writer", "still_analytics_eraser"]) {
         assertEquals((await admin`select has_function_privilege(${role},${signature},'execute') as allowed`)[0]!.allowed, false, `${role} ${signature}`);
       }
       assertEquals((await admin`select has_function_privilege('still_entitlement_writer',${signature},'execute') as allowed`)[0]!.allowed, true);
     }
     await assertRejects(() => writer!`select * from private.production_checkout_prices`);
+    await assertRejects(() => writer!`select * from private.production_checkout_bindings`);
+    await assertRejects(() => adoptProductionCheckoutBinding(qa!, HASH, LEGACY));
     await assertRejects(() => new PgPurchaseOperationStore(qa!, "production", admission).prepare(crypto.randomUUID(), holder, HASH, [HASH, LEGACY]));
 
     // A new operation gets the current fingerprint and no Price until its creation is claimed.
@@ -85,6 +88,27 @@ Deno.test({ name: "production checkout prices: recorded once by the winning clai
     const resumed = await store.prepare(crypto.randomUUID(), other, HASH, [HASH, LEGACY]);
     assertEquals([resumed.operation_id, resumed.configuration_hash, resumed.price], [legacyOp, LEGACY, null]);
     await assertRejects(() => store.prepare(crypto.randomUUID(), other, HASH));
+    // Adoption moves every operation on the legacy fingerprint (whatever its status) to the current
+    // one, records the current one, changes nothing else and never moves anything back.
+    const before = (await admin`select status,stripe_session_id,paid_at,creation_started_at,holder from private.production_purchase_operations where operation_id=${legacyOp}::uuid`)[0];
+    assertEquals(await adoptProductionCheckoutBinding(writer, HASH, LEGACY), 1);
+    assertEquals((await store.read(legacyOp, other))?.configuration_hash, HASH);
+    assertEquals((await admin`select status,stripe_session_id,paid_at,creation_started_at,holder from private.production_purchase_operations where operation_id=${legacyOp}::uuid`)[0], before);
+    assertEquals((await admin`select array_agg(configuration_hash) as hashes from private.production_checkout_bindings`)[0]!.hashes, [HASH]);
+    assertEquals((await store.prepare(crypto.randomUUID(), other, HASH)).operation_id, legacyOp);
+    assertEquals(await adoptProductionCheckoutBinding(writer, HASH, LEGACY), 0);
+    // An adopted fingerprint is never treated as legacy; malformed or equal fingerprints are refused.
+    for (const [current, legacyHash] of [[LEGACY, HASH], [HASH, HASH], ["not-a-hash", LEGACY], [HASH, "not-a-hash"]]) {
+      await assertRejects(() => adoptProductionCheckoutBinding(writer!, current, legacyHash));
+    }
+    // The unadopted-operations check the purchase-secrets rotation runs before a Price switch.
+    const unadopted = await Deno.readTextFile(new URL("../../scripts/backend/deploy/sql/purchase-unadopted-operations.sql", import.meta.url));
+    assertEquals(JSON.parse((await admin.unsafe(unadopted))[0]!.result).unadopted, 0);
+    const straggler = crypto.randomUUID(), third = crypto.randomUUID();
+    await admin`insert into auth.users(id,email,email_confirmed_at) values (${third}::uuid,'prices-three@example.invalid',clock_timestamp())`;
+    await writer`select public.production_prepare_checkout_operation(${straggler}::uuid,${third}::uuid,${"6".repeat(64)},'chrome_desktop','3.0.0.1')`;
+    assertEquals(JSON.parse((await admin.unsafe(unadopted))[0]!.result).unadopted, 1);
+
     // Malformed accepted lists are refused in SQL too.
     for (const accepted of ["", `${LEGACY}`, `${HASH},not-a-hash`, `${HASH},${LEGACY},${"3".repeat(64)},${"4".repeat(64)},${"5".repeat(64)}`]) {
       await assertRejects(() => writer!`select public.production_prepare_checkout_operation_accepting(${crypto.randomUUID()}::uuid,${other}::uuid,${HASH},pg_catalog.string_to_array(${accepted},','),'chrome_desktop','3.0.0.1')`);

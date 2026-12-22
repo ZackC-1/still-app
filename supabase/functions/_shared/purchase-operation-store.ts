@@ -135,6 +135,22 @@ function priced<E extends CheckoutEnvironment>(value: unknown, environment: E, e
   return { ...operation, price };
 }
 
+/**
+ * Moves production operations that carry `legacy` (the pre-0030 fingerprint, computed from the current
+ * configuration) to `current` and records `current` as adopted (migration 0030). Returns how many moved.
+ * The server calls it while the legacy fingerprint still matches, so operations created by the old code
+ * stay resolvable after a Price switch changes the legacy fingerprint.
+ */
+export async function adoptProductionCheckoutBinding(sql: Sql, current: string, legacy: string): Promise<number> {
+  try {
+    configuration(current); configuration(legacy);
+    if (current === legacy) throw unavailable();
+    const value = result(await sql`select public.production_adopt_checkout_binding(${current}, ${legacy}) as result`);
+    if (!object(value) || !exactKeys(value, ["moved"]) || typeof value.moved !== "number" || !Number.isSafeInteger(value.moved) || value.moved < 0) throw unavailable();
+    return value.moved;
+  } catch { throw unavailable("production"); }
+}
+
 /** Closed environment selects fixed RPCs. SQL owns admission, locks and transitions; no retry/release is inferred here. */
 export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements PurchaseOperationStore<E> {
   private readonly admission: Readonly<CheckoutAdmission> | undefined;

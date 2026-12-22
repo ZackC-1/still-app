@@ -1,8 +1,10 @@
 -- Record the Stripe Price each production checkout was created with, so the live Price can change
--- while checkouts are open. Additive: a new private table and four new server RPCs. No existing
+-- while checkouts are open. Additive: two new private tables and five new server RPCs. No existing
 -- table, row or function changes; the released checkout code keeps its exact replies until the new
 -- functions deploy. An operation created before this migration has no recorded Price; the server
--- then accepts only its active or a listed retired Price for it.
+-- then accepts only its active or a listed retired Price for it. Its configuration fingerprint is
+-- the legacy one, which the new server moves to the current fingerprint (adopt, below) while the
+-- legacy one still matches, so it stays resolvable after the first Price switch.
 -- Deploy through the reviewed protected migration operation only.
 begin;
 set local lock_timeout='5s';
@@ -104,6 +106,44 @@ begin
 end;
 $$;
 
+-- The current configuration fingerprints the server has adopted. A row here means every operation
+-- that carried the matching legacy fingerprint when it was adopted was moved to it. A Price switch
+-- changes the legacy fingerprint, so the purchase-secrets rotation refuses a switch while any
+-- operation carries a fingerprint that is not listed here (sql/purchase-unadopted-operations.sql).
+create table private.production_checkout_bindings (
+ configuration_hash text primary key check(configuration_hash ~ '^[0-9a-f]{64}$'),
+ adopted_at timestamptz not null default clock_timestamp()
+);
+alter table private.production_checkout_bindings enable row level security;
+revoke all on private.production_checkout_bindings from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+
+-- Moves every operation carrying the legacy fingerprint (computed by the server from the CURRENT
+-- configuration, so it matches only while no Price setting has changed since the old code created
+-- it) to the current one, and records the current one as adopted. Only the fingerprint changes:
+-- holder, Session, status and payment stay as they are, and the status trigger does not fire. An
+-- adopted fingerprint can never be named as legacy, so nothing is ever moved back.
+create function public.production_adopt_checkout_binding(p_current text,p_legacy text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare moved bigint;
+begin
+ perform private.production_checkout_session();
+ if p_current is null or p_current !~ '^[0-9a-f]{64}$' or p_legacy is null or p_legacy !~ '^[0-9a-f]{64}$' or p_current=p_legacy
+  or exists(select 1 from private.production_checkout_bindings b where b.configuration_hash=p_legacy) then
+  raise exception 'invalid production checkout binding';
+ end if;
+ -- A sweep must never hold up a checkout: give up quickly on a busy row (the server retries later),
+ -- and lock rows in one fixed order so concurrent sweeps cannot deadlock each other.
+ perform pg_catalog.set_config('lock_timeout','2s',true);
+ insert into private.production_checkout_bindings(configuration_hash) values(p_current) on conflict do nothing;
+ with locked as (
+  select operation_id from private.production_purchase_operations where configuration_hash=p_legacy order by operation_id for update
+ )
+ update private.production_purchase_operations o set configuration_hash=p_current from locked where o.operation_id=locked.operation_id;
+ get diagnostics moved=row_count;
+ return jsonb_build_object('moved',moved);
+end;
+$$;
+
 revoke all on function private.production_checkout_price(uuid) from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
 revoke all on function public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text) from public,anon,authenticated,service_role,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
 grant execute on function public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text) to still_entitlement_writer;
@@ -111,4 +151,6 @@ revoke all on function public.production_claim_priced_checkout(uuid,uuid,text,te
 grant execute on function public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text) to still_entitlement_writer;
 revoke all on function public.production_read_priced_checkout_operation(uuid,uuid) from public,anon,authenticated,service_role,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
 grant execute on function public.production_read_priced_checkout_operation(uuid,uuid) to still_entitlement_writer;
+revoke all on function public.production_adopt_checkout_binding(text,text) from public,anon,authenticated,service_role,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.production_adopt_checkout_binding(text,text) to still_entitlement_writer;
 commit;

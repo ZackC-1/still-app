@@ -1,5 +1,6 @@
 import { assert, assertEquals } from "@std/assert";
-import { readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
+import { bindingAdopter, readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
+import { handleProductionStripeWebhook, readProductionStripeWebhookRuntime } from "./production-stripe-webhook.ts";
 import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 import type { PurchaseOperation, PurchaseOperationStatus, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { authenticatedClaims, signHs256 } from "./jwt.ts";
@@ -161,6 +162,12 @@ Deno.test("missing production composition keeps authenticated route behavior", a
 
 const FOREIGN="33333333-3333-4333-8333-333333333333", CHECKOUT=`https://checkout.stripe.com/c/pay/${SESSION}`;
 const now=() => new Date().toISOString();
+/** GET /v1/prices/{id} as Stripe answers it for the synthetic Prices (the pre-claim Price check). */
+const STRIPE_AMOUNTS: Record<string,number> = { price_synthetic:999,price_syntheticnew:1500 };
+function stripePrice(url: string, patch: Record<string,unknown> = {}) {
+  const id = url.slice(url.lastIndexOf("/") + 1);
+  return { object:"price",id,active:true,livemode:true,type:"one_time",recurring:null,currency:"usd",unit_amount:STRIPE_AMOUNTS[id] ?? 999,product:"prod_synthetic",...patch };
+}
 Deno.test("actual composed runtime uses fixed production RPCs, live readback, RC import and real signed production proof", async () => {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch;
   const rpcCalls: string[] = []; let operation: PurchaseOperation<"production"> | null = null, paid = false, imported = false, creates = 0;
@@ -212,6 +219,7 @@ Deno.test("actual composed runtime uses fixed production RPCs, live readback, RC
       assertEquals(new Headers(init?.headers).get("Stripe-Version"),"2026-09-30.endive");
       assertEquals(new Headers(init?.headers).get("Authorization"),"Bearer sk_live_synthetic123");
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.includes("/v1/prices/")) return respond(stripePrice(url));
       if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:true,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
       if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:true,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
       assert(operation);
@@ -301,15 +309,16 @@ Deno.test("switch redeployment refreshes a warmed checkout attribution gate in b
 type Composed = { runtime: ManagedCheckoutRequestDeps; counts: { auth: number; stripe: number; posts: number; revenuecat: number; sql: number };
   rpcCalls: string[]; logs: string[]; forgetOperation: () => void; committed: number[] };
 async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean; confirmations?: number; salesRefused?: boolean; lookupDelayMs?: number;
-  checkoutUrl?: () => string; lineItems?: (items: Record<string, unknown>) => Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
+  checkoutUrl?: () => string; lineItems?: (items: Record<string, unknown>) => Record<string, unknown>; price?: Record<string, unknown> }, run: (composed: Composed) => Promise<void>) {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch, originalLog = console.log;
   const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
   const pause = () => options.lookupDelayMs ? new Promise(resolve => setTimeout(resolve,options.lookupDelayMs)) : Promise.resolve();
   let operation: PurchaseOperation<"production"> | null = null;
-  let price: { price_id: string; amount_minor: number; currency: string } | null = null;
+  let price: { price_id: string; amount_minor: number; currency: string } | null = null, expired = false;
   const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
     const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? ""; rpcCalls.push(rpc); counts.sql++;
     if (rpc === "consume_rate_limit") return Promise.resolve([{ wait:0 }]);
+    if (rpc === "production_adopt_checkout_binding") return Promise.resolve([{ result:{ moved:0 } }]);
     if (rpc === "production_prepare_checkout_operation_accepting" || rpc === "production_claim_priced_checkout") {
       // Stands in for production_checkout_admission: an unlisted surface/build is refused in SQL.
       if (options.salesRefused) return Promise.reject(Object.assign(new Error("sales admission refused"),{ code:"P0001" }));
@@ -357,9 +366,14 @@ async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean;
     if (url.startsWith("https://api.stripe.com")) {
       counts.stripe++;
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:options.wrongMerchant ? "acct_other" : "acct_synthetic" });
+      if (url.includes("/v1/prices/")) return respond(stripePrice(url,options.price));
       assert(operation);
+      // An expired Session (POST .../expire) stays expired; `posts` counts Session creations only.
+      if (init?.method === "POST" && url.endsWith(`/${SESSION}/expire`)) expired = true;
       const session = { object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:HOLDER,
-        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",url:options.checkoutUrl?.() ?? CHECKOUT };
+        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,
+        status:expired ? "expired" : "open",payment_status:"unpaid",url:expired ? null : options.checkoutUrl?.() ?? CHECKOUT };
+      if (init?.method === "POST" && expired) return respond(session);
       if (init?.method === "POST") { counts.posts++; return respond({ ...session,line_items:items() }); }
       if (url.includes("/line_items?")) return respond(items());
       return respond(session);
@@ -385,15 +399,17 @@ async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean;
 }
 const reset = (c: Composed) => { for (const key of Object.keys(c.counts) as (keyof Composed["counts"])[]) c.counts[key] = 0; c.rpcCalls.length = 0; c.logs.length = 0; };
 
-Deno.test("#612 a new checkout makes 6 account confirmations, 2 payment provider calls (1 once warm) and 9 database calls", async () => {
+Deno.test("#612 a new checkout makes 6 account confirmations, 3 payment provider calls (1 once warm) and 9 database calls (10 on an instance's first)", async () => {
   await withComposed({},async c => {
     const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
     assertEquals(first.checkout_url,CHECKOUT);
-    assertEquals(c.counts,{ auth:6,stripe:2,posts:1,revenuecat:1,sql:9 });
-    assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation_accepting","begin_access_observation","read_linked_apple_transactions",
+    // The merchant and active Price reads run alongside the existing-purchase check; then one POST.
+    // The instance's first operation read also runs the legacy-fingerprint adoption sweep, once.
+    assertEquals(c.counts,{ auth:6,stripe:3,posts:1,revenuecat:1,sql:10 });
+    assertEquals(c.rpcCalls,["consume_rate_limit","production_adopt_checkout_binding","production_prepare_checkout_operation_accepting","begin_access_observation","read_linked_apple_transactions",
       "commit_access_observation","confirm_access_observation","production_claim_priced_checkout","production_bind_checkout_session","production_claim_checkout_creation"]);
   });
-  // A second new checkout served by the same warm instance reuses the provider account check.
+  // A second new checkout served by the same warm instance reuses the provider account and Price checks.
   await withComposed({},async c => {
     await handleProductionCheckout(await request(),c.runtime,false);
     c.forgetOperation(); reset(c);
@@ -418,8 +434,8 @@ Deno.test("#612 an account that already owns Still Pro is refused before a new p
     const response = await handleProductionCheckout(await request(),c.runtime,false);
     assertEquals(response.status,409);
     assertEquals((await response.json()).error,"already_entitled");
-    // Only the merchant GET, with no customer data.
-    assertEquals([c.counts.stripe,c.counts.posts],[1,0]);
+    // Only the merchant and active Price GETs, with no customer data.
+    assertEquals([c.counts.stripe,c.counts.posts],[2,0]);
     assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
   });
 });
@@ -490,7 +506,8 @@ Deno.test("#612 the returned session is verified as Still's own product and pric
     await withComposed({ lineItems:patch },async c => {
       const result = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
       assertEquals("checkout_url" in result,false);
-      assertEquals(result.status,"recovery_required");
+      // Never handed out: the Session is expired, so the account's one open checkout is released.
+      assertEquals(result.status,"closed_unpaid");
       assertEquals(c.counts.posts,1);
     });
   }
@@ -584,6 +601,34 @@ Deno.test("an open Stripe g/pay session resumes after an uncertain reply without
     assertEquals(first.checkout_url, valid);
     assertEquals(first.status, "session_bound");
   });
+});
+
+Deno.test("a wrong STRIPE_PRICE_AMOUNT_MINOR refuses the checkout before the claim: nothing is recorded or spent, and a fix resumes", async () => {
+  // Stripe says the active Price charges 1500; configuration says 999.
+  for (const price of [{ unit_amount:1500 },{ currency:"eur" },{ active:false },{ type:"recurring",recurring:{ interval:"month" } },{ product:"prod_other" },{ livemode:false }]) {
+    await withComposed({ price },async c => {
+      const original = console.error, logged: unknown[][] = []; console.error = (...args: unknown[]) => { logged.push(args); };
+      try { assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,502,JSON.stringify(price)); }
+      finally { console.error = original; }
+      // No claim RPC (so no Price recorded) and no Session created: the one-way claim is not spent.
+      assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
+      assertEquals(c.counts.posts,0);
+      // The refusal names a fixed reason, never an amount or an ID.
+      assert(logged.length === 1 && !JSON.stringify(logged).includes("1500") && !JSON.stringify(logged).includes("price_synthetic"));
+    });
+  }
+  // A failed check is never remembered: once Stripe and configuration agree, the same prepared operation proceeds.
+  let price: Record<string,unknown> = { unit_amount:1500 };
+  const original = console.error; console.error = () => {};
+  try {
+    await withComposed({ get price() { return price; } },async c => {
+      assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,502);
+      price = {};
+      const resumed = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
+      assertEquals(resumed.checkout_url,CHECKOUT);
+      assertEquals(c.counts.posts,1);
+    });
+  } finally { console.error = original; }
 });
 
 Deno.test("merchant mismatch leaves the operation unclaimed and retryable", async () => {
@@ -689,6 +734,7 @@ Deno.test("a checkout opened before a Price switch completes after it, fulfilled
     if (url === `${URL}/auth/v1/user`) return respond({ id:HOLDER,is_anonymous:false,email_confirmed_at:now() });
     if (url.startsWith("https://api.stripe.com")) {
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.includes("/v1/prices/")) return respond(stripePrice(url));
       if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:true,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
       if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:true,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
       assert(operation); if (init?.method === "POST") { creates++; assertEquals(new URLSearchParams(init.body as string).get("line_items[0][price]"),OLD_PRICE); }
@@ -725,4 +771,172 @@ Deno.test("a checkout opened before a Price switch completes after it, fulfilled
     try { assertEquals(await readProductionCheckoutRuntime(name => ({ ...after,STRIPE_RETIRED_PRICE_IDS:"" } as Record<string,string>)[name],() => sql),null); }
     finally { console.error = original; }
   } finally { globalThis.fetch = originalFetch; }
+});
+
+// ── Operations created before 0030 (legacy fingerprint) after a Price switch ──────────────────────
+
+/** A ledger that follows the 0026/0030 SQL rules the scenarios depend on: the accepted-fingerprint
+ * prepare, one open operation per holder, the creation claim with its recorded Price, and adoption. */
+function legacyLedger() {
+  type Row = PurchaseOperation<"production">;
+  const rows = new Map<string,Row>(), prices = new Map<string,Record<string,unknown>>(), adopted = new Set<string>();
+  const terminal = (row: Row) => row.status === "refunded" || row.status === "closed_unpaid";
+  const priced = (row: Row) => ({ operation:{ ...row },price:prices.get(row.operation_id) ?? null });
+  const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
+    const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? "";
+    const one = (result: unknown) => Promise.resolve([{ result }]);
+    if (rpc === "consume_rate_limit") return Promise.resolve([{ wait:0 }]);
+    if (rpc === "production_adopt_checkout_binding") {
+      const [current,legacy] = parameters as string[];
+      if (adopted.has(legacy!)) return Promise.reject(new Error("invalid production checkout binding"));
+      adopted.add(current!); let moved = 0;
+      for (const [id,row] of rows) if (row.configuration_hash === legacy) { rows.set(id,{ ...row,configuration_hash:current! }); moved++; }
+      return one({ moved });
+    }
+    if (rpc === "production_prepare_checkout_operation_accepting") {
+      const [op,holder,hash,accepted] = parameters as string[]; const list = accepted!.split(",");
+      const existing = rows.get(op!);
+      if (existing) { if (existing.holder !== holder || !list.includes(existing.configuration_hash)) return Promise.reject(new Error("checkout retry changed")); return one(priced(existing)); }
+      const open = [...rows.values()].find(row => row.holder === holder && !terminal(row));
+      if (open) return list.includes(open.configuration_hash) ? one(priced(open)) : Promise.reject(new Error("unresolved checkout configuration changed"));
+      const row: Row = { operation_id:op!,holder:holder!,environment:"production",configuration_hash:hash!,stripe_session_id:null,status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
+      rows.set(op!,row); return one(priced(row));
+    }
+    if (rpc === "production_claim_priced_checkout" || rpc === "production_claim_checkout_creation") {
+      const row = rows.get(parameters[0] as string); assert(row && row.configuration_hash === parameters[2]);
+      const claimed = row.creation_started_at === null; const next = { ...row,creation_started_at:row.creation_started_at ?? now() }; rows.set(row.operation_id,next);
+      if (claimed && rpc === "production_claim_priced_checkout") prices.set(row.operation_id,{ price_id:parameters[5],amount_minor:parameters[6],currency:parameters[7] });
+      return one(rpc === "production_claim_priced_checkout" ? { ...priced(next),claimed } : { operation:{ ...next },claimed });
+    }
+    if (rpc === "production_bind_checkout_session") {
+      const row = rows.get(parameters[0] as string); assert(row && row.configuration_hash === parameters[3]);
+      const next = { ...row,stripe_session_id:parameters[2] as string,status:row.status === "prepared" ? "session_bound" as const : row.status }; rows.set(row.operation_id,next); return one({ ...next });
+    }
+    if (rpc === "production_read_priced_checkout_operation") { const row = rows.get(parameters[0] as string); return one(row && row.holder === parameters[1] ? priced(row) : null); }
+    if (rpc === "production_record_checkout_status") {
+      const row = rows.get(parameters[0] as string); assert(row && row.stripe_session_id === parameters[1] && !terminal(row));
+      const status = parameters[2] as PurchaseOperationStatus;
+      const next = { ...row,status,paid_at:["paid_verified","import_pending","imported","access_observed","refunded"].includes(status) ? row.paid_at ?? now() : row.paid_at };
+      rows.set(row.operation_id,next); return one({ ...next });
+    }
+    if (rpc === "begin_access_observation") return Promise.resolve([{ token:FOREIGN }]);
+    if (rpc === "read_linked_apple_transactions") return one([]);
+    if (rpc === "commit_access_observation") return one({ status:"committed",rights:[],observed_rights:[],revocations:[],issuer_time:Date.now() });
+    if (rpc === "confirm_access_observation") return Promise.resolve([{ confirmed:true }]);
+    throw new Error(`Unexpected production RPC ${rpc}`);
+  },{ json:(value: unknown) => value }) as unknown as ReturnType<NonNullable<Parameters<typeof readProductionCheckoutRuntime>[1]>>;
+  return { sql,rows,prices,adopted };
+}
+
+const BUYER="44444444-4444-4444-8444-444444444444", BUYER_OP="55555555-5555-4555-8555-555555555555", BUYER_SESSION="cs_live_SyntheticBuyer";
+const WAITING="66666666-6666-4666-8666-666666666666", WAITING_OP="77777777-7777-4777-8777-777777777777", WAITING_SESSION="cs_live_SyntheticWaiting";
+const WEBHOOK_SECRET="whsec_SyntheticOnly";
+async function requestAs(holder: string, body: unknown = { access_schema:1,...ADMISSION }) {
+  const token=await signHs256({ sub:holder,...authenticatedClaims(URL),exp:Math.floor(Date.now()/1000)+600 },SECRET);
+  return new Request(URL,{ method:"POST",headers:{ Authorization:`Bearer ${token}`,"content-type":"application/json" },body:JSON.stringify(body) });
+}
+async function signedRefund(): Promise<Request> {
+  const text = JSON.stringify({ object:"event",id:"evt_SyntheticRefund",type:"charge.refunded",livemode:true,data:{ object:{ object:"charge",id:"ch_SyntheticBuyer",livemode:true } } });
+  const timestamp = Math.floor(Date.now()/1000);
+  const key = await crypto.subtle.importKey("raw",new TextEncoder().encode(WEBHOOK_SECRET),{ name:"HMAC",hash:"SHA-256" },false,["sign"]);
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(`${timestamp}.${text}`)));
+  return new Request(`${URL}/functions/v1/stripe-webhook`,{ method:"POST",headers:{ "Stripe-Signature":`t=${timestamp},v1=${Array.from(digest,b => b.toString(16).padStart(2,"0")).join("")}` },body:text });
+}
+
+/** Two customers from before 0030 deployed: BUYER paid (imported) at the old Price; WAITING has an
+ * unresolved (recovery_required) checkout whose Session expired unpaid. Both rows carry the legacy
+ * fingerprint of the pre-switch configuration. */
+async function withLegacyCustomers(run: (h: { ledger: ReturnType<typeof legacyLedger>; before: Record<string,string>; after: Record<string,string>; legacy: string; refunded: () => void }) => Promise<void>) {
+  const before: Record<string,string> = { ...await configurationInputs(),STRIPE_WEBHOOK_SECRET:WEBHOOK_SECRET };
+  const after = await switchedInputs(before);
+  const config = await readProductionCheckoutConfig(name => before[name]); assert(config);
+  const legacy = config.acceptedConfigurationHashes[1]!;
+  const ledger = legacyLedger(); const created = new Date(Date.now() - 3_600_000).toISOString();
+  const row = (operation_id: string, holder: string, stripe_session_id: string, status: PurchaseOperationStatus, paid: boolean): PurchaseOperation<"production"> =>
+    ({ operation_id,holder,environment:"production",configuration_hash:legacy,stripe_session_id,status,creation_started_at:created,paid_at:paid ? created : null,created_at:created,updated_at:created });
+  ledger.rows.set(BUYER_OP,row(BUYER_OP,BUYER,BUYER_SESSION,"imported",true));
+  ledger.rows.set(WAITING_OP,row(WAITING_OP,WAITING,WAITING_SESSION,"recovery_required",false));
+  let refunded = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input,init) => {
+    const url = String(input), respond = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value),{ headers:{"content-type":"application/json"} }));
+    if (url === `${URL}/auth/v1/user`) {
+      const sub = JSON.parse(atob(new Headers(init?.headers).get("Authorization")!.split(".")[1]!.replace(/-/g,"+").replace(/_/g,"/"))).sub;
+      return respond({ id:sub,is_anonymous:false,email_confirmed_at:now() });
+    }
+    if (url.startsWith("https://api.stripe.com")) {
+      if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.includes("/v1/prices/")) return respond(stripePrice(url));
+      const line = (price: string, amount: number) => ({ object:"list",has_more:false,data:[{ object:"item",quantity:1,currency:"usd",amount_subtotal:amount,amount_total:amount,
+        price:{ object:"price",id:price,currency:"usd",livemode:true,type:"one_time",recurring:null,unit_amount:amount,product:{ object:"product",id:"prod_synthetic",livemode:true } } }] });
+      const session = (id: string, holder: string, op: string, status: string, payment: string, amount = 999) => ({ object:"checkout.session",id,livemode:true,mode:"payment",
+        managed_payments:{ enabled:true },client_reference_id:holder,metadata:{ operation_id:op },payment_intent:id === BUYER_SESSION ? "pi_SyntheticBuyer" : null,
+        currency:"usd",amount_subtotal:amount,amount_total:amount,created:Math.floor(Date.parse(created)/1000),status,payment_status:payment,url:status === "open" ? `https://checkout.stripe.com/c/pay/${id}` : null });
+      if (url.endsWith("/v1/charges/ch_SyntheticBuyer")) return respond({ object:"charge",id:"ch_SyntheticBuyer",livemode:true,payment_intent:"pi_SyntheticBuyer",currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:999,refunded:true });
+      if (url.includes("/v1/checkout/sessions?payment_intent=pi_SyntheticBuyer")) return respond({ object:"list",url:"/v1/checkout/sessions",has_more:false,data:[session(BUYER_SESSION,BUYER,BUYER_OP,"complete","paid")] });
+      if (url.includes(`/${BUYER_SESSION}/line_items?`) || url.includes(`/${WAITING_SESSION}/line_items?`)) return respond(line(OLD_PRICE,999));
+      if (url.endsWith(`/${BUYER_SESSION}`)) return respond(session(BUYER_SESSION,BUYER,BUYER_OP,"complete","paid"));
+      if (url.endsWith(`/${WAITING_SESSION}`)) return respond(session(WAITING_SESSION,WAITING,WAITING_OP,"expired","unpaid"));
+      // A new checkout after the switch is created at the new Price.
+      assert(init?.method === "POST" && url === "https://api.stripe.com/v1/checkout/sessions");
+      const body = new URLSearchParams(init.body as string); assertEquals(body.get("line_items[0][price]"),NEW_PRICE);
+      return respond({ ...session(SESSION,body.get("client_reference_id")!,body.get("metadata[operation_id]")!,"open","unpaid",1500),line_items:line(NEW_PRICE,1500) });
+    }
+    // RevenueCat: BUYER's purchase is refunded; nobody else owns anything.
+    if (url.includes(`/customers/${BUYER}/purchases`)) return respond({ object:"list",next_page:null,items:refunded ? [{ object:"purchase",id:"purchase_buyer",customer_id:BUYER,environment:"production",
+      product_id:"product_rc",store:"stripe",status:"refunded",ownership:"purchased",purchased_at:Date.parse(created),revenue_in_usd:{ currency:"USD",gross:0 },entitlements:{ object:"list",next_page:null,items:[] } }] : [] });
+    if (url.includes("/purchases?")) return respond({ object:"list",next_page:null,items:[] });
+    throw new Error(`unexpected request ${url}`);
+  };
+  try { await run({ ledger,before,after,legacy,refunded: () => { refunded = true; } }); }
+  finally { globalThis.fetch = originalFetch; }
+}
+
+Deno.test("after a Price switch, a refund of a purchase made before 0030 deployed still settles", async () => {
+  await withLegacyCustomers(async ({ ledger,before,after,legacy,refunded }) => {
+    // Before the switch, any request served by the new code runs the adoption sweep once.
+    const old = await readProductionCheckoutRuntime(name => before[name],() => ledger.sql); assert(old);
+    assertEquals((await handleProductionCheckout(await requestAs(HOLDER),old,false)).status,200);
+    assertEquals(ledger.rows.get(BUYER_OP)!.configuration_hash,old.configurationHash);
+    assertEquals(ledger.adopted.has(old.configurationHash),true);
+    // The switch changes the legacy fingerprint: the old one no longer matches anything the server computes.
+    const webhook = await readProductionStripeWebhookRuntime(name => after[name],() => ledger.sql); assert(webhook);
+    assert(!webhook.checkout.acceptedConfigurationHashes!.includes(legacy));
+    refunded();
+    const response = await handleProductionStripeWebhook(await signedRefund(),webhook);
+    assertEquals(response.status,200);
+    assertEquals(ledger.rows.get(BUYER_OP)!.status,"refunded");
+  });
+});
+
+Deno.test("after a Price switch, a customer with an unresolved checkout from before 0030 can buy again", async () => {
+  await withLegacyCustomers(async ({ ledger,before,after }) => {
+    const old = await readProductionCheckoutRuntime(name => before[name],() => ledger.sql); assert(old);
+    assertEquals((await handleProductionCheckout(await requestAs(HOLDER),old,false)).status,200);
+    const switched = await readProductionCheckoutRuntime(name => after[name],() => ledger.sql); assert(switched);
+    // The first request resolves the old checkout (its Session expired unpaid), releasing the open slot...
+    const first = await handleProductionCheckout(await requestAs(WAITING),switched,false);
+    assertEquals(first.status,200);
+    assertEquals((await first.json()).status,"closed_unpaid");
+    assertEquals(ledger.rows.get(WAITING_OP)!.status,"closed_unpaid");
+    // ...and the next one opens a new checkout at the new Price.
+    const second = await (await handleProductionCheckout(await requestAs(WAITING),switched,false)).json();
+    assertEquals(second.checkout_url,CHECKOUT);
+    assert(second.operation_id !== WAITING_OP);
+    assertEquals(ledger.prices.get(second.operation_id),{ price_id:NEW_PRICE,amount_minor:1500,currency:"usd" });
+  });
+});
+
+Deno.test("the adoption sweep runs on an instance's first operation read, then at most every ten minutes; a failure is retried and never fails the request", async () => {
+  let now = 0, calls = 0, fail = true;
+  const sql = Object.assign(() => { calls++; return fail ? Promise.reject(new Error("unavailable")) : Promise.resolve([{ result:{ moved:0 } }]); },
+    { json:(value: unknown) => value }) as unknown as Parameters<typeof bindingAdopter>[0];
+  const adopt = bindingAdopter(sql,"a".repeat(64),"b".repeat(64),() => now);
+  await adopt(); await adopt();
+  assertEquals(calls,2); // A failure is never remembered.
+  fail = false;
+  await Promise.all([adopt(),adopt()]);
+  assertEquals(calls,3); // Concurrent first uses share one sweep.
+  now = 10 * 60_000 - 1; await adopt(); assertEquals(calls,3);
+  now = 10 * 60_000 + 1; await adopt(); assertEquals(calls,4);
 });

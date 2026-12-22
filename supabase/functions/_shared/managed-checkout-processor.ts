@@ -8,6 +8,9 @@ export interface ManagedCheckoutBilling {
   /** The Price NEW checkouts use, recorded on the operation by its creation claim. */
   readonly activePrice?: CheckoutPrice;
   verifyMerchant?(): Promise<boolean>;
+  /** The active Price as the provider reports it matches configuration. Checked before every creation
+   * claim, so a misconfigured amount refuses the checkout without spending the claim. */
+  verifyActivePrice?(): Promise<boolean>;
   createCheckout(operation: CheckoutOperation, creationStartedAtMs: number): Promise<CheckoutRecovery | { readonly status: "unavailable" }>;
   recoverCheckout(operation: CheckoutOperation, session: string): Promise<CheckoutRecovery>;
   recoverUnknownCheckout(operation: CheckoutOperation, startedAtMs: number): Promise<CheckoutRecovery>;

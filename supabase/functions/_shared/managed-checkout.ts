@@ -9,6 +9,12 @@
 // (production_checkout_prices), every check below compares a Session against that record, and a
 // replaced Price stays accepted while it is listed in retiredPriceIds. So the active Price can change
 // while Sessions are open, and a Session is only ever fulfilled at the active or a retired Price.
+// Before a creation claim, the route reads the active Price from Stripe (verifyActivePrice) and
+// refuses to claim unless its amount, currency, type, product and active flag match configuration,
+// so a wrong STRIPE_PRICE_AMOUNT_MINOR never spends an operation's one-way claim. A Session that is
+// provably this operation's but whose Price or amount disagrees with the operation's record is
+// never fulfilled; while unpaid it is expired and reported expired_unpaid, so the holder's single
+// open checkout is released (closed_unpaid) instead of staying recovery_required forever.
 // Managed parameters: https://docs.stripe.com/payments/managed-payments/update-checkout
 // Import contract: https://www.revenuecat.com/docs/web/integrations/stripe/track-external-purchases
 // Session managed_payments.enabled: official stripe-java Session at
@@ -120,7 +126,9 @@ function checkoutUrl(value: unknown, id: string): value is string {
   return typeof value === "string" && value.length <= 4096 &&
     new RegExp(`^https://checkout\\.stripe\\.com/[cg]/pay/${id}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$`).test(value);
 }
-function session(value: unknown, operation: CheckoutOperation, mode: CheckoutMode, id?: string): JsonObject | null {
+/** This operation's own Session (account mode, managed payments, holder and operation binding, usd),
+ * whatever its Price. Never enough to fulfil; `session` adds the recorded Price's amount. */
+function boundSession(value: unknown, operation: CheckoutOperation, mode: CheckoutMode, id?: string): JsonObject | null {
   const row = object(value);
   const metadata = object(row?.metadata);
   if (!row || typeof row.id !== "string" || !mode.sessionId.test(row.id) || (id !== undefined && row.id !== id) ||
@@ -128,9 +136,19 @@ function session(value: unknown, operation: CheckoutOperation, mode: CheckoutMod
     object(row.managed_payments)?.enabled !== true || row.client_reference_id !== operation.holderId ||
     metadata?.operation_id !== operation.operationId || row.currency !== "usd" ||
     !positiveAmount(row.amount_subtotal) || !positiveAmount(row.amount_total)) return null;
-  // The subtotal is bound to the exact Price line in lineItems; a recorded Price also fixes it here.
-  if (operation.price && row.amount_subtotal !== operation.price.amountMinor) return null;
   return row;
+}
+function session(value: unknown, operation: CheckoutOperation, mode: CheckoutMode, id?: string): JsonObject | null {
+  const row = boundSession(value, operation, mode, id);
+  // The subtotal is bound to the exact Price line in lineItems; a recorded Price also fixes it here.
+  if (!row || (operation.price && row.amount_subtotal !== operation.price.amountMinor)) return null;
+  return row;
+}
+/** A readable line-item list (the shape lineItems requires before it looks at the line). An unreadable
+ * list is a transient failure; a readable one that lineItems refuses is a definite Price mismatch. */
+function readableLines(value: unknown): boolean {
+  const list = object(value);
+  return list?.object === "list" && list.has_more === false && Array.isArray(list.data);
 }
 const accepted = (config: Readonly<ManagedCheckoutConfig>, priceId: unknown) =>
   typeof priceId === "string" && (priceId === config.priceId || config.retiredPriceIds.includes(priceId));
@@ -173,6 +191,7 @@ export class ManagedCheckout {
   private readonly timeoutMs: number;
   private readonly mode: CheckoutMode;
   private accountConfirmedUntil = Number.NEGATIVE_INFINITY;
+  private priceConfirmedUntil = Number.NEGATIVE_INFINITY;
 
   constructor(config: ManagedCheckoutConfig, private readonly fetcher: typeof fetch = fetch, timeoutMs = 8000,
     private readonly clock: () => number = () => performance.now()) {
@@ -257,10 +276,37 @@ export class ManagedCheckout {
 
   // `items` reuses a line-item list this request already read for ownership instead of reading it twice.
   private async readSession(operation: CheckoutOperation, id: string, accountVerified = false, deadline?: number, items?: unknown): Promise<{ readonly row: JsonObject; readonly price: JsonObject } | null> {
-    if (!accountVerified && !await this.accountMatches(deadline)) return null;
-    const row = session(await this.request(`${STRIPE}/${id}`, { headers: this.stripeHeaders() }, false, deadline), operation, this.mode, id);
-    const price = row && lineItems(items !== undefined ? items : await this.lineItems(id, deadline), this.config, row, operation.price);
-    return row && price ? { row, price } : null;
+    return (await this.inspectSession(operation, id, accountVerified, deadline, items)).read;
+  }
+
+  /** The verified Session, or, when it is provably this operation's own Session but its Price or amount
+   * disagrees with what this operation accepts, `mismatched` with the bound row (never fulfillable). */
+  private async inspectSession(operation: CheckoutOperation, id: string, accountVerified = false, deadline?: number, items?: unknown):
+    Promise<{ readonly read: { readonly row: JsonObject; readonly price: JsonObject } | null; readonly mismatched: JsonObject | null }> {
+    const none = { read: null, mismatched: null };
+    if (!accountVerified && !await this.accountMatches(deadline)) return none;
+    const bound = boundSession(await this.request(`${STRIPE}/${id}`, { headers: this.stripeHeaders() }, false, deadline), operation, this.mode, id);
+    if (!bound) return none;
+    const row = session(bound, operation, this.mode, id);
+    const list = items !== undefined ? items : await this.lineItems(id, deadline);
+    const price = row && lineItems(list, this.config, row, operation.price);
+    if (row && price) return { read: { row, price }, mismatched: null };
+    // A wrong recorded amount is visible on the Session itself; a wrong line only on a readable list.
+    return { read: null, mismatched: !row || readableLines(list) ? bound : null };
+  }
+
+  /** A Session this server will never fulfil (Price or amount mismatch). Unpaid, it is closed: an open
+   * one is expired first, so no payment can follow, and the operation releases the holder's single
+   * open checkout. Paid or pending stays unknown for an operator: never granted, never closed. */
+  private async closeMismatched(row: JsonObject, operation: CheckoutOperation, deadline: number): Promise<CheckoutRecovery> {
+    const id = row.id as string;
+    const expired = (value: JsonObject | null) => value?.status === "expired" && value.payment_status === "unpaid";
+    if (expired(row)) return { status: "recovered", sessionId: id, paymentState: "expired_unpaid" };
+    if (row.status !== "open" || row.payment_status !== "unpaid") return { status: "unknown", sessionId: id };
+    // https://docs.stripe.com/api/checkout/sessions/expire: only an open Session can be expired, after
+    // which it cannot be paid. This never creates a Session or a payment.
+    const reply = boundSession(await this.request(`${STRIPE}/${id}/expire`, { method: "POST", headers: this.stripeHeaders() }, false, deadline), operation, this.mode, id);
+    return expired(reply) ? { status: "recovered", sessionId: id, paymentState: "expired_unpaid" } : { status: "unknown", sessionId: id };
   }
 
   /** One GET of the Session's line items. Decides only whether a webhook Session can be Still's;
@@ -272,6 +318,29 @@ export class ManagedCheckout {
 
   // Check only our configured merchant. Never send a customer or operation.
   verifyMerchant(): Promise<boolean> { return this.accountMatches(); }
+
+  /**
+   * The active Price as Stripe reports it (https://docs.stripe.com/api/prices/retrieve) matches
+   * configuration: active, live mode, one-time, usd, Still's product and exactly the configured amount.
+   * The route calls this before the one-way creation claim, so a wrong STRIPE_PRICE_AMOUNT_MINOR (or a
+   * Price ID of another product, currency or type) refuses the checkout without recording anything.
+   * The configured amount is compared, not taken from this read: two independent sources must agree,
+   * and the browser label is checked against the same configured amount. A match is reused for ten
+   * minutes like the account check (a Stripe Price's amount never changes); a failure never is.
+   */
+  async verifyActivePrice(deadline?: number): Promise<boolean> {
+    if (this.clock() < this.priceConfirmedUntil) return true;
+    const price = object(await this.request(`https://api.stripe.com/v1/prices/${this.config.priceId}`, { headers: this.stripeHeaders() }, false, deadline));
+    const product = typeof price?.product === "string" ? price.product : object(price?.product)?.id;
+    const failed = !price || price.object !== "price" || price.id !== this.config.priceId ? "unreadable" :
+      price.active !== true ? "inactive" : price.livemode !== this.mode.live ? "livemode" :
+      price.type !== "one_time" || price.recurring !== null ? "not_one_time" : price.currency !== "usd" ? "currency" :
+      product !== this.config.productId ? "product" : price.unit_amount !== this.config.priceAmountMinor ? "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR" : null;
+    if (failed === null) { this.priceConfirmedUntil = this.clock() + ACCOUNT_CHECK_REUSE_MS; return true; }
+    // A fixed reason only: no Price ID, amount or provider body.
+    if (failed !== "unreadable") console.error("checkout refused: the active Stripe Price does not match configuration", { reason: failed });
+    return false;
+  }
 
   private async accountMatches(deadline?: number): Promise<boolean> {
     if (this.clock() < this.accountConfirmedUntil) return true;
@@ -297,8 +366,10 @@ export class ManagedCheckout {
   async recoverCheckout(operation: CheckoutOperation, boundSessionId: string): Promise<CheckoutRecovery> {
     if (!binding(operation) || !this.mode.sessionId.test(boundSessionId)) return { status: "unknown" };
     const frozen = freeze(operation);
-    const read = await this.readSession(frozen, boundSessionId, false, performance.now() + this.timeoutMs);
-    return read ? this.recovery(read.row) : { status: "unknown", sessionId: boundSessionId };
+    const deadline = performance.now() + this.timeoutMs;
+    const { read, mismatched } = await this.inspectSession(frozen, boundSessionId, false, deadline);
+    if (read) return this.recovery(read.row);
+    return mismatched ? this.closeMismatched(mismatched, frozen, deadline) : { status: "unknown", sessionId: boundSessionId };
   }
 
   async recoverUnknownCheckout(operation: CheckoutOperation, creationStartedAtMs: number): Promise<CheckoutRecovery> {
@@ -334,8 +405,9 @@ export class ManagedCheckout {
       if (matches.length > 1 || (list.has_more && (list.data.length === 0 || page === 3))) return { status: "unknown" };
       if (!list.has_more) {
         if (matches.length !== 1) return { status: "unknown" };
-        const read = await this.readSession(frozen, matches[0]!, true, deadline);
-        return read ? this.recovery(read.row) : { status: "unknown", sessionId: matches[0]! };
+        const { read, mismatched } = await this.inspectSession(frozen, matches[0]!, true, deadline);
+        if (read) return this.recovery(read.row);
+        return mismatched ? this.closeMismatched(mismatched, frozen, deadline) : { status: "unknown", sessionId: matches[0]! };
       }
     }
     return { status: "unknown" };
@@ -408,21 +480,24 @@ export class ManagedCheckout {
     // existing Session still reads it back (readSession).
     body.append("expand[]", "line_items");
     body.append("expand[]", "line_items.data.price.product");
-    const created = session(await this.request(STRIPE, { method: "POST", headers: {
+    const reply = boundSession(await this.request(STRIPE, { method: "POST", headers: {
       ...this.stripeHeaders(), "Content-Type": "application/x-www-form-urlencoded",
       "Idempotency-Key": `${this.mode.idempotency}${frozen.operationId}`,
     }, body }), frozen, this.mode);
     // Once POST is dispatched, rejection/timeout cannot prove Stripe did not create
     // a Session. Keep the operation claimed, including its verified ID when known.
-    if (!created) return { status: "unknown" };
+    if (!reply) return { status: "unknown" };
+    const created = session(reply, frozen, this.mode);
     // Same strict line-item check as a read-back: exactly Still's one product at the active Price and
     // its configured amount. Only a reply that omits the expanded list falls back to one line-item read.
-    const items = object(created.line_items) ? created.line_items : await this.lineItems(created.id as string);
-    // Retain a verified provider ID after a lost POST acknowledgement. The caller
-    // persists it on the same frozen operation; recovery never authorizes access,
+    const items = object(reply.line_items) ? reply.line_items : await this.lineItems(reply.id as string);
+    if (created && lineItems(items, this.config, created, price)) return this.recovery(created);
+    // A Session at another amount than configured (the pre-claim Price check normally prevents this) is
+    // never handed to the customer: it is expired and the operation closes unpaid. Otherwise retain the
+    // verified provider ID after a lost POST acknowledgement; recovery never authorizes access,
     // releases an unknown operation or chooses a fresh idempotency key.
-    if (!lineItems(items, this.config, created, price)) return { status: "unknown", sessionId: created.id as string };
-    return this.recovery(created);
+    if (!created || readableLines(items)) return this.closeMismatched(reply, frozen, performance.now() + this.timeoutMs);
+    return { status: "unknown", sessionId: reply.id as string };
   }
 
   // A successful import is only a tracking acknowledgement. The caller must independently

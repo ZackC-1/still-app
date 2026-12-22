@@ -14,7 +14,7 @@ import { PgAccessRightStore } from "./pg-access-store.ts";
 import { HttpRevenueCatAccessClient, type AccessProductMapping } from "./revenuecat-access.ts";
 import { ManagedCheckout, STRIPE_API_VERSION } from "./managed-checkout.ts";
 import { readManagedCheckoutBindings } from "./managed-checkout-config.ts";
-import { PgPurchaseOperationStore } from "./purchase-operation-store.ts";
+import { adoptProductionCheckoutBinding, PgPurchaseOperationStore, type PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 
 // The configuration every checkout operation is bound to (operation configuration_hash). Order and
@@ -53,10 +53,46 @@ export async function productionConfigurationHash(values: Readonly<Record<string
 }
 
 /** The fingerprint operations created before this change carry, computed from the CURRENT values. It
- * matches only while none of those values (the Price included) has changed since. */
+ * matches only while none of those values (the Price included) has changed since. The runtime moves
+ * such operations to the current fingerprint while it still matches (bindingAdopter), and the
+ * purchase-secrets rotation refuses a Price switch until no operation is left on an unadopted one. */
 export async function legacyProductionConfigurationHash(values: Readonly<Record<string,string>>): Promise<string> {
   const legacy = Object.fromEntries(LEGACY_INPUTS.map(name => [name, values[name] ?? ""]));
   return await sha256Hex(["still-production-checkout-binding-v1","production",STRIPE_API_VERSION,LEGACY_FINGERPRINT_AMOUNT,legacy]);
+}
+
+// How often one function instance repeats the adoption sweep. It also runs on the instance's first
+// operation read or prepare, so an operation the old code wrote during the deploy is picked up soon.
+const ADOPTION_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * Runs the adoption sweep (production_adopt_checkout_binding) before an operation is read or prepared:
+ * on the instance's first use and then at most every ten minutes. A failed sweep is retried on the next
+ * use and never fails the request: until it succeeds both fingerprints stay accepted, exactly as before.
+ */
+export function bindingAdopter(sql: ReturnType<typeof postgres>, current: string, legacy: string,
+  clock: () => number = () => performance.now()): () => Promise<void> {
+  let due = Number.NEGATIVE_INFINITY;
+  let running: Promise<void> | null = null;
+  return () => {
+    if (clock() < due) return Promise.resolve();
+    running ??= adoptProductionCheckoutBinding(sql,current,legacy)
+      .then(() => { due = clock() + ADOPTION_INTERVAL_MS; }, () => {})
+      .finally(() => { running = null; });
+    return running;
+  };
+}
+
+/** The operation store with the adoption sweep run before every read and prepare. */
+function adopting<E extends "production">(store: PurchaseOperationStore<E>, adopt: () => Promise<void>): PurchaseOperationStore<E> {
+  return {
+    prepare: async (...args) => { await adopt(); return await store.prepare(...args); },
+    read: async (...args) => { await adopt(); return await store.read(...args); },
+    claimCreation: (...args) => store.claimCreation(...args),
+    bindSession: (...args) => store.bindSession(...args),
+    recordStatus: (...args) => store.recordStatus(...args),
+    recordDeletedAccountRefund: (...args) => store.recordDeletedAccountRefund(...args),
+  };
 }
 
 /** Fixed live namespace. Incomplete configuration cannot fall back to QA or the legacy link. */
@@ -85,8 +121,9 @@ export async function readProductionCheckoutConfig(read: (name: string) => strin
     const configurationHash = await productionConfigurationHash(values,bindings.mappings);
     // New operations carry the new fingerprint; operations created before this change keep resolving
     // while their legacy fingerprint still matches the current configuration.
-    const acceptedConfigurationHashes = Object.freeze([configurationHash,await legacyProductionConfigurationHash(values)]);
-    return Object.freeze({ ...bindings,apple,configurationHash,acceptedConfigurationHashes });
+    const legacyConfigurationHash = await legacyProductionConfigurationHash(values);
+    const acceptedConfigurationHashes = Object.freeze([configurationHash,legacyConfigurationHash]);
+    return Object.freeze({ ...bindings,apple,configurationHash,legacyConfigurationHash,acceptedConfigurationHashes });
   } catch { return null; }
 }
 
@@ -97,6 +134,7 @@ export async function readProductionCheckoutRuntime(read: (name: string) => stri
   const sql = createSql(config.apple.writerDbUrl);
   const limiter = new PgRateLimiter(sql);
   const appleStore = new PgAppleAccessStore(sql,"production");
+  const adopt = bindingAdopter(sql,config.configurationHash,config.legacyConfigurationHash);
   const apple = await createAppleFulfillmentRuntimeFromConfig(config.apple,{ limiter,createStore: () => appleStore });
   if (!apple.accounts || !apple.access || apple.access.signer.environment !== "production") return null;
   // Optional analytics configuration is deliberately outside the payment configuration hash.
@@ -105,8 +143,8 @@ export async function readProductionCheckoutRuntime(read: (name: string) => stri
     ? bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key)))) : null;
   return { jwtSecret: apple.jwtSecret,jwksUrl: apple.jwksUrl,expected: apple.expected,accounts: apple.accounts,limiter,
     environment: "production",configurationHash: config.configurationHash,acceptedConfigurationHashes: config.acceptedConfigurationHashes,
-    operationStore: (admission,analytics) => new PgPurchaseOperationStore(sql,"production",admission,
-      analyticsDigest && analytics?.projectKeySha256 === analyticsDigest ? analytics.originProof : undefined),
+    operationStore: (admission,analytics) => adopting(new PgPurchaseOperationStore(sql,"production",admission,
+      analyticsDigest && analytics?.projectKeySha256 === analyticsDigest ? analytics.originProof : undefined),adopt),
     billing: new ManagedCheckout(config.billing),
     // Stopped sales blocks new SQL admission, not fulfilment of already-paid purchases.
     // Confirmed Auth, canonical provider evidence and SQL observations still fence every proof.
