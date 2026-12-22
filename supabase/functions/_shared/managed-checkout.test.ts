@@ -5,7 +5,7 @@ const OP = { operationId: "22222222-2222-2222-2222-222222222222", holderId: "111
 const ID = "cs_live_Fixture123";
 const CONFIG: ManagedCheckoutConfig = {
   environment: "production", stripeSecretKey: "sk_live_SyntheticSecret123", stripeAccountId: "acct_Fixture",
-  priceId: "price_Fixture", productId: "prod_Fixture", revenueCatStripePublicKey: "syntheticStripePublic123",
+  priceId: "price_Fixture", priceAmountMinor: 999, retiredPriceIds: [], productId: "prod_Fixture", revenueCatStripePublicKey: "syntheticStripePublic123",
   successUrl: "https://stillapp.fit/checkout/success", cancelUrl: "https://stillapp.fit/checkout/cancel",
 };
 type Payload = Record<string, unknown>;
@@ -92,7 +92,7 @@ Deno.test("production unknown-session recovery is read-only and rejects sandbox 
 
 Deno.test("production refunds require canonical live binding and never import a refunded receipt", async () => {
   const { client, calls, started } = fixture({ paid: true, refund: true });
-  assertEquals(await client.readChargeRefund("ch_Fixture"), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: "pi_Fixture", createdAtMs: Math.floor(started / 1000) * 1000 });
+  assertEquals(await client.readChargeRefund("ch_Fixture"), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: "pi_Fixture", createdAtMs: Math.floor(started / 1000) * 1000, priceId: CONFIG.priceId, amountMinor: 999 });
   assertEquals(await client.trackCompletedPurchase(OP, ID), { status: "unavailable" });
   assertEquals(calls.some(call => call.url.includes("revenuecat.com")), false);
   for (const kind of ["charge", "session", "price", "product"]) {
@@ -177,4 +177,98 @@ Deno.test("a successful account check is reused for ten minutes by one instance;
   assertEquals(await client.createCheckout(OP, Date.now()), { status: "unavailable" });
   assertEquals(accountReads(), 4); // Looked again after the window, and a mismatch is refused.
   assertEquals(new ManagedCheckout(CONFIG, fetcher) instanceof ManagedCheckout, true); // Default clock.
+});
+
+// ── Price switches: each operation is checked against its own recorded Price ──────────────────────
+
+const OLD = "price_SyntheticOld", NEW = "price_SyntheticNew";
+// After the switch: NEW is active at a higher synthetic amount and OLD is retired.
+const SWITCHED: ManagedCheckoutConfig = { ...CONFIG, priceId: NEW, priceAmountMinor: 1500, retiredPriceIds: [OLD] };
+function priced(config: ManagedCheckoutConfig, line: { price: string; amount: number }, paid = true, refund = false) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const started = Date.now();
+  const session = { object: "checkout.session", id: ID, livemode: true, mode: "payment", managed_payments: { enabled: true },
+    client_reference_id: OP.holderId, metadata: { operation_id: OP.operationId }, currency: "usd", amount_subtotal: line.amount, amount_total: line.amount,
+    payment_intent: "pi_Fixture", created: Math.floor(started / 1000), status: paid ? "complete" : "open",
+    payment_status: paid ? "paid" : "unpaid", url: paid ? null : `https://checkout.stripe.com/c/pay/${ID}` };
+  const items = { object: "list", has_more: false, data: [{ object: "item", quantity: 1, currency: "usd", amount_subtotal: line.amount, amount_total: line.amount,
+    price: { object: "price", id: line.price, currency: "usd", unit_amount: line.amount, type: "one_time", recurring: null, livemode: true,
+      product: { object: "product", id: config.productId, livemode: true } } }] };
+  const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
+    const target = String(url);
+    calls.push({ url: target, init });
+    const payload = target.endsWith("/account") ? { object: "account", id: config.stripeAccountId } :
+      target.includes("/line_items?") ? items : init.method === "POST" && target.includes("stripe.com") ? { ...session, line_items: items } :
+      target.includes("/payment_intents/") ? { object: "payment_intent", id: "pi_Fixture", livemode: true, currency: "usd", amount: line.amount, status: "succeeded", latest_charge: "ch_Fixture" } :
+      target.includes("/charges/") ? { object: "charge", id: "ch_Fixture", livemode: true, currency: "usd", amount: line.amount, status: "succeeded", paid: true,
+        payment_intent: "pi_Fixture", amount_refunded: refund ? line.amount : 0, refunded: refund } :
+      target.includes("/sessions?") ? { object: "list", url: "/v1/checkout/sessions", has_more: false, data: [session] } :
+      target.includes("revenuecat.com") ? {} : session;
+    return Promise.resolve(new Response(JSON.stringify(payload)));
+  }) as typeof fetch;
+  return { client: new ManagedCheckout(config, fetcher), calls, started };
+}
+const at = (priceId: string, amountMinor: number) => ({ ...OP, price: { priceId, amountMinor, currency: "usd" as const } });
+
+Deno.test("a checkout opened at the old Price completes after the switch, checked against its own recorded Price", async () => {
+  const opened = at(OLD, 999);
+  const f = priced(SWITCHED, { price: OLD, amount: 999 });
+  assertEquals(await f.client.recoverCheckout(opened, ID), { status: "recovered", sessionId: ID, paymentState: "paid" });
+  assertEquals(await f.client.recoverUnknownCheckout(opened, f.started), { status: "recovered", sessionId: ID, paymentState: "paid" });
+  assertEquals(await f.client.trackCompletedPurchase(opened, ID), { status: "tracked" });
+  assertEquals(f.calls.filter(call => call.url.includes("revenuecat.com")).length, 1);
+  // Before Prices were recorded (price null), a retired Price is accepted at its own unit amount.
+  assertEquals(await priced(SWITCHED, { price: OLD, amount: 999 }).client.recoverCheckout({ ...OP, price: null }, ID), { status: "recovered", sessionId: ID, paymentState: "paid" });
+  assertEquals(await priced(SWITCHED, { price: OLD, amount: 999 }).client.readSessionOwnership(ID), "still");
+});
+
+Deno.test("a Session at a Price that is neither active nor retired is never fulfilled", async () => {
+  for (const operation of [at("price_SyntheticUnknown", 999), { ...OP, price: null }, OP]) {
+    const f = priced(SWITCHED, { price: "price_SyntheticUnknown", amount: 999 });
+    assertEquals(await f.client.recoverCheckout(operation, ID), { status: "unknown", sessionId: ID });
+    assertEquals(await f.client.trackCompletedPurchase(operation, ID), { status: "unavailable" });
+    assertEquals(f.calls.some(call => call.url.includes("revenuecat.com")), false);
+  }
+  // Once a Price is dropped from the retired list (which the deploy guard forbids) it is refused too.
+  const dropped = priced({ ...SWITCHED, retiredPriceIds: [] }, { price: OLD, amount: 999 });
+  assertEquals(await dropped.client.recoverCheckout(at(OLD, 999), ID), { status: "unknown", sessionId: ID });
+});
+
+Deno.test("a Session must carry exactly the Price and amount recorded on its operation", async () => {
+  // Recorded NEW, but the Session carries OLD (or NEW at another amount): refused.
+  for (const line of [{ price: OLD, amount: 999 }, { price: NEW, amount: 999 }]) {
+    const f = priced(SWITCHED, line);
+    assertEquals(await f.client.recoverCheckout(at(NEW, 1500), ID), { status: "unknown", sessionId: ID });
+    assertEquals(await f.client.trackCompletedPurchase(at(NEW, 1500), ID), { status: "unavailable" });
+  }
+  assertEquals(await priced(SWITCHED, { price: OLD, amount: 999 }).client.recoverCheckout(at(OLD, 1000), ID), { status: "unknown", sessionId: ID });
+});
+
+Deno.test("a new checkout uses the active Price, and a Price whose Stripe amount differs from configuration is caught before payment", async () => {
+  const f = priced(SWITCHED, { price: NEW, amount: 1500 }, false);
+  assertEquals(await f.client.createCheckout(at(NEW, 1500), Date.now()), { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+  assertEquals((f.calls.find(call => call.init.method === "POST")!.init.body as URLSearchParams).get("line_items[0][price]"), NEW);
+  assertEquals(f.client.activePrice, { priceId: NEW, amountMinor: 1500, currency: "usd" });
+  // Configured 1500 but the Stripe Price charges 999: no checkout URL is returned.
+  const mismatch = priced(SWITCHED, { price: NEW, amount: 999 }, false);
+  assertEquals(await mismatch.client.createCheckout(at(NEW, 1500), Date.now()), { status: "unknown" });
+  // A recorded Price other than the active one is refused before any provider request.
+  const stale = priced(SWITCHED, { price: OLD, amount: 999 }, false);
+  assertEquals(await stale.client.createCheckout(at(OLD, 999), Date.now()), { status: "unavailable" });
+  assertEquals(stale.calls.length, 0);
+});
+
+Deno.test("a refund of a retired-Price purchase is read with that Price, for comparison with the operation", async () => {
+  const f = priced(SWITCHED, { price: OLD, amount: 999 }, true, true);
+  const refund = await f.client.readChargeRefund("ch_Fixture");
+  assertEquals(refund.status === "full_refund" && [refund.priceId, refund.amountMinor], [OLD, 999]);
+  assertEquals(await priced(SWITCHED, { price: "price_SyntheticUnknown", amount: 999 }, true, true).client.readChargeRefund("ch_Fixture"), { status: "unknown" });
+});
+
+Deno.test("price configuration is validated: amount bounds and distinct retired prices that exclude the active one", () => {
+  for (const patch of [{ priceAmountMinor: 0 }, { priceAmountMinor: 9.99 }, { priceAmountMinor: 100_000_001 }, { priceAmountMinor: undefined },
+    { retiredPriceIds: [NEW] }, { retiredPriceIds: [OLD, OLD] }, { retiredPriceIds: ["prod_Wrong"] }, { retiredPriceIds: undefined },
+    { retiredPriceIds: Array.from({ length: 33 }, (_, i) => `price_R${i}`) }]) {
+    assertThrows(() => new ManagedCheckout({ ...SWITCHED, ...patch } as ManagedCheckoutConfig));
+  }
 });

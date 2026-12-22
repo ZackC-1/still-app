@@ -11,18 +11,53 @@ import { createAppleAccessVerifier } from "./apple-access.ts";
 import { PgAppleAccessStore } from "./apple-access-store.ts";
 import { VerifiedAppleAccountRefresher } from "./apple-account-access.ts";
 import { PgAccessRightStore } from "./pg-access-store.ts";
-import { HttpRevenueCatAccessClient } from "./revenuecat-access.ts";
+import { HttpRevenueCatAccessClient, type AccessProductMapping } from "./revenuecat-access.ts";
 import { ManagedCheckout, STRIPE_API_VERSION } from "./managed-checkout.ts";
 import { readManagedCheckoutBindings } from "./managed-checkout-config.ts";
 import { PgPurchaseOperationStore } from "./purchase-operation-store.ts";
 import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 
-const INPUTS = ["STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRODUCT_ID",
+// The configuration every checkout operation is bound to (operation configuration_hash). Order and
+// membership of LEGACY_INPUTS are frozen: they reproduce the fingerprint operations carried before
+// prices were recorded per operation, so those operations stay resolvable after this code deploys.
+const LEGACY_INPUTS = ["STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRODUCT_ID",
   "REVENUECAT_STRIPE_PUBLIC_API_KEY", "WEB_RETURN_ORIGIN", "WEB_RETURN_PATHS_JSON", "REVENUECAT_PROJECT_ID",
   "REVENUECAT_ACCESS_SECRET_API_KEY", "ACCESS_PROVIDER_PRODUCTS_JSON", "ACCESS_PROOF_ENVIRONMENT", "ACCESS_PROOF_KEY_ID",
   "ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64", "ACCESS_PROOF_PUBLIC_KEY_HEX", "ACCESS_APPLE_PRODUCTS_JSON",
   "APP_STORE_SERVER_PRIVATE_KEY", "APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_ISSUER_ID", "ENTITLEMENT_WRITER_DB_URL",
   "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_SECRET"] as const;
+// The legacy fingerprint also hashed the then-fixed amount. It is a historical hash input only; the
+// amount a checkout charges now comes from STRIPE_PRICE_AMOUNT_MINOR.
+const LEGACY_FINGERPRINT_AMOUNT = 999;
+/** Price settings. They are outside the configuration fingerprint, because each operation records its
+ * own Price: switching the active Price must not strand checkouts that are already open. */
+export const PRICE_INPUTS = ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS"] as const;
+const INPUTS = [...LEGACY_INPUTS, "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS"] as const;
+
+async function sha256Hex(parts: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(parts));
+  const digest = await crypto.subtle.digest("SHA-256",bytes);
+  bytes.fill(0);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+/** Fingerprint of everything except the Price settings. The provider mapping list contributes only its
+ * non-Stripe entries (canonically ordered): a Price switch adds a Stripe entry and must not change it. */
+export async function productionConfigurationHash(values: Readonly<Record<string,string>>, mappings: readonly AccessProductMapping[]): Promise<string> {
+  const fixed = Object.fromEntries(LEGACY_INPUTS.filter(name => !(PRICE_INPUTS as readonly string[]).includes(name) && name !== "ACCESS_PROVIDER_PRODUCTS_JSON")
+    .map(name => [name, values[name] ?? ""]));
+  const nonStripe = mappings.filter(mapping => mapping.store !== "stripe")
+    .map(mapping => [mapping.product_id, mapping.app_id, mapping.store, mapping.store_identifier, mapping.entitlement_lookup_key])
+    .sort((a, b) => a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0);
+  return await sha256Hex(["still-production-checkout-binding-v2","production",STRIPE_API_VERSION,fixed,nonStripe]);
+}
+
+/** The fingerprint operations created before this change carry, computed from the CURRENT values. It
+ * matches only while none of those values (the Price included) has changed since. */
+export async function legacyProductionConfigurationHash(values: Readonly<Record<string,string>>): Promise<string> {
+  const legacy = Object.fromEntries(LEGACY_INPUTS.map(name => [name, values[name] ?? ""]));
+  return await sha256Hex(["still-production-checkout-binding-v1","production",STRIPE_API_VERSION,LEGACY_FINGERPRINT_AMOUNT,legacy]);
+}
 
 /** Fixed live namespace. Incomplete configuration cannot fall back to QA or the legacy link. */
 export async function readProductionCheckoutConfig(read: (name: string) => string | undefined) {
@@ -47,10 +82,11 @@ export async function readProductionCheckoutConfig(read: (name: string) => strin
     if (!await createAccessSigner({ ...apple.signer,environment: "production" }) ||
       !createAppleAccessVerifier({ ...apple.apple,environment: "production" })) return null;
     await importPKCS8(apple.apple.apiPrivateKey!,"ES256");
-    const bytes = new TextEncoder().encode(JSON.stringify(["still-production-checkout-binding-v1","production",STRIPE_API_VERSION,999,values]));
-    const digest = await crypto.subtle.digest("SHA-256",bytes);
-    bytes.fill(0);
-    return Object.freeze({ ...bindings,apple,configurationHash: bytesToHex(new Uint8Array(digest)) });
+    const configurationHash = await productionConfigurationHash(values,bindings.mappings);
+    // New operations carry the new fingerprint; operations created before this change keep resolving
+    // while their legacy fingerprint still matches the current configuration.
+    const acceptedConfigurationHashes = Object.freeze([configurationHash,await legacyProductionConfigurationHash(values)]);
+    return Object.freeze({ ...bindings,apple,configurationHash,acceptedConfigurationHashes });
   } catch { return null; }
 }
 
@@ -68,7 +104,7 @@ export async function readProductionCheckoutRuntime(read: (name: string) => stri
   const analyticsDigest = key && read("ANALYTICS_SUBJECTS_ENABLED") === "true"
     ? bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key)))) : null;
   return { jwtSecret: apple.jwtSecret,jwksUrl: apple.jwksUrl,expected: apple.expected,accounts: apple.accounts,limiter,
-    environment: "production",configurationHash: config.configurationHash,
+    environment: "production",configurationHash: config.configurationHash,acceptedConfigurationHashes: config.acceptedConfigurationHashes,
     operationStore: (admission,analytics) => new PgPurchaseOperationStore(sql,"production",admission,
       analyticsDigest && analytics?.projectKeySha256 === analyticsDigest ? analytics.originProof : undefined),
     billing: new ManagedCheckout(config.billing),

@@ -72,7 +72,7 @@ function setup() {
         confirm: () => { throw Error("must not confirm positive"); },
       },
     } }, ownership: { readSessionOwnership: () => Promise.resolve("still" as const) }, refunds: { readChargeRefund: (id) => { assertEquals(id,CHARGE); state.refunds++; return Promise.resolve({
-      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000 }); } } };
+      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000,priceId: "price_Fixture",amountMinor: 999 }); } } };
   return { state,deps };
 }
 Deno.test("production webhook requires real raw signature and live event before any work", async () => {
@@ -188,7 +188,7 @@ function stripe(o: StripeFixture = {}) {
           livemode: true, product: { object: "product", id: o.product ?? "prod_OtherProduct", livemode: true } } }] }));
     return Promise.resolve(o.sessionRead === "fail" ? new Response("{}", { status: 503 }) : Response.json(session));
   }) as typeof fetch;
-  const adapter = new ManagedCheckout({ environment: "production", stripeSecretKey: "rk_live_SyntheticSecret123", priceId: STILL_PRICE, productId: STILL_PRODUCT,
+  const adapter = new ManagedCheckout({ environment: "production", stripeSecretKey: "rk_live_SyntheticSecret123", priceId: STILL_PRICE, priceAmountMinor: 999, retiredPriceIds: [], productId: STILL_PRODUCT,
     stripeAccountId: "acct_Fixture", revenueCatStripePublicKey: "syntheticPublic", successUrl: "https://stillapp.fit/success", cancelUrl: "https://stillapp.fit/cancel" }, fetcher);
   return { adapter, calls };
 }
@@ -272,4 +272,38 @@ Deno.test("production unsigned or malformed foreign payloads stay 400 with no pr
     assertEquals((await handleProductionStripeWebhook(await request(value), c.deps)).status, 400);
     assertEquals(c.calls, []); untouched(c.state, c.calls);
   }
+});
+
+// ── Price switches and the move to per-operation Prices ─────────────────────────────────────────
+
+Deno.test("an operation carrying the legacy fingerprint is still processed while it matches the current values", async () => {
+  const LEGACY = "e".repeat(64);
+  const s=setup(); Object.assign(s.state.row,{ configuration_hash:LEGACY });
+  assertEquals((await handleProductionStripeWebhook(await request(),s.deps)).status,502);
+  assertEquals(s.state.imports,0);
+  const t=setup(); Object.assign(t.state.row,{ configuration_hash:LEGACY });
+  Object.assign(t.deps.checkout,{ acceptedConfigurationHashes:[HASH,LEGACY] });
+  assertEquals((await handleProductionStripeWebhook(await request(),t.deps)).status,200);
+  assertEquals([t.state.imports,t.state.row.status],[1,"imported"]);
+});
+
+Deno.test("the webhook verifies a Session against the operation's recorded Price, and a refund must match it", async () => {
+  const recorded = { priceId:"price_Fixture",amountMinor:999,currency:"usd" as const };
+  const s=setup(); Object.assign(s.state.row,{ price:recorded });
+  const seen: unknown[] = [];
+  const recover = s.deps.checkout.billing.recoverCheckout;
+  s.deps.checkout.billing.recoverCheckout = (operation, session) => { seen.push(operation.price); return recover(operation, session); };
+  assertEquals((await handleProductionStripeWebhook(await request(),s.deps)).status,200);
+  assertEquals(seen,[recorded]);
+  // A refunded Session whose Price or amount differs from the recorded one is never settled silently.
+  for (const patch of [{ priceId:"price_Other" },{ amountMinor:1500 }]) {
+    const r=setup(); Object.assign(r.state.row,{ price:recorded });
+    const read = r.deps.refunds.readChargeRefund;
+    Object.assign(r.deps,{ refunds:{ readChargeRefund: async (id: string) => ({ ...await read(id),...patch }) } });
+    assertEquals((await handleProductionStripeWebhook(await request(event("charge.refunded")),r.deps)).status,502);
+    assertEquals(r.state.mutations,[]);
+  }
+  const ok=setup(); Object.assign(ok.state.row,{ price:recorded });
+  assertEquals((await handleProductionStripeWebhook(await request(event("charge.refunded")),ok.deps)).status,200);
+  assertEquals(ok.state.row.status,"refunded");
 });

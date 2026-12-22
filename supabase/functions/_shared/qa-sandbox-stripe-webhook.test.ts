@@ -81,7 +81,7 @@ function setup() {
         confirm: () => { throw Error("must not confirm positive"); },
       },
     } }, ownership: { readSessionOwnership: () => Promise.resolve("still" as const) }, refunds: { readChargeRefund: (id) => { assertEquals(id,CHARGE); state.refunds++; return Promise.resolve({
-      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000 }); } } };
+      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000,priceId: "price_Fixture",amountMinor: 999 }); } } };
   return { state,deps };
 }
 Deno.test("real HMAC raw signature accepts exact bytes, no JWT and rotating multiple v1", async () => {
@@ -245,7 +245,7 @@ Deno.test("signed refund composes actual managed Charge readback and RC negative
         environment: "sandbox",purchased_at: CREATED*1000,store: "stripe",ownership: "purchased",status: "refunded",revenue_in_usd: null }] } : session;
     return Promise.resolve(Response.json(payload));
   }) as typeof fetch;
-  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly",priceId: "price_Fixture",productId: "prod_Fixture",stripeAccountId: "acct_Fixture",
+  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly",priceId: "price_Fixture",priceAmountMinor: 999,retiredPriceIds: [],productId: "prod_Fixture",stripeAccountId: "acct_Fixture",
     revenueCatStripePublicKey: "syntheticPublic",successUrl: "https://stillapp.fit/qa/success",cancelUrl: "https://stillapp.fit/qa/cancel" },fetcher);
   // Actual provider parser, not a canned verified/negative result.
   const rpcCalls: string[] = [];
@@ -341,7 +341,7 @@ function stripe(o: StripeFixture = {}) {
           livemode: false, product: { object: "product", id: o.product ?? "prod_OtherProduct", livemode: false } } }] }));
     return Promise.resolve(o.sessionRead === "fail" ? new Response("{}", { status: 503 }) : Response.json(session));
   }) as typeof fetch;
-  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly", priceId: STILL_PRICE, productId: STILL_PRODUCT, stripeAccountId: "acct_Fixture",
+  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly", priceId: STILL_PRICE, priceAmountMinor: 999, retiredPriceIds: [], productId: STILL_PRODUCT, stripeAccountId: "acct_Fixture",
     revenueCatStripePublicKey: "syntheticPublic", successUrl: "https://stillapp.fit/qa/success", cancelUrl: "https://stillapp.fit/qa/cancel" }, fetcher);
   return { adapter, calls };
 }

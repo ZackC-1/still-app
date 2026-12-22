@@ -4,7 +4,7 @@ import { QA_STRIPE_API_VERSION, QaSandboxManagedCheckout, type QaManagedCheckout
 const OP = { operationId: "22222222-2222-2222-2222-222222222222", holderId: "11111111-1111-1111-1111-111111111111" };
 const ID = "cs_test_Fixture123";
 const CONFIG: QaManagedCheckoutConfig = {
-  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
+  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", priceAmountMinor: 999, retiredPriceIds: [], productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
   revenueCatStripePublicKey: "syntheticStripePublic123", successUrl: "https://stillapp.fit/qa/success", cancelUrl: "https://stillapp.fit/qa/cancel",
 };
 const UNAVAILABLE = { status: "unavailable" };
@@ -478,7 +478,7 @@ function refundFixture(patch: { charge?: Record<string, unknown>; session?: Reco
 }
 Deno.test("canonical full refund readback binds Charge PaymentIntent to unique managed Session using GET only", async () => {
   const { client, calls } = refundFixture();
-  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000 });
+  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000, priceId: CONFIG.priceId, amountMinor: 999 });
   assertEquals(calls.map(c => c.url), ["https://api.stripe.com/v1/account", `https://api.stripe.com/v1/charges/${CHARGE}`,
     `https://api.stripe.com/v1/checkout/sessions?payment_intent=${INTENT}&limit=2`,
     // Line items decide ownership first and are reused by the strict Session check, never read twice.

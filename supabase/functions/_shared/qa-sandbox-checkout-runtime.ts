@@ -17,7 +17,10 @@ import { PgQaPurchaseOperationStore, type QaPurchaseOperationStore } from "./qa-
 import { type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
 
 const PREFIX = "STILL_QA_SANDBOX_";
-const PAYMENT_INPUTS = ["STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRODUCT_ID", "REVENUECAT_STRIPE_PUBLIC_API_KEY", "WEB_RETURN_ORIGIN", "WEB_RETURN_PATHS_JSON", "REVENUECAT_PROJECT_ID", "REVENUECAT_ACCESS_SECRET_API_KEY", "ACCESS_PROVIDER_PRODUCTS_JSON"] as const;
+const PAYMENT_INPUTS = ["STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRODUCT_ID", "REVENUECAT_STRIPE_PUBLIC_API_KEY", "WEB_RETURN_ORIGIN", "WEB_RETURN_PATHS_JSON", "REVENUECAT_PROJECT_ID", "REVENUECAT_ACCESS_SECRET_API_KEY", "ACCESS_PROVIDER_PRODUCTS_JSON"] as const;
+/** Outside the fingerprint, as in production: each Session is checked against an accepted Price, so a
+ * Price switch does not strand open QA checkouts. The Stripe mapping entries follow the Prices. */
+const PRICE_INPUTS: readonly string[] = ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "ACCESS_PROVIDER_PRODUCTS_JSON"];
 const AUTHORITY_INPUTS = ["ACCESS_PROOF_KEY_ID", "ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64", "ACCESS_PROOF_PUBLIC_KEY_HEX", "ACCESS_APPLE_PRODUCTS_JSON", "APP_STORE_SERVER_PRIVATE_KEY", "APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_ISSUER_ID", "ENTITLEMENT_WRITER_DB_URL"] as const;
 
 export type QaCheckoutBilling = ManagedCheckoutBilling;
@@ -40,7 +43,8 @@ export interface QaSandboxCheckoutConfig {
 }
 
 /** Fingerprint the complete immutable producer/authority binding, including private credential
- * material, without persisting/logging its input. Unresolved rows require this exact fingerprint.
+ * material but not the Price settings, without persisting/logging its input. Unresolved rows require
+ * this exact fingerprint.
  * Webhook delivery secret is independently rotated: it never changes Session/import production. */
 export async function readQaSandboxCheckoutConfig(read: (name: string) => string | undefined): Promise<QaSandboxCheckoutConfig | null> {
   const values: Record<string,string> = {};
@@ -54,7 +58,11 @@ export async function readQaSandboxCheckoutConfig(read: (name: string) => string
     if (!bindings) return null;
     const { stripeSecretKey, environment: _environment, ...shared } = bindings.billing;
     const billing: QaManagedCheckoutConfig = Object.freeze({ ...shared,stripeTestKey: stripeSecretKey });
-    const bytes = new TextEncoder().encode(JSON.stringify(["still-qa-checkout-binding-v1", "sandbox", QA_STRIPE_API_VERSION, 999, values]));
+    const fixed = Object.fromEntries(Object.entries(values).filter(([name]) => !PRICE_INPUTS.includes(name.slice(PREFIX.length))));
+    const nonStripe = bindings.mappings.filter(mapping => mapping.store !== "stripe")
+      .map(mapping => [mapping.product_id, mapping.app_id, mapping.store, mapping.store_identifier, mapping.entitlement_lookup_key])
+      .sort((a, b) => a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0);
+    const bytes = new TextEncoder().encode(JSON.stringify(["still-qa-checkout-binding-v2", "sandbox", QA_STRIPE_API_VERSION, fixed, nonStripe]));
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     bytes.fill(0);
     const configurationHash = bytesToHex(new Uint8Array(digest));

@@ -24,7 +24,7 @@ async function configurationInputs(): Promise<Record<string,string>> {
     APP_STORE_SERVER_PRIVATE_KEY:`-----BEGIN PRIVATE KEY-----\n${b64(await crypto.subtle.exportKey("pkcs8",apple.privateKey))}\n-----END PRIVATE KEY-----`,
     APP_STORE_SERVER_KEY_ID:"TESTKEY123",APP_STORE_SERVER_ISSUER_ID:HOLDER,
     STRIPE_SECRET_API_KEY:"sk_live_synthetic123",STRIPE_ACCOUNT_ID:"acct_synthetic",
-    STRIPE_API_VERSION:"2026-09-30.endive",STRIPE_PRICE_ID:"price_synthetic",STRIPE_PRODUCT_ID:"prod_synthetic",
+    STRIPE_API_VERSION:"2026-09-30.endive",STRIPE_PRICE_ID:"price_synthetic",STRIPE_PRICE_AMOUNT_MINOR:"999",STRIPE_PRODUCT_ID:"prod_synthetic",
     REVENUECAT_STRIPE_PUBLIC_API_KEY:"syntheticStripePublic",WEB_RETURN_ORIGIN:"https://return.example.test",
     WEB_RETURN_PATHS_JSON:JSON.stringify({ success:"/checkout/success",cancel:"/checkout/cancel" }),
     REVENUECAT_PROJECT_ID:"proj_synthetic",REVENUECAT_ACCESS_SECRET_API_KEY:"synthetic-live-server",
@@ -164,25 +164,32 @@ const now=() => new Date().toISOString();
 Deno.test("actual composed runtime uses fixed production RPCs, live readback, RC import and real signed production proof", async () => {
   const values = await configurationInputs(); const originalFetch = globalThis.fetch;
   const rpcCalls: string[] = []; let operation: PurchaseOperation<"production"> | null = null, paid = false, imported = false, creates = 0;
+  let price: { price_id: string; amount_minor: number; currency: string } | null = null;
   const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
     const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? ""; rpcCalls.push(rpc); assert(!rpc.startsWith("qa_sandbox_"));
     if (rpc === "consume_rate_limit") { assert(String(parameters[0]).startsWith("checkout:")); return Promise.resolve([{ wait:0 }]); }
-    if (rpc === "production_prepare_checkout_operation") {
-      assertEquals(parameters.slice(3),[ADMISSION.surface,ADMISSION.build]);
+    if (rpc === "production_prepare_checkout_operation_accepting") {
+      assertEquals(parameters.slice(4),[ADMISSION.surface,ADMISSION.build]);
+      // The current fingerprint first, then the legacy one computed from the same values.
+      assertEquals(String(parameters[3]).split(",").length,2); assertEquals(String(parameters[3]).split(",")[0],parameters[2]);
       operation ??= { operation_id:parameters[0] as string,holder:parameters[1] as string,environment:"production",configuration_hash:parameters[2] as string,
         stripe_session_id:null,status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
-      return Promise.resolve([{ result:{ ...operation } }]);
+      return Promise.resolve([{ result:{ operation:{ ...operation },price } }]);
     }
-    if (rpc === "production_claim_checkout_creation") {
-      assertEquals(parameters.slice(3),[ADMISSION.surface,ADMISSION.build]);
+    if (rpc === "production_claim_priced_checkout") {
+      assertEquals(parameters.slice(3),[ADMISSION.surface,ADMISSION.build,"price_synthetic",999,"usd",null]);
       assert(operation); const claimed = operation.creation_started_at === null;
       operation = { ...operation,creation_started_at:operation.creation_started_at ?? now() };
-      return Promise.resolve([{ result:{ operation:{ ...operation },claimed } }]);
+      if (claimed) price = { price_id:parameters[5] as string,amount_minor:parameters[6] as number,currency:"usd" };
+      return Promise.resolve([{ result:{ operation:{ ...operation },claimed,price } }]);
+    }
+    if (rpc === "production_claim_checkout_creation") {
+      assert(operation?.creation_started_at); return Promise.resolve([{ result:{ operation:{ ...operation },claimed:false } }]);
     }
     if (rpc === "production_bind_checkout_session") {
       assert(operation); operation = { ...operation,stripe_session_id:parameters[2] as string,status:"session_bound" }; return Promise.resolve([{ result:{ ...operation } }]);
     }
-    if (rpc === "production_read_checkout_operation") return Promise.resolve([{ result:operation ? { ...operation } : null }]);
+    if (rpc === "production_read_priced_checkout_operation") return Promise.resolve([{ result:operation ? { operation:{ ...operation },price } : null }]);
     if (rpc === "production_record_checkout_status") {
       assert(operation); const status = parameters[2] as PurchaseOperationStatus;
       operation = { ...operation,status,paid_at:["paid_verified","import_pending","imported","access_observed"].includes(status) ? operation.paid_at ?? now() : operation.paid_at };
@@ -299,27 +306,29 @@ async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean;
   const counts = { auth: 0, stripe: 0, posts: 0, revenuecat: 0, sql: 0 }, rpcCalls: string[] = [], logs: string[] = [], committed: number[] = [];
   const pause = () => options.lookupDelayMs ? new Promise(resolve => setTimeout(resolve,options.lookupDelayMs)) : Promise.resolve();
   let operation: PurchaseOperation<"production"> | null = null;
+  let price: { price_id: string; amount_minor: number; currency: string } | null = null;
   const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
     const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? ""; rpcCalls.push(rpc); counts.sql++;
     if (rpc === "consume_rate_limit") return Promise.resolve([{ wait:0 }]);
-    if (rpc === "production_prepare_checkout_operation" || rpc === "production_claim_checkout_creation") {
+    if (rpc === "production_prepare_checkout_operation_accepting" || rpc === "production_claim_priced_checkout") {
       // Stands in for production_checkout_admission: an unlisted surface/build is refused in SQL.
       if (options.salesRefused) return Promise.reject(Object.assign(new Error("sales admission refused"),{ code:"P0001" }));
     }
-    if (rpc === "production_prepare_checkout_operation") {
+    if (rpc === "production_prepare_checkout_operation_accepting") {
       operation ??= { operation_id:parameters[0] as string,holder:parameters[1] as string,environment:"production",configuration_hash:parameters[2] as string,
         stripe_session_id:null,status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
-      return Promise.resolve([{ result:{ ...operation } }]);
+      return Promise.resolve([{ result:{ operation:{ ...operation },price } }]);
     }
-    if (rpc === "production_claim_checkout_creation") {
+    if (rpc === "production_claim_priced_checkout" || rpc === "production_claim_checkout_creation") {
       assert(operation); const claimed = operation.creation_started_at === null;
       operation = { ...operation,creation_started_at:operation.creation_started_at ?? now() };
-      return Promise.resolve([{ result:{ operation:{ ...operation },claimed } }]);
+      if (claimed && rpc === "production_claim_priced_checkout") price = { price_id:parameters[5] as string,amount_minor:parameters[6] as number,currency:"usd" };
+      return Promise.resolve([{ result:rpc === "production_claim_priced_checkout" ? { operation:{ ...operation },claimed,price } : { operation:{ ...operation },claimed } }]);
     }
     if (rpc === "production_bind_checkout_session") {
       assert(operation); operation = { ...operation,stripe_session_id:parameters[2] as string,status:"session_bound" }; return Promise.resolve([{ result:{ ...operation } }]);
     }
-    if (rpc === "production_read_checkout_operation") return Promise.resolve([{ result:operation ? { ...operation } : null }]);
+    if (rpc === "production_read_priced_checkout_operation") return Promise.resolve([{ result:operation ? { operation:{ ...operation },price } : null }]);
     if (rpc === "production_record_checkout_status") {
       assert(operation); operation = { ...operation,status:parameters[2] as PurchaseOperationStatus }; return Promise.resolve([{ result:{ ...operation } }]);
     }
@@ -371,7 +380,7 @@ async function withComposed(options: { wrongMerchant?: boolean; owned?: boolean;
   console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
   try {
     const runtime = await readProductionCheckoutRuntime(name => values[name],() => sql); assert(runtime);
-    await run({ runtime,counts,rpcCalls,logs,committed,forgetOperation: () => { operation = null; } });
+    await run({ runtime,counts,rpcCalls,logs,committed,forgetOperation: () => { operation = null; price = null; } });
   } finally { globalThis.fetch = originalFetch; console.log = originalLog; }
 }
 const reset = (c: Composed) => { for (const key of Object.keys(c.counts) as (keyof Composed["counts"])[]) c.counts[key] = 0; c.rpcCalls.length = 0; c.logs.length = 0; };
@@ -381,8 +390,8 @@ Deno.test("#612 a new checkout makes 6 account confirmations, 2 payment provider
     const first = await (await handleProductionCheckout(await request(),c.runtime,false)).json();
     assertEquals(first.checkout_url,CHECKOUT);
     assertEquals(c.counts,{ auth:6,stripe:2,posts:1,revenuecat:1,sql:9 });
-    assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation","begin_access_observation","read_linked_apple_transactions",
-      "commit_access_observation","confirm_access_observation","production_claim_checkout_creation","production_bind_checkout_session","production_claim_checkout_creation"]);
+    assertEquals(c.rpcCalls,["consume_rate_limit","production_prepare_checkout_operation_accepting","begin_access_observation","read_linked_apple_transactions",
+      "commit_access_observation","confirm_access_observation","production_claim_priced_checkout","production_bind_checkout_session","production_claim_checkout_creation"]);
   });
   // A second new checkout served by the same warm instance reuses the provider account check.
   await withComposed({},async c => {
@@ -400,7 +409,7 @@ Deno.test("#612 a refused prepare (sales admission) returns 502 before any claim
     const response = await handleProductionCheckout(await request({ access_schema:1,surface:"chrome_desktop",build:"9.9.9" }),c.runtime,false);
     assertEquals(response.status,502);
     assertEquals([c.counts.stripe,c.counts.posts],[0,0]);
-    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
   });
 });
 
@@ -411,7 +420,7 @@ Deno.test("#612 an account that already owns Still Pro is refused before a new p
     assertEquals((await response.json()).error,"already_entitled");
     // Only the merchant GET, with no customer data.
     assertEquals([c.counts.stripe,c.counts.posts],[1,0]);
-    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
   });
 });
 
@@ -425,7 +434,7 @@ Deno.test("#612 a sign-out or account change at any point stops the checkout at 
       const response = await handleProductionCheckout(await request(),c.runtime,false);
       assertEquals(response.status,status,`after ${confirmations}`);
       assertEquals("checkout_url" in await response.json(),false,`after ${confirmations}`);
-      assertEquals(c.rpcCalls.filter(rpc => rpc === "production_claim_checkout_creation").length,claims,`after ${confirmations}`);
+      assertEquals(c.rpcCalls.filter(rpc => rpc === "production_claim_priced_checkout").length,claims,`after ${confirmations}`);
       assertEquals(c.counts.posts,posts,`after ${confirmations}`);
     });
   }
@@ -442,7 +451,7 @@ Deno.test("#612 an owner signed out during the existing-purchase check: nothing 
     assertEquals(response.status,502);
     assertEquals(c.committed.every(count => count === 0),true);
     assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
-    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
     assertEquals(c.counts.posts,0);
   });
   // Revoked after the commit: the live confirmation before confirming the observation fails, so the
@@ -451,7 +460,7 @@ Deno.test("#612 an owner signed out during the existing-purchase check: nothing 
     const response = await handleProductionCheckout(await request(),c.runtime,false);
     assertEquals(response.status,502);
     assertEquals(c.rpcCalls.includes("confirm_access_observation"),false);
-    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
     assertEquals(c.counts.posts,0);
   });
   await withComposed({ owned:true,confirmations:3 },async c => {
@@ -580,7 +589,140 @@ Deno.test("an open Stripe g/pay session resumes after an uncertain reply without
 Deno.test("merchant mismatch leaves the operation unclaimed and retryable", async () => {
   await withComposed({ wrongMerchant:true },async c => {
     assertEquals((await handleProductionCheckout(await request(),c.runtime,false)).status,502);
-    assertEquals(c.rpcCalls.includes("production_claim_checkout_creation"),false);
+    assertEquals(c.rpcCalls.includes("production_claim_priced_checkout"),false);
     assertEquals(c.counts.posts,0);
   });
+});
+
+// ── Price switches ──────────────────────────────────────────────────────────────────────────────
+
+const OLD_PRICE = "price_synthetic", NEW_PRICE = "price_syntheticnew";
+const stripeMapping = (price: string, product: string) => ({ product_id:product,app_id:"app_live",store:"stripe",store_identifier:price,entitlement_lookup_key:"still_pro_v3",benefit_product:"still_pro_v3" });
+async function switchedInputs(base?: Record<string,string>): Promise<Record<string,string>> {
+  const values = base ?? await configurationInputs();
+  return { ...values, STRIPE_PRICE_ID:NEW_PRICE, STRIPE_PRICE_AMOUNT_MINOR:"1500", STRIPE_RETIRED_PRICE_IDS:OLD_PRICE,
+    ACCESS_PROVIDER_PRODUCTS_JSON:JSON.stringify([stripeMapping(OLD_PRICE,"product_rc"),stripeMapping(NEW_PRICE,"product_rc_new")]) };
+}
+
+Deno.test("switching the active Price leaves the configuration fingerprint unchanged; other settings still change it", async () => {
+  const before = await configurationInputs();
+  const after = await switchedInputs();
+  for (const key of Object.keys(after)) if (!["STRIPE_PRICE_ID","STRIPE_PRICE_AMOUNT_MINOR","STRIPE_RETIRED_PRICE_IDS","ACCESS_PROVIDER_PRODUCTS_JSON"].includes(key)) after[key] = before[key]!;
+  const a = await readProductionCheckoutConfig(name => before[name]); const b = await readProductionCheckoutConfig(name => after[name]);
+  assert(a && b);
+  assertEquals(b.configurationHash,a.configurationHash);
+  assertEquals([b.billing.priceId,b.billing.priceAmountMinor,b.billing.retiredPriceIds],[NEW_PRICE,1500,[OLD_PRICE]]);
+  // The legacy fingerprint (what operations created before this change carry) follows the old formula exactly.
+  const legacyNames = ["STRIPE_SECRET_API_KEY","STRIPE_ACCOUNT_ID","STRIPE_API_VERSION","STRIPE_PRICE_ID","STRIPE_PRODUCT_ID","REVENUECAT_STRIPE_PUBLIC_API_KEY","WEB_RETURN_ORIGIN",
+    "WEB_RETURN_PATHS_JSON","REVENUECAT_PROJECT_ID","REVENUECAT_ACCESS_SECRET_API_KEY","ACCESS_PROVIDER_PRODUCTS_JSON","ACCESS_PROOF_ENVIRONMENT","ACCESS_PROOF_KEY_ID",
+    "ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64","ACCESS_PROOF_PUBLIC_KEY_HEX","ACCESS_APPLE_PRODUCTS_JSON","APP_STORE_SERVER_PRIVATE_KEY","APP_STORE_SERVER_KEY_ID",
+    "APP_STORE_SERVER_ISSUER_ID","ENTITLEMENT_WRITER_DB_URL","SUPABASE_URL","SUPABASE_ANON_KEY","SUPABASE_JWT_SECRET"];
+  const old = Object.fromEntries(legacyNames.map(name => [name,before[name] ?? ""]));
+  const legacy = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(["still-production-checkout-binding-v1","production","2026-09-30.endive",999,old]))))
+    ,x => x.toString(16).padStart(2,"0")).join("");
+  assertEquals(a.acceptedConfigurationHashes,[a.configurationHash,legacy]);
+  // Non-price settings, including a non-Stripe mapping entry, still change the fingerprint.
+  for (const patch of [{ STRIPE_SECRET_API_KEY:"sk_live_synthetic456" },{ STRIPE_PRODUCT_ID:"prod_other" },
+    { ACCESS_PROVIDER_PRODUCTS_JSON:JSON.stringify([...JSON.parse(after.ACCESS_PROVIDER_PRODUCTS_JSON!),{ product_id:"apple_rc",app_id:"app_ios",store_identifier:"still_pro_v3",entitlement_lookup_key:"still_pro_v3",store:"app_store" }]) }] as Record<string,string>[]) {
+    const changed = await readProductionCheckoutConfig(name => ({ ...after,...patch } as Record<string,string>)[name]);
+    assert(changed); assert(changed.configurationHash !== a.configurationHash, Object.keys(patch)[0]);
+  }
+});
+
+Deno.test("a refused checkout configuration logs the specific setting and rule, never a value", async () => {
+  const values = await switchedInputs(); const original = console.error; const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => { logged.push(args); };
+  try {
+    for (const [patch,reason] of [
+      [{ STRIPE_PRICE_AMOUNT_MINOR:"" },"STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid"],
+      [{ STRIPE_PRICE_AMOUNT_MINOR:"15.00" },"STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid"],
+      [{ STRIPE_RETIRED_PRICE_IDS:`${OLD_PRICE},${NEW_PRICE}` },"STRIPE_RETIRED_PRICE_IDS:retired_1:is_the_active_price"],
+      [{ STRIPE_RETIRED_PRICE_IDS:"" },"ACCESS_PROVIDER_PRODUCTS_JSON:entry_0:stripe_price_not_active_or_retired"],
+      [{ ACCESS_PROVIDER_PRODUCTS_JSON:JSON.stringify([stripeMapping(NEW_PRICE,"product_rc_new")]) },"ACCESS_PROVIDER_PRODUCTS_JSON:retired_0:no_mapping"],
+      [{ ACCESS_PROVIDER_PRODUCTS_JSON:JSON.stringify([stripeMapping(OLD_PRICE,"product_rc")]) },"ACCESS_PROVIDER_PRODUCTS_JSON:active_price_has_no_mapping"],
+      [{ ACCESS_PROVIDER_PRODUCTS_JSON:"[null]" },"ACCESS_PROVIDER_PRODUCTS_JSON:entry_0:not_an_object"],
+    ] as const) {
+      logged.length = 0;
+      assertEquals(await readProductionCheckoutConfig(name => ({ ...values,...patch } as Record<string,string>)[name]),null,reason);
+      assertEquals(logged.map(args => (args[1] as { reason: string }).reason),[reason]);
+      assert(!JSON.stringify(logged).includes("sk_live") && !JSON.stringify(logged).includes(NEW_PRICE));
+    }
+  } finally { console.error = original; }
+});
+
+Deno.test("a checkout opened before a Price switch completes after it, fulfilled at its own recorded Price", async () => {
+  const before = await configurationInputs(); const after = await switchedInputs(before); const originalFetch = globalThis.fetch;
+  let operation: PurchaseOperation<"production"> | null = null, recorded: Record<string,unknown> | null = null, paid = false, imported = false, creates = 0;
+  const sql = Object.assign((strings: TemplateStringsArray,...parameters: unknown[]) => {
+    const rpc = /public\.([a-z_]+)\(/.exec(strings.join("?"))?.[1] ?? "";
+    if (rpc === "consume_rate_limit") return Promise.resolve([{ wait:0 }]);
+    if (rpc === "production_prepare_checkout_operation_accepting") {
+      operation ??= { operation_id:parameters[0] as string,holder:parameters[1] as string,environment:"production",configuration_hash:parameters[2] as string,
+        stripe_session_id:null,status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
+      return Promise.resolve([{ result:{ operation:{ ...operation },price:recorded } }]);
+    }
+    if (rpc === "production_claim_priced_checkout" || rpc === "production_claim_checkout_creation") {
+      assert(operation); assertEquals(parameters[2],operation.configuration_hash); const claimed = operation.creation_started_at === null;
+      operation = { ...operation,creation_started_at:operation.creation_started_at ?? now() };
+      if (claimed) recorded = { price_id:parameters[5],amount_minor:parameters[6],currency:parameters[7] };
+      return Promise.resolve([{ result:rpc === "production_claim_priced_checkout" ? { operation:{ ...operation },claimed,price:recorded } : { operation:{ ...operation },claimed } }]);
+    }
+    if (rpc === "production_bind_checkout_session") { assert(operation); operation = { ...operation,stripe_session_id:parameters[2] as string,status:"session_bound" }; return Promise.resolve([{ result:{ ...operation } }]); }
+    if (rpc === "production_read_priced_checkout_operation") return Promise.resolve([{ result:operation ? { operation:{ ...operation },price:recorded } : null }]);
+    if (rpc === "production_record_checkout_status") {
+      assert(operation); const status = parameters[2] as PurchaseOperationStatus;
+      operation = { ...operation,status,paid_at:["paid_verified","import_pending","imported","access_observed"].includes(status) ? operation.paid_at ?? now() : operation.paid_at };
+      return Promise.resolve([{ result:{ ...operation } }]);
+    }
+    if (rpc === "begin_access_observation") return Promise.resolve([{ token:FOREIGN }]);
+    if (rpc === "read_linked_apple_transactions") return Promise.resolve([{ result:[] }]);
+    if (rpc === "commit_access_observation") {
+      const time = Date.now(), rights = (parameters[3] as unknown[]).length ? [{ right:OP,holder:HOLDER,revision:1,verified_at:time }] : [];
+      return Promise.resolve([{ result:{ status:"committed",rights,observed_rights:rights,revocations:[],issuer_time:time } }]);
+    }
+    if (rpc === "confirm_access_observation") return Promise.resolve([{ confirmed:true }]);
+    throw new Error(`Unexpected production RPC ${rpc}`);
+  },{ json:(value: unknown) => value }) as unknown as ReturnType<NonNullable<Parameters<typeof readProductionCheckoutRuntime>[1]>>;
+  // Stripe always answers with the OLD Price at the old amount: the Session was created before the switch.
+  globalThis.fetch = (input,init) => {
+    const url = String(input), respond = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value),{ headers:{"content-type":"application/json"} }));
+    if (url === `${URL}/auth/v1/user`) return respond({ id:HOLDER,is_anonymous:false,email_confirmed_at:now() });
+    if (url.startsWith("https://api.stripe.com")) {
+      if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:true,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
+      if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:true,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
+      assert(operation); if (init?.method === "POST") { creates++; assertEquals(new URLSearchParams(init.body as string).get("line_items[0][price]"),OLD_PRICE); }
+      const items = { object:"list",has_more:false,data:[{ object:"item",quantity:1,currency:"usd",amount_subtotal:999,amount_total:999,
+        price:{ object:"price",id:OLD_PRICE,currency:"usd",livemode:true,type:"one_time",recurring:null,unit_amount:999,product:{ object:"product",id:"prod_synthetic",livemode:true } } }] };
+      if (url.includes("/line_items?")) return respond(items);
+      return respond({ object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:HOLDER,
+        metadata:{ operation_id:operation.operation_id },payment_intent:"pi_synthetic",currency:"usd",amount_subtotal:999,amount_total:999,
+        status:paid ? "complete" : "open",payment_status:paid ? "paid" : "unpaid",url:CHECKOUT,...(init?.method === "POST" ? { line_items:items } : {}) });
+    }
+    if (url === "https://api.revenuecat.com/v1/receipts") { imported = true; return Promise.resolve(new Response(null,{ status:204 })); }
+    const entitlement = { object:"entitlement",id:"entl_synthetic",state:"active",project_id:"proj_synthetic",lookup_key:"still_pro_v3" };
+    if (url.includes("/entitlements/entl_synthetic?expand=product")) {
+      return respond({ ...entitlement,products:{ object:"list",next_page:null,items:[
+        { object:"product",id:"product_rc",state:"active",app_id:"app_live",store_identifier:OLD_PRICE,type:"one_time",one_time:{ is_consumable:null } },
+        { object:"product",id:"product_rc_new",state:"active",app_id:"app_live",store_identifier:NEW_PRICE,type:"one_time",one_time:{ is_consumable:null } }] } });
+    }
+    return respond({ object:"list",next_page:null,items:imported ? [{ object:"purchase",id:"purchase_synthetic",customer_id:HOLDER,environment:"production",
+      product_id:"product_rc",store:"stripe",status:"owned",ownership:"purchased",purchased_at:Date.now(),revenue_in_usd:{ currency:"USD",gross:9.99 },
+      entitlements:{ object:"list",next_page:null,items:[entitlement] } }] : [] });
+  };
+  try {
+    const old = await readProductionCheckoutRuntime(name => before[name],() => sql); assert(old);
+    const first = await (await handleProductionCheckout(await request(),old,false)).json();
+    assertEquals(first.checkout_url,CHECKOUT); assertEquals(recorded,{ price_id:OLD_PRICE,amount_minor:999,currency:"usd" });
+    // The Price switch: a new runtime with the new active Price and the old one retired.
+    paid = true;
+    const switched = await readProductionCheckoutRuntime(name => after[name],() => sql); assert(switched);
+    assertEquals(switched.configurationHash,old.configurationHash);
+    const result = await (await handleProductionCheckout(await request({ access_schema:1,...ADMISSION,operation_id:first.operation_id }),switched,true)).json();
+    assertEquals(result.status,"access_observed"); assertEquals(result.access.status,"verified"); assertEquals(creates,1); assertEquals(imported,true);
+    // Had the old Price not been listed as retired, the configuration itself would be refused (checkout off).
+    const original = console.error; console.error = () => {};
+    try { assertEquals(await readProductionCheckoutRuntime(name => ({ ...after,STRIPE_RETIRED_PRICE_IDS:"" } as Record<string,string>)[name],() => sql),null); }
+    finally { console.error = original; }
+  } finally { globalThis.fetch = originalFetch; }
 });

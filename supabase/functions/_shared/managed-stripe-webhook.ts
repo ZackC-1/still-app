@@ -1,7 +1,7 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { jsonResponse } from "./store.ts";
 import { refusingFence } from "./auth.ts";
-import { processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
+import { acceptsConfiguration, checkoutIdentity, processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import type { ManagedCheckout, ChargeRefund } from "./managed-checkout.ts";
 import type { CheckoutEnvironment, PurchaseOperation } from "./purchase-operation-store.ts";
 
@@ -76,9 +76,9 @@ async function verifiedSignature(raw: Uint8Array, header: string | null, secret:
   for (const signature of signatures) valid = await crypto.subtle.verify("HMAC", key, new Uint8Array(signature), signed) || valid;
   return valid;
 }
-function scoped(operation: PurchaseOperation | null, operationId: string, holder: string, hash: string, session: string, environment: CheckoutEnvironment): operation is PurchaseOperation {
+function scoped(operation: PurchaseOperation | null, operationId: string, holder: string, checkout: ManagedCheckoutProcessingDeps, session: string, environment: CheckoutEnvironment): operation is PurchaseOperation {
   return !!operation && operation.operation_id === operationId && operation.holder === holder && operation.environment === environment &&
-    operation.configuration_hash === hash && operation.creation_started_at !== null &&
+    acceptsConfiguration(checkout, operation.configuration_hash) && operation.creation_started_at !== null &&
     Number.isFinite(Date.parse(operation.creation_started_at)) && (operation.stripe_session_id === null || operation.stripe_session_id === session);
 }
 /**
@@ -92,7 +92,7 @@ function scoped(operation: PurchaseOperation | null, operationId: string, holder
  */
 async function deletedAccountRefund(canonical: Extract<ChargeRefund, { operationId: string }>, checkout: ManagedStripeWebhookDeps["checkout"]): Promise<Response> {
   const settled = await checkout.operations.recordDeletedAccountRefund(canonical.operationId, canonical.sessionId);
-  if (settled.configuration_hash !== checkout.configurationHash || settled.creation_started_at === null ||
+  if (!acceptsConfiguration(checkout, settled.configuration_hash) || settled.creation_started_at === null ||
     Math.abs(Date.parse(settled.creation_started_at) - canonical.createdAtMs) > 300_000) return reply(502);
   return reply(200);
 }
@@ -105,9 +105,11 @@ async function refund(event: { readonly id: string; readonly type: string }, cha
   // A deleted account's scoped read fails (no Auth row, no membership) or finds nothing.
   let operation = await checkout.operations.read(canonical.operationId, canonical.holderId).catch(() => null);
   if (!operation) return await deletedAccountRefund(canonical, checkout);
-  if (!scoped(operation, canonical.operationId, canonical.holderId, checkout.configurationHash, canonical.sessionId,checkout.environment) ||
+  if (!scoped(operation, canonical.operationId, canonical.holderId, checkout, canonical.sessionId,checkout.environment) ||
     Math.abs(Date.parse(operation.creation_started_at!) - canonical.createdAtMs) > 300_000 || operation.status === "closed_unpaid") return reply(502);
-  if (!operation.stripe_session_id) operation = await checkout.operations.bindSession(operation.operation_id, operation.holder, canonical.sessionId, checkout.configurationHash);
+  // The refunded Session must carry the Price recorded on its operation (when one was recorded).
+  if (operation.price && (operation.price.priceId !== canonical.priceId || operation.price.amountMinor !== canonical.amountMinor)) return reply(502);
+  if (!operation.stripe_session_id) operation = await checkout.operations.bindSession(operation.operation_id, operation.holder, canonical.sessionId, operation.configuration_hash);
   // Persist terminal state before receipt import can resume. Duplicates still retry RC negatives.
   if (operation.status !== "refunded") operation = await checkout.operations.recordStatus(operation.operation_id, canonical.sessionId, "refunded");
   const access = checkout.access;
@@ -165,9 +167,10 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     }
     const checkout = deps.checkout;
     const operation = await checkout.operations.read(operationId, holder);
-    if (!scoped(operation, operationId, holder, checkout.configurationHash, hint.id,checkout.environment)) return reply(502);
+    if (!scoped(operation, operationId, holder, checkout, hint.id,checkout.environment)) return reply(502);
     if (operation.status === "refunded" || operation.status === "closed_unpaid") return reply(200);
-    const identity = { operationId, holderId: holder };
+    // Verified against the Price recorded on this operation, not the currently active Price.
+    const identity = checkoutIdentity(operation);
     const recovery = operation.stripe_session_id ? await checkout.billing.recoverCheckout(identity, operation.stripe_session_id) :
       await checkout.billing.recoverUnknownCheckout(identity, Date.parse(operation.creation_started_at!));
     // Unknown outcomes keep their existing claim; hint IDs cannot bind unverified provider rows.

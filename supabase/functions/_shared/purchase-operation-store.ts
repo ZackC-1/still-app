@@ -1,5 +1,6 @@
 import type postgres from "postgres";
 import { isUuid } from "./types.ts";
+import { MAX_PRICE_AMOUNT_MINOR, type CheckoutPrice } from "./managed-checkout.ts";
 
 export type PurchaseOperationStatus =
   | "prepared" | "session_bound" | "paid_verified" | "import_pending" | "imported"
@@ -20,6 +21,10 @@ export interface PurchaseOperation<E extends CheckoutEnvironment = CheckoutEnvir
   readonly paid_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  /** The Stripe Price recorded when the operation's creation was claimed (production only). Null when
+   * none was recorded (created before Prices were recorded, or not yet claimed); undefined when the
+   * call that returned this row does not read it. Immutable once recorded. */
+  readonly price?: CheckoutPrice | null;
 }
 
 /** A refunded operation whose account was deleted (0022 keeps the payment record, clears the account id). */
@@ -29,8 +34,11 @@ export type DeletedAccountPurchaseOperation<E extends CheckoutEnvironment = Chec
 };
 
 export interface PurchaseOperationStore<E extends CheckoutEnvironment = CheckoutEnvironment> {
-  prepare(operation: string, holder: string, configurationHash: string): Promise<PurchaseOperation<E>>;
-  claimCreation(operation: string, holder: string, configurationHash: string): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }>;
+  /** `accepted` lists every fingerprint an existing unresolved operation may carry (default: only
+   * `configurationHash`); a new operation always gets `configurationHash`. */
+  prepare(operation: string, holder: string, configurationHash: string, accepted?: readonly string[]): Promise<PurchaseOperation<E>>;
+  /** `price`, when given, is recorded on the operation in the same transaction that wins the claim. */
+  claimCreation(operation: string, holder: string, configurationHash: string, price?: CheckoutPrice): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }>;
   bindSession(operation: string, holder: string, session: string, configurationHash: string): Promise<PurchaseOperation<E>>;
   read(operation: string, holder: string): Promise<PurchaseOperation<E> | null>;
   recordStatus(operation: string, session: string | null, status: PurchaseOperationStatus): Promise<PurchaseOperation<E>>;
@@ -101,9 +109,30 @@ function result(rows: unknown): unknown {
   if (!Array.isArray(rows) || rows.length !== 1 || !object(rows[0]) || !exactKeys(rows[0], ["result"])) throw unavailable();
   return rows[0].result;
 }
-function scope(value: PurchaseOperation, operation: string | null, holder: string | null, hash?: string): void {
+function scope(value: PurchaseOperation, operation: string | null, holder: string | null, hash?: string | readonly string[]): void {
   if ((operation !== null && value.operation_id !== operation) || (holder !== null && value.holder !== holder) ||
-    (hash !== undefined && value.configuration_hash !== hash)) throw unavailable();
+    (hash !== undefined && !(typeof hash === "string" ? [hash] : hash).includes(value.configuration_hash))) throw unavailable();
+}
+const PRICE_KEYS = ["price_id", "amount_minor", "currency"];
+function recordedPrice(value: unknown): CheckoutPrice | null {
+  if (value === null) return null;
+  if (!object(value) || !exactKeys(value, PRICE_KEYS) || typeof value.price_id !== "string" || !/^price_[A-Za-z0-9]{1,200}$/.test(value.price_id) ||
+    typeof value.amount_minor !== "number" || !Number.isSafeInteger(value.amount_minor) || value.amount_minor <= 0 ||
+    value.amount_minor > MAX_PRICE_AMOUNT_MINOR || value.currency !== "usd") throw unavailable();
+  return Object.freeze({ priceId: value.price_id, amountMinor: value.amount_minor, currency: "usd" });
+}
+function validPrice(price: CheckoutPrice): boolean {
+  return object(price) && typeof price.priceId === "string" && /^price_[A-Za-z0-9]{1,200}$/.test(price.priceId) &&
+    Number.isSafeInteger(price.amountMinor) && price.amountMinor > 0 && price.amountMinor <= MAX_PRICE_AMOUNT_MINOR && price.currency === "usd";
+}
+/** A production priced reply: {operation, price} (and the claim's own keys). */
+function priced<E extends CheckoutEnvironment>(value: unknown, environment: E, extra: readonly string[] = []): PurchaseOperation<E> {
+  if (!object(value) || !exactKeys(value, ["operation", "price", ...extra])) throw unavailable();
+  const operation = receipt(value.operation, environment);
+  const price = recordedPrice(value.price);
+  // Only a claimed operation can have a recorded Price.
+  if (price && operation.creation_started_at === null) throw unavailable();
+  return { ...operation, price };
 }
 
 /** Closed environment selects fixed RPCs. SQL owns admission, locks and transitions; no retry/release is inferred here. */
@@ -115,22 +144,43 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
     this.admission = admission ? Object.freeze({ ...admission }) : undefined;
   }
 
-  async prepare(operation: string, holder: string, configurationHash: string): Promise<PurchaseOperation<E>> {
+  async prepare(operation: string, holder: string, configurationHash: string, accepted: readonly string[] = [configurationHash]): Promise<PurchaseOperation<E>> {
     try {
       operation = uuid(operation); holder = uuid(holder); configuration(configurationHash);
-      const rows = this.environment === "production" ? await this.sql`select public.production_prepare_checkout_operation(${operation}::uuid, ${holder}::uuid, ${configurationHash}, ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}) as result` :
-        await this.sql`select public.qa_sandbox_prepare_checkout_operation(${operation}::uuid, ${holder}::uuid, ${configurationHash}) as result`;
-      const value = receipt(result(rows), this.environment);
-      scope(value, null, holder, configurationHash);
+      if (!Array.isArray(accepted) || accepted.length < 1 || accepted.length > 4 || !accepted.includes(configurationHash)) throw unavailable();
+      accepted.forEach(configuration);
+      let value: PurchaseOperation<E>;
+      if (this.environment === "production") {
+        value = priced(result(await this.sql`select public.production_prepare_checkout_operation_accepting(${operation}::uuid, ${holder}::uuid, ${configurationHash}, pg_catalog.string_to_array(${accepted.join(",")}, ','), ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}) as result`), this.environment);
+      } else {
+        if (accepted.length !== 1) throw unavailable();
+        // The QA ledger records no Price (price stays undefined): its Sessions are checked against the
+        // accepted Prices instead.
+        value = receipt(result(await this.sql`select public.qa_sandbox_prepare_checkout_operation(${operation}::uuid, ${holder}::uuid, ${configurationHash}) as result`), this.environment);
+      }
+      // SQL inserts a new operation with configurationHash; an existing one may carry any accepted one.
+      scope(value, null, holder, accepted);
       // An existing unresolved attempt may replace the requested ID, never a foreign/closed one.
       if (value.operation_id !== operation && (value.status === "refunded" || value.status === "closed_unpaid")) throw unavailable();
       return value;
     } catch { throw unavailable(this.environment); }
   }
 
-  async claimCreation(operation: string, holder: string, configurationHash: string): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }> {
+  async claimCreation(operation: string, holder: string, configurationHash: string, price?: CheckoutPrice): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }> {
     try {
       operation = uuid(operation); holder = uuid(holder); configuration(configurationHash);
+      if (price !== undefined && !validPrice(price)) throw unavailable();
+      // The QA ledger has no Price record; its Sessions are checked against the accepted Prices instead.
+      if (price !== undefined && this.environment === "production") {
+        // One transaction: the claim, then the Price recorded on the operation only when this call won it.
+        const value = result(await this.sql`select public.production_claim_priced_checkout(${operation}::uuid, ${holder}::uuid, ${configurationHash}, ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}, ${price.priceId}, ${price.amountMinor}::bigint, ${price.currency}, ${this.analyticsOrigin ?? null}) as result`);
+        if (!object(value) || typeof value.claimed !== "boolean") throw unavailable();
+        const stored = priced(value, this.environment, ["claimed"]);
+        scope(stored, operation, holder, configurationHash);
+        if (stored.creation_started_at === null || (value.claimed && (stored.status !== "prepared" || stored.stripe_session_id !== null || stored.paid_at !== null ||
+          !stored.price || stored.price.priceId !== price.priceId || stored.price.amountMinor !== price.amountMinor))) throw unavailable();
+        return { operation: stored as PurchaseOperation<E>, claimed: value.claimed };
+      }
       const rows = this.environment === "production" && this.analyticsOrigin
         ? await this.sql`select public.production_claim_checkout_with_analytics(${operation}::uuid, ${holder}::uuid, ${configurationHash}, ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}, ${this.analyticsOrigin}) as result`
         : this.environment === "production" ? await this.sql`select public.production_claim_checkout_creation(${operation}::uuid, ${holder}::uuid, ${configurationHash}, ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}) as result` :
@@ -140,6 +190,7 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
       const stored = receipt(value.operation, this.environment);
       scope(stored, operation, holder, configurationHash);
       if (stored.creation_started_at === null || (value.claimed && (stored.status !== "prepared" || stored.stripe_session_id !== null || stored.paid_at !== null))) throw unavailable();
+      // Neither this production RPC nor the QA ledger reads a Price (undefined: not read).
       return { operation: stored, claimed: value.claimed };
     } catch { throw unavailable(this.environment); }
   }
@@ -160,11 +211,11 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
   async read(operation: string, holder: string): Promise<PurchaseOperation<E> | null> {
     try {
       operation = uuid(operation); holder = uuid(holder);
-      const rows = this.environment === "production" ? await this.sql`select public.production_read_checkout_operation(${operation}::uuid, ${holder}::uuid) as result` :
+      const rows = this.environment === "production" ? await this.sql`select public.production_read_priced_checkout_operation(${operation}::uuid, ${holder}::uuid) as result` :
         await this.sql`select public.qa_sandbox_read_checkout_operation(${operation}::uuid, ${holder}::uuid) as result`;
       const raw = result(rows);
       if (raw === null) return null;
-      const value = receipt(raw, this.environment);
+      const value = this.environment === "production" ? priced(raw, this.environment) : receipt(raw, this.environment);
       scope(value, operation, holder);
       return value;
     } catch { throw unavailable(this.environment); }
