@@ -516,7 +516,7 @@ test("stripe compares the price's unit amount with the configured amount, and re
 });
 
 const RC_KEY = ["sk", "TestOnlyNotARevenueCatKey"].join("_");
-function rcRoute({ attached = {}, projects = [{ id: "proj1" }], entitlements } = {}) {
+function rcRoute({ attached = {}, projects = [{ id: "proj1" }], entitlements, apps = [] } = {}) {
   const ents = entitlements ?? [
     { id: "entl_pro", lookup_key: "still_pro_v3", state: "active" },
     { id: "entl_sync", lookup_key: "still_sync", state: "active" },
@@ -529,6 +529,7 @@ function rcRoute({ attached = {}, projects = [{ id: "proj1" }], entitlements } =
     const path = new URL(url).pathname + new URL(url).search;
     if (path.startsWith("/v2/projects?")) return { body: { object: "list", items: projects } };
     if (path.startsWith("/v2/projects/proj1/entitlements?")) return { body: { object: "list", items: ents } };
+    if (path.startsWith("/v2/projects/proj1/apps?")) return { body: { object: "list", items: apps } };
     const m = /^\/v2\/projects\/proj1\/entitlements\/([^/]+)\/products\?(.*)$/.exec(path);
     if (m) {
       const ids = products[m[1]] ?? [];
@@ -871,4 +872,18 @@ test("combine merges the parts of one run and refuses a missing, refused or unex
   const out = sink();
   assert.equal(await main(["combine", "--dir", dir, "--expect", "gate,providers,apple", "--out", join(dir, "..", "combined.json")], { out }), 1);
   assert.equal(await main(["combine"], { out: sink(), err: sink() }), 2);
+});
+
+test("revenuecat store coverage reports which stores carry each registered product (report only)", async () => {
+  const attached = {
+    entl_sync: [{ store_identifier: "still_sync", app_id: "app_ios" }, { store_identifier: "still_sync_web", app_id: "app_web" }],
+    entl_pro: [{ store_identifier: "still_pro_v3", app_id: "app_ios" }, { store_identifier: "still_pro_v3", app_id: "app_mac" }, "price_Live1"],
+  };
+  const apps = [{ id: "app_ios", type: "app_store" }, { id: "app_mac", type: "mac_app_store" }, { id: "app_web", type: "rc_billing" }];
+  const r = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached, apps })), registry });
+  const notes = r.notes.join("\n");
+  assert.match(notes, /still_sync is on app_store; registry expects app_store, mac_app_store; not in RevenueCat: mac_app_store/);
+  assert.match(notes, /still_pro_v3 is on app_store, mac_app_store; registry expects app_store, mac_app_store(?!;)/);
+  assert.match(notes, /still_sync_web is on rc_billing; registry expects rc_billing(?!;)/);
+  assert.ok(!r.problems.some((p) => p.code.includes("store")), "coverage is a report, never a refusal");
 });
