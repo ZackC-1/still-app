@@ -354,6 +354,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
 | Risk | Mitigation |
 |---|---|
 | App Review rejects the required sign-in before the Apple trial (5.1.1(v)) | Review notes explain the trial is a free, account-based right on every device; purchases still skip sign-in; fallback to a 1-month introductory offer on Apple is designed in. |
+| App Review says the server trial unlocks paid features outside in-app purchase (3.1.1, which names a free "30-day Trial" in-app purchase as the approved pattern) | Same fallback as the sign-in risk. Option inside the decision: keep the required sign-in, and on Apple also record a free "30-day Trial" in-app purchase at the start, with the account as the authority. |
 | A subscription change touches a lifetime right | Database constraint and trigger, union access read, customer-protection tests. |
 | Old app versions refuse all sales when the policy changes | Per-version offer bodies; the gate parses every shipped grammar first. |
 | A webhook arrives late or twice | Idempotent handlers keyed by provider event; expiry only moves to the provider's stated date. |
