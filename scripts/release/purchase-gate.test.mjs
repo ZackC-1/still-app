@@ -243,13 +243,12 @@ test("every paid version.json revision and HEAD are among the grammar revisions 
 // ── c. access mappings ──────────────────────────────────────────────────────────────────────────
 
 // A full proposal: one entry per store each registered RevenueCat product lists (still_pro_v3 and
-// still_sync on app_store AND mac_app_store), the historical web product and the configured price.
+// still_sync on app_store, which carries iPhone, iPad and Mac purchases in RevenueCat), the historical
+// web product and the configured price.
 const mapping = (extra = []) =>
   JSON.stringify([
     { product_id: "p1", app_id: "a1", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3", store: "app_store" },
     { product_id: "p2", app_id: "a1", store_identifier: "still_sync", entitlement_lookup_key: "still_sync", store: "app_store" },
-    { product_id: "p5", app_id: "a4", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3", store: "mac_app_store" },
-    { product_id: "p6", app_id: "a4", store_identifier: "still_sync", entitlement_lookup_key: "still_sync", store: "mac_app_store" },
     { product_id: "p3", app_id: "a2", store_identifier: "still_sync_web", entitlement_lookup_key: "still_sync", store: "rc_billing" },
     { product_id: "p4", app_id: "a3", store_identifier: "price_Live1", entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" },
     ...extra,
@@ -350,9 +349,9 @@ test("every registered product stays mapped on every store it lists, and the con
   assert.deepEqual(unmappedRegistered(registry, "not json", "price_Live1"), ["(the proposed mapping is not JSON)"]);
 });
 
-test("dropping still_sync's mac_app_store row is refused even though app_store still maps it", async () => {
-  const dropped = without((e) => e.store_identifier === "still_sync" && e.store === "mac_app_store");
-  assert.deepEqual(unmappedRegistered(registry, dropped, "price_Live1"), ["still_sync on mac_app_store"]);
+test("dropping still_sync's app_store row is refused even though rc_billing still maps the benefit", async () => {
+  const dropped = without((e) => e.store_identifier === "still_sync" && e.store === "app_store");
+  assert.deepEqual(unmappedRegistered(registry, dropped, "price_Live1"), ["still_sync on app_store"]);
   const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: dropped }), runParsers: allPass });
   assert.deepEqual(codes(r), ["mapping-missing-protected-product"]);
 });
@@ -390,7 +389,7 @@ test("every retired Stripe price keeps exactly one mapping entry, with the real 
   // A second Stripe price that is neither active nor retired never grants: refused.
   const unknown = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept });
   assert.deepEqual(codes(unknown), ["mapping-binding-refused", "checkout-bindings-refused"]);
-  assert.match(unknown.problems[0].detail, /entry_6:stripe_price_not_active_or_retired/);
+  assert.match(unknown.problems[0].detail, /entry_4:stripe_price_not_active_or_retired/);
   // A registered retired price missing from the staged list: the server would refuse its entry.
   const unlisted = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept }, registryWithRetiredPrice());
   assert.deepEqual(codes(unlisted), ["mapping-binding-refused", "checkout-bindings-refused", "retired-price-not-listed"]);
@@ -431,7 +430,7 @@ test("the real server parsers refuse duplicate, over-cap, malformed and unbound 
   const duplicate = JSON.stringify([...entries, { ...entries[0] }]);
   assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: duplicate })))["provider-mappings-parse"], false);
   const reasons = async (values) => Object.fromEntries((await run(values)).filter((c) => !c.pass).map(({ name, reason }) => [name, reason]));
-  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: duplicate })))["provider-mappings-parse"], "entry_6:duplicate_product_id");
+  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: duplicate })))["provider-mappings-parse"], "entry_4:duplicate_product_id");
   // The cap is 64 entries (MAX_ACCESS_PRODUCT_MAPPINGS), room for many price changes.
   const sized = (length) => JSON.stringify(Array.from({ length }, (_, i) => ({ ...entries[0], product_id: `p${i}` })));
   assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: sized(64) })))["provider-mappings-parse"], true);
@@ -441,8 +440,8 @@ test("the real server parsers refuse duplicate, over-cap, malformed and unbound 
   assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: "[" })))["provider-mappings-parse"], "not_json");
   // The mapping names another Stripe price than the configured one: both bindings refuse.
   assert.deepEqual(await reasons(proposed({ STRIPE_PRICE_ID: "price_Other1" })), {
-    "provider-mappings-bound": "entry_5:stripe_price_not_active_or_retired",
-    "checkout-bindings": "ACCESS_PROVIDER_PRODUCTS_JSON:entry_5:stripe_price_not_active_or_retired",
+    "provider-mappings-bound": "entry_3:stripe_price_not_active_or_retired",
+    "checkout-bindings": "ACCESS_PROVIDER_PRODUCTS_JSON:entry_3:stripe_price_not_active_or_retired",
   });
   assert.equal((await verdicts({ ACCESS_APPLE_PRODUCTS_JSON: JSON.stringify([{ bundleId: "com.chartash.still", appAppleId: 1, productId: "still_sync" }]) }))["apple-products-parse"], false);
 });
@@ -580,15 +579,15 @@ test("revenuecat requires every retired Stripe price in STRIPE_RETIRED_PRICE_IDS
 test("revenuecat surfaces a proposed mapping whose product_id is not RevenueCat's product", async () => {
   // RevenueCat's products, as GET .../entitlements/{id}/products returns them (id, store_identifier, app_id).
   const attached = {
-    entl_pro: [{ id: "p1", store_identifier: "still_pro_v3", app_id: "a1" }, { id: "p5", store_identifier: "still_pro_v3", app_id: "a4" }, { id: "p4", store_identifier: "price_Live1", app_id: "a3" }],
-    entl_sync: [{ id: "p2", store_identifier: "still_sync", app_id: "a1" }, { id: "p6", store_identifier: "still_sync", app_id: "a4" }, { id: "p3", store_identifier: "still_sync_web", app_id: "a2" }],
+    entl_pro: [{ id: "p1", store_identifier: "still_pro_v3", app_id: "a1" }, { id: "p4", store_identifier: "price_Live1", app_id: "a3" }],
+    entl_sync: [{ id: "p2", store_identifier: "still_sync", app_id: "a1" }, { id: "p3", store_identifier: "still_sync_web", app_id: "a2" }],
   };
   const same = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached })), registry, mapping: mapping() });
   assert.equal(same.status, "pass", JSON.stringify(same.problems));
-  const changed = JSON.stringify(JSON.parse(mapping()).map((e) => (e.product_id === "p6" ? { ...e, product_id: "p9" } : e)));
+  const changed = JSON.stringify(JSON.parse(mapping()).map((e) => (e.product_id === "p2" ? { ...e, product_id: "p9" } : e)));
   const r = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached })), registry, mapping: changed });
   assert.deepEqual(codes(r), ["revenuecat-mapping-id-changed"]);
-  assert.match(r.problems[0].detail, /still_sync on mac_app_store/);
+  assert.match(r.problems[0].detail, /still_sync on app_store/);
   assert.ok(!r.problems[0].detail.includes("p9"));
   assert.deepEqual(changedMappingIds("not json", attached.entl_pro), []);
   const stripe = changedMappingIds(JSON.stringify([{ product_id: "px", app_id: "a3", store_identifier: "price_Live1", store: "stripe" }]), attached.entl_pro);
@@ -882,8 +881,10 @@ test("revenuecat store coverage reports which stores carry each registered produ
   const apps = [{ id: "app_ios", type: "app_store" }, { id: "app_mac", type: "mac_app_store" }, { id: "app_web", type: "rc_billing" }];
   const r = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached, apps })), registry });
   const notes = r.notes.join("\n");
-  assert.match(notes, /still_sync is on app_store; registry expects app_store, mac_app_store; not in RevenueCat: mac_app_store/);
-  assert.match(notes, /still_pro_v3 is on app_store, mac_app_store; registry expects app_store, mac_app_store(?!;)/);
+  assert.match(notes, /still_sync is on app_store; registry expects app_store(?!;)/);
+  assert.match(notes, /still_pro_v3 is on app_store, mac_app_store; registry expects app_store(?!;)/);
+  const noMac = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached: { ...attached, entl_sync: [{ store_identifier: "still_sync_web", app_id: "app_web" }] }, apps })), registry });
+  assert.match(noMac.notes.join("\n"), /still_sync is on no store; registry expects app_store; not in RevenueCat: app_store/);
   assert.match(notes, /still_sync_web is on rc_billing; registry expects rc_billing(?!;)/);
   assert.ok(!r.problems.some((p) => p.code.includes("store")), "coverage is a report, never a refusal");
 });

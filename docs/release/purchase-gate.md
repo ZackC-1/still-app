@@ -118,8 +118,8 @@ and rule, such as `ACCESS_PROVIDER_PRODUCTS_JSON:retired_0:no_mapping` or
 `STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid`), never a value.
 
 The gate then checks that every registered RevenueCat product is still mapped once on every store
-its registry item lists (`still_sync` and `still_pro_v3` on `app_store` and on `mac_app_store`,
-`still_sync_web` on `rc_billing`), that the configured Stripe price is mapped, and that every retired
+its registry item lists (`still_sync` and `still_pro_v3` on `app_store`, which in RevenueCat carries
+iPhone, iPad and Mac purchases alike, and `still_sync_web` on `rc_billing`), that the configured Stripe price is mapped, and that every retired
 Stripe price keeps exactly one stripe entry, matching the server (`checkStripeMappings`): its buyers
 are recognised only through that entry. The retired prices are the proposed `STRIPE_RETIRED_PRICE_IDS`
 plus the registry's `retired_live_ids`; they are named by position, never by ID. A proposal that
