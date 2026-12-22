@@ -138,8 +138,8 @@ Rules for every surface:
   could get a second trial; that is accepted for a low-priced extra.
 - Signing in on another surface brings the running trial there; signing out removes it from that
   surface only.
-- There is no trial product in App Store Connect or RevenueCat. The Apple app's ownership scans stay
-  as today; the trial comes only from the account's server right.
+- In the first submission the trial has no store product; it comes only from the account's server
+  right. The backup below adds one on Apple if App Review asks for it.
 - Restore stays a store action and never starts or restores a trial; signing in brings the trial back.
 - Family Sharing is off for the trial and for both subscriptions at first. The lifetime product keeps
   its current family-shared behavior.
@@ -147,12 +147,25 @@ Rules for every surface:
 - Buying any plan during the trial ends the trial right at once; the plan's right takes over with no
   gap.
 
-**App Review fallback.** Guideline 5.1.1(v) says an app must not require an account for features
-that are not account-based; Apple rejected Mac 1.0 for requiring sign-in before a purchase. The trial
-here is a free, account-based right that works across devices, which is the reason given in the
-review notes. If App Review still refuses it, keep sign-in for the trial everywhere else and, on Apple
-only, add a "1 Month" free introductory offer to the yearly and monthly subscriptions that needs no
-account. The server and clients handle both shapes.
+**App Review backup (owner decision, 22 Dec): the Apple free trial in-app purchase.** Guideline
+5.1.1(v) says an app must not require an account for features that are not account-based, and 3.1.1
+names a free "30-day Trial" in-app purchase as the approved trial for an unlock that is not a
+subscription. The first submission ships the account trial alone and explains in the review notes
+that it is a free, account-based right on every device. If App Review refuses it, the backup ships
+on Apple only:
+
+- Sign-in stays required, and the trial stays one per account and follows the account.
+- After the code step, the Apple app shows Apple's sheet for a free non-consumable, "Still Pro
+  30-day Trial" (`still_pro_trial_30d`, price Free), before the trial starts.
+- The app sends the verified transaction to the server, which starts the account's trial right. The
+  account stays the authority: the trial ends 30 days after it starts on every surface, the product is
+  never attached to the RevenueCat Still Pro entitlement, and the app's ownership scans treat it as a
+  30-day right, never lifetime.
+- The server refuses a second trial for an account that used one, and for a trial transaction already
+  bound to another account.
+- The product is created in App Store Connect with the other products, but stays out of the
+  submission until it is needed. The server and app code for it ship behind a flag in the first
+  release, so the backup is a store and flag change, not a new build.
 
 ### 2. Day 31 and the notices before it
 
@@ -200,8 +213,9 @@ change:
    getting `still-pro-v3` tokens for lifetime rights only; an account that holds only a trial or a
    subscription gets no Pro token on an old client (that client also never sold it).
 4. **Products.** Widen the product checks to `still_pro_monthly`, `still_pro_yearly` (one Apple
-   subscription group), plus the web recurring prices. The trial has no store product; it is a server right
-   (`trial`) on the account. Each new product is
+   subscription group), plus the web recurring prices. The trial is a server right (`trial`) on the account. The
+   backup `still_pro_trial_30d` is accepted only to start that right (price zero, one per account,
+   never lifetime). Each new product is
    added to `config/protected-purchases.json` in the same change, mapped onto the existing Still Pro
    benefit.
 5. **Apple.** Verification accepts auto-renewable subscriptions (expiry from the signed transaction)
@@ -337,13 +351,13 @@ gate passing. No sales, download or conversion numbers go in any of them.
    the store or server. Fixes #650 for the shared paths.
 7. **Apple apps.** StoreKit products (two subscriptions), the trial sign-in with no skip link,
    end-of-setup step, Manage Subscriptions, Restore, Safari handoff. Explain the account-based trial in
-   the review notes; switch to the App Review fallback if it is refused.
+   the review notes; the trial purchase backup ships behind a flag, off.
 8. **Chrome and Firefox.** First-run offer, Settings panel, popup, checkout modes, sign-in before
    trial or purchase.
 9. **Analytics and experiments.** Events above with the ADR 0004 note, privacy policy and store
    declarations; PostHog flags and experiments E1 and E2 (configured only through the PostHog job).
 10. **Store and payment setup (owner says yes in chat for each).** App Store Connect subscription
-    group and two subscriptions; Stripe recurring prices; RevenueCat products and
+    group, two subscriptions and the backup trial purchase (held out of review); Stripe recurring prices; RevenueCat products and
     offering. Each through the agent jobs with the customer-protection check, and each new product
     appended to `config/protected-purchases.json` first.
 11. **Release.** New versions added to the production sales list before any store release; release
@@ -353,8 +367,8 @@ gate passing. No sales, download or conversion numbers go in any of them.
 
 | Risk | Mitigation |
 |---|---|
-| App Review rejects the required sign-in before the Apple trial (5.1.1(v)) | Review notes explain the trial is a free, account-based right on every device; purchases still skip sign-in; fallback to a 1-month introductory offer on Apple is designed in. |
-| App Review says the server trial unlocks paid features outside in-app purchase (3.1.1, which names a free "30-day Trial" in-app purchase as the approved pattern) | Same fallback as the sign-in risk. Option inside the decision: keep the required sign-in, and on Apple also record a free "30-day Trial" in-app purchase at the start, with the account as the authority. |
+| App Review rejects the required sign-in before the Apple trial (5.1.1(v)) | Review notes explain the trial is a free, account-based right on every device; purchases still skip sign-in; backup: Apple's free trial in-app purchase after sign-in, behind a flag. |
+| App Review says the server trial unlocks paid features outside in-app purchase (3.1.1, which names a free "30-day Trial" in-app purchase as the approved pattern) | Backup: Apple's free trial in-app purchase after sign-in, behind a flag, with the account as the authority. |
 | A subscription change touches a lifetime right | Database constraint and trigger, union access read, customer-protection tests. |
 | Old app versions refuse all sales when the policy changes | Per-version offer bodies; the gate parses every shipped grammar first. |
 | A webhook arrives late or twice | Idempotent handlers keyed by provider event; expiry only moves to the provider's stated date. |
@@ -416,3 +430,5 @@ gate passing. No sales, download or conversion numbers go in any of them.
   code (M16, M17); trial cards say "Works on every device where you're signed in." Buying on Apple
   keeps "Buy without an account". Owner page edits to the welcome card (no Optional tag, "your
   attention traps", centered price line) carried to the matching cards.
+- 22 Dec 2026: owner chose Apple's free trial in-app purchase as the App Review backup (in place of
+  the 1-month introductory offer). Built behind a flag, product created but held out of review.
