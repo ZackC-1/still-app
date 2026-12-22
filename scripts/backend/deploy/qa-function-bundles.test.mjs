@@ -509,7 +509,7 @@ async function configSection(name) {
   };
 }
 
-test("the purchase routes are a closed, ordered set: read-only routes first, the webhook last", () => {
+test("the purchase routes are a closed, ordered set: read-only routes first, the checkout writer last", () => {
   assert.deepEqual(
     PURCHASE_FUNCTIONS.map(({ name, verifyJwt }) => [name, verifyJwt]),
     [
@@ -518,12 +518,17 @@ test("the purchase routes are a closed, ordered set: read-only routes first, the
       ["verify-apple-access", false],
       ["link-apple-access", true],
       ["reconcile-entitlement", true],
-      ["create-web-checkout", true],
       ["complete-web-checkout", true],
       ["revenuecat-webhook", false],
       ["stripe-webhook", false],
+      ["create-web-checkout", true],
     ],
   );
+  // Every route that reads checkout operations deploys before the one that writes new ones, so a
+  // deploy that stops part-way never leaves a new-form operation with an old reader.
+  const at = (name) => PURCHASE_FUNCTIONS.findIndex((route) => route.name === name);
+  for (const reader of ["complete-web-checkout", "stripe-webhook"]) assert.ok(at(reader) < at("create-web-checkout"), reader);
+  assert.equal(at("create-web-checkout"), PURCHASE_FUNCTIONS.length - 1);
   assert.deepEqual(
     SYNC_SETTINGS_FUNCTIONS.map(({ name, verifyJwt }) => [name, verifyJwt]),
     [["sync-settings", true]],

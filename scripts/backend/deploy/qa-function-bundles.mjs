@@ -59,9 +59,14 @@ export const ANALYTICS_SWITCH_BUNDLE_SET = routeSet(
 /**
  * Production purchase routes, in deploy order (see purchase-operations.mjs): the read-only routes
  * first (the public policy read, the account export), then the routes that verify a purchase and
- * issue access, then checkout, and the provider webhook last. `verify_jwt` equals config.toml.
+ * issue access, then the routes that READ checkout operations (Managed Payments completion and the
+ * provider webhooks), and the one route that WRITES new checkout operations, create-web-checkout,
+ * last. `verify_jwt` equals config.toml.
  *
- * Managed Payments completion precedes the provider webhooks; raw signed Stripe events are last.
+ * Readers before the writer: a new create-web-checkout writes operations in the new form (a new
+ * configuration fingerprint and a recorded Price). An old completion route or Stripe webhook could not
+ * resolve such an operation, so a deploy that stopped between them would strand it until a later
+ * deploy. New readers accept both forms, so every intermediate state of this order is safe.
  */
 export const PURCHASE_FUNCTIONS = Object.freeze([
   ["product-policy", false],
@@ -69,10 +74,10 @@ export const PURCHASE_FUNCTIONS = Object.freeze([
   ["verify-apple-access", false],
   ["link-apple-access", true],
   ["reconcile-entitlement", true],
-  ["create-web-checkout", true],
   ["complete-web-checkout", true],
   ["revenuecat-webhook", false],
   ["stripe-webhook", false],
+  ["create-web-checkout", true],
 ].map(([name, verifyJwt]) => Object.freeze({ name, verifyJwt })));
 export const PURCHASE_BUNDLE_SET = routeSet(
   "still-purchase-function-bundles",
