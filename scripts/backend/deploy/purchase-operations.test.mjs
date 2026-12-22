@@ -51,6 +51,7 @@ import {
   syntheticStaged,
   validateStaged,
   WRITABLE_SECRETS,
+  priceSwitchIssues,
 } from "./purchase-operations.mjs";
 import {
   PURCHASE_BUNDLE_SET,
@@ -253,6 +254,8 @@ test("the operations, secret names and groups are closed lists with no QA or pla
       ["STRIPE_WEBHOOK_SECRET", true],
       ["STRIPE_API_VERSION", true],
       ["STRIPE_PRICE_ID", true],
+      ["STRIPE_PRICE_AMOUNT_MINOR", true],
+      ["STRIPE_RETIRED_PRICE_IDS", false],
       ["STRIPE_PRODUCT_ID", true],
       ["REVENUECAT_STRIPE_PUBLIC_API_KEY", true],
       ["WEB_RETURN_ORIGIN", true],
@@ -661,6 +664,13 @@ test("production staging rejects test keys, wrong provider keys, unsafe return l
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "//other.invalid", cancel: "/cancel" })],
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "/same", cancel: "/same" })],
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "/ok", cancel: "/cancel", extra: "/bad" })],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "0"],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "15.00"],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "100000001"],
+    ["STRIPE_RETIRED_PRICE_IDS", "price_SyntheticOld, price_SyntheticOlder"],
+    ["STRIPE_RETIRED_PRICE_IDS", "price_SyntheticOld,price_SyntheticOld"],
+    ["STRIPE_RETIRED_PRICE_IDS", "prod_SyntheticOld"],
+    ["STRIPE_RETIRED_PRICE_IDS", values.PROD_STRIPE_PRICE_ID],
   ]) {
     refusesSync(() => validateStaged(readStaged({ ...values, [`PROD_${name}`]: value })),
       "purchase-stage-value-invalid", [`PROD_${name}`]);
@@ -840,4 +850,59 @@ test("the plan-job rehearsal proves every step through the exact module path, an
       conn: parseDbUrl(`postgresql://postgres:x@db.${REF}.supabase.co:5432/postgres`) }),
     "replay-not-local",
   );
+});
+
+// ── Switching the live Stripe price (digests only; values are synthetic) ─────────────────────────
+
+const OLD_PRICE = "price_SyntheticOld", NEW_PRICE = "price_SyntheticNew", OLDER_PRICE = "price_SyntheticOlder";
+const stripeEntry = (price, product) => ({ product_id: product, app_id: "app", store: "stripe", store_identifier: price, entitlement_lookup_key: "still_pro_v3", benefit_product: "still_pro_v3" });
+const legacyEntry = { product_id: "apple", app_id: "app", store: "app_store", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3" };
+function current(extra = {}) {
+  const every = new Map(STAGED_SECRETS.filter((s) => s.required).map((s) => [s.name, sha256(`old-${s.name}`)]));
+  every.set("ACCESS_PROOF_ENVIRONMENT", sha256("production"));
+  every.set("STRIPE_PRICE_ID", sha256(OLD_PRICE));
+  for (const [name, value] of Object.entries(extra)) every.set(name, sha256(value));
+  return every;
+}
+const switchTo = (patch = {}) => new Map(Object.entries({
+  STRIPE_PRICE_ID: NEW_PRICE, STRIPE_PRICE_AMOUNT_MINOR: "1500", STRIPE_RETIRED_PRICE_IDS: OLD_PRICE,
+  ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([legacyEntry, stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]), ...patch,
+}).filter(([, value]) => value !== undefined));
+
+test("rotating STRIPE_PRICE_ID is allowed only when the outgoing price is retired and still mapped", () => {
+  const items = decideSecrets("rotate", current(), switchTo());
+  for (const name of ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
+    assert.ok(["replace", "install"].includes(items.find((i) => i.name === name).action), name);
+  }
+  // The outgoing price is not in the staged retired list.
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(NEW_PRICE, "rc-new")]) })),
+  "purchase-price-switch-unsafe", ["price-switch-outgoing-price-not-retired"]);
+  // The retired list, amount or mappings are not staged with the switch.
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_RETIRED_PRICE_IDS: undefined })),
+    "purchase-price-switch-unsafe", ["price-switch-needs:PROD_STRIPE_RETIRED_PRICE_IDS"]);
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_PRICE_AMOUNT_MINOR: undefined, ACCESS_PROVIDER_PRODUCTS_JSON: undefined })),
+    "purchase-price-switch-unsafe", ["price-switch-needs:PROD_ACCESS_PROVIDER_PRODUCTS_JSON", "price-switch-needs:PROD_STRIPE_PRICE_AMOUNT_MINOR"]);
+  // The mappings must name the new price and every retired price exactly once, and nothing else.
+  for (const list of [[stripeEntry(NEW_PRICE, "rc-new")], [stripeEntry(OLD_PRICE, "rc-old")],
+    [stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new"), stripeEntry(OLDER_PRICE, "rc-older")],
+    [stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new"), stripeEntry(NEW_PRICE, "rc-new-2")]]) {
+    refusesSync(() => decideSecrets("rotate", current(), switchTo({ ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify(list) })),
+      "purchase-price-switch-unsafe", ["price-switch-mappings-must-name-active-and-retired-prices"]);
+  }
+  // Restaging the same price is not a switch.
+  assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_PRICE_ID", OLD_PRICE]])), []);
+});
+
+test("the retired price list only grows: a rotation can append, never drop or reorder", () => {
+  const existing = current({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE });
+  const grown = switchTo({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) });
+  assert.equal(decideSecrets("rotate", existing, grown).find((i) => i.name === "STRIPE_RETIRED_PRICE_IDS").action, "replace");
+  // Dropping the earlier retired price (its buyers would no longer be recognised) is refused.
+  refusesSync(() => decideSecrets("rotate", existing, switchTo()), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  refusesSync(() => decideSecrets("rotate", current({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest` }),
+    new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  // A first install of the list has nothing to preserve.
+  assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), []);
 });

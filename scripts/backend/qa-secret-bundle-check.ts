@@ -27,10 +27,7 @@ import {
   createQaSandboxSyncHandler,
 } from "../../supabase/functions/_shared/qa-sandbox-public-runtime.ts";
 import { readQaSandboxStripeWebhookRuntime } from "../../supabase/functions/_shared/qa-sandbox-stripe-webhook.ts";
-import {
-  parseAccessProductMappings,
-  stripeMappingsBoundTo,
-} from "../../supabase/functions/_shared/revenuecat-access.ts";
+import { readAccessProductMappings } from "../../supabase/functions/_shared/revenuecat-access.ts";
 
 const PREFIX = "STILL_QA_SANDBOX_";
 /** The staged provider/authority values: REQUIRED_SECRETS minus the three generated DB URLs. */
@@ -50,6 +47,7 @@ export const BUNDLE_NAMES = Object.freeze([
   "STRIPE_WEBHOOK_SECRET",
   "STRIPE_API_VERSION",
   "STRIPE_PRICE_ID",
+  "STRIPE_PRICE_AMOUNT_MINOR",
   "STRIPE_PRODUCT_ID",
   "REVENUECAT_STRIPE_PUBLIC_API_KEY",
   "WEB_RETURN_ORIGIN",
@@ -190,10 +188,8 @@ export async function checkQaSecretBundle(bundle: unknown, trust: unknown): Prom
   await add("apple-config", async () => (await readQaSandboxAppleConfig(read)) !== null);
   await add("stripe-api-version", () => get("STRIPE_API_VERSION") === QA_STRIPE_API_VERSION);
   await add("provider-mapping-bound-to-price", () => {
-    const mappings = stripeMappingsBoundTo(
-      parseAccessProductMappings(get("ACCESS_PROVIDER_PRODUCTS_JSON")),
-      get("STRIPE_PRICE_ID"),
-    );
+    // The QA bundle stages no retired prices: exactly one Stripe mapping, for the active price.
+    const mappings = readAccessProductMappings(get("ACCESS_PROVIDER_PRODUCTS_JSON"), get("STRIPE_PRICE_ID"), "", () => {});
     return mappings?.filter((mapping) => mapping.store === "stripe").length === 1;
   });
   await add("return-pages-approved", () => {

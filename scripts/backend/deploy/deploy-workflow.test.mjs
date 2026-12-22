@@ -200,7 +200,7 @@ test("only the approved apply job is bound to the environment and sees only the 
       "qa-sandbox-subjects",
       "QA_SANDBOX_SUBJECT_EMAILS_JSON",
     ),
-    // The 19 staged values reach it only for qa-sandbox-secrets.
+    // The staged QA values reach it only for qa-sandbox-secrets.
     ...Object.fromEntries(
       SECRETS_ONLY.map((name) => [name, scoped(QA_SECRETS_OPERATION, name)]),
     ),
@@ -213,8 +213,8 @@ test("only the approved apply job is bound to the environment and sees only the 
     ),
     GH_TOKEN: "${{ github.token }}",
   });
-  assert.equal(SECRETS_ONLY.length, 20);
-  assert.equal(PURCHASE_ONLY.length, 22);
+  assert.equal(SECRETS_ONLY.length, 21);
+  assert.equal(PURCHASE_ONLY.length, 24);
   // review-signin-function checks its secrets on the hosted project by name; no value of them
   // (or any REVIEW_SIGNIN_* name) is ever handed to the workflow.
   assert.doesNotMatch(text, /REVIEW_SIGNIN_/);

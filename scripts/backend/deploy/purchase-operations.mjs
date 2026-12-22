@@ -165,6 +165,8 @@ export const STAGED_SECRETS = Object.freeze([
   staged("STRIPE_WEBHOOK_SECRET", true),
   staged("STRIPE_API_VERSION", true),
   staged("STRIPE_PRICE_ID", true),
+  staged("STRIPE_PRICE_AMOUNT_MINOR", true),
+  staged("STRIPE_RETIRED_PRICE_IDS", false),
   staged("STRIPE_PRODUCT_ID", true),
   staged("REVENUECAT_STRIPE_PUBLIC_API_KEY", true),
   staged("WEB_RETURN_ORIGIN", true),
@@ -467,11 +469,20 @@ export function validateStaged(values) {
     STRIPE_WEBHOOK_SECRET: /^whsec_[A-Za-z0-9]{1,240}$/,
     STRIPE_API_VERSION: /^2026-09-30\.endive$/,
     STRIPE_PRICE_ID: /^price_[A-Za-z0-9]{1,200}$/,
+    STRIPE_PRICE_AMOUNT_MINOR: /^[1-9][0-9]{0,8}$/,
     STRIPE_PRODUCT_ID: /^prod_[A-Za-z0-9]{1,200}$/,
     REVENUECAT_STRIPE_PUBLIC_API_KEY: /^(?!(?:appl_|goog_|amzn_|sk_|rk_|pk_))[A-Za-z0-9_-]{1,1024}$/,
   };
   for (const [name, shape] of Object.entries(shapes)) {
     if (values.has(name) && !shape.test(values.get(name))) invalid.push(from(name));
+  }
+  if (values.has("STRIPE_PRICE_AMOUNT_MINOR") && Number(values.get("STRIPE_PRICE_AMOUNT_MINOR")) > MAX_PRICE_AMOUNT_MINOR) {
+    invalid.push(from("STRIPE_PRICE_AMOUNT_MINOR"));
+  }
+  // Staged in canonical form (no spaces), so the grow-only check can match the current value's digest.
+  if (values.has("STRIPE_RETIRED_PRICE_IDS") &&
+    retiredPriceIds(values.get("STRIPE_RETIRED_PRICE_IDS"), values.get("STRIPE_PRICE_ID"))?.join(",") !== values.get("STRIPE_RETIRED_PRICE_IDS")) {
+    invalid.push(from("STRIPE_RETIRED_PRICE_IDS"));
   }
   if (values.has("WEB_RETURN_ORIGIN")) {
     try {
@@ -493,6 +504,63 @@ export function validateStaged(values) {
   if (mismatch) refuse("purchase-access-key-pair-mismatch");
 }
 
+/** Largest accepted STRIPE_PRICE_AMOUNT_MINOR, the same bound the checkout runtime applies. */
+export const MAX_PRICE_AMOUNT_MINOR = 100_000_000;
+const MAX_RETIRED_PRICES = 32;
+
+/** STRIPE_RETIRED_PRICE_IDS as a list (comma-separated live price IDs, the same grammar the runtime
+ * parses), or null when malformed, duplicated, too long or naming the active price. */
+export function retiredPriceIds(text, activePriceId) {
+  if (typeof text !== "string" || text.trim() === "") return [];
+  const ids = text.split(",").map((id) => id.trim());
+  if (ids.length > MAX_RETIRED_PRICES || ids.some((id, i) => !/^price_[A-Za-z0-9]{1,200}$/.test(id) ||
+    id === activePriceId || ids.indexOf(id) !== i)) return null;
+  return ids;
+}
+
+/**
+ * Changing the live Stripe price must never stop recognising past web buyers or strand a checkout.
+ * Checked on digests only (the operation never reads a current value):
+ *   - Replacing STRIPE_PRICE_ID needs STRIPE_RETIRED_PRICE_IDS, STRIPE_PRICE_AMOUNT_MINOR and
+ *     ACCESS_PROVIDER_PRODUCTS_JSON staged in the same run; the outgoing price (matched by its
+ *     digest) must be in the staged retired list; and the staged mapping list must name the new
+ *     price once and every retired price once, with no other Stripe price.
+ *   - The retired list only grows: replacing it, the current value must be a whole-entry prefix of the
+ *     staged one (matched by digest), so no retired price is ever dropped.
+ * Returns refusal codes (names and fixed rules only).
+ */
+export function priceSwitchIssues(digest, values) {
+  const issues = [];
+  const priceChanges = values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
+    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
+  const retiredText = values.get("STRIPE_RETIRED_PRICE_IDS");
+  const retired = retiredText === undefined ? null : retiredPriceIds(retiredText, values.get("STRIPE_PRICE_ID"));
+  if (priceChanges) {
+    for (const name of ["STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRICE_AMOUNT_MINOR", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
+      if (!values.has(name)) issues.push(`price-switch-needs:${STAGE_PREFIX}${name}`);
+    }
+    if (retired && !retired.some((id) => sha256(id) === digest.get("STRIPE_PRICE_ID"))) {
+      issues.push("price-switch-outgoing-price-not-retired");
+    }
+    if (retired && values.has("ACCESS_PROVIDER_PRODUCTS_JSON")) {
+      let mappings;
+      try { mappings = JSON.parse(values.get("ACCESS_PROVIDER_PRODUCTS_JSON")); } catch { mappings = null; }
+      const stripe = Array.isArray(mappings) ? mappings.filter((m) => m?.store === "stripe").map((m) => m.store_identifier) : null;
+      const wanted = [values.get("STRIPE_PRICE_ID"), ...retired];
+      if (!stripe || stripe.length !== wanted.length || wanted.some((id) => stripe.filter((s) => s === id).length !== 1)) {
+        issues.push("price-switch-mappings-must-name-active-and-retired-prices");
+      }
+    }
+  }
+  if (retired && digest.has("STRIPE_RETIRED_PRICE_IDS") && digest.get("STRIPE_RETIRED_PRICE_IDS") !== sha256(retiredText)) {
+    const prefixes = retired.map((_, i) => retired.slice(0, i + 1).join(","));
+    if (!prefixes.some((prefix) => sha256(prefix) === digest.get("STRIPE_RETIRED_PRICE_IDS"))) {
+      issues.push("retired-prices-may-only-grow");
+    }
+  }
+  return issues;
+}
+
 /**
  * Decides every name before any write. apply installs absent names and refuses a different existing
  * value; rotate replaces only names that already hold a value. Returns the write list.
@@ -502,6 +570,8 @@ export function decideSecrets(mode, digest, values) {
   const conflicts = [];
   const noCurrent = [];
   const missing = [];
+  const switchingPrice = values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
+    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
   const consider = (name, value, required) => {
     const present = digest.get(name);
     if (value === undefined) {
@@ -511,7 +581,9 @@ export function decideSecrets(mode, digest, values) {
       return;
     }
     if (!present) {
-      if (mode === "rotate") noCurrent.push(name);
+      // The first price switch creates the retired list in the same atomic write that replaces the
+      // price (priceSwitchIssues checks the pair); every other rotate needs a current value.
+      if (mode === "rotate" && !(name === "STRIPE_RETIRED_PRICE_IDS" && switchingPrice)) noCurrent.push(name);
       else items.push({ name, action: "install", value });
     } else if (present === sha256(value)) items.push({ name, action: "none" });
     else if (mode === "apply") conflicts.push(name);
@@ -533,6 +605,8 @@ export function decideSecrets(mode, digest, values) {
     );
   }
   if (conflicts.length) refuse("purchase-secret-exists", conflicts);
+  const unsafe = priceSwitchIssues(digest, values);
+  if (unsafe.length) refuse("purchase-price-switch-unsafe", unsafe);
   for (const item of items) {
     if (["install", "replace"].includes(item.action)) assertWritableSecret(item.name);
   }
@@ -1050,6 +1124,8 @@ export function syntheticStaged() {
     PROD_STRIPE_WEBHOOK_SECRET: `whsec_rehearsal${tag()}`,
     PROD_STRIPE_API_VERSION: "2026-09-30.endive",
     PROD_STRIPE_PRICE_ID: `price_rehearsal${tag()}`,
+    // Eight random digits (within the accepted bound), so the no-value-in-output check cannot match by chance.
+    PROD_STRIPE_PRICE_AMOUNT_MINOR: String(10_000_000 + (randomBytes(4).readUInt32BE() % 89_999_999)),
     PROD_STRIPE_PRODUCT_ID: `prod_rehearsal${tag()}`,
     PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY: `strp_rehearsal${tag()}`,
     PROD_WEB_RETURN_ORIGIN: "https://rehearsal.invalid",

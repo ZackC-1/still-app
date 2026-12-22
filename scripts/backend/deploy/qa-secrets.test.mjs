@@ -126,7 +126,7 @@ test("the writable names are exactly REQUIRED_SECRETS; staged names map QA_STAGE
     [...generated, ...STAGED_SECRETS.map((item) => item.name)].sort(),
     [...REQUIRED_SECRETS].sort(),
   );
-  assert.equal(STAGED_SECRETS.length, 19);
+  assert.equal(STAGED_SECRETS.length, 20);
   for (const { name, from } of STAGED_SECRETS) {
     assert.equal(name, `STILL_QA_SANDBOX_${from.slice("QA_STAGE_".length)}`);
   }
@@ -624,7 +624,7 @@ test("apply installs every secret in one POST, then sets three SCRAM logins and 
   assert.equal(receipt.writeAttempted, true);
   assert.equal(h.calls.posts.length, 1);
   assert.deepEqual([...h.calls.posts[0]].sort(), [...REQUIRED_SECRETS].sort());
-  assert.deepEqual(receipt.counts.secrets, { installed: 22 });
+  assert.deepEqual(receipt.counts.secrets, { installed: 23 });
   assert.deepEqual(receipt.counts.roles, { "login-set": 3 });
   for (const { role, secret } of QA_ROLE_LOGINS) {
     const url = new URL(h.store.get(secret));
@@ -671,7 +671,7 @@ test("re-running apply after success writes nothing and reports unchanged", asyn
       .length,
     writes,
   );
-  assert.deepEqual(again.counts.secrets, { unchanged: 22 });
+  assert.deepEqual(again.counts.secrets, { unchanged: 23 });
   assert.deepEqual(again.counts.roles, { unchanged: 3 });
 });
 
@@ -982,7 +982,7 @@ test("a role failure after the secrets were written is outcome-unknown with rota
     const receipt = await h.run();
     assert.equal(receipt.status, "outcome-unknown", issue);
     assert.equal(receipt.issues[0], issue);
-    assert.deepEqual(receipt.counts.secrets, { installed: 22 });
+    assert.deepEqual(receipt.counts.secrets, { installed: 23 });
     assert.ok(
       receipt.roles.every((item) => item.outcome === "outcome-unknown"),
     );
@@ -1025,7 +1025,7 @@ test("rotate replaces every role URL and password and only differing staged valu
     assert.ok(verifierAccepts(h.roles.get(role).verifier, password));
   }
   assert.deepEqual(receipt.counts.roles, { "password-rotated": 3 });
-  assert.deepEqual(receipt.counts.secrets, { replaced: 4, unchanged: 18 });
+  assert.deepEqual(receipt.counts.secrets, { replaced: 4, unchanged: 19 });
   assert.equal(
     outcomes(receipt.secrets).STILL_QA_SANDBOX_STRIPE_PRICE_ID,
     "replaced",
@@ -1207,7 +1207,7 @@ test("disable switches the QA writer off first, then deletes only QA-prefixed se
   ];
   assert.deepEqual(order, ["writing-role", "deleting-secrets"]);
   assert.deepEqual(receipt.connections, { closed: 1, remaining: 0 });
-  assert.deepEqual(receipt.counts.secrets, { deleted: 20, kept: 2 });
+  assert.deepEqual(receipt.counts.secrets, { deleted: 21, kept: 2 });
   assert.deepEqual(outcomes(receipt.roles, "role"), {
     still_policy_reader: "kept",
     still_settings_writer: "kept",
@@ -1218,7 +1218,7 @@ test("disable switches the QA writer off first, then deletes only QA-prefixed se
 
   const again = await h.run();
   assert.equal(again.status, "no-change");
-  assert.deepEqual(again.counts.secrets, { absent: 20, kept: 2 });
+  assert.deepEqual(again.counts.secrets, { absent: 21, kept: 2 });
   assert.equal(h.calls.deletes.length, 1);
 });
 

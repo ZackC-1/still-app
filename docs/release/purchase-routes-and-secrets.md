@@ -72,7 +72,9 @@ come from the providers and never enter Git, a chat or a document.
 | `PROD_STRIPE_ACCOUNT_ID` | `STRIPE_ACCOUNT_ID` | Required |
 | `PROD_STRIPE_WEBHOOK_SECRET` | `STRIPE_WEBHOOK_SECRET` | Required |
 | `PROD_STRIPE_API_VERSION` | `STRIPE_API_VERSION` | Required |
-| `PROD_STRIPE_PRICE_ID` | `STRIPE_PRICE_ID` | Required |
+| `PROD_STRIPE_PRICE_ID` | `STRIPE_PRICE_ID` | Required: the active price every new web checkout uses |
+| `PROD_STRIPE_PRICE_AMOUNT_MINOR` | `STRIPE_PRICE_AMOUNT_MINOR` | Required: the active price's unit amount in minor units (cents), digits only; checkout refuses a Stripe price whose amount differs |
+| `PROD_STRIPE_RETIRED_PRICE_IDS` | `STRIPE_RETIRED_PRICE_IDS` | Optional: comma-separated (no spaces) live price IDs no longer sold; their buyers stay recognised and their open checkouts still complete. Only ever append |
 | `PROD_STRIPE_PRODUCT_ID` | `STRIPE_PRODUCT_ID` | Required |
 | `PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY` | `REVENUECAT_STRIPE_PUBLIC_API_KEY` | Required |
 | `PROD_WEB_RETURN_ORIGIN` | `WEB_RETURN_ORIGIN` | Required |
@@ -90,6 +92,45 @@ products, entitlement `still_sync`) and `still_sync_web` (RevenueCat Web Billing
 `still_sync`). Without them, no pre-3.0 paid purchase is recognised for anyone. Check this whenever
 the list is built (runbook V30) and at the production read-back after `purchase-secrets` (runbook
 V14), by product identifier only; never copy the setting's value into a document.
+
+## Changing the live web price
+
+The server accepts the active price (`STRIPE_PRICE_ID` at `STRIPE_PRICE_AMOUNT_MINOR`) and every retired
+price (`STRIPE_RETIRED_PRICE_IDS`). Each production checkout records the price it was created with
+(migration 0030) and is checked against that record, and the configuration fingerprint excludes the
+price settings, so a switch strands no open checkout. Every past buyer keeps access: the retired list
+only grows, and each retired price keeps its `ACCESS_PROVIDER_PRODUCTS_JSON` entry.
+
+One-time setup, in this order:
+
+1. Stage `PROD_STRIPE_PRICE_AMOUNT_MINOR` with the current price's amount and run `purchase-secrets`
+   `apply` (it installs the absent name; the running code ignores it). The route gate now requires it.
+2. Apply migration 0030 (`operation=migrations`, plan-only then apply).
+3. Deploy `purchase-functions` at the merged commit. Checkouts opened before this deploy keep
+   resolving: the server also accepts their legacy fingerprint while the configuration is unchanged.
+4. Before the first price switch, confirm no checkout opened before step 3 is still unresolved
+   (wait at least 24 hours for open Sessions to expire, and confirm a read-only count of unresolved
+   operations created before the deploy is zero). A switch changes the legacy fingerprint, so such an
+   operation could not be resolved afterwards.
+
+Each switch:
+
+1. In Stripe, add the new one-time price to the same product (never delete or archive the old one). In
+   RevenueCat, add a product for the new price and attach it to the `still_pro_v3` entitlement.
+2. Update the GitHub environment secrets together: append the outgoing price to
+   `PROD_STRIPE_RETIRED_PRICE_IDS`, set `PROD_STRIPE_PRICE_ID` and `PROD_STRIPE_PRICE_AMOUNT_MINOR` to
+   the new price, and add the new price's entry to `PROD_ACCESS_PROVIDER_PRODUCTS_JSON` (keep every
+   existing entry).
+3. The customer-protection plan names `set_active_price` with `previous_identifier` set to the outgoing
+   price; it is refused unless that is the current live price and is already in the retired list.
+4. Run `purchase-secrets` `plan-only`, then `rotate` with only those four values staged. The rotation
+   refuses (`purchase-price-switch-unsafe`) unless the outgoing price (matched by digest) is in the
+   staged retired list, the amount and mapping list are staged with it, the mapping list names the new
+   price and every retired price exactly once, and the retired list only grew. The first switch
+   creates `STRIPE_RETIRED_PRICE_IDS` in the same write.
+5. Change the browser label setting, `packages/ext-chromium/lib/still-pro-web-price.json`, to the new
+   amount and release the extensions. Released extensions keep their old label until they update;
+   Stripe Checkout shows the charged amount before payment.
 
 Apple review access requires migration 0027 and the matching native binding verifier. Enable the
 separate review switch only after those gates pass. Apple sandbox transactions then issue local

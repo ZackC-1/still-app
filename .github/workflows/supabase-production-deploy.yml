@@ -291,6 +291,7 @@ jobs:
           QA_STAGE_STRIPE_WEBHOOK_SECRET: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_STRIPE_WEBHOOK_SECRET || '' }}
           QA_STAGE_STRIPE_API_VERSION: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_STRIPE_API_VERSION || '' }}
           QA_STAGE_STRIPE_PRICE_ID: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_STRIPE_PRICE_ID || '' }}
+          QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR || '' }}
           QA_STAGE_STRIPE_PRODUCT_ID: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_STRIPE_PRODUCT_ID || '' }}
           QA_STAGE_REVENUECAT_STRIPE_PUBLIC_API_KEY: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_REVENUECAT_STRIPE_PUBLIC_API_KEY || '' }}
           QA_STAGE_WEB_RETURN_ORIGIN: ${{ inputs.operation == 'qa-sandbox-secrets' && secrets.QA_STAGE_WEB_RETURN_ORIGIN || '' }}
@@ -314,6 +315,8 @@ jobs:
           PROD_STRIPE_WEBHOOK_SECRET: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_WEBHOOK_SECRET || '' }}
           PROD_STRIPE_API_VERSION: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_API_VERSION || '' }}
           PROD_STRIPE_PRICE_ID: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_PRICE_ID || '' }}
+          PROD_STRIPE_PRICE_AMOUNT_MINOR: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_PRICE_AMOUNT_MINOR || '' }}
+          PROD_STRIPE_RETIRED_PRICE_IDS: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_RETIRED_PRICE_IDS || '' }}
           PROD_STRIPE_PRODUCT_ID: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_STRIPE_PRODUCT_ID || '' }}
           PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY || '' }}
           PROD_WEB_RETURN_ORIGIN: ${{ inputs.operation == 'purchase-secrets' && secrets.PROD_WEB_RETURN_ORIGIN || '' }}
