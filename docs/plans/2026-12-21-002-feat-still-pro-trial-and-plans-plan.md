@@ -382,3 +382,10 @@ gate passing. No sales, download or conversion numbers go in any of them.
 - 21 Dec 2026: owner asked that every mockup start from the live product. The canvas was rebuilt
   from the production screen code of Still 3.1 (Firefox 3.1.2, iPhone and Mac 3.1.0), with only
   the Still Pro parts added; the lock sheet was dropped in favour of the existing Still Pro screens.
+- 21 Dec 2026: owner asked to see the whole app and how every screen flows. The canvas now holds
+  every production screen per surface (iPhone, iPad, Mac, Safari, Chrome, Firefox), tagged today,
+  changed, new or Apple’s or Stripe’s own, with a flow map per surface and linked buttons. Two
+  findings for the build: (1) on Apple the trial starts from today’s optional sign-in sheet, with
+  “Try without an account”, as purchases do (ADR 0005); (2) four shipped strings say “No
+  subscription” or “One-time purchase … No subscription” (Apple Settings Still Pro card and the
+  browser purchase page lede) and must change in the same release that adds the plans.
