@@ -167,13 +167,17 @@ customer bought**.
 - Change: `payments-catalog.yml` operation `stripe`: create a product or price, switch the active
   price, update `PROD_STRIPE_PRICE_ID` through the existing `purchase-secrets` rotate path. Old
   prices are never deleted (Stripe keeps them; past buyers' access is tied to the registry).
-- Before any price switch: the server today recognises exactly one Stripe price
-  (`stripeMappingsBoundTo` in `supabase/functions/_shared/revenuecat-access.ts`), and the
-  customer-protection check refuses `set_active_price` until that changes. This unit makes the
-  server accept every retired live price too, keeps those IDs in a secret
-  (`PROD_STRIPE_RETIRED_PRICE_IDS`, never committed) that `resolveRegistry` reads, and makes the
-  `purchase-secrets` rotation of `STRIPE_PRICE_ID` refuse unless the outgoing price is already in that
-  list. Then `set_active_price` is allowed only with the outgoing price named and listed.
+- Server support for more than one price is in place (branch `claude/server-multi-price`): the
+  server accepts the active Stripe price (`STRIPE_PRICE_ID`, amount from `STRIPE_PRICE_AMOUNT_MINOR`)
+  and every retired live price (`STRIPE_RETIRED_PRICE_IDS`, a comma list kept in a secret, never
+  committed) for access, refunds and open checkouts. Each production checkout records the price it
+  was created with (migration 0030), and the configuration fingerprint no longer includes the price,
+  so a switch strands no open checkout. `resolveRegistry` reads `PROD_STRIPE_RETIRED_PRICE_IDS`, and
+  `set_active_price` is allowed only with `previous_identifier` naming the current live price, which
+  must already be in that list. The `purchase-secrets` rotation of `STRIPE_PRICE_ID` refuses unless the
+  outgoing price (matched by digest) is in the staged retired list, the amount and the mapping list are
+  staged with it, and the mappings name the new price and every retired price once; the retired list
+  may only grow.
 - Files: new workflow, new `scripts/release/payments-catalog.mjs` and test.
 - Verification: plan-only output; first apply when a price change is decided.
 - Dependencies: restricted Stripe key secret.

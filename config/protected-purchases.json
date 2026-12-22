@@ -102,12 +102,13 @@
       "logical_name": "still_pro_v3_stripe_price_in_revenuecat",
       "identifier": null,
       "live_id_secret": "PROD_STRIPE_PRICE_ID",
+      "retired_ids_secret": "PROD_STRIPE_RETIRED_PRICE_IDS",
       "retired_live_ids": [],
       "stores": [
         "stripe"
       ],
       "benefit": "still_pro_v3",
-      "note": "RevenueCat names an imported Stripe product by its Stripe price ID."
+      "note": "RevenueCat names an imported Stripe product by its Stripe price ID. Retired price IDs live in the named secret, never in this file."
     },
     {
       "provider": "stripe",
@@ -125,9 +126,10 @@
       "logical_name": "still_pro_v3_stripe_price",
       "identifier": null,
       "live_id_secret": "PROD_STRIPE_PRICE_ID",
+      "retired_ids_secret": "PROD_STRIPE_RETIRED_PRICE_IDS",
       "retired_live_ids": [],
       "benefit": "still_pro_v3",
-      "note": "When the active price changes, append the replaced price ID to retired_live_ids in the same change, so its buyers stay protected."
+      "note": "Before the active price changes, append the outgoing price ID to the PROD_STRIPE_RETIRED_PRICE_IDS secret (never to this file), so its buyers stay protected and recognised."
     }
   ]
 }
