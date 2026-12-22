@@ -449,3 +449,4 @@ gate passing. No sales, download or conversion numbers go in any of them.
   "Blocking Options" heading, as the Apple Still Pro screen does. The plans sheet buy button is full
   width and centered. The browser day-31 card shows Get Still Pro with a See plans link (Restore
   purchase kept; the owner has not yet said whether it stays).
+- 22 Dec 2026: the full build plan is `docs/plans/2026-12-22-1432-feat-still-pro-offer-build-plan.md`. It supersedes this plan's work units and server section where they differ; this plan stays the record of owner decisions.
