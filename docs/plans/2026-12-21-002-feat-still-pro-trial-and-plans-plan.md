@@ -432,3 +432,6 @@ gate passing. No sales, download or conversion numbers go in any of them.
   attention traps", centered price line) carried to the matching cards.
 - 22 Dec 2026: owner chose Apple's free trial in-app purchase as the App Review backup (in place of
   the 1-month introductory offer). Built behind a flag, product created but held out of review.
+- 22 Dec 2026: owner wording: the free-blocking line is “Free blocking of short video always works
+  for free.” on every surface (replaces “Free blocking of short videos keeps working.”). Browser
+  welcome trial button second line: “No payment required”.
