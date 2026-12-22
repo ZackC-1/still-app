@@ -164,22 +164,30 @@ test("the coverage check reports a product the registry does not list", () => {
   assert.deepEqual(checkCoverage(registry, found).map((m) => m.identifier), ["still_pro_yearly", "still_new_iap"]);
 });
 
-test("switching the live Stripe price is allowed only when the outgoing price is current and already retired", () => {
+test("switching the live Stripe price is checked against the updated secrets: the new price is live and the outgoing one retired", () => {
   const NEW = "price_NewSynthetic0001", OLDER = "price_OlderSynthetic0001";
   const action = { action: "set_active_price", provider: "stripe", kind: "price", identifier: NEW, previous_identifier: LIVE_PRICE };
-  const retired = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: `${OLDER}, ${LIVE_PRICE}` });
-  assert.deepEqual(one(action, retired), { ok: true, refusals: [] });
-  // Not yet listed as retired: its buyers would stop being recognised.
-  assert.match(one(action).refusals[0].reason, /not listed in PROD_STRIPE_RETIRED_PRICE_IDS/);
-  assert.deepEqual(codes(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER }))), [CODE]);
-  // The named outgoing price is not the current live price, or the live price cannot be read.
-  assert.match(one({ ...action, previous_identifier: OLDER }, retired).refusals[0].reason, /not the current live price/);
+  // The consistent state after the runbook updates the secrets: NEW is live, LIVE_PRICE is appended to the retired list.
+  const updated = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: `${OLDER},${LIVE_PRICE}` });
+  assert.deepEqual(one(action, updated), { ok: true, refusals: [] });
+  // The first switch, with no earlier retired price.
+  assert.deepEqual(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: LIVE_PRICE })), { ok: true, refusals: [] });
+  // The state before the update (LIVE_PRICE still live, not retired) is refused.
+  const pre = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
+  assert.match(one(action, pre).refusals[0].reason, /not the live price in PROD_STRIPE_PRICE_ID; update the secrets/);
+  assert.deepEqual(codes(one(action)), [CODE]);
+  // The new price is live but the outgoing one was not appended to the retired list.
+  assert.match(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER })).refusals[0].reason, /not listed in PROD_STRIPE_RETIRED_PRICE_IDS/);
+  assert.deepEqual(codes(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW }))), [CODE]);
+  // The live price cannot be read.
   assert.match(one(action, resolveRegistry(registry, { PROD_STRIPE_RETIRED_PRICE_IDS: LIVE_PRICE })).refusals[0].reason, /PROD_STRIPE_PRICE_ID is not set/);
-  // Switching back to a retired price, or to the same price, is refused.
-  for (const identifier of [OLDER, LIVE_PRICE]) assert.deepEqual(codes(one({ ...action, identifier }, retired)), [CODE]);
+  // Switching to a retired price, or to the same price, is refused.
+  assert.deepEqual(codes(one({ ...action, identifier: OLDER, previous_identifier: LIVE_PRICE },
+    resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: OLDER, PROD_STRIPE_RETIRED_PRICE_IDS: `${OLDER},${LIVE_PRICE}` }))), [CODE]);
+  assert.deepEqual(codes(one({ ...action, identifier: NEW, previous_identifier: NEW }, updated)), [CODE]);
   // Both identifiers are required.
-  assert.deepEqual(codes(one({ action: "set_active_price", provider: "stripe", kind: "price", identifier: NEW }, retired)), [INVALID]);
-  assert.deepEqual(codes(one({ ...action, identifier: undefined }, retired)), [INVALID]);
+  assert.deepEqual(codes(one({ action: "set_active_price", provider: "stripe", kind: "price", identifier: NEW }, updated)), [INVALID]);
+  assert.deepEqual(codes(one({ ...action, identifier: undefined }, updated)), [INVALID]);
 });
 
 test("retired live price IDs from the secret are protected like the live one", () => {

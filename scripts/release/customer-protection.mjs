@@ -175,24 +175,30 @@ function protectedTargets(action, registry) {
   return hits;
 }
 
-/** Why a live Stripe price switch is unsafe, or null. The outgoing price must be the current live price
- * and already be listed among the retired prices, so the server keeps recognising its buyers. */
+/** Why a live Stripe price switch is unsafe, or null. Checked against the state AFTER the switch's
+ * secrets are updated (the runbook updates them first, then runs this check): the new price is the
+ * live price (PROD_STRIPE_PRICE_ID), the outgoing price is listed among the retired prices so the
+ * server keeps recognising its buyers, and the new price is not a retired one. A plan checked before
+ * the secrets are updated is refused, because the outgoing price is not yet retired. */
 function activePriceRefusal(action, registry) {
   if (typeof action.identifier !== "string" || !ID.test(action.identifier) || typeof action.previous_identifier !== "string" || !ID.test(action.previous_identifier)) {
     return { code: INVALID, reason: "set_active_price needs the new price identifier and previous_identifier, the price it replaces" };
   }
   const price = registry.items.find((item) => item.provider === "stripe" && item.kind === "price" && item.live_id_secret === "PROD_STRIPE_PRICE_ID");
   if (!price) return { code: CODE, reason: "The registry has no live Stripe price item to switch" };
-  if (!price.resolved_identifier) return { code: CODE, reason: `${price.live_id_secret} is not set, so the current live price cannot be checked` };
-  if (action.previous_identifier !== price.resolved_identifier) {
-    return { code: CODE, reason: "previous_identifier is not the current live price; name the price being replaced" };
+  if (!price.resolved_identifier) return { code: CODE, reason: `${price.live_id_secret} is not set, so the live price cannot be checked` };
+  if (action.identifier === action.previous_identifier) {
+    return { code: CODE, reason: "The new price must differ from the outgoing price" };
+  }
+  if (action.identifier !== price.resolved_identifier) {
+    return { code: CODE, reason: `identifier is not the live price in ${price.live_id_secret}; update the secrets for the switch first, then check the plan` };
   }
   const retired = price.resolved_retired_ids ?? [];
   if (!price.retired_ids_secret || !retired.includes(action.previous_identifier)) {
-    return { code: CODE, reason: `The outgoing price is not listed in ${price.retired_ids_secret ?? "the retired price secret"}; stage it there first so its buyers stay recognised` };
+    return { code: CODE, reason: `The outgoing price is not listed in ${price.retired_ids_secret ?? "the retired price secret"}; append it there in the same update so its buyers stay recognised` };
   }
-  if (action.identifier === action.previous_identifier || retired.includes(action.identifier)) {
-    return { code: CODE, reason: "The new price must differ from the outgoing price and must not be a retired price" };
+  if (retired.includes(action.identifier)) {
+    return { code: CODE, reason: "The new price must not be a retired price" };
   }
   return null;
 }
