@@ -2,7 +2,7 @@
 
 Status: product-direction source of truth  
 Owner: Cadmus Labs  
-Last reviewed: 2026-10-06 (V3 commercial direction incorporated; 2.x remains the shipped release)
+Last reviewed: 2026-12-21 (Still Pro trial and plans added; V3 commercial direction incorporated 2026-10-06)
 
 This document gives every human and coding agent the same product direction. It explains what Still
 is trying to achieve and which promises must survive implementation details, store constraints, and
@@ -25,7 +25,9 @@ Still is:
 - Calm infrastructure that makes distracting surfaces feel absent.
 - Free core in every release: YouTube Shorts, Instagram and Facebook Reels removal, and TikTok website blocking.
 - Usable without an account, with optional free sign-in for cross-device settings sync.
-- Still Pro (V3 direction): twelve optional extras behind a one-time $9.99 lifetime purchase. Free core never requires it.
+- Still Pro: twelve optional extras. V3 sells a one-time lifetime purchase; from the owner decision
+  of 21 Dec 2026 it adds a 30-day free trial of the extras and monthly and yearly plans, with
+  lifetime as the recommended plan. Free core never requires it, and never gains a time limit.
 - Privacy-conscious by design, with narrow host access and no browsing-history collection.
 
 Still is not:
@@ -60,7 +62,7 @@ negative reviews.
 |---|---|---|
 | Free blocking | Removes YouTube Shorts and Instagram/Facebook Reels; blocks the TikTok website. | None. Settings can remain local. |
 | Free settings sync | Carries Still settings across supported browsers and devices. | Optional email sign-in on the devices to sync. |
-| Still Pro (V3) | Twelve optional extras (Related videos, end-of-video suggestions, autoplay prevention, comments hiding, live chat hiding, Explore, Stories/Highlights, suggested accounts, Threads links, Facebook Stories/Videos/sidebar ads), fresh installs Off. | Purchase required; one qualifying purchase covers supported surfaces via the approved Restore flow. |
+| Still Pro (V3) | Twelve optional extras (Related videos, end-of-video suggestions, autoplay prevention, comments hiding, live chat hiding, Explore, Stories/Highlights, suggested accounts, Threads links, Facebook Stories/Videos/sidebar ads), fresh installs Off. | Purchase required after an optional 30-day trial; lifetime, yearly or monthly. One qualifying purchase covers supported surfaces via the approved Restore flow. |
 
 Still 2.x shipped free to grow adoption, with both paid-tier flags disabled. The V3 direction,
 approved in [D514](docs/release/history/v3/README.md), activates paid behavior deliberately:
@@ -70,7 +72,16 @@ behavior" guard for V3 preparation only; 2.x artifacts in review or in the store
 free behavior and must not gain paywalls through documentation or tooling commits.
 Preserve historical purchase identifiers alongside the separate V3 catalog; see
 [purchase identifiers](docs/monetization-design.md#purchase-identifiers). Neither historical nor
-V3 entitlements are a blocking or sync requirement. Verified legacy payments map
+V3 entitlements are a blocking or sync requirement.
+
+**Trial and plans (owner decision, 21 Dec 2026).** Still Pro gains a 30-day free trial of the
+extras, then three plans: $0.99 a month, $5.99 a year and $9.99 lifetime (US base prices; each
+store shows its own local price, and apps never hard-code one). The goal is lifetime purchases;
+monthly and yearly exist mainly to make lifetime the clear choice, and every offer screen
+recommends lifetime. When a trial or subscription ends, only the Pro extras turn off. Everyone who
+already bought Still Pro or the 1.x paid tier keeps lifetime access to every Pro feature, including
+features added later, and is never sold a subscription. The design and rollout are in
+[the Still Pro offer plan](docs/plans/2026-12-21-002-feat-still-pro-trial-and-plans-plan.md). Verified legacy payments map
 to frozen Pro and zero/free-era use maps to frozen released-free protection.
 
 ## Supported-surface truth
@@ -96,6 +107,9 @@ review, store approval, and updated messaging.
   should remain useful; the TikTok website is blocked.
 - **Quiet, not gamified.** No attention dashboards, celebratory streaks, guilt, or pressure.
 - **Free core, paid extras.** Blocking and sync never require a purchase or account. Still Pro extras are optional and clearly sold, never gating the free outcome. Do not promise permanent pricing.
+- **Honest offers.** Show the price and the renewal terms before any trial or purchase starts, say
+  plainly what ends when a trial ends, make Not now as easy as Start, and never take a card for a
+  trial that does not need one. No countdown pressure, fake discounts or guilt.
 - **Disclose at the decision point.** Mobile Safari and native-app limitations belong near download
   calls to action, not only in legal copy.
 - **Private by construction.** Still never records the pages, videos or searches people view. Product
@@ -108,7 +122,7 @@ review, store approval, and updated messaging.
 2. Immediate proof: Shorts and Reels disappear, and the TikTok website is blocked, all for free.
 3. No barrier: blocking needs no purchase or account.
 4. Continuity: optional free sign-in syncs settings across supported surfaces.
-5. Optional depth (V3): Still Pro adds twelve extras for a one-time payment; the free outcome above never requires it.
+5. Optional depth (V3): Still Pro adds twelve extras, free to try for 30 days, then lifetime, yearly or monthly; the free outcome above never requires it.
 5. Boundary: on mobile, Still works in Safari websites and not inside native social apps.
 
 Canonical store copy and asset instructions live in
