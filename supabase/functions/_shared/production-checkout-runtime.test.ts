@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "@std/assert";
-import { bindingAdopter, readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
+import { adopting, bindingAdopter, readProductionCheckoutConfig, readProductionCheckoutRuntime, handleProductionCheckout, handleProductionCheckoutUnavailable } from "./production-checkout-runtime.ts";
 import { handleProductionStripeWebhook, readProductionStripeWebhookRuntime } from "./production-stripe-webhook.ts";
 import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 import type { PurchaseOperation, PurchaseOperationStatus, PurchaseOperationStore } from "./purchase-operation-store.ts";
@@ -812,6 +812,15 @@ function legacyLedger() {
       const row = rows.get(parameters[0] as string); assert(row && row.configuration_hash === parameters[3]);
       const next = { ...row,stripe_session_id:parameters[2] as string,status:row.status === "prepared" ? "session_bound" as const : row.status }; rows.set(row.operation_id,next); return one({ ...next });
     }
+    if (rpc === "production_close_unstarted_checkout") {
+      // 0030: only a claimed, unbound, unpaid, unresolved operation of this holder and fingerprint, ten minutes after its claim.
+      const row = rows.get(parameters[0] as string);
+      if (!row || row.holder !== parameters[1] || row.configuration_hash !== parameters[2] || row.stripe_session_id !== null || row.paid_at !== null ||
+        row.creation_started_at === null || Date.parse(row.creation_started_at) > Date.now() - 600_000 || !["prepared","recovery_required"].includes(row.status)) {
+        return Promise.reject(new Error("production checkout operation is not unstarted"));
+      }
+      const next = { ...row,status:"closed_unpaid" as const }; rows.set(row.operation_id,next); return one(priced(next));
+    }
     if (rpc === "production_read_priced_checkout_operation") { const row = rows.get(parameters[0] as string); return one(row && row.holder === parameters[1] ? priced(row) : null); }
     if (rpc === "production_record_checkout_status") {
       const row = rows.get(parameters[0] as string); assert(row && row.stripe_session_id === parameters[1] && !terminal(row));
@@ -939,4 +948,72 @@ Deno.test("the adoption sweep runs on an instance's first operation read, then a
   assertEquals(calls,3); // Concurrent first uses share one sweep.
   now = 10 * 60_000 - 1; await adopt(); assertEquals(calls,3);
   now = 10 * 60_000 + 1; await adopt(); assertEquals(calls,4);
+});
+
+Deno.test("a request through the adopting store still reads and prepares when the adoption sweep throws", async () => {
+  const row: PurchaseOperation<"production"> = { operation_id:OP,holder:HOLDER,environment:"production",configuration_hash:HASH,stripe_session_id:null,
+    status:"prepared",creation_started_at:null,paid_at:null,created_at:now(),updated_at:now() };
+  const store = { prepare:() => Promise.resolve(row),read:() => Promise.resolve(row) } as unknown as PurchaseOperationStore<"production">;
+  let sweeps = 0;
+  for (const adopt of [() => { sweeps++; throw new Error("sweep failed"); }, () => { sweeps++; return Promise.reject(new Error("sweep failed")); }]) {
+    const wrapped = adopting(store,adopt as () => Promise<void>);
+    assertEquals(await wrapped.read(OP,HOLDER),row);
+    assertEquals(await wrapped.prepare(OP,HOLDER,HASH),row);
+  }
+  assertEquals(sweeps,4);
+});
+
+Deno.test("a claim whose Session Stripe never created is closed once its creation window has passed, and the customer can buy again", async () => {
+  const inputs = await configurationInputs();
+  const config = await readProductionCheckoutConfig(name => inputs[name]); assert(config);
+  const ledger = legacyLedger();
+  const claimedAt = (ago: number) => new Date(Date.now() - ago).toISOString();
+  const stuck = (ago: number): PurchaseOperation<"production"> => ({ operation_id:WAITING_OP,holder:WAITING,environment:"production",configuration_hash:config.configurationHash,
+    stripe_session_id:null,status:"recovery_required",creation_started_at:claimedAt(ago),paid_at:null,created_at:claimedAt(ago),updated_at:claimedAt(ago) });
+  let listed: unknown[] = [], hasMore = false, lists = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input,init) => {
+    const url = String(input), respond = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value),{ headers:{"content-type":"application/json"} }));
+    if (url === `${URL}/auth/v1/user`) {
+      const sub = JSON.parse(atob(new Headers(init?.headers).get("Authorization")!.split(".")[1]!.replace(/-/g,"+").replace(/_/g,"/"))).sub;
+      return respond({ id:sub,is_anonymous:false,email_confirmed_at:now() });
+    }
+    if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+    if (url.includes("/v1/prices/")) return respond(stripePrice(url));
+    if (url.startsWith("https://api.stripe.com/v1/checkout/sessions?")) { lists++; return respond({ object:"list",url:"/v1/checkout/sessions",has_more:hasMore,data:listed }); }
+    if (url === "https://api.stripe.com/v1/checkout/sessions" && init?.method === "POST") {
+      const body = new URLSearchParams(init.body as string);
+      const line = { object:"list",has_more:false,data:[{ object:"item",quantity:1,currency:"usd",amount_subtotal:999,amount_total:999,
+        price:{ object:"price",id:"price_synthetic",currency:"usd",livemode:true,type:"one_time",recurring:null,unit_amount:999,product:{ object:"product",id:"prod_synthetic",livemode:true } } }] };
+      return respond({ object:"checkout.session",id:SESSION,livemode:true,mode:"payment",managed_payments:{ enabled:true },client_reference_id:body.get("client_reference_id"),
+        metadata:{ operation_id:body.get("metadata[operation_id]") },currency:"usd",amount_subtotal:999,amount_total:999,status:"open",payment_status:"unpaid",
+        url:`https://checkout.stripe.com/c/pay/${SESSION}`,line_items:line });
+    }
+    if (url.includes("/purchases?") || url.includes("/purchases")) return respond({ object:"list",next_page:null,items:[] });
+    throw new Error(`unexpected request ${url}`);
+  };
+  try {
+    const runtime = await readProductionCheckoutRuntime(name => inputs[name],() => ledger.sql); assert(runtime);
+    // Within the creation window, or with an incomplete list, or with an unrelated Session listed but
+    // none of its own, nothing is closed: a Session may still exist.
+    for (const [ago, more] of [[60_000, false], [3_600_000, true]] as const) {
+      ledger.rows.set(WAITING_OP,stuck(ago)); hasMore = more;
+      const response = await handleProductionCheckout(await requestAs(WAITING),runtime,false);
+      assertEquals((await response.json()).status,"recovery_required");
+      assertEquals(ledger.rows.get(WAITING_OP)!.status,"recovery_required");
+    }
+    // A complete list for a claim an hour old shows no Session of this operation: closed unpaid...
+    ledger.rows.set(WAITING_OP,stuck(3_600_000)); hasMore = false;
+    listed = [{ object:"checkout.session",id:"cs_live_SomeoneElse",livemode:true,created:Math.floor(Date.now()/1000) - 3600,client_reference_id:BUYER,metadata:{ operation_id:BUYER_OP } }];
+    const before = lists;
+    const first = await handleProductionCheckout(await requestAs(WAITING),runtime,false);
+    assertEquals(first.status,200);
+    assertEquals((await first.json()).status,"closed_unpaid");
+    assert(lists > before);
+    assertEquals([ledger.rows.get(WAITING_OP)!.status,ledger.rows.get(WAITING_OP)!.stripe_session_id],["closed_unpaid",null]);
+    // ...and the next request opens a new checkout.
+    const second = await (await handleProductionCheckout(await requestAs(WAITING),runtime,false)).json();
+    assertEquals(second.checkout_url,CHECKOUT);
+    assert(second.operation_id !== WAITING_OP);
+  } finally { globalThis.fetch = originalFetch; }
 });

@@ -27,9 +27,9 @@ interface StripeAccessProductMapping {
 export type AccessProductMapping = LegacyAccessProductMapping | StripeAccessProductMapping;
 const ID = /^[A-Za-z0-9_-]{1,96}$/;
 const STRIPE_STORE_ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** Distinct entitlement reads allowed in one getRights call; Still maps at most two lookup keys. */
 /** Further pages of one entitlement's product list (100 products each) read before giving up. */
 const MAX_PRODUCT_PAGES = 5;
+/** Distinct entitlement reads allowed in one getRights call; Still maps at most two lookup keys. */
 const MAX_ENTITLEMENT_READS = 4;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 // RevenueCat v2 reports App Store and RevenueCat Billing lifetime products as one_time or

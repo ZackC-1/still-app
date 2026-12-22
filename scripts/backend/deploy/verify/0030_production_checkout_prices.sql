@@ -4,7 +4,8 @@ with expected(signature,body_md5,is_definer,allowed_role) as (values
  ('public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text)','1d9049a3e5ce22ddae26f764a0a61e04',true,'still_entitlement_writer'),
  ('public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text)','648594a3e8733692a6e754c90a833c5b',true,'still_entitlement_writer'),
  ('public.production_read_priced_checkout_operation(uuid,uuid)','1f4f019e8b61c0403ed28c395c7f1979',true,'still_entitlement_writer'),
- ('public.production_adopt_checkout_binding(text,text)','2c2c00d3a00726b9690ad2865418cb4e',true,'still_entitlement_writer')
+ ('public.production_adopt_checkout_binding(text,text)','c0ac1078f2312f46bee1d593c07300c1',true,'still_entitlement_writer'),
+ ('public.production_close_unstarted_checkout(uuid,uuid,text)','b9ab648d4e1b0e560bf812a4d8ab86a6',true,'still_entitlement_writer')
 ), routines as (
  select e.*,p.* from expected e left join pg_catalog.pg_proc p on p.oid=pg_catalog.to_regprocedure(e.signature)
 ), issues(code) as (
@@ -41,10 +42,12 @@ with expected(signature,body_md5,is_definer,allowed_role) as (values
   or exists(select 1 from pg_catalog.pg_trigger where tgrelid=to_regclass('private.production_checkout_bindings') and not tgisinternal)
  union all select 'unexpected_bindings_columns' where (select array_agg(attname::text order by attname) from pg_catalog.pg_attribute
   where attrelid=to_regclass('private.production_checkout_bindings') and attnum>0 and not attisdropped)
-  is distinct from array['adopted_at','configuration_hash']::text[]
- union all select 'bindings_constraints' where not exists(select 1 from pg_catalog.pg_constraint where conrelid=to_regclass('private.production_checkout_bindings') and contype='c' and convalidated
-  and conname='production_checkout_bindings_configuration_hash_check')
-  or not exists(select 1 from pg_catalog.pg_constraint where conrelid=to_regclass('private.production_checkout_bindings') and contype='p')
+  is distinct from array['adopted_at','configuration_hash','legacy_hash']::text[]
+ union all select 'bindings_constraints' where (select count(*) from pg_catalog.pg_constraint where conrelid=to_regclass('private.production_checkout_bindings') and contype='c' and convalidated
+  and conname in ('production_checkout_bindings_configuration_hash_check','production_checkout_bindings_legacy_hash_check'))<>2
+  or not exists(select 1 from pg_catalog.pg_constraint c where c.conrelid=to_regclass('private.production_checkout_bindings') and c.contype='p'
+   and (select array_agg(a.attname::text order by a.attname) from pg_catalog.pg_attribute a where a.attrelid=c.conrelid and a.attnum=any(c.conkey))
+    =array['configuration_hash','legacy_hash']::text[])
  union all select 'migration_version' where not exists(select 1 from supabase_migrations.schema_migrations where version='0030')
 )
 select coalesce(json_agg(distinct code order by code),'[]'::json) as issues from issues;

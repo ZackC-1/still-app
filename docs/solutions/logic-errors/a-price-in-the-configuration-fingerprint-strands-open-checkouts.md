@@ -45,9 +45,12 @@ The mapping parser also refused the whole list for one bad entry, duplicate or a
   nothing. That match lasts only until the first price switch, so the server also moves every operation
   on the legacy fingerprint to the current one while it still matches
   (`production_adopt_checkout_binding`, run on each instance's first operation read and every ten
-  minutes), and the price-switch rotation refuses while any operation is on an unadopted fingerprint
+  minutes), recording each legacy fingerprint it swept. The price-switch rotation refuses until a
+  sweep has run and while any unresolved operation still carries a recorded legacy fingerprint
   (`sql/purchase-unadopted-operations.sql`). A runbook step of "confirm nothing is left" was not
-  checkable; a check the rotation runs itself is.
+  checkable; a check the rotation runs itself is. Counting every operation whose fingerprint was not
+  adopted was wrong: finished operations and ones stranded long ago by other secret changes would keep
+  the count above zero forever, and a switch changes nothing for them.
 - The amount comes from `STRIPE_PRICE_AMOUNT_MINOR`. Recording it at the one-way claim made a wrong
   value worse than a refusal: the claim was spent, the Session was created at Stripe's true amount,
   every read refused the mismatch and the operation held the holder's only open-checkout slot forever.

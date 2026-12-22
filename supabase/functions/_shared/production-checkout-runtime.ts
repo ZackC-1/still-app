@@ -83,15 +83,20 @@ export function bindingAdopter(sql: ReturnType<typeof postgres>, current: string
   };
 }
 
-/** The operation store with the adoption sweep run before every read and prepare. */
-function adopting<E extends "production">(store: PurchaseOperationStore<E>, adopt: () => Promise<void>): PurchaseOperationStore<E> {
+/** The operation store with the adoption sweep run before every read and prepare. The sweep never
+ * fails the request: whatever it throws, the read or prepare still runs (both fingerprints stay
+ * accepted until a sweep succeeds). */
+export function adopting<E extends "production">(store: PurchaseOperationStore<E>, adopt: () => Promise<void>): PurchaseOperationStore<E> {
+  const sweep = async () => { try { await adopt(); } catch { /* Retried on the next use. */ } };
+  const closeUnstarted = store.closeUnstarted?.bind(store);
   return {
-    prepare: async (...args) => { await adopt(); return await store.prepare(...args); },
-    read: async (...args) => { await adopt(); return await store.read(...args); },
+    prepare: async (...args) => { await sweep(); return await store.prepare(...args); },
+    read: async (...args) => { await sweep(); return await store.read(...args); },
     claimCreation: (...args) => store.claimCreation(...args),
     bindSession: (...args) => store.bindSession(...args),
     recordStatus: (...args) => store.recordStatus(...args),
     recordDeletedAccountRefund: (...args) => store.recordDeletedAccountRefund(...args),
+    ...(closeUnstarted ? { closeUnstarted } : {}),
   };
 }
 

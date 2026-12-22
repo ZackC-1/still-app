@@ -42,6 +42,10 @@ export interface PurchaseOperationStore<E extends CheckoutEnvironment = Checkout
   bindSession(operation: string, holder: string, session: string, configurationHash: string): Promise<PurchaseOperation<E>>;
   read(operation: string, holder: string): Promise<PurchaseOperation<E> | null>;
   recordStatus(operation: string, session: string | null, status: PurchaseOperationStatus): Promise<PurchaseOperation<E>>;
+  /** Close (closed_unpaid) a claimed operation that has no Session, after the caller proved from a
+   * complete provider list that none was created. SQL also requires no payment and a claim older than
+   * any creation still in flight. Production only; absent where the ledger cannot do it. */
+  closeUnstarted?(operation: string, holder: string, configurationHash: string): Promise<PurchaseOperation<E>>;
   /** Record a canonical full refund on the exact bound Session of an operation whose account was
    * deleted. Rejects (after the write) when the stored operation still names an account. */
   recordDeletedAccountRefund(operation: string, session: string): Promise<DeletedAccountPurchaseOperation<E>>;
@@ -95,7 +99,9 @@ function receipt<E extends CheckoutEnvironment>(value: unknown, environment: E, 
   if ((value.creation_started_at === null && value.status !== "prepared") ||
     (value.stripe_session_id !== null && value.creation_started_at === null) ||
     (value.status === "prepared" && (value.stripe_session_id !== null || value.paid_at !== null)) ||
-    (value.status !== "prepared" && value.status !== "recovery_required" && value.stripe_session_id === null) ||
+    // closed_unpaid without a Session: a claim proven never to have created one (closeUnstarted).
+    (value.status !== "prepared" && value.status !== "recovery_required" && value.stripe_session_id === null &&
+      !(value.status === "closed_unpaid" && value.creation_started_at !== null)) ||
     (PAID_STATUSES.includes(value.status) && value.paid_at === null) ||
     ((value.status === "session_bound" || value.status === "closed_unpaid") && value.paid_at !== null) ||
     (value.paid_at !== null && value.stripe_session_id === null)) throw unavailable();
@@ -247,6 +253,18 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
       const value = receipt(result(rows), this.environment);
       scope(value, operation, null);
       if (value.stripe_session_id !== session || value.status !== status) throw unavailable();
+      return value;
+    } catch { throw unavailable(this.environment); }
+  }
+
+  async closeUnstarted(operation: string, holder: string, configurationHash: string): Promise<PurchaseOperation<E>> {
+    try {
+      operation = uuid(operation); holder = uuid(holder); configuration(configurationHash);
+      // The QA ledger has no such transition.
+      if (this.environment !== "production") throw unavailable();
+      const value = priced(result(await this.sql`select public.production_close_unstarted_checkout(${operation}::uuid, ${holder}::uuid, ${configurationHash}) as result`), this.environment);
+      scope(value, operation, holder, configurationHash);
+      if (value.status !== "closed_unpaid" || value.stripe_session_id !== null || value.paid_at !== null || value.creation_started_at === null) throw unavailable();
       return value;
     } catch { throw unavailable(this.environment); }
   }

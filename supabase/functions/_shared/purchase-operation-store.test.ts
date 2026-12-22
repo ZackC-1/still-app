@@ -124,3 +124,22 @@ Deno.test("original analytics is attached through the single atomic creation cla
   assertEquals((await store.claimCreation(OP,HOLDER,HASH)).claimed,true);
   assertEquals(f.calls,[{ text:"select public.production_claim_checkout_with_analytics(?::uuid, ?::uuid, ?, ?, ?, ?) as result",values:[OP,HOLDER,HASH,"chrome_desktop","3.0.0.1","b".repeat(64)] }]);
 });
+
+Deno.test("closing a claim that never created a Session uses one fixed production RPC and returns a closed receipt without a Session", async () => {
+  const closed = { ...base, creation_started_at: TIME, status: "closed_unpaid" as const };
+  const f = fixture({ operation: closed, price: RECORDED });
+  assertEquals(await f.store.closeUnstarted(OP, HOLDER, HASH), { ...closed, price: PRICE });
+  assertEquals(f.calls, [{ text: "select public.production_close_unstarted_checkout(?::uuid, ?::uuid, ?) as result", values: [OP, HOLDER, HASH] }]);
+  // The same closed receipt reads back.
+  assertEquals((await fixture({ operation: closed, price: RECORDED }).store.read(OP, HOLDER))?.status, "closed_unpaid");
+  // A reply that is not a closed, unbound, unpaid, claimed operation of this holder and fingerprint is refused.
+  for (const reply of [{ ...closed, status: "recovery_required" }, { ...closed, stripe_session_id: SESSION }, { ...closed, creation_started_at: null },
+    { ...closed, holder: OP }, { ...closed, configuration_hash: LEGACY }]) {
+    await assertRejects(() => fixture({ operation: reply, price: null }).store.closeUnstarted(OP, HOLDER, HASH));
+  }
+  // Never for the QA ledger, which has no such transition.
+  const calls: unknown[] = [];
+  const qa = new PgPurchaseOperationStore(((...args: unknown[]) => { calls.push(args); return Promise.resolve([{ result: null }]); }) as unknown as Sql, "sandbox");
+  await assertRejects(() => qa.closeUnstarted(OP, HOLDER, HASH));
+  assertEquals(calls, []);
+});

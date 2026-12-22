@@ -81,6 +81,14 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       if (!current.stripe_session_id) current = await deps.operations.bindSession(current.operation_id,current.holder,recovery.sessionId,current.configuration_hash);
     }
     if (["refunded","closed_unpaid"].includes(current.status)) return await confirmedStatus(fence, current);
+    if (recovery.status === "absent") {
+      // Proven: no Session was ever created for this claim. Close it unpaid so the holder can buy
+      // again. A ledger that cannot close (QA), a bound Session or a payment keeps it unresolved.
+      if (!deps.operations.closeUnstarted || current.stripe_session_id !== null || current.paid_at !== null) {
+        current = await deps.operations.recordStatus(current.operation_id,current.stripe_session_id,"recovery_required");
+      } else current = await deps.operations.closeUnstarted(current.operation_id,current.holder,current.configuration_hash);
+      return await confirmedStatus(fence, current);
+    }
     if (recovery.status === "unknown") {
       current = await deps.operations.recordStatus(current.operation_id,current.stripe_session_id,"recovery_required");
       return await confirmedStatus(fence, current);

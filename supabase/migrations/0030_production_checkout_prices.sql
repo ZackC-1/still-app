@@ -1,5 +1,5 @@
 -- Record the Stripe Price each production checkout was created with, so the live Price can change
--- while checkouts are open. Additive: two new private tables and five new server RPCs. No existing
+-- while checkouts are open. Additive: two new private tables and six new server RPCs. No existing
 -- table, row or function changes; the released checkout code keeps its exact replies until the new
 -- functions deploy. An operation created before this migration has no recorded Price; the server
 -- then accepts only its active or a listed retired Price for it. Its configuration fingerprint is
@@ -106,20 +106,25 @@ begin
 end;
 $$;
 
--- The current configuration fingerprints the server has adopted. A row here means every operation
--- that carried the matching legacy fingerprint when it was adopted was moved to it. A Price switch
--- changes the legacy fingerprint, so the purchase-secrets rotation refuses a switch while any
--- operation carries a fingerprint that is not listed here (sql/purchase-unadopted-operations.sql).
+-- One row per adoption sweep pairing: the current configuration fingerprint and the legacy
+-- fingerprint the server computed from the same configuration. A row means every operation that
+-- carried that legacy fingerprint when the sweep ran was moved to the current one. A Price switch
+-- changes the legacy fingerprint, so an operation the old code wrote on a recorded legacy fingerprint
+-- after the last sweep would be stranded by it: the purchase-secrets rotation refuses a switch while
+-- no sweep has ever run or any unresolved operation still carries a recorded legacy fingerprint
+-- (sql/purchase-unadopted-operations.sql). Rows stranded earlier on other fingerprints do not count.
 create table private.production_checkout_bindings (
- configuration_hash text primary key check(configuration_hash ~ '^[0-9a-f]{64}$'),
- adopted_at timestamptz not null default clock_timestamp()
+ configuration_hash text not null check(configuration_hash ~ '^[0-9a-f]{64}$'),
+ legacy_hash text not null check(legacy_hash ~ '^[0-9a-f]{64}$'),
+ adopted_at timestamptz not null default clock_timestamp(),
+ primary key(configuration_hash,legacy_hash)
 );
 alter table private.production_checkout_bindings enable row level security;
 revoke all on private.production_checkout_bindings from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
 
 -- Moves every operation carrying the legacy fingerprint (computed by the server from the CURRENT
 -- configuration, so it matches only while no Price setting has changed since the old code created
--- it) to the current one, and records the current one as adopted. Only the fingerprint changes:
+-- it) to the current one, and records the pair as adopted. Only the fingerprint changes:
 -- holder, Session, status and payment stay as they are, and the status trigger does not fire. An
 -- adopted fingerprint can never be named as legacy, so nothing is ever moved back.
 create function public.production_adopt_checkout_binding(p_current text,p_legacy text) returns jsonb
@@ -131,16 +136,47 @@ begin
   or exists(select 1 from private.production_checkout_bindings b where b.configuration_hash=p_legacy) then
   raise exception 'invalid production checkout binding';
  end if;
- -- A sweep must never hold up a checkout: give up quickly on a busy row (the server retries later),
- -- and lock rows in one fixed order so concurrent sweeps cannot deadlock each other.
- perform pg_catalog.set_config('lock_timeout','2s',true);
- insert into private.production_checkout_bindings(configuration_hash) values(p_current) on conflict do nothing;
+ -- A sweep must never hold up a checkout or an account deletion: give up quickly on a busy row (the
+ -- server retries later). The limit is below deadlock_timeout (1s), so a sweep waiting on a row gives
+ -- up before deadlock detection could pick the other transaction as the victim. Rows are locked in one
+ -- fixed order so concurrent sweeps cannot deadlock each other.
+ perform pg_catalog.set_config('lock_timeout','500ms',true);
+ insert into private.production_checkout_bindings(configuration_hash,legacy_hash) values(p_current,p_legacy) on conflict do nothing;
  with locked as (
   select operation_id from private.production_purchase_operations where configuration_hash=p_legacy order by operation_id for update
  )
  update private.production_purchase_operations o set configuration_hash=p_current from locked where o.operation_id=locked.operation_id;
  get diagnostics moved=row_count;
  return jsonb_build_object('moved',moved);
+end;
+$$;
+
+-- Closes a claimed operation whose Session was never created (for example, Stripe refused the one
+-- creation request). Without it such a claim stays unresolved forever and the holder can never buy
+-- again, because a claim is never released for another POST. The caller must first prove from a
+-- complete Stripe list for the operation's creation window that no Session exists for it; SQL adds
+-- the facts it can check: no Session is bound, nothing is paid, the claim is old enough that no
+-- creation can still be in flight (the server POSTs only within two minutes of the claim), and the
+-- status is unresolved.
+-- Closing frees the holder's one open checkout. Nothing else changes and no access follows.
+create function public.production_close_unstarted_checkout(p_operation uuid,p_holder uuid,p_configuration_hash text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare stored private.production_purchase_operations%rowtype;
+begin
+ perform private.production_checkout_session();
+ perform private.production_checkout_account(p_holder,false);
+ select * into stored from private.production_purchase_operations where operation_id=p_operation and holder=p_holder for update;
+ if not found or stored.configuration_hash is distinct from p_configuration_hash then raise exception 'unknown production checkout configuration'; end if;
+ if stored.status='closed_unpaid' and stored.stripe_session_id is null then
+  return jsonb_build_object('operation',to_jsonb(stored),'price',private.production_checkout_price(stored.operation_id));
+ end if;
+ if stored.stripe_session_id is not null or stored.paid_at is not null or stored.creation_started_at is null
+  or stored.creation_started_at>clock_timestamp()-interval '10 minutes' or stored.status not in ('prepared','recovery_required') then
+  raise exception 'production checkout operation is not unstarted';
+ end if;
+ update private.production_purchase_operations set status='closed_unpaid',updated_at=clock_timestamp()
+  where operation_id=p_operation returning * into stored;
+ return jsonb_build_object('operation',to_jsonb(stored),'price',private.production_checkout_price(stored.operation_id));
 end;
 $$;
 
@@ -153,4 +189,6 @@ revoke all on function public.production_read_priced_checkout_operation(uuid,uui
 grant execute on function public.production_read_priced_checkout_operation(uuid,uuid) to still_entitlement_writer;
 revoke all on function public.production_adopt_checkout_binding(text,text) from public,anon,authenticated,service_role,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
 grant execute on function public.production_adopt_checkout_binding(text,text) to still_entitlement_writer;
+revoke all on function public.production_close_unstarted_checkout(uuid,uuid,text) from public,anon,authenticated,service_role,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.production_close_unstarted_checkout(uuid,uuid,text) to still_entitlement_writer;
 commit;

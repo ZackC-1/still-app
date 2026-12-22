@@ -65,8 +65,12 @@ export const ANALYTICS_SWITCH_BUNDLE_SET = routeSet(
  *
  * Readers before the writer: a new create-web-checkout writes operations in the new form (a new
  * configuration fingerprint and a recorded Price). An old completion route or Stripe webhook could not
- * resolve such an operation, so a deploy that stopped between them would strand it until a later
- * deploy. New readers accept both forms, so every intermediate state of this order is safe.
+ * resolve such an operation, so the writer goes last. New readers accept both forms, so no payment is
+ * ever lost or misapplied in an intermediate state, but one is not seamless: the new readers' adoption
+ * sweep moves operations the old writer created to the new fingerprint (and may close a claim that
+ * never created a Session), which the old create-web-checkout cannot read. If a deploy stops after the
+ * readers, the holders of those operations get a 502 from create-web-checkout until it deploys (no
+ * money is at risk; completion and webhooks keep working). Rerun the operation to completion.
  */
 export const PURCHASE_FUNCTIONS = Object.freeze([
   ["product-policy", false],

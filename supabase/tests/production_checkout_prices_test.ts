@@ -1,6 +1,6 @@
 // Real SQL rehearsal of migration 0030, disposable GitHub runner only. A skipped local run is not
 // database proof. Synthetic accounts, fingerprints and Stripe IDs only; no provider traffic.
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { connection } from "./synthetic_settings_helpers.ts";
 import { adoptProductionCheckoutBinding, PgPurchaseOperationStore } from "../functions/_shared/purchase-operation-store.ts";
 
@@ -44,7 +44,7 @@ Deno.test({ name: "production checkout prices: recorded once by the winning clai
     // Role isolation: only the production writer may call the new RPCs; nobody reads the table directly.
     for (const signature of ["public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text)",
       "public.production_claim_priced_checkout(uuid,uuid,text,text,text,text,bigint,text,text)", "public.production_read_priced_checkout_operation(uuid,uuid)",
-      "public.production_adopt_checkout_binding(text,text)"]) {
+      "public.production_adopt_checkout_binding(text,text)", "public.production_close_unstarted_checkout(uuid,uuid,text)"]) {
       for (const role of ["anon", "authenticated", "service_role", "still_qa_sandbox_writer", "still_analytics_eraser"]) {
         assertEquals((await admin`select has_function_privilege(${role},${signature},'execute') as allowed`)[0]!.allowed, false, `${role} ${signature}`);
       }
@@ -54,6 +54,11 @@ Deno.test({ name: "production checkout prices: recorded once by the winning clai
     await assertRejects(() => writer!`select * from private.production_checkout_bindings`);
     await assertRejects(() => adoptProductionCheckoutBinding(qa!, HASH, LEGACY));
     await assertRejects(() => new PgPurchaseOperationStore(qa!, "production", admission).prepare(crypto.randomUUID(), holder, HASH, [HASH, LEGACY]));
+    // The precondition the purchase-secrets rotation checks before a Price switch: refused until the
+    // checkout server has run its adoption sweep at least once.
+    const unadopted = await Deno.readTextFile(new URL("../../scripts/backend/deploy/sql/purchase-unadopted-operations.sql", import.meta.url));
+    const precondition = async () => JSON.parse((await admin.unsafe(unadopted))[0]!.result);
+    assertEquals(await precondition(), { swept: false, unadopted: 0 });
 
     // A new operation gets the current fingerprint and no Price until its creation is claimed.
     const prepared = await store.prepare(crypto.randomUUID(), holder, HASH, [HASH, LEGACY]);
@@ -94,20 +99,51 @@ Deno.test({ name: "production checkout prices: recorded once by the winning clai
     assertEquals(await adoptProductionCheckoutBinding(writer, HASH, LEGACY), 1);
     assertEquals((await store.read(legacyOp, other))?.configuration_hash, HASH);
     assertEquals((await admin`select status,stripe_session_id,paid_at,creation_started_at,holder from private.production_purchase_operations where operation_id=${legacyOp}::uuid`)[0], before);
-    assertEquals((await admin`select array_agg(configuration_hash) as hashes from private.production_checkout_bindings`)[0]!.hashes, [HASH]);
+    assertEquals((await admin`select array_agg(configuration_hash||':'||legacy_hash) as pairs from private.production_checkout_bindings`)[0]!.pairs, [`${HASH}:${LEGACY}`]);
     assertEquals((await store.prepare(crypto.randomUUID(), other, HASH)).operation_id, legacyOp);
     assertEquals(await adoptProductionCheckoutBinding(writer, HASH, LEGACY), 0);
     // An adopted fingerprint is never treated as legacy; malformed or equal fingerprints are refused.
     for (const [current, legacyHash] of [[LEGACY, HASH], [HASH, HASH], ["not-a-hash", LEGACY], [HASH, "not-a-hash"]]) {
       await assertRejects(() => adoptProductionCheckoutBinding(writer!, current, legacyHash));
     }
-    // The unadopted-operations check the purchase-secrets rotation runs before a Price switch.
-    const unadopted = await Deno.readTextFile(new URL("../../scripts/backend/deploy/sql/purchase-unadopted-operations.sql", import.meta.url));
-    assertEquals(JSON.parse((await admin.unsafe(unadopted))[0]!.result).unadopted, 0);
-    const straggler = crypto.randomUUID(), third = crypto.randomUUID();
-    await admin`insert into auth.users(id,email,email_confirmed_at) values (${third}::uuid,'prices-three@example.invalid',clock_timestamp())`;
-    await writer`select public.production_prepare_checkout_operation(${straggler}::uuid,${third}::uuid,${"6".repeat(64)},'chrome_desktop','3.0.0.1')`;
-    assertEquals(JSON.parse((await admin.unsafe(unadopted))[0]!.result).unadopted, 1);
+    // After a sweep: nothing unresolved is on the recorded legacy fingerprint.
+    assertEquals(await precondition(), { swept: true, unadopted: 0 });
+    // An unresolved operation stranded long ago on an unrelated fingerprint (an earlier secret change)
+    // does not block: a Price switch changes nothing for it.
+    const third = crypto.randomUUID(), fourth = crypto.randomUUID(), fifth = crypto.randomUUID();
+    await admin`insert into auth.users(id,email,email_confirmed_at) values (${third}::uuid,'prices-three@example.invalid',clock_timestamp()),
+      (${fourth}::uuid,'prices-four@example.invalid',clock_timestamp()),(${fifth}::uuid,'prices-five@example.invalid',clock_timestamp())`;
+    await writer`select public.production_prepare_checkout_operation(${crypto.randomUUID()}::uuid,${third}::uuid,${"6".repeat(64)},'chrome_desktop','3.0.0.1')`;
+    assertEquals(await precondition(), { swept: true, unadopted: 0 });
+    // An unresolved operation the old code wrote on the recorded legacy fingerprint after the sweep
+    // blocks: a switch would strand it.
+    const late = crypto.randomUUID();
+    await writer`select public.production_prepare_checkout_operation(${late}::uuid,${fourth}::uuid,${LEGACY},'chrome_desktop','3.0.0.1')`;
+    assertEquals(await precondition(), { swept: true, unadopted: 1 });
+    // A resolved (terminal) one does not.
+    await admin`update private.production_purchase_operations set creation_started_at=clock_timestamp(),stripe_session_id='cs_live_SyntheticLate',status='closed_unpaid' where operation_id=${late}::uuid`;
+    assertEquals(await precondition(), { swept: true, unadopted: 0 });
+
+    // A claim whose Session was never created closes unpaid once its creation window has passed,
+    // freeing the holder's one open checkout; nothing else qualifies.
+    const unstarted = (await store.prepare(crypto.randomUUID(), fifth, HASH, [HASH, LEGACY])).operation_id;
+    await store.claimCreation(unstarted, fifth, HASH, OLD);
+    await assertRejects(() => store.closeUnstarted(unstarted, fifth, HASH)); // Too recent: a creation may still be in flight.
+    await admin`update private.production_purchase_operations set creation_started_at=clock_timestamp()-interval '11 minutes' where operation_id=${unstarted}::uuid`;
+    await assertRejects(() => store.closeUnstarted(unstarted, fifth, LEGACY)); // Another fingerprint.
+    await assertRejects(() => store.closeUnstarted(unstarted, other, HASH)); // Another holder.
+    await assertRejects(() => new PgPurchaseOperationStore(qa!, "production", admission).closeUnstarted(unstarted, fifth, HASH));
+    const closed = await store.closeUnstarted(unstarted, fifth, HASH);
+    assertEquals([closed.status, closed.stripe_session_id, closed.paid_at, closed.price], ["closed_unpaid", null, null, OLD]);
+    assertEquals((await store.closeUnstarted(unstarted, fifth, HASH)).status, "closed_unpaid");
+    assertEquals((await store.read(unstarted, fifth))?.status, "closed_unpaid");
+    const again = await store.prepare(crypto.randomUUID(), fifth, HASH, [HASH, LEGACY]);
+    assert(again.operation_id !== unstarted);
+    // An operation with a bound Session, or one never claimed, is never closed this way.
+    await store.bindSession(op, holder, "cs_live_SyntheticBound", HASH);
+    await admin`update private.production_purchase_operations set creation_started_at=clock_timestamp()-interval '11 minutes' where operation_id=${op}::uuid`;
+    await assertRejects(() => store.closeUnstarted(op, holder, HASH));
+    await assertRejects(() => store.closeUnstarted(again.operation_id, fifth, HASH));
 
     // Malformed accepted lists are refused in SQL too.
     for (const accepted of ["", `${LEGACY}`, `${HASH},not-a-hash`, `${HASH},${LEGACY},${"3".repeat(64)},${"4".repeat(64)},${"5".repeat(64)}`]) {

@@ -41,6 +41,11 @@ const MAX_CREATION_CLAIM_AGE_MS = 120_000;
 // fails the provider call that follows on its own. The bound only makes a long-lived instance look
 // again now and then. A failed or unreadable check is never remembered.
 const ACCOUNT_CHECK_REUSE_MS = 10 * 60_000;
+// How long after its claim a Session-less operation may be declared absent. The single POST is sent
+// only within MAX_CREATION_CLAIM_AGE_MS of the claim and gives up after 8 s, so no Session can be
+// created later than about two minutes after it; the margin also covers list propagation and clock
+// differences. SQL (production_close_unstarted_checkout) enforces a shorter floor of its own.
+const ABSENT_AFTER_CLAIM_MS = 15 * 60_000;
 
 /** The Stripe Price a checkout was (or will be) created with. Every Still purchase path assumes USD
  * (Stripe Charge and PaymentIntent reads, RevenueCat revenue in USD), so the currency is fixed. */
@@ -80,7 +85,13 @@ export type CheckoutRecovered = {
   readonly paymentState: "paid" | "expired_unpaid" | "payment_pending";
 };
 export type CheckoutUnknown = { readonly status: "unknown"; readonly sessionId?: string };
-export type CheckoutRecovery = CheckoutCreated | CheckoutRecovered | CheckoutUnknown;
+/** A complete Stripe list for the claim's creation window proves no Session was ever created for the
+ * operation, and that window has long passed (recoverUnknownCheckout). The only outcome that may close
+ * a claim without a Session. */
+export type CheckoutAbsent = { readonly status: "absent"; readonly sessionId?: undefined };
+export type CheckoutRecovery = CheckoutCreated | CheckoutRecovered | CheckoutUnknown | CheckoutAbsent;
+/** An outcome read from one Session, which can never be absent. */
+type SessionRecovery = CheckoutCreated | CheckoutRecovered | CheckoutUnknown;
 // "foreign": canonically readable and provably not a Still purchase. The live account is shared with
 // another product, so its Charges reach this endpoint too and must be acknowledged, never retried.
 export type ChargeRefund = { readonly status: "unknown" } | { readonly status: "foreign" } | {
@@ -298,7 +309,7 @@ export class ManagedCheckout {
   /** A Session this server will never fulfil (Price or amount mismatch). Unpaid, it is closed: an open
    * one is expired first, so no payment can follow, and the operation releases the holder's single
    * open checkout. Paid or pending stays unknown for an operator: never granted, never closed. */
-  private async closeMismatched(row: JsonObject, operation: CheckoutOperation, deadline: number): Promise<CheckoutRecovery> {
+  private async closeMismatched(row: JsonObject, operation: CheckoutOperation, deadline: number): Promise<SessionRecovery> {
     const id = row.id as string;
     const expired = (value: JsonObject | null) => value?.status === "expired" && value.payment_status === "unpaid";
     if (expired(row)) return { status: "recovered", sessionId: id, paymentState: "expired_unpaid" };
@@ -337,8 +348,10 @@ export class ManagedCheckout {
       price.type !== "one_time" || price.recurring !== null ? "not_one_time" : price.currency !== "usd" ? "currency" :
       product !== this.config.productId ? "product" : price.unit_amount !== this.config.priceAmountMinor ? "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR" : null;
     if (failed === null) { this.priceConfirmedUntil = this.clock() + ACCOUNT_CHECK_REUSE_MS; return true; }
-    // A fixed reason only: no Price ID, amount or provider body.
-    if (failed !== "unreadable") console.error("checkout refused: the active Stripe Price does not match configuration", { reason: failed });
+    // A fixed reason only: no Price ID, amount, status or provider body. "unreadable" covers a missing
+    // Price (404), a refused key and a Stripe outage alike: the reply is not read for a reason.
+    if (failed === "unreadable") console.error("checkout refused: the active Stripe Price could not be read", { reason: failed });
+    else console.error("checkout refused: the active Stripe Price does not match configuration", { reason: failed });
     return false;
   }
 
@@ -350,7 +363,7 @@ export class ManagedCheckout {
     return matches;
   }
 
-  private recovery(row: JsonObject): CheckoutRecovery {
+  private recovery(row: JsonObject): SessionRecovery {
     if (row.status === "open" && row.payment_status === "unpaid" && checkoutUrl(row.url, row.id as string)) {
       return { status: "created", sessionId: row.id as string, checkoutUrl: row.url };
     }
@@ -404,6 +417,10 @@ export class ManagedCheckout {
       }
       if (matches.length > 1 || (list.has_more && (list.data.length === 0 || page === 3))) return { status: "unknown" };
       if (!list.has_more) {
+        // Every page of the window was read and none is this operation's: no Session exists. Only
+        // once the creation window has long passed is that final (a claim whose single POST Stripe
+        // refused); before then a Session may still appear, so it stays unknown.
+        if (matches.length === 0 && now - creationStartedAtMs >= ABSENT_AFTER_CLAIM_MS) return { status: "absent" };
         if (matches.length !== 1) return { status: "unknown" };
         const { read, mismatched } = await this.inspectSession(frozen, matches[0]!, true, deadline);
         if (read) return this.recovery(read.row);

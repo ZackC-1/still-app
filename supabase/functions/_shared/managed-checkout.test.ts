@@ -375,3 +375,50 @@ Deno.test("price configuration is validated: amount bounds and distinct retired 
     assertThrows(() => new ManagedCheckout({ ...SWITCHED, ...patch } as ManagedCheckoutConfig));
   }
 });
+
+Deno.test("an unreadable active Price (404, refused key, Stripe outage) refuses the checkout and logs one fixed reason, no value", async () => {
+  for (const reply of [() => new Response(JSON.stringify({ error: { type: "invalid_request_error", message: `No such price: '${NEW}'` } }), { status: 404 }),
+    () => new Response("upstream unavailable", { status: 503 }), () => new Response(JSON.stringify({ object: "list" }))]) {
+    const client = new ManagedCheckout(SWITCHED, (() => Promise.resolve(reply())) as typeof fetch);
+    const original = console.error, logged: unknown[][] = [];
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    try { assertEquals(await client.verifyActivePrice(), false); } finally { console.error = original; }
+    assertEquals(logged, [["checkout refused: the active Stripe Price could not be read", { reason: "unreadable" }]]);
+  }
+});
+
+Deno.test("discovery declares a claim absent only from a complete list without its Session, long after the creation window", async () => {
+  const hourAgo = Date.now() - 3_600_000;
+  const lists = (pages: Record<string, unknown>[]) => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    let page = 0;
+    const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
+      const target = String(url);
+      calls.push({ url: target, init });
+      if (target.endsWith("/account")) return Promise.resolve(new Response(JSON.stringify({ object: "account", id: CONFIG.stripeAccountId })));
+      return Promise.resolve(new Response(JSON.stringify(pages[page++] ?? null)));
+    }) as typeof fetch;
+    return { client: new ManagedCheckout(CONFIG, fetcher), calls };
+  };
+  const list = (data: unknown[], has_more = false) => ({ object: "list", url: "/v1/checkout/sessions", has_more, data });
+  const other = (id: string, at = hourAgo) => ({ object: "checkout.session", id, livemode: true, created: Math.floor(at / 1000),
+    client_reference_id: OP.holderId, metadata: { operation_id: "33333333-3333-3333-3333-333333333333" } });
+  // Complete (every page read, the last with has_more false) and none is this operation's: absent.
+  for (const pages of [[list([])], [list([other("cs_live_A")], true), list([other("cs_live_B")])]]) {
+    const f = lists(pages);
+    assertEquals(await f.client.recoverUnknownCheckout(OP, hourAgo), { status: "absent" });
+    assertEquals(f.calls.every(call => !call.init.method), true);
+  }
+  // Inside the creation window (a Session may still appear), or with an incomplete, malformed or
+  // over-long list, it is never absent.
+  assertEquals(await lists([list([])]).client.recoverUnknownCheckout(OP, Date.now() - 60_000), { status: "unknown" });
+  assertEquals(await lists([list([])]).client.recoverUnknownCheckout(OP, Date.now() - 14 * 60_000), { status: "unknown" });
+  for (const pages of [[list([], true)], [list([other("cs_live_A")], true)], [{ ...list([]), has_more: "false" }], [{ ...list([]), url: "/v1/other" }],
+    [list([{ ...other("cs_live_A"), created: Math.floor(hourAgo / 1000) + 301 }])],
+    Array.from({ length: 4 }, (_, index) => list([other(`cs_live_Page${index}`)], true))]) {
+    assertEquals(await lists(pages).client.recoverUnknownCheckout(OP, hourAgo), { status: "unknown" }, JSON.stringify(pages).slice(0, 80));
+  }
+  // The wrong account is never listed, so never absent.
+  const wrong = new ManagedCheckout({ ...CONFIG, stripeAccountId: "acct_Other" }, (() => Promise.resolve(new Response(JSON.stringify({ object: "account", id: "acct_Fixture" })))) as typeof fetch);
+  assertEquals(await wrong.recoverUnknownCheckout(OP, hourAgo), { status: "unknown" });
+});
