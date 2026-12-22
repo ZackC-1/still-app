@@ -4,6 +4,7 @@ import {
   STILL_PRO_WEB_OFFER_PRICES,
   formatOneTimePrice,
   formatPriceAmount,
+  readWebOfferPrices,
   stillProPriceAmount,
   stillProPriceLine,
 } from "../still-pro-price.js";
@@ -90,5 +91,32 @@ describe("stillProPriceAmount", () => {
   it("shows nothing for an offer whose price is not configured, or one it does not know", () => {
     expect(stillProPriceAmount("still-pro-v3", { "still-pro-v3": null })).toBeUndefined();
     expect(stillProPriceAmount("still-pro-v9" as never)).toBeUndefined();
+  });
+});
+
+describe("the web price build setting (lib/still-pro-web-price.json)", () => {
+  it("is the single source of the configured price", async () => {
+    const config = (await import("../still-pro-web-price.json")).default;
+    expect(readWebOfferPrices(config)).toEqual(STILL_PRO_WEB_OFFER_PRICES);
+    expect(Object.keys(config)).toEqual(Object.keys(STILL_PRO_WEB_OFFER_PRICES));
+  });
+
+  it.each([
+    ["a missing entry", {}],
+    ["a null entry", { "still-pro-v3": null }],
+    ["an extra field", { "still-pro-v3": { currency: "USD", amountMinor: 1500, display: "$15" } }],
+    ["a string amount", { "still-pro-v3": { currency: "USD", amountMinor: "1500" } }],
+    ["a fractional amount", { "still-pro-v3": { currency: "USD", amountMinor: 15.5 } }],
+    ["a lower-case currency", { "still-pro-v3": { currency: "usd", amountMinor: 1500 } }],
+    ["not an object", ["still-pro-v3"]],
+  ])("shows no price for %s rather than a wrong one", (_name, config) => {
+    expect(readWebOfferPrices(config)["still-pro-v3"]).toBeNull();
+    expect(stillProPriceLine("still-pro-v3", readWebOfferPrices(config))).toBeUndefined();
+  });
+
+  it("formats a changed setting without any code change", () => {
+    const prices = readWebOfferPrices({ "still-pro-v3": { currency: "USD", amountMinor: 1500 } });
+    expect(stillProPriceLine("still-pro-v3", prices)).toBe("$15.00 · one-time");
+    expect(stillProPriceAmount("still-pro-v3", prices)).toBe("$15.00");
   });
 });

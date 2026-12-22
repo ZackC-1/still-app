@@ -4,6 +4,9 @@
 // Settings page's page-lived Pro flow (browser-pro-page.svelte.ts, loaded in paid-tier builds)
 // reads it, for the card's line and for the price step it hands the sign-in panel (#613 D).
 
+/** The one build setting for the web price label: lib/still-pro-web-price.json (minor units). */
+import WEB_OFFER_PRICE_CONFIG from "./still-pro-web-price.json";
+
 /** The reviewed sales offer ids (shared-types' SALES_OFFERS). Restated here, not imported: only the
  * remote policy's evaluator and runtime may import its grammar (a dormancy test in core pins that);
  * lib/__tests__/still-pro-price.test.ts pins the two lists equal. */
@@ -16,21 +19,37 @@ export interface OfferPrice {
   readonly amountMinor: number;
 }
 
+const SALES_OFFER_IDS: readonly SalesOffer[] = ["still-pro-v3"];
+
+/** Reads the build setting. An entry that is not exactly { currency, amountMinor } with an upper-case
+ * ISO code and a positive whole minor amount becomes null, so the card shows no price line rather than
+ * a wrong one. Exported for its tests. */
+export function readWebOfferPrices(config: unknown): Readonly<Record<SalesOffer, OfferPrice | null>> {
+  const entries = SALES_OFFER_IDS.map((offer): [SalesOffer, OfferPrice | null] => {
+    const value = config !== null && typeof config === "object" && !Array.isArray(config) &&
+      Object.prototype.hasOwnProperty.call(config, offer) ? (config as Record<string, unknown>)[offer] : null;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return [offer, null];
+    const { currency, amountMinor, ...rest } = value as Record<string, unknown>;
+    return typeof currency === "string" && /^[A-Z]{3}$/.test(currency) && typeof amountMinor === "number" &&
+      Number.isSafeInteger(amountMinor) && amountMinor > 0 && Object.keys(rest).length === 0
+      ? [offer, Object.freeze({ currency, amountMinor })] : [offer, null];
+  });
+  return Object.freeze(Object.fromEntries(entries) as Record<SalesOffer, OfferPrice | null>);
+}
+
 /**
  * The price of each reviewed sales offer (shared-types' SALES_OFFERS), keyed
  * by the offer id the remote sales policy may name. `null` shows no price line.
  *
- * RELEASE PR: WIRE THIS TO THE CONFIGURED PRICE. No configured price source reaches a browser
- * build today: the remote sales policy grammar deliberately carries no prices (only the offer
- * id), the RevenueCat Web Purchase Link that create-web-checkout opens returns no price to the
- * extension, and no build constant names the V3 price. Until a configured source exists, this
- * table is that single source. It must equal the price configured for the offer in RevenueCat Web
- * Billing (D514: Still Pro $9.99 one-time); change it with that configuration, or set the entry to
- * null to show no price.
+ * The amount comes from one build setting, lib/still-pro-web-price.json, not from code. It must equal
+ * the server's STRIPE_PRICE_AMOUNT_MINOR (the amount every new web checkout charges, which Stripe
+ * Checkout itself shows before payment). Change both together when the web price changes; see
+ * docs/release/purchase-routes-and-secrets.md. Why a build setting and not the server: the remote
+ * sales policy grammar is closed and carries no prices, and shipped extensions refuse a policy with an
+ * unknown field, so a price there would stop sales on every released version. Released extensions keep
+ * showing the label they were built with until they update.
  */
-export const STILL_PRO_WEB_OFFER_PRICES: Readonly<Record<SalesOffer, OfferPrice | null>> = Object.freeze({
-  "still-pro-v3": Object.freeze({ currency: "USD", amountMinor: 999 }),
-});
+export const STILL_PRO_WEB_OFFER_PRICES: Readonly<Record<SalesOffer, OfferPrice | null>> = readWebOfferPrices(WEB_OFFER_PRICE_CONFIG);
 
 /**
  * The amount alone, "$9.99", for the Chrome and Firefox price step after a purchase sign-in (#613
