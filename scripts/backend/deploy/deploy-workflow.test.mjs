@@ -59,9 +59,11 @@ const GATE_ONLY = [
   "WEB_RETURN_ORIGIN",
   "WEB_RETURN_PATHS_JSON",
 ].map((name) => `PROD_${name}`);
-const GATE_STEP = "Purchase gate before a purchase or sales-policy change (read-only)";
+const GATE_STEP = "Purchase gate before a purchase or sales-policy change (read-only, no secret)";
 const GATE_IF =
   "inputs.operation == 'production-sales-policy' || inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
+const GATE_VALUES_STEP = "Purchase gate on the staged purchase values (read-only)";
+const GATE_VALUES_IF = "inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
 
 const WORKFLOWS = new URL("../../../.github/workflows/", import.meta.url);
 const DEPLOY = "supabase-production-deploy.yml";
@@ -186,24 +188,29 @@ test("only the approved apply job is bound to the environment and sees only the 
     JSON.stringify(s).includes("secrets."),
   );
   assert.equal(allSecretSteps.length, 2);
-  // The purchase gate sees only the staged mapping and product identifiers, never a credential or
-  // token, and only for the operations that change what a purchase depends on.
-  const gate = allSecretSteps[0];
-  assert.equal(gate.name, GATE_STEP);
+  // The purchase gate's grammar part runs historical code from git, so it holds no secret at all.
+  const gate = apply.steps.find((s) => s.name === GATE_STEP);
   assert.equal(gate.if, GATE_IF);
-  assert.deepEqual(
-    gate.env,
-    Object.fromEntries(
-      GATE_ONLY.map((name) => [
-        name,
-        `\${{ (inputs.operation == '${PURCHASE_SECRETS_OP}' || startsWith(inputs.operation, 'purchase-functions')) && secrets.${name} || '' }}`,
-      ]),
-    ),
+  assert.equal(gate.env, undefined);
+  assert.doesNotMatch(JSON.stringify(gate), /secrets\.|PROD_|TOKEN/);
+  assert.match(
+    gate.run,
+    /node scripts\/release\/purchase-gate\.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface server --sales-source proposed --sales-mode "\$DEPLOY_POLICY_MODE" --advisory checkout-probe\n/,
   );
+  assert.match(
+    gate.run,
+    /node scripts\/release\/purchase-gate\.mjs check --only sales-list,shipped-grammars,checkout-probe --surface server --advisory sales-list --advisory checkout-probe --live-body-advisory\n/,
+  );
+  // Its staged-values part sees only the staged mapping and product identifiers, never a credential
+  // or token, for the purchase operations alone, and runs only the check that reads them.
+  const values = allSecretSteps[0];
+  assert.equal(values.name, GATE_VALUES_STEP);
+  assert.equal(values.if, GATE_VALUES_IF);
+  assert.deepEqual(values.env, Object.fromEntries(GATE_ONLY.map((name) => [name, `\${{ secrets.${name} }}`])));
   for (const name of GATE_ONLY) assert.ok(PURCHASE_ONLY.includes(name), name);
-  assert.doesNotMatch(JSON.stringify(gate), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
-  assert.match(gate.run, /node scripts\/release\/purchase-gate\.mjs check --surface server --sales-source proposed --sales-mode "\$DEPLOY_POLICY_MODE"/);
-  assert.match(gate.run, /node scripts\/release\/purchase-gate\.mjs check --surface server --advisory sales-list --proposed-mappings-env PROD_/);
+  assert.doesNotMatch(JSON.stringify(values), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
+  assert.equal(values.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env PROD_");
+  assert.equal(apply.steps.indexOf(gate), apply.steps.indexOf(values) - 1, "the secret-free part runs first");
   const secretSteps = allSecretSteps.slice(1);
   const applyStep = apply.steps.find((s) => s.id === "apply");
   assert.equal(
@@ -211,7 +218,7 @@ test("only the approved apply job is bound to the environment and sees only the 
     applyStep,
     "every other secret reaches only the apply step",
   );
-  assert.equal(apply.steps.indexOf(gate), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
+  assert.equal(apply.steps.indexOf(values), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
   assert.equal(applyStep["timeout-minutes"], "10");
   assert.match(
     applyStep.run,
@@ -461,6 +468,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
               "inputs.operation != 'qa-sandbox-functions'",
             ],
             [GATE_STEP, GATE_IF],
+            [GATE_VALUES_STEP, GATE_VALUES_IF],
           ]),
     ]);
     assert.equal(conditionals.length, expected.size);

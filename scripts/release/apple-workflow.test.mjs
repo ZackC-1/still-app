@@ -39,8 +39,13 @@ async function load() {
 }
 const steps = (job) => job.steps ?? [];
 const runText = (job) => steps(job).map((s) => s.run ?? "").join("\n");
-const command = (s) => /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ?? (/purchase-gate\.mjs check /.test(s.run ?? "") ? "purchase-gate" : null);
-const GATE_RUN = 'node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"';
+const command = (s) =>
+  /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ??
+  (/purchase-gate\.mjs check --only apple-iap /.test(s.run ?? "") ? "purchase-gate-iap" : /purchase-gate\.mjs check /.test(s.run ?? "") ? "purchase-gate" : null);
+// The secret-free part: surfaces from the platforms input, as apple-release.mjs sales asks them.
+const GATE_RUN = 'node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"';
+// The keyed part: the read-only App Store Connect check alone, which must not pass without running.
+const GATE_IAP_RUN = "node scripts/release/purchase-gate.mjs check --only apple-iap --fail-skipped";
 const at = (job, name) => steps(job).findIndex((s) => command(s) === name);
 
 const checks = {
@@ -84,7 +89,7 @@ const checks = {
     assert.ok(!t.includes("github.event."));
   },
   "the key reaches only the steps that call App Store Connect": (_t, w) => {
-    const keySteps = { connect: ["status", "iap-plan", "purchase-gate", "submit"], "build-upload": ["purchase-gate", "build-check", "build-upload"] };
+    const keySteps = { connect: ["status", "iap-plan", "purchase-gate-iap", "submit"], "build-upload": ["purchase-gate-iap", "build-check", "build-upload"] };
     for (const [name, job] of Object.entries(w.jobs)) {
       assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped, not job-wide");
       for (const s of steps(job)) {
@@ -107,15 +112,20 @@ const checks = {
   },
   "the purchase gate runs after the sales check, before submitting and before building": (_t, w) => {
     const connect = w.jobs.connect;
-    const gate = at(connect, "purchase-gate");
-    assert.ok(gate > at(connect, "sales") && gate < at(connect, "submit"));
-    assert.equal(steps(connect)[gate].if, "inputs.mode == 'submit'");
-    assert.equal(steps(connect)[gate].run, GATE_RUN);
     const build = w.jobs["build-upload"];
-    const buildGate = at(build, "purchase-gate");
-    assert.ok(buildGate > at(build, "sales") && buildGate < at(build, "build-check"));
-    assert.equal(steps(build)[buildGate].if, undefined, "the build job always asks");
-    assert.equal(steps(build)[buildGate].run, GATE_RUN);
+    for (const [job, before, condition] of [[connect, "submit", "inputs.mode == 'submit'"], [build, "build-check", undefined]]) {
+      const gate = at(job, "purchase-gate");
+      const iap = at(job, "purchase-gate-iap");
+      assert.ok(gate > at(job, "sales") && gate < iap && iap < at(job, before));
+      assert.equal(steps(job).filter((s) => command(s) === "purchase-gate").length, 1);
+      assert.equal(steps(job).filter((s) => command(s) === "purchase-gate-iap").length, 1);
+      assert.equal(steps(job)[gate].if, condition);
+      assert.equal(steps(job)[iap].if, condition);
+      assert.equal(steps(job)[gate].run, GATE_RUN);
+      assert.equal(steps(job)[iap].run, GATE_IAP_RUN);
+      // The part that runs historical grammar code from git holds no secret and no variable.
+      assert.equal(steps(job)[gate].env, undefined);
+    }
     // The gate reads every shipped grammar from git, so both checkouts keep full history.
     for (const job of [connect, build]) assert.equal(steps(job).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
   },
@@ -195,13 +205,13 @@ export function checkGateAppleReader(text, w) {
   assert.deepEqual(readers.map(([name]) => name), ["apple"]);
   const job = w.jobs.apple;
   assert.equal(job.environment, "apple-release");
-  assert.deepEqual(job.permissions, { contents: "read" });
+  assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
   assert.equal(job.if, "github.ref == 'refs/heads/main'");
   assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."));
   const holders = steps(job).filter((s) => JSON.stringify(s.env ?? {}).includes("ASC_"));
   assert.equal(holders.length, 1);
   assert.deepEqual(holders[0].env, KEY_SECRETS);
-  assert.match(holders[0].run, /node scripts\/release\/purchase-gate\.mjs check --only apple-iap --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
+  assert.match(holders[0].run, /node scripts\/release\/purchase-gate\.mjs check --only apple-iap --fail-skipped --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
   assert.ok(!text.includes("appstoreconnect"));
   for (const forbidden of ["continue-on-error", "set -x", "ACTIONS_STEP_DEBUG"]) assert.ok(!text.includes(forbidden), forbidden);
 }
@@ -222,8 +232,8 @@ test("the purchase gate's Apple reader check fails on a copy that widens it", as
   const text = await readFile(new URL("purchase-gate.yml", WORKFLOWS), "utf8");
   const breaks = [
     (t) => t.replace("node scripts/release/purchase-gate.mjs check --only apple-iap", "node scripts/release/purchase-gate.mjs check --only apple-iap,stripe"),
-    (t) => t.replace("    environment: apple-release\n    permissions:\n      contents: read\n", "    environment: apple-release\n    permissions:\n      contents: write\n"),
-    (t) => t.replace("          node-version: \"22.23.3\"\n      - name: Read the in-app purchase state (GET only)", "          node-version: \"22.23.3\"\n      - name: Extra\n        env:\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: echo hi\n      - name: Read the in-app purchase state (GET only)"),
+    (t) => t.replace("    environment: apple-release\n    permissions:\n      contents: read\n      actions: read\n", "    environment: apple-release\n    permissions:\n      contents: write\n      actions: read\n"),
+    (t) => t.replace("      - name: Read the in-app purchase state (GET only)", "      - name: Extra\n        env:\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: echo hi\n      - name: Read the in-app purchase state (GET only)"),
   ];
   checkGateAppleReader(text, await parse(text));
   for (const breakIt of breaks) {
@@ -245,7 +255,10 @@ const BREAKS = [
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n    steps:", "      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n    steps:")],
   ["the sales check runs before submitting and before building", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/apple-release.mjs sales", "        if: inputs.mode == 'status'\n        run: node scripts/release/apple-release.mjs sales")],
   ["the sales check runs before submitting and before building", (t) => t.replace("      - name: Refuse a version production cannot sell\n        run: node scripts/release/apple-release.mjs sales\n", "")],
-  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate)\n        if: inputs.mode == 'status'\n")],
+  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n        if: inputs.mode == 'status'\n")],
+  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace('--surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"', '--surface "apple=$RELEASE_VERSION"')],
+  ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("check --only apple-iap --fail-skipped", "check --only apple-iap")],
+  ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n        env:\n          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}\n          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n")],
   ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("          # Full history: the purchase gate reads every shipped sales-policy grammar from git.\n          fetch-depth: 0\n", "")],
   ["protection is checked with the run token before any key step", (t) => t.replace("      - name: Confirm the environment safeguards are unchanged (read-only)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node scripts/release/apple-release.mjs protection\n      # A version", "      # A version")],
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Remove the key file (always)\n        if: always()\n", "      - name: Remove the key file (always)\n")],

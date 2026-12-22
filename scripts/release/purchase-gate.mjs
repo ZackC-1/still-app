@@ -5,12 +5,17 @@
 // lifetime access to every Pro feature.
 //
 //   node scripts/release/purchase-gate.mjs check [--surface <surface>[=<version>]]...
-//       [--proposed-sales-body <file>] [--sales-source live|proposed] [--sales-mode on|off]
+//       [--apple-platforms both|ios|macos] [--proposed-sales-body <file>]
+//       [--sales-source live|proposed] [--sales-mode on|off] [--live-body-advisory]
 //       [--proposed-mappings <file>] [--proposed-mappings-env <PREFIX>]
-//       [--only <check>[,<check>]] [--advisory <check>]... [--receipt <file>] [--offline]
+//       [--only <check>[,<check>]] [--advisory <check>]... [--fail-skipped] [--receipt <file>] [--offline]
+//   node scripts/release/purchase-gate.mjs protection --environment payments-catalog|apple-release
+//   node scripts/release/purchase-gate.mjs combine --dir <dir> --expect <part>[,<part>] --out <file>
 //
 // --offline makes no network request at all: the live sales list, the live body, the provider
 // checks and the checkout probe report SKIPPED. Use it on a laptop to check committed files only.
+// --surface apple[=<version>] means both Apple hosts unless --apple-platforms narrows it, exactly as
+// release-apple.yml's platforms input does (ios: apple_mobile_host, macos: apple_macos_host).
 //
 // Checks (each one function below, each with fakes in purchase-gate.test.mjs):
 //   sales-list        production sells and admits every version on the reviewed list
@@ -20,38 +25,43 @@
 //                     the live one, so a job that is about to fix the live list is not blocked by it.
 //   shipped-grammars  every client that may be installed today can parse the live and proposed
 //                     production sales bodies: the TypeScript product-policy grammar is taken from git
-//                     at every paid version.json revision and every later grammar change, and the
-//                     Swift grammar's closed sets are compared with the TypeScript twin at the same
-//                     commit (the shared vectors pin the two to identical verdicts). A new offer id
-//                     that shipped clients reject is refused here.
+//                     at every paid version.json revision and every later grammar change and run in an
+//                     isolated child (empty environment, Node permission model, no imports, no
+//                     network globals), and the Swift grammar's closed sets are compared with the
+//                     TypeScript twin at the same commit (the shared vectors pin the two to identical
+//                     verdicts). A new offer id that shipped clients reject is refused here. The live
+//                     body's result is advisory with --sales-source proposed or --live-body-advisory.
 //   access-mappings   the customer-protection coverage check, and, for proposed values, the server's
 //                     own parsers (purchase-gate-parsers.ts under Deno) plus "every registered product
-//                     is still mapped".
+//                     is still mapped on every store the registry lists".
 //   stripe            read-only, needs STRIPE_CATALOG_KEY and the live IDs (STRIPE_LIVE_PRICE_ID,
 //                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS): the configured price
 //                     and product exist and are active, and every registered retired price is still
 //                     retrievable.
 //   revenuecat        read-only, needs REVENUECAT_CATALOG_KEY: every registered product is attached to
-//                     its entitlement.
+//                     its entitlement, and proposed mapping product IDs match RevenueCat's.
 //   apple-iap         read-only, needs ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY: still_pro_v3 is
 //                     APPROVED in App Store Connect.
 //   checkout-probe    an unauthenticated POST to the production create-web-checkout route answers 401
 //                     (the route is deployed and refuses anonymous callers; nothing is written).
 //
 // A provider check whose credentials are absent reports SKIPPED with the reason; it never passes
-// silently and never fails the gate. Any FAIL exits 1 with its refusal code; usage errors exit 2.
+// silently and never fails the gate unless --fail-skipped is given (the jobs that exist only for a
+// keyed check pass it). --sales-mode off (the emergency sales-off switch) turns every failure into a
+// warning. Any FAIL exits 1 with its refusal code; usage errors exit 2.
 // Output is identifiers and outcomes only (the repository and its workflow logs are public): no
 // price, count, live payment ID, key or provider response body is ever printed.
 // See docs/release/purchase-gate.md.
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
-import { APP, checkKeyValues, createAscClient, makeToken, pickIap } from "./apple-store.mjs";
+import { APP, checkKeyValues, createAscClient, makeToken, pickIap, PLATFORMS, SALES_SURFACE } from "./apple-store.mjs";
+import { checkEnvironmentProtection, EXPECTED as REPOSITORY } from "./chrome-release.mjs";
 import { checkCoverage, identifiersFromSources, identifiersFromTemplates, loadRegistry, templateFiles } from "./customer-protection.mjs";
 import { BUILD_PATTERN, describeMissing, liveListedReport, liveSalesProblems, missingFrom, POLICY_PATH } from "./sales-admission.mjs";
 import { MAX_SALES_BUILDS, PAID_HISTORY_EXEMPT, PRODUCTION_SALES_BUILDS, SALES_SURFACES } from "./sales-list.mjs";
@@ -71,14 +81,18 @@ const TIMEOUT_MS = 15_000;
 
 // ── Results ─────────────────────────────────────────────────────────────────────────────────────
 
-/** { name, status: pass|fail|skipped|warn, problems: [{code, detail}], notes: [string] } */
+/**
+ * { name, status: pass|fail|skipped|warn, problems: [{code, detail, advisory?}], notes: [string] }.
+ * A check fails when any problem is not advisory; one whose problems are all advisory warns.
+ */
 export function result(name, problems = [], notes = []) {
-  return { name, status: problems.length ? "fail" : "pass", problems, notes };
+  const status = problems.some((p) => !p.advisory) ? "fail" : problems.length ? "warn" : "pass";
+  return { name, status, problems, notes };
 }
 export function skipped(name, reason) {
   return { name, status: "skipped", problems: [], notes: [reason] };
 }
-const problem = (code, detail) => ({ code, detail });
+const problem = (code, detail, advisory = false) => (advisory ? { code, detail, advisory: true } : { code, detail });
 
 // ── Shared reads ────────────────────────────────────────────────────────────────────────────────
 
@@ -130,7 +144,12 @@ export async function committedSalesBody(mode, revision) {
 
 /**
  * @param {{ fetcher, origin?, builds?, versions?, surfaces?: {surface, build?}[],
- *   source?: "live"|"proposed", proposedBodies?: {label, bytes}[], salesMode?: "on"|"off" }} input
+ *   source?: "live"|"proposed", proposedBodies?: {label, bytes, fromFile?}[], salesMode?: "on"|"off" }} input
+ *
+ * A committed body is rendered from the reviewed list itself (operations.mjs renderSalesBody of
+ * PRODUCTION_SALES_BUILDS), so comparing it with that list would always pass: only a body given with
+ * --proposed-sales-body (fromFile) is checked for dropping a listed version. Every proposed body is
+ * still checked for each --surface version and for enabling sales.
  */
 export async function checkSalesList({ fetcher, origin = PRODUCTION_SUPABASE_ORIGIN, builds = PRODUCTION_SALES_BUILDS, versions, surfaces = [], source = "live", proposedBodies = [], salesMode = "on" }) {
   const problems = [];
@@ -143,7 +162,7 @@ export async function checkSalesList({ fetcher, origin = PRODUCTION_SUPABASE_ORI
       notes.push("an off policy stops new sales on purpose; admission is not checked for it");
       return result("sales-list", problems, notes);
     }
-    for (const { label, bytes } of proposedBodies) {
+    for (const { label, bytes, fromFile = false } of proposedBodies) {
       let body;
       try {
         body = JSON.parse(new TextDecoder().decode(bytes));
@@ -152,8 +171,12 @@ export async function checkSalesList({ fetcher, origin = PRODUCTION_SUPABASE_ORI
         continue;
       }
       if (body?.salesEnabled !== true) problems.push(problem("proposed-body-sales-off", `${label} does not enable sales`));
-      const missing = missingFrom([...builds, ...required], body?.builds);
-      if (missing.length) problems.push(problem("proposed-body-drops-listed", `${label} does not admit ${describeMissing(missing)}`));
+      if (fromFile) {
+        const missing = missingFrom(builds, body?.builds);
+        if (missing.length) problems.push(problem("proposed-body-drops-listed", `${label} does not admit ${describeMissing(missing)}`));
+      } else notes.push(`${label} is rendered from the reviewed list, so it is not compared with that list`);
+      const missingSurfaces = missingFrom(required.filter((r) => r.build), body?.builds);
+      if (missingSurfaces.length) problems.push(problem("sales-surface-not-admitted", `${label} does not admit ${describeMissing(missingSurfaces)}`));
       if (Array.isArray(body?.builds) && body.builds.length > MAX_SALES_BUILDS) problems.push(problem("sales-list-over-cap", `${label} lists more than ${MAX_SALES_BUILDS} builds`));
     }
     if (!proposedBodies.length) problems.push(problem("proposed-body-missing", "no proposed sales body to check"));
@@ -202,8 +225,8 @@ function blobAt(root, commit, path) {
   }
 }
 
-/** Import one committed revision of product-policy.ts, compiled with Node's own TypeScript stripper. */
-export async function loadTsGrammar(source, workDir, name) {
+/** Compile one committed revision of product-policy.ts with Node's own TypeScript stripper. */
+function compileTsGrammar(source, workDir, name) {
   if (/^\s*import\s/m.test(source)) throw new Error("this grammar revision imports other modules; it cannot be checked in isolation");
   const emit = process.emitWarning;
   let code;
@@ -213,9 +236,67 @@ export async function loadTsGrammar(source, workDir, name) {
   } finally {
     process.emitWarning = emit;
   }
-  const file = join(workDir, `${name}.mjs`);
+  const file = join(realpathSync(workDir), `${name}.mjs`);
   writeFileSync(file, code);
-  return import(pathToFileURL(file).href);
+  return file;
+}
+
+/** Import one committed revision of product-policy.ts in this process. Tests only: see evaluateTsGrammar. */
+export async function loadTsGrammar(source, workDir, name) {
+  return import(pathToFileURL(compileTsGrammar(source, workDir, name)).href);
+}
+
+/**
+ * The child that runs one historical grammar. It starts with an empty environment under Node's
+ * permission model (read access to the one compiled file only: no write, child process, worker or
+ * native addon), deletes the network globals, refuses every module import but the grammar file, and
+ * withdraws process.getBuiltinModule before the grammar loads. It prints the grammar's closed sets
+ * and its verdict on each body, nothing else.
+ */
+const GRAMMAR_RUNNER = `
+const url = process.argv[1];
+const { registerHooks } = process.getBuiltinModule("node:module");
+for (const name of ["fetch", "WebSocket", "EventSource", "XMLHttpRequest"]) delete globalThis[name];
+if (typeof registerHooks === "function")
+  registerHooks({ resolve(specifier, context, next) { if (specifier !== url) throw new Error("the grammar may not import " + specifier); return next(specifier, context); } });
+process.getBuiltinModule = undefined;
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const bodies = JSON.parse(Buffer.concat(chunks).toString("utf8")).map((b) => new Uint8Array(Buffer.from(b, "base64")));
+const grammar = await import(url);
+const tsGrammarSets = ${tsGrammarSets.toString()};
+const grammarVerdict = ${grammarVerdict.toString()};
+process.stdout.write(JSON.stringify({ sets: tsGrammarSets(grammar), verdicts: bodies.map((b) => { const v = grammarVerdict(grammar, b); return v === null ? null : String(v); }) }));
+`;
+
+/**
+ * Run one committed revision of product-policy.ts on `bodies` in an isolated child (GRAMMAR_RUNNER):
+ * old code from git never runs inside the gate's own process or sees its environment.
+ * Returns { sets, verdicts } with verdicts aligned to bodies (null when accepted).
+ */
+export async function evaluateTsGrammar(source, workDir, name, bodies, { timeoutMs = 30_000 } = {}) {
+  const file = compileTsGrammar(source, workDir, name);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, ["--permission", `--allow-fs-read=${file}`, "--input-type=module", "-e", GRAMMAR_RUNNER, pathToFileURL(file).href], {
+      env: {},
+      stdio: ["pipe", "pipe", "ignore"],
+      timeout: timeoutMs,
+    });
+    let out = "";
+    child.on("error", () => reject(new Error("the isolated grammar runner could not start")));
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("close", (code) => {
+      try {
+        if (code !== 0) throw new Error();
+        const parsed = JSON.parse(out);
+        if (!parsed?.sets || !Array.isArray(parsed.verdicts) || parsed.verdicts.length !== bodies.length) throw new Error();
+        resolvePromise(parsed);
+      } catch {
+        reject(new Error(`the grammar did not run in isolation (exit ${code})`));
+      }
+    });
+    child.stdin.end(JSON.stringify(bodies.map((b) => Buffer.from(b).toString("base64"))));
+  });
 }
 
 /** The closed sets a Swift ProductPolicy revision declares, or null when one cannot be read. */
@@ -267,10 +348,13 @@ export function grammarVerdict(grammar, bytes) {
 }
 
 /**
- * @param {{ bodies: {label, bytes}[], revisions: {commit, ts: string|null, swift: string|null, tsBlob, swiftBlob}[],
- *   load: (source, name) => Promise<grammar> }} input
+ * @param {{ bodies: {label, bytes, advisory?}[], revisions: {commit, ts: string|null, swift: string|null, tsBlob, swiftBlob}[],
+ *   evaluate: (source, name, bodies: Uint8Array[]) => Promise<{sets, verdicts: (string|null)[]}> }} input
+ *
+ * A body marked advisory (the live body, when the run is about to replace it or does not change
+ * it) reports a refusal as a warning instead of failing the check.
  */
-export async function checkShippedGrammars({ bodies, revisions, load }) {
+export async function checkShippedGrammars({ bodies, revisions, evaluate }) {
   const problems = [];
   const notes = [];
   if (!bodies.length) return skipped("shipped-grammars", "no sales body could be read to check");
@@ -284,7 +368,7 @@ export async function checkShippedGrammars({ bodies, revisions, load }) {
     }
     if (!grammars.has(tsBlob)) {
       try {
-        grammars.set(tsBlob, { grammar: await load(ts, `grammar-${tsBlob}`), first: short });
+        grammars.set(tsBlob, { ...(await evaluate(ts, `grammar-${tsBlob}`, bodies.map((b) => b.bytes))), first: short });
       } catch (error) {
         grammars.set(tsBlob, { error: error.message, first: short });
       }
@@ -303,17 +387,18 @@ export async function checkShippedGrammars({ bodies, revisions, load }) {
     }
     const swiftSets = swiftGrammarSets(swift);
     if (!swiftSets) problems.push(problem("swift-grammar-unreadable", `the Swift grammar's closed sets could not be read at ${short}`));
-    else if (JSON.stringify(swiftSets) !== JSON.stringify(tsGrammarSets(entry.grammar)))
+    else if (JSON.stringify(swiftSets) !== JSON.stringify(entry.sets))
       problems.push(problem("swift-grammar-drift", `the Swift and TypeScript grammars declare different closed sets at ${short}`));
   }
   for (const [, entry] of grammars) {
     if (entry.error) continue;
-    for (const { label, bytes } of bodies) {
-      const verdict = grammarVerdict(entry.grammar, bytes);
-      if (verdict) problems.push(problem("shipped-grammar-refuses", `clients built at ${entry.first} (and later until the grammar changed) refuse the ${label} (${verdict}); every sale on them would be refused`));
-    }
+    bodies.forEach(({ label, advisory = false }, index) => {
+      const verdict = entry.verdicts[index];
+      if (verdict)
+        problems.push(problem("shipped-grammar-refuses", `clients built at ${entry.first} (and later until the grammar changed) refuse the ${label} (${verdict}); every sale on them would be refused${advisory ? " (advisory: this run does not publish that body)" : ""}`, advisory));
+    });
   }
-  notes.push(`${grammars.size} distinct grammar revision(s) across ${revisions.length} shipped or pending commit(s); ${bodies.map((b) => b.label).join(", ")}`);
+  notes.push(`${grammars.size} distinct grammar revision(s) across ${revisions.length} shipped or pending commit(s); ${bodies.map((b) => b.label + (b.advisory ? " (advisory)" : "")).join(", ")}`);
   return result("shipped-grammars", problems, notes);
 }
 
@@ -355,12 +440,20 @@ export function proposedFromEnv(env, prefix) {
   return Object.keys(values).length ? values : null;
 }
 
+/** Only what Deno needs to find itself and its module cache. */
+export function denoEnv(env) {
+  return Object.fromEntries(["PATH", "HOME", "DENO_DIR", "XDG_CACHE_HOME", "TMPDIR", "NO_COLOR"].filter((n) => typeof env[n] === "string").map((n) => [n, env[n]]));
+}
+
 /** Run purchase-gate-parsers.ts under Deno with the proposed values on stdin. */
 export function denoParsers(root = ROOT, command = "deno") {
   return (values) =>
     new Promise((resolvePromise, reject) => {
       const child = spawn(command, ["run", "--config", "supabase/functions/deno.json", "--frozen", "--no-prompt", "--quiet", "scripts/release/purchase-gate-parsers.ts"], {
         cwd: root,
+        // The values go in on stdin; the child gets no other variable of this job (and Deno runs with
+        // no permission, so it could not read one anyway).
+        env: denoEnv(process.env),
         stdio: ["pipe", "pipe", "ignore"],
       });
       let out = "";
@@ -400,8 +493,18 @@ function listOf(value) {
   return text.split(/[\s,]+/).filter(Boolean);
 }
 
-/** Registered products that `mappingText` no longer maps (identifiers only). */
-export function unmappedRegistered(registry, mappingText, priceId, retiredPriceIds = []) {
+/**
+ * Registered products that `mappingText` no longer maps (identifiers only). A registered RevenueCat
+ * product needs one entry per store its registry item lists (still_sync on app_store AND on
+ * mac_app_store), and the configured Stripe price needs a stripe entry.
+ *
+ * TODO(claude/server-multi-price): retired Stripe prices are not required here. The production
+ * parsers accept exactly one Stripe price (stripeMappingsBoundTo in revenuecat-access.ts), so a
+ * mapping that kept a retired price could never be deployed. Until the multi-price server change
+ * lands, the revenuecat check is what keeps retired prices protected (each must stay attached to its
+ * entitlement). That change re-adds the requirement together with server support.
+ */
+export function unmappedRegistered(registry, mappingText, priceId) {
   let entries;
   try {
     entries = JSON.parse(mappingText);
@@ -409,17 +512,14 @@ export function unmappedRegistered(registry, mappingText, priceId, retiredPriceI
     return ["(the proposed mapping is not JSON)"];
   }
   if (!Array.isArray(entries)) return ["(the proposed mapping is not a list)"];
-  const mapped = new Set(entries.map((e) => String(e?.store_identifier ?? "").toLowerCase()));
-  const stripeMapped = new Set(entries.filter((e) => e?.store === "stripe").map((e) => String(e?.store_identifier ?? "")));
+  const pairs = new Set(entries.map((e) => `${String(e?.store ?? "")} ${String(e?.store_identifier ?? "")}`));
   const missing = [];
   for (const item of registry.items) {
     if (item.provider !== "revenuecat" || item.kind !== "product") continue;
     if (item.identifier) {
-      if (!mapped.has(item.identifier.toLowerCase())) missing.push(item.identifier);
+      for (const store of item.stores ?? []) if (!pairs.has(`${store} ${item.identifier}`)) missing.push(`${item.identifier} on ${store}`);
     } else if (item.stores?.includes("stripe")) {
-      if (priceId && !stripeMapped.has(priceId)) missing.push(`${item.logical_name} (the configured Stripe price)`);
-      for (const id of new Set([...(item.retired_live_ids ?? []), ...retiredPriceIds]))
-        if (!stripeMapped.has(id)) missing.push(`${item.logical_name} (a retired Stripe price)`);
+      if (priceId && !pairs.has(`stripe ${priceId}`)) missing.push(`${item.logical_name} (the configured Stripe price)`);
     }
   }
   return missing;
@@ -427,9 +527,13 @@ export function unmappedRegistered(registry, mappingText, priceId, retiredPriceI
 
 /**
  * @param {{ registry, coverage: () => {identifier, field, source}[], proposed: object|null,
- *   runParsers: (values) => Promise<{name, pass}[]>, retiredPriceIds?: string[] }} input
+ *   runParsers: (values) => Promise<{name, pass}[]> }} input
+ *
+ * Proposed values may change the mapping alone (a mapping-only rotation). A changed Stripe price or
+ * product needs the mapping and both IDs in the same proposal: the server binds the mapping's Stripe
+ * entry to the price, and a value not proposed here cannot be read.
  */
-export async function checkAccessMappings({ registry, coverage, proposed, runParsers, retiredPriceIds = [] }) {
+export async function checkAccessMappings({ registry, coverage, proposed, runParsers }) {
   const problems = [];
   const notes = [];
   const missing = coverage();
@@ -441,8 +545,10 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   }
   const hasMapping = Boolean(proposed.ACCESS_PROVIDER_PRODUCTS_JSON);
   const hasPrice = Boolean(proposed.STRIPE_PRICE_ID);
-  if (hasMapping !== hasPrice || (hasPrice && !proposed.STRIPE_PRODUCT_ID))
-    problems.push(problem("mapping-pair-incomplete", "ACCESS_PROVIDER_PRODUCTS_JSON, STRIPE_PRICE_ID and STRIPE_PRODUCT_ID are changed together or not at all: the server binds the mapping to the price, and the value not proposed here cannot be read"));
+  const hasProduct = Boolean(proposed.STRIPE_PRODUCT_ID);
+  if ((hasPrice || hasProduct) && !(hasMapping && hasPrice && hasProduct))
+    problems.push(problem("mapping-pair-incomplete", "a changed STRIPE_PRICE_ID or STRIPE_PRODUCT_ID needs ACCESS_PROVIDER_PRODUCTS_JSON and both IDs proposed together: the server binds the mapping to the price, and a value not proposed here cannot be read"));
+  else if (hasMapping && !hasPrice) notes.push("a mapping-only proposal: its Stripe entry is not compared with a configured price here");
   let checks = [];
   try {
     checks = await runParsers(proposed);
@@ -451,9 +557,9 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   }
   for (const { name, pass } of checks) if (!pass) problems.push(problem(PARSER_CODES[name] ?? "mapping-parse-refused", `the production server's parser refuses the proposed values (${name})`));
   if (hasMapping) {
-    const retired = [...retiredPriceIds, ...listOf(proposed.STRIPE_RETIRED_PRICE_IDS)];
-    for (const id of unmappedRegistered(registry, proposed.ACCESS_PROVIDER_PRODUCTS_JSON, proposed.STRIPE_PRICE_ID, retired))
+    for (const id of unmappedRegistered(registry, proposed.ACCESS_PROVIDER_PRODUCTS_JSON, proposed.STRIPE_PRICE_ID))
       problems.push(problem("mapping-missing-protected-product", `${id} is no longer mapped; its past buyers would lose access`));
+    notes.push("each mapping's product_id is compared with RevenueCat by the revenuecat check, in a run that has its key");
   }
   if (checks.length) notes.push(`server parsers: ${checks.map((c) => `${c.name} ${c.pass ? "accepts" : "refuses"}`).join(", ")}`);
   return result("access-mappings", problems, notes);
@@ -567,7 +673,7 @@ async function rcList(fetcher, path, headers) {
  * GET /v2/projects/{id}/entitlements/{id}/products). Needs the project_configuration
  * projects:read and entitlements:read permissions.
  */
-export async function checkRevenueCat({ env, fetcher, registry }) {
+export async function checkRevenueCat({ env, fetcher, registry, mapping = null }) {
   const key = String(env.REVENUECAT_CATALOG_KEY ?? "").trim();
   if (!key) return skipped("revenuecat", "REVENUECAT_CATALOG_KEY is not set");
   const headers = { Authorization: `Bearer ${key}` };
@@ -600,7 +706,7 @@ export async function checkRevenueCat({ env, fetcher, registry }) {
       else if (entitlement.state && entitlement.state !== "active") attached.set(lookup, { error: "revenuecat-entitlement-archived" });
       else {
         const products = await rcList(fetcher, `/v2/projects/${project}/entitlements/${encodeURIComponent(entitlement.id)}/products?limit=100`, headers);
-        attached.set(lookup, products.error ? { error: "revenuecat-unreadable" } : { ids: new Set(products.items.map((p) => p?.store_identifier)) });
+        attached.set(lookup, products.error ? { error: "revenuecat-unreadable" } : { ids: new Set(products.items.map((p) => p?.store_identifier)), products: products.items });
       }
     }
     const entry = attached.get(lookup);
@@ -613,8 +719,40 @@ export async function checkRevenueCat({ env, fetcher, registry }) {
       if (!entry.ids.has(id)) problems.push(problem("revenuecat-product-detached", `${label(id)} is not attached to entitlement ${lookup}`));
     }
   }
-  return result("revenuecat", dedupe(problems), [`${checked} registered product(s) checked against their entitlements`]);
+  const notes = [`${checked} registered product(s) checked against their entitlements`];
+  if (mapping) {
+    const read = [...attached.values()].filter((e) => e.products).flatMap((e) => e.products);
+    problems.push(...changedMappingIds(mapping, read));
+    notes.push("the proposed mapping's product IDs were compared with RevenueCat");
+  }
+  return result("revenuecat", dedupe(problems), notes);
 }
+
+/**
+ * Proposed mapping entries whose product_id is not the RevenueCat product with that store
+ * identifier (and app, when RevenueCat names one). A changed ID makes the server ignore that
+ * product's purchases. Identifiers only; no product ID is printed.
+ */
+export function changedMappingIds(mappingText, rcProducts) {
+  let entries;
+  try {
+    entries = JSON.parse(mappingText);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(entries)) return [];
+  const problems = [];
+  for (const entry of entries) {
+    const sameStoreId = rcProducts.filter((p) => p?.store_identifier === entry?.store_identifier && (!p?.app_id || p.app_id === entry?.app_id));
+    if (!sameStoreId.length) continue; // not attached: the registry checks above report it
+    if (!sameStoreId.some((p) => p?.id === entry?.product_id))
+      problems.push(problem("revenuecat-mapping-id-changed", `the proposed mapping for ${entry.store === "stripe" ? "the Stripe price" : safeId(entry.store_identifier)} on ${safeId(entry.store)} names another product ID than RevenueCat's`));
+  }
+  return problems;
+}
+
+/** An identifier fit for a public log, or a placeholder. */
+const safeId = (value) => (typeof value === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(value) ? value : "(unrecognised)");
 
 function dedupe(problems) {
   const seen = new Set();
@@ -665,10 +803,24 @@ export async function checkCheckoutProbe({ fetcher, origin = PRODUCTION_SUPABASE
 
 export class UsageError extends Error {}
 
+/** release-apple.yml's platforms input. */
+export const APPLE_PLATFORM_CHOICES = Object.freeze(["both", ...Object.keys(PLATFORMS)]);
+
+/**
+ * The Apple sales surfaces one release sells on, exactly as apple-release.mjs asks the sales list:
+ * ios is apple_mobile_host, macos is apple_macos_host, both is both.
+ */
+export function appleSurfaces(choice) {
+  if (!APPLE_PLATFORM_CHOICES.includes(choice)) throw new UsageError(`--apple-platforms is ${APPLE_PLATFORM_CHOICES.join(", ")}`);
+  const platforms = choice === "both" ? [PLATFORMS.ios, PLATFORMS.macos] : [PLATFORMS[choice]];
+  return platforms.map((platform) => SALES_SURFACE[platform]);
+}
+
 export function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (command !== "check") throw new UsageError("the only command is check");
-  const options = { surfaces: [], advisory: [], only: null, salesSource: "live", salesMode: "on", offline: false };
+  const options = { surfaces: [], advisory: [], only: null, salesSource: "live", salesMode: "on", offline: false, liveBodyAdvisory: false, failSkipped: false };
+  let applePlatforms = null;
   const value = (i, flag) => {
     const v = rest[i + 1];
     if (v === undefined || v.startsWith("--")) throw new UsageError(`${flag} needs a value`);
@@ -679,10 +831,14 @@ export function parseArgs(argv) {
     if (flag === "--surface") {
       const [surface, build, ...extra] = value(i, flag).split("=");
       if (surface === "server") options.surfaces.push({ surface });
-      else if (surface === "apple") options.surfaces.push({ surface: "apple_mobile_host", build }, { surface: "apple_macos_host", build });
+      else if (surface === "apple") options.surfaces.push({ surface: "apple", build });
       else if (Object.hasOwn(SALES_SURFACES, surface)) options.surfaces.push({ surface, build });
       else throw new UsageError(`unknown surface ${surface} (${[...Object.keys(SALES_SURFACES), "apple", "server"].join(", ")})`);
       if (extra.length || (build !== undefined && !BUILD_PATTERN.test(build))) throw new UsageError("--surface takes <surface> or <surface>=<version>");
+      i += 1;
+    } else if (flag === "--apple-platforms") {
+      applePlatforms = value(i, flag);
+      appleSurfaces(applePlatforms);
       i += 1;
     } else if (flag === "--proposed-sales-body") {
       options.proposedSalesBody = value(i, flag);
@@ -712,10 +868,15 @@ export function parseArgs(argv) {
       options.receipt = value(i, flag);
       i += 1;
     } else if (flag === "--offline") options.offline = true;
+    else if (flag === "--live-body-advisory") options.liveBodyAdvisory = true;
+    else if (flag === "--fail-skipped") options.failSkipped = true;
     else throw new UsageError(`unknown option ${flag}`);
   }
   for (const name of [...(options.only ?? []), ...options.advisory]) if (!CHECKS.includes(name)) throw new UsageError(`unknown check ${name} (${CHECKS.join(", ")})`);
   if (options.proposedMappings && options.proposedMappingsEnv) throw new UsageError("use --proposed-mappings or --proposed-mappings-env, not both");
+  if (options.salesMode === "off" && options.salesSource !== "proposed") throw new UsageError("--sales-mode off describes a proposed sales policy: use it with --sales-source proposed");
+  if (applePlatforms !== null && !options.surfaces.some(({ surface }) => surface === "apple")) throw new UsageError("--apple-platforms needs --surface apple[=<version>]");
+  options.surfaces = options.surfaces.flatMap(({ surface, build }) => (surface === "apple" ? appleSurfaces(applePlatforms ?? "both").map((s) => ({ surface: s, build })) : [{ surface, ...(surface === "server" ? {} : { build }) }]));
   return options;
 }
 
@@ -742,10 +903,18 @@ export async function runGate(options, deps = {}) {
       results.push(result(name, [problem(`${name}-error`, `the check could not run: ${error.message}`)]));
     }
   };
+  const readProposed = () => {
+    if (options.proposedMappings) return JSON.parse(readFileSync(options.proposedMappings, "utf8"));
+    if (options.proposedMappingsEnv) return proposedFromEnv(env, options.proposedMappingsEnv);
+    return null;
+  };
 
   // Bodies the shipped clients must parse: what production serves now and what a change would serve.
+  // The live body is advisory when this run is about to replace it (--sales-source proposed) or does
+  // not change it (--live-body-advisory): a broken live body must not block its own repair.
+  const liveAdvisory = options.salesSource === "proposed" || options.liveBodyAdvisory;
   const proposedBodies = [];
-  if (options.proposedSalesBody) proposedBodies.push({ label: "proposed sales body", bytes: new Uint8Array(readFileSync(options.proposedSalesBody)) });
+  if (options.proposedSalesBody) proposedBodies.push({ label: "proposed sales body", bytes: new Uint8Array(readFileSync(options.proposedSalesBody)), fromFile: true });
   const needBodies = selected("shipped-grammars") || (selected("sales-list") && options.salesSource === "proposed");
   let liveBytes = null;
   if (needBodies) {
@@ -774,13 +943,13 @@ export async function runGate(options, deps = {}) {
       proposedBodies: options.salesSource === "proposed" ? proposedBodies : [],
     }));
   await guard("shipped-grammars", async () => {
-    const bodies = [...(liveBytes ? [{ label: "live production sales body", bytes: liveBytes }] : []), ...proposedBodies];
+    const bodies = [...(liveBytes ? [{ label: "live production sales body", bytes: liveBytes, advisory: liveAdvisory }] : []), ...proposedBodies];
     const work = mkdtempSync(join(tmpdir(), "purchase-gate-"));
     try {
       const outcome = await checkShippedGrammars({
         bodies,
         revisions: (deps.readGrammarRevisions ?? readGrammarRevisions)(root),
-        load: deps.loadGrammar ?? ((source, name) => loadTsGrammar(source, work, name)),
+        evaluate: deps.evaluateGrammar ?? ((source, name, bytes) => evaluateTsGrammar(source, work, name, bytes)),
       });
       if (!liveBytes) outcome.notes.push(options.offline ? "--offline: only committed bodies were checked" : "the live body could not be read (see sales-list); only committed bodies were checked");
       return outcome;
@@ -788,26 +957,66 @@ export async function runGate(options, deps = {}) {
       rmSync(work, { recursive: true, force: true });
     }
   });
-  await guard("access-mappings", () => {
-    let proposed = null;
-    if (options.proposedMappings) proposed = JSON.parse(readFileSync(options.proposedMappings, "utf8"));
-    else if (options.proposedMappingsEnv) proposed = proposedFromEnv(env, options.proposedMappingsEnv);
-    return checkAccessMappings({
+  await guard("access-mappings", () =>
+    checkAccessMappings({
       registry,
       coverage: deps.coverage ?? defaultCoverage(root),
-      proposed,
+      proposed: readProposed(),
       runParsers: deps.runParsers ?? denoParsers(root),
-      retiredPriceIds: liveStripeIds(env).retired,
-    });
-  });
+    }));
   await guard("stripe", () => checkStripe({ env, fetcher, registry, stripeVersion: deps.stripeVersion ?? serverStripeVersion(root) }));
-  await guard("revenuecat", () => checkRevenueCat({ env, fetcher, registry }));
+  await guard("revenuecat", () => checkRevenueCat({ env, fetcher, registry, mapping: readProposed()?.ACCESS_PROVIDER_PRODUCTS_JSON ?? null }));
   await guard("apple-iap", () => checkAppleIap({ env, fetcher, now: deps.now }));
   await guard("checkout-probe", () =>
     checkCheckoutProbe({ fetcher, origin: deps.origin, configText: deps.configText ?? readFileSync(join(root, "supabase/config.toml"), "utf8") }));
 
-  for (const r of results) if (r.status === "fail" && options.advisory.includes(r.name)) r.status = "warn";
+  for (const r of results) {
+    if (r.status === "fail" && options.advisory.includes(r.name)) r.status = "warn";
+    // The emergency sales-off switch is never blocked: an off policy stops new sales on purpose, and
+    // a broken live body, an outage or a stale check must not keep sales running.
+    if (r.status === "fail" && options.salesMode === "off") {
+      r.status = "warn";
+      r.notes.push("advisory: --sales-mode off is never blocked");
+    }
+    // Jobs that exist only for a keyed check must not pass without running it.
+    if (r.status === "skipped" && options.failSkipped) {
+      r.status = "fail";
+      r.problems.push(problem("check-skipped", `${r.name} did not run (${r.notes.join("; ")}) and --fail-skipped was given`));
+    }
+  }
   return results;
+}
+
+/** The environments whose keys the gate's jobs read. */
+export const GATE_ENVIRONMENTS = Object.freeze(["payments-catalog", "apple-release"]);
+
+/**
+ * Read-only: `environment` exists, admins cannot bypass it, and only main may use it (a custom
+ * branch policy listing exactly main), the strict form apple-release.mjs uses. Returns issue codes.
+ */
+export async function readEnvironmentProtection(environment, { env = process.env, fetcher = fetch } = {}) {
+  if (!GATE_ENVIRONMENTS.includes(environment)) throw new UsageError(`--environment is ${GATE_ENVIRONMENTS.join(" or ")}`);
+  const base = `https://api.github.com/repos/${REPOSITORY.repository}`;
+  const get = async (path) => {
+    const reply = await fetcher(`${base}${path}`, {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(env.GH_TOKEN ? { Authorization: `Bearer ${env.GH_TOKEN}` } : {}) },
+    });
+    if (reply.status === 404) return { missing: true };
+    if (!reply.ok) return { unavailable: true };
+    return { json: await reply.json() };
+  };
+  const found = await get(`/environments/${environment}`);
+  if (found.unavailable) return ["github-unavailable"];
+  let branches;
+  if (found.json?.deployment_branch_policy?.custom_branch_policies === true) {
+    const read = await get(`/environments/${environment}/deployment-branch-policies?per_page=100`);
+    if (read.unavailable) return ["github-unavailable"];
+    branches = read.json;
+  }
+  return checkEnvironmentProtection({ environment: found.json ?? null, branches }, environment, { requireMainOnly: true });
 }
 
 /** The closing record: check names, outcomes and refusal codes. No detail text, value or ID. */
@@ -827,7 +1036,7 @@ export function render(results) {
     const codes = [...new Set(r.problems.map((p) => p.code))].join(", ");
     const head = { pass: "PASS", fail: `FAIL ${codes}`, warn: `WARN ${codes} (advisory)`, skipped: "SKIPPED" }[r.status];
     lines.push(`purchase-gate: ${r.name}: ${head}`);
-    for (const p of r.problems) lines.push(`  - ${p.code}: ${p.detail}`);
+    for (const p of r.problems) lines.push(`  - ${p.code}${p.advisory && r.status === "fail" ? " (advisory)" : ""}: ${p.detail}`);
     for (const n of r.notes) lines.push(`  · ${n}`);
   }
   const failed = results.filter((r) => r.status === "fail");
@@ -878,12 +1087,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     out.write(`purchase-gate: ${combined.outcome}\n`);
     return combined.outcome === "passed" ? 0 : 1;
   }
+  if (argv[0] === "protection") {
+    const environment = argv[1] === "--environment" && argv.length === 3 ? argv[2] : null;
+    if (!GATE_ENVIRONMENTS.includes(environment)) {
+      err.write(`usage: purchase-gate.mjs protection --environment ${GATE_ENVIRONMENTS.join("|")}\n`);
+      return 2;
+    }
+    let issues;
+    try {
+      issues = await readEnvironmentProtection(environment, { env: deps.env ?? process.env, fetcher: deps.fetch ?? fetch });
+    } catch {
+      issues = ["github-unavailable"];
+    }
+    out.write(issues.length ? `purchase-gate: ${environment} safeguards are not in place: ${issues.join(", ")}\n` : `purchase-gate: ${environment} is main-only with no admin bypass\n`);
+    return issues.length ? 1 : 0;
+  }
   let options;
   try {
     options = parseArgs(argv);
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
-    err.write(`${error.message}\nusage: purchase-gate.mjs check [--surface <surface>[=<version>]]... [--proposed-sales-body <file>] [--sales-source live|proposed] [--sales-mode on|off] [--proposed-mappings <file> | --proposed-mappings-env <PREFIX>] [--only <check>,...] [--advisory <check>]... [--receipt <file>] [--offline]\n`);
+    err.write(`${error.message}\nusage: purchase-gate.mjs check [--surface <surface>[=<version>]]... [--apple-platforms both|ios|macos] [--proposed-sales-body <file>] [--sales-source live|proposed] [--sales-mode on|off] [--live-body-advisory] [--proposed-mappings <file> | --proposed-mappings-env <PREFIX>] [--only <check>,...] [--advisory <check>]... [--fail-skipped] [--receipt <file>] [--offline]\n`);
     return 2;
   }
   const results = await runGate(options, deps);

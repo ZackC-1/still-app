@@ -8,11 +8,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { checkInputs, PLATFORM_CHOICES } from "./apple-release.mjs";
+import { SALES_SURFACE } from "./apple-store.mjs";
 import { loadRegistry } from "./customer-protection.mjs";
 import {
   CHECKS,
   GRAMMAR_PATHS,
+  appleSurfaces,
   cachingPolicyFetch,
+  changedMappingIds,
   checkAccessMappings,
   checkAppleIap,
   checkCheckoutProbe,
@@ -23,13 +27,16 @@ import {
   checkoutRouteConfigured,
   combineReceipts,
   committedSalesBody,
+  denoEnv,
   denoParsers,
+  evaluateTsGrammar,
   grammarVerdict,
   liveStripeIds,
   loadTsGrammar,
   main,
   parseArgs,
   proposedFromEnv,
+  readEnvironmentProtection,
   readGrammarRevisions,
   receiptOf,
   render,
@@ -106,13 +113,23 @@ test("sales-list with a proposed body checks that body, not production", async (
   const good = await checkSalesList({ fetcher, source: "proposed", proposedBodies: [{ label: "p", bytes: bytes(policyBody()) }] });
   assert.equal(good.status, "pass");
   assert.equal(fetcher.calls.length, 0);
-  const dropped = await checkSalesList({ fetcher, source: "proposed", proposedBodies: [{ label: "p", bytes: bytes(policyBody({ builds: [] })) }] });
+  const dropped = await checkSalesList({ fetcher, source: "proposed", proposedBodies: [{ label: "p", bytes: bytes(policyBody({ builds: [] })), fromFile: true }] });
   assert.deepEqual(codes(dropped), ["proposed-body-drops-listed"]);
   const off = await checkSalesList({ fetcher, source: "proposed", proposedBodies: [{ label: "p", bytes: bytes(policyBody({ salesEnabled: false })) }] });
   assert.ok(codes(off).includes("proposed-body-sales-off"));
   const deliberateOff = await checkSalesList({ fetcher, source: "proposed", salesMode: "off", proposedBodies: [] });
   assert.equal(deliberateOff.status, "pass");
   assert.deepEqual(codes(await checkSalesList({ fetcher, source: "proposed", proposedBodies: [] })), ["proposed-body-missing"]);
+});
+
+test("a committed body is not compared with the list it is rendered from, but still with each --surface version", async () => {
+  const fetcher = policyFetch("never", 500);
+  // Rendered from PRODUCTION_SALES_BUILDS, so the comparison is circular: only a --proposed-sales-body is.
+  const committed = await checkSalesList({ fetcher, source: "proposed", proposedBodies: [{ label: "committed on sales body", bytes: bytes(policyBody({ builds: [] })) }] });
+  assert.equal(committed.status, "pass");
+  assert.match(committed.notes.join(" "), /rendered from the reviewed list/);
+  const surface = await checkSalesList({ fetcher, source: "proposed", surfaces: [{ surface: "chrome_desktop", build: "9.9.9" }], proposedBodies: [{ label: "committed on sales body", bytes: bytes(policyBody()) }] });
+  assert.deepEqual(codes(surface), ["sales-surface-not-admitted"]);
 });
 
 test("the policy is read once per run and replayed to every check", async () => {
@@ -138,6 +155,27 @@ test("the TypeScript grammar loads from source and refuses a new offer id, too m
 
 test("a grammar revision that imports another module fails closed", async () => {
   await assert.rejects(loadTsGrammar(`import { x } from "./other.ts";\n${TS_SOURCE}`, work, "imports"), /imports other modules/);
+  await assert.rejects(evaluateTsGrammar(`import { x } from "./other.ts";\n${TS_SOURCE}`, work, "imports2", []), /imports other modules/);
+});
+
+test("a historical grammar runs isolated: no environment, no network globals, no module import", async () => {
+  process.env.PURCHASE_GATE_TEST_SECRET = "must-not-leak";
+  try {
+    // A grammar that reports what it can reach through its refusal kind.
+    const probe = `${TS_SOURCE.replaceAll("export function parseProductPolicy(", "function parseProductPolicyOriginal(")}
+export const PROBE = [process.env.PURCHASE_GATE_TEST_SECRET ?? "no-env", typeof fetch, typeof process.getBuiltinModule].join(" ");
+export function parseProductPolicy() { throw Object.assign(new Error("probe"), { kind: PROBE }); }`;
+    const { sets, verdicts } = await evaluateTsGrammar(probe, work, "probe", [bytes(policyBody())]);
+    assert.deepEqual(verdicts, ["no-env undefined undefined"]);
+    assert.deepEqual(sets, tsGrammarSets(grammar));
+    // A dynamic import of a network module is refused, so the revision cannot be loaded.
+    await assert.rejects(evaluateTsGrammar(`${TS_SOURCE}\nawait import("node:net");`, work, "net", []), /did not run in isolation/);
+    // The same revision run in this process would see the secret: the isolation is what keeps it out.
+    const inProcess = await loadTsGrammar(probe, work, "probe-in-process");
+    assert.equal(grammarVerdict(inProcess, bytes(policyBody())).split(" ")[0], "must-not-leak");
+  } finally {
+    delete process.env.PURCHASE_GATE_TEST_SECRET;
+  }
 });
 
 test("the Swift and TypeScript grammars declare the same closed sets at HEAD", () => {
@@ -146,16 +184,17 @@ test("the Swift and TypeScript grammars declare the same closed sets at HEAD", (
 });
 
 const revision = (overrides = {}) => ({ commit: "a".repeat(40), ts: TS_SOURCE, swift: SWIFT_SOURCE, tsBlob: "t1", swiftBlob: "s1", ...overrides });
-const load = (source, name) => loadTsGrammar(source, work, name);
+// The real isolated runner, as the gate uses it.
+const evaluate = (source, name, bodies) => evaluateTsGrammar(source, work, name, bodies);
 
 test("shipped-grammars passes when every shipped grammar accepts every body", async () => {
-  const r = await checkShippedGrammars({ bodies: [{ label: "live", bytes: bytes(policyBody()) }], revisions: [revision(), revision({ commit: "HEAD" })], load });
+  const r = await checkShippedGrammars({ bodies: [{ label: "live", bytes: bytes(policyBody()) }], revisions: [revision(), revision({ commit: "HEAD" })], evaluate });
   assert.equal(r.status, "pass");
 });
 
 test("shipped-grammars refuses a body a shipped grammar rejects, naming the first commit", async () => {
   const body = bytes(policyBody({ channels: { apple: { enabled: true, offer: "still-pro-v4" }, web: { enabled: true, offer: "still-pro-v4" } } }));
-  const r = await checkShippedGrammars({ bodies: [{ label: "proposed sales body", bytes: body }], revisions: [revision()], load });
+  const r = await checkShippedGrammars({ bodies: [{ label: "proposed sales body", bytes: body }], revisions: [revision()], evaluate });
   assert.deepEqual(codes(r), ["shipped-grammar-refuses"]);
   assert.match(r.problems[0].detail, /aaaaaaaa/);
 });
@@ -170,7 +209,7 @@ test("an older shipped grammar that lacks a newer offer refuses it even when HEA
   const r = await checkShippedGrammars({
     bodies: [{ label: "proposed", bytes: body }],
     revisions: [revision({ commit: "b".repeat(40) }), revision({ commit: "HEAD", ts: newer, tsBlob: "t2", swift: newerSwift, swiftBlob: "s2" })],
-    load,
+    evaluate,
   });
   assert.deepEqual(codes(r), ["shipped-grammar-refuses"]);
   assert.match(r.problems[0].detail, /bbbbbbbb/);
@@ -179,11 +218,11 @@ test("an older shipped grammar that lacks a newer offer refuses it even when HEA
 test("shipped-grammars refuses Swift drift, a missing grammar file and an unreadable Swift grammar", async () => {
   const drift = SWIFT_SOURCE.replace('salesOffers = ["still-pro-v3"]', 'salesOffers = ["still-pro-v3", "still-pro-v4"]');
   const body = [{ label: "live", bytes: bytes(policyBody()) }];
-  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: drift })], load })), ["swift-grammar-drift"]);
-  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ ts: null, tsBlob: null })], load })), ["grammar-unreadable"]);
-  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: null, swiftBlob: null })], load })), ["swift-grammar-unreadable"]);
-  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: "enum ProductPolicy {}" })], load })), ["swift-grammar-unreadable"]);
-  assert.equal((await checkShippedGrammars({ bodies: [], revisions: [revision()], load })).status, "skipped");
+  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: drift })], evaluate })), ["swift-grammar-drift"]);
+  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ ts: null, tsBlob: null })], evaluate })), ["grammar-unreadable"]);
+  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: null, swiftBlob: null })], evaluate })), ["swift-grammar-unreadable"]);
+  assert.deepEqual(codes(await checkShippedGrammars({ bodies: body, revisions: [revision({ swift: "enum ProductPolicy {}" })], evaluate })), ["swift-grammar-unreadable"]);
+  assert.equal((await checkShippedGrammars({ bodies: [], revisions: [revision()], evaluate })).status, "skipped");
 });
 
 test("the committed production bodies parse with the HEAD grammar", async () => {
@@ -200,16 +239,29 @@ test("every paid version.json revision and HEAD are among the grammar revisions 
 
 // ── c. access mappings ──────────────────────────────────────────────────────────────────────────
 
+// A full proposal: one entry per store each registered RevenueCat product lists (still_pro_v3 and
+// still_sync on app_store AND mac_app_store), the historical web product and the configured price.
 const mapping = (extra = []) =>
   JSON.stringify([
     { product_id: "p1", app_id: "a1", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3", store: "app_store" },
     { product_id: "p2", app_id: "a1", store_identifier: "still_sync", entitlement_lookup_key: "still_sync", store: "app_store" },
+    { product_id: "p5", app_id: "a4", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3", store: "mac_app_store" },
+    { product_id: "p6", app_id: "a4", store_identifier: "still_sync", entitlement_lookup_key: "still_sync", store: "mac_app_store" },
     { product_id: "p3", app_id: "a2", store_identifier: "still_sync_web", entitlement_lookup_key: "still_sync", store: "rc_billing" },
     { product_id: "p4", app_id: "a3", store_identifier: "price_Live1", entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" },
     ...extra,
   ]);
+const without = (predicate) => JSON.stringify(JSON.parse(mapping()).filter((e) => !predicate(e)));
 const proposed = (overrides = {}) => ({ ACCESS_PROVIDER_PRODUCTS_JSON: mapping(), STRIPE_PRICE_ID: "price_Live1", STRIPE_PRODUCT_ID: "prod_Live1", ...overrides });
 const allPass = async (values) => ["provider-mappings-parse", "checkout-bindings"].filter(() => values).map((name) => ({ name, pass: true }));
+const deno = spawnSync("deno", ["--version"], { stdio: "ignore" }).status === 0;
+const NO_DENO = !deno && "deno is not installed";
+/** A copy of the registry whose Stripe price has been replaced once. */
+const registryWithRetiredPrice = () => {
+  const copy = structuredClone(registry);
+  for (const item of copy.items) if (item.live_id_secret === "PROD_STRIPE_PRICE_ID") item.retired_live_ids = ["price_Old1"];
+  return copy;
+};
 
 test("access-mappings passes a full proposal the server parsers accept", async () => {
   const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed(), runParsers: allPass });
@@ -228,39 +280,66 @@ test("access-mappings maps each server parser refusal to its code", async () => 
   assert.deepEqual(codes(r), ["mapping-parse-refused", "apple-products-refused", "checkout-bindings-refused"]);
 });
 
-test("access-mappings fails closed when the parsers cannot run, and refuses a half-changed pair", async () => {
+test("access-mappings fails closed when the parsers cannot run, and refuses a price or product changed without the mapping", async () => {
   const unavailable = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed(), runParsers: async () => { throw new Error("deno is not installed"); } });
   assert.deepEqual(codes(unavailable), ["mapping-dry-run-unavailable"]);
-  const half = await checkAccessMappings({ registry, coverage: () => [], proposed: { ACCESS_PROVIDER_PRODUCTS_JSON: mapping() }, runParsers: allPass });
-  assert.ok(codes(half).includes("mapping-pair-incomplete"));
   const priceOnly = await checkAccessMappings({ registry, coverage: () => [], proposed: { STRIPE_PRICE_ID: "price_Live2", STRIPE_PRODUCT_ID: "prod_Live1" }, runParsers: allPass });
   assert.ok(codes(priceOnly).includes("mapping-pair-incomplete"));
+  const productOnly = await checkAccessMappings({ registry, coverage: () => [], proposed: { ACCESS_PROVIDER_PRODUCTS_JSON: mapping(), STRIPE_PRODUCT_ID: "prod_Live2" }, runParsers: allPass });
+  assert.ok(codes(productOnly).includes("mapping-pair-incomplete"));
 });
 
-test("every registered product, the configured price and every retired price must stay mapped", () => {
+test("a mapping-only rotation passes: the price and product are not changed", async () => {
+  const r = await checkAccessMappings({ registry, coverage: () => [], proposed: { ACCESS_PROVIDER_PRODUCTS_JSON: mapping() }, runParsers: allPass });
+  assert.equal(r.status, "pass", JSON.stringify(r.problems));
+  assert.match(r.notes.join(" "), /mapping-only proposal/);
+});
+
+test("every registered product stays mapped on every store it lists, and the configured price stays mapped", () => {
   assert.deepEqual(unmappedRegistered(registry, mapping(), "price_Live1"), []);
-  const withoutLegacy = JSON.stringify(JSON.parse(mapping()).filter((e) => e.store_identifier !== "still_sync_web"));
-  assert.deepEqual(unmappedRegistered(registry, withoutLegacy, "price_Live1"), ["still_sync_web"]);
-  assert.equal(unmappedRegistered(registry, mapping(), "price_Live2").length, 1);
-  assert.equal(unmappedRegistered(registry, mapping(), "price_Live1", ["price_Old1"]).length, 1);
+  assert.deepEqual(unmappedRegistered(registry, without((e) => e.store_identifier === "still_sync_web"), "price_Live1"), ["still_sync_web on rc_billing"]);
+  assert.deepEqual(unmappedRegistered(registry, mapping(), "price_Live2"), ["still_pro_v3_stripe_price_in_revenuecat (the configured Stripe price)"]);
+  // Mapped on the wrong store does not count.
+  const moved = JSON.stringify(JSON.parse(mapping()).map((e) => (e.store_identifier === "still_sync_web" ? { ...e, store: "app_store" } : e)));
+  assert.deepEqual(unmappedRegistered(registry, moved, "price_Live1"), ["still_sync_web on rc_billing"]);
   assert.deepEqual(unmappedRegistered(registry, "not json", "price_Live1"), ["(the proposed mapping is not JSON)"]);
 });
 
-test("access-mappings refuses a proposal that drops a past buyer's product", async () => {
-  const dropped = JSON.stringify(JSON.parse(mapping()).filter((e) => e.store_identifier !== "still_sync"));
+test("dropping still_sync's mac_app_store row is refused even though app_store still maps it", async () => {
+  const dropped = without((e) => e.store_identifier === "still_sync" && e.store === "mac_app_store");
+  assert.deepEqual(unmappedRegistered(registry, dropped, "price_Live1"), ["still_sync on mac_app_store"]);
   const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: dropped }), runParsers: allPass });
   assert.deepEqual(codes(r), ["mapping-missing-protected-product"]);
-  const retired = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed(), runParsers: allPass, retiredPriceIds: ["price_Old1"] });
-  assert.deepEqual(codes(retired), ["mapping-missing-protected-product"]);
+});
+
+test("access-mappings refuses a proposal that drops a past buyer's product, with the real server parsers", { skip: NO_DENO }, async () => {
+  const dropped = without((e) => e.store_identifier === "still_sync");
+  const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: dropped }), runParsers: denoParsers(ROOT) });
+  assert.deepEqual([...new Set(codes(r))], ["mapping-missing-protected-product"]);
+  assert.match(r.notes.join(" "), /provider-mappings-parse accepts, checkout-bindings accepts/);
+});
+
+test("a retired Stripe price is not required in the mapping: the real server parsers accept only one price", { skip: NO_DENO }, async () => {
+  // TODO(claude/server-multi-price): re-add the retired-price mapping requirement with server support.
+  const retiredRegistry = registryWithRetiredPrice();
+  const run = denoParsers(ROOT);
+  // The configured price alone: the server accepts it, and the gate passes it.
+  const current = await checkAccessMappings({ registry: retiredRegistry, coverage: () => [], proposed: proposed(), runParsers: run });
+  assert.equal(current.status, "pass", JSON.stringify(current.problems));
+  // Keeping the retired price as a second Stripe entry is what the server refuses, so requiring it
+  // could never pass once a price is retired.
+  const withRetired = mapping([{ product_id: "p7", app_id: "a3", store_identifier: "price_Old1", entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" }]);
+  const both = await checkAccessMappings({ registry: retiredRegistry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: withRetired }), runParsers: run });
+  assert.deepEqual(codes(both), ["checkout-bindings-refused"]);
 });
 
 test("proposed values come from PREFIX<NAME> environment variables, only the mapping names", () => {
   assert.equal(proposedFromEnv({}, "PROD_"), null);
+  assert.deepEqual(denoEnv({ PATH: "/bin", HOME: "/h", PROD_STRIPE_PRICE_ID: "price_X", GH_TOKEN: "t" }), { PATH: "/bin", HOME: "/h" });
   assert.deepEqual(proposedFromEnv({ PROD_STRIPE_PRICE_ID: "price_X", PROD_STRIPE_SECRET_API_KEY: "never", PROD_STRIPE_PRODUCT_ID: " " }, "PROD_"), { STRIPE_PRICE_ID: "price_X" });
 });
 
-const deno = spawnSync("deno", ["--version"], { stdio: "ignore" }).status === 0;
-test("the real server parsers refuse duplicate, over-cap, malformed and unbound mappings", { skip: !deno && "deno is not installed" }, async () => {
+test("the real server parsers refuse duplicate, over-cap, malformed and unbound mappings", { skip: NO_DENO }, async () => {
   const run = denoParsers(ROOT);
   const verdicts = async (values) => Object.fromEntries((await run(values)).map(({ name, pass }) => [name, pass]));
   const apple = JSON.stringify([{ bundleId: "com.chartash.still", appAppleId: 1, productId: "still_pro_v3" }]);
@@ -343,8 +422,9 @@ function rcRoute({ attached = {}, projects = [{ id: "proj1" }], entitlements } =
     if (m) {
       const ids = products[m[1]] ?? [];
       // Two pages, to prove next_page is followed.
-      if (!m[2].includes("starting_after")) return { body: { object: "list", items: ids.slice(0, 1).map((s) => ({ store_identifier: s })), next_page: `/v2/projects/proj1/entitlements/${m[1]}/products?limit=100&starting_after=x` } };
-      return { body: { object: "list", items: ids.slice(1).map((s) => ({ store_identifier: s })) } };
+      const item = (s) => (typeof s === "string" ? { store_identifier: s } : s);
+      if (!m[2].includes("starting_after")) return { body: { object: "list", items: ids.slice(0, 1).map(item), next_page: `/v2/projects/proj1/entitlements/${m[1]}/products?limit=100&starting_after=x` } };
+      return { body: { object: "list", items: ids.slice(1).map(item) } };
     }
     return { status: 404, body: {} };
   };
@@ -374,6 +454,24 @@ test("revenuecat refuses a detached product, a missing or archived entitlement a
   assert.equal(chosen.status, "pass");
   const unreadable = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(() => ({ status: 403, body: {} })), registry });
   assert.deepEqual(codes(unreadable), ["revenuecat-unreadable"]);
+});
+
+test("revenuecat surfaces a proposed mapping whose product_id is not RevenueCat's product", async () => {
+  // RevenueCat's products, as GET .../entitlements/{id}/products returns them (id, store_identifier, app_id).
+  const attached = {
+    entl_pro: [{ id: "p1", store_identifier: "still_pro_v3", app_id: "a1" }, { id: "p5", store_identifier: "still_pro_v3", app_id: "a4" }, { id: "p4", store_identifier: "price_Live1", app_id: "a3" }],
+    entl_sync: [{ id: "p2", store_identifier: "still_sync", app_id: "a1" }, { id: "p6", store_identifier: "still_sync", app_id: "a4" }, { id: "p3", store_identifier: "still_sync_web", app_id: "a2" }],
+  };
+  const same = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached })), registry, mapping: mapping() });
+  assert.equal(same.status, "pass", JSON.stringify(same.problems));
+  const changed = JSON.stringify(JSON.parse(mapping()).map((e) => (e.product_id === "p6" ? { ...e, product_id: "p9" } : e)));
+  const r = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(rcRoute({ attached })), registry, mapping: changed });
+  assert.deepEqual(codes(r), ["revenuecat-mapping-id-changed"]);
+  assert.match(r.problems[0].detail, /still_sync on mac_app_store/);
+  assert.ok(!r.problems[0].detail.includes("p9"));
+  assert.deepEqual(changedMappingIds("not json", attached.entl_pro), []);
+  const stripe = changedMappingIds(JSON.stringify([{ product_id: "px", app_id: "a3", store_identifier: "price_Live1", store: "stripe" }]), attached.entl_pro);
+  assert.ok(!stripe[0].detail.includes("price_Live1"), "the live price is never printed");
 });
 
 const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -423,9 +521,22 @@ test("parseArgs accepts the documented options and refuses anything else", () =>
   assert.deepEqual(o.surfaces, [{ surface: "chrome_desktop", build: "3.1.2" }, { surface: "apple_mobile_host", build: undefined }, { surface: "apple_macos_host", build: undefined }, { surface: "server" }]);
   assert.deepEqual(o.only, ["sales-list", "stripe"]);
   assert.equal(o.offline, true);
-  for (const bad of [[], ["run"], ["check", "--surface", "edge"], ["check", "--surface", "chrome_desktop=A:B"], ["check", "--only", "nope"], ["check", "--sales-source", "maybe"], ["check", "--proposed-mappings-env", "prod"], ["check", "--proposed-mappings", "a", "--proposed-mappings-env", "PROD_"], ["check", "--receipt"]])
+  for (const bad of [[], ["run"], ["check", "--surface", "edge"], ["check", "--surface", "chrome_desktop=A:B"], ["check", "--only", "nope"], ["check", "--sales-source", "maybe"], ["check", "--proposed-mappings-env", "prod"], ["check", "--proposed-mappings", "a", "--proposed-mappings-env", "PROD_"], ["check", "--receipt"], ["check", "--sales-mode", "off"], ["check", "--apple-platforms", "ios"], ["check", "--surface", "apple", "--apple-platforms", "watchos"]])
     assert.throws(() => parseArgs(bad), UsageError, bad.join(" "));
   assert.deepEqual(CHECKS, ["sales-list", "shipped-grammars", "access-mappings", "stripe", "revenuecat", "apple-iap", "checkout-probe"]);
+  const flags = parseArgs(["check", "--live-body-advisory", "--fail-skipped", "--sales-source", "proposed", "--sales-mode", "off"]);
+  assert.deepEqual([flags.liveBodyAdvisory, flags.failSkipped, flags.salesMode], [true, true, "off"]);
+});
+
+test("--apple-platforms narrows --surface apple exactly as release-apple.yml's platforms input does", () => {
+  assert.deepEqual(appleSurfaces("both"), ["apple_mobile_host", "apple_macos_host"]);
+  assert.deepEqual(appleSurfaces("ios"), ["apple_mobile_host"]);
+  assert.deepEqual(appleSurfaces("macos"), ["apple_macos_host"]);
+  assert.deepEqual(parseArgs(["check", "--apple-platforms", "ios", "--surface", "apple=3.1.3"]).surfaces, [{ surface: "apple_mobile_host", build: "3.1.3" }]);
+  assert.deepEqual(parseArgs(["check", "--surface", "apple=3.1.3", "--apple-platforms", "macos"]).surfaces, [{ surface: "apple_macos_host", build: "3.1.3" }]);
+  // The same surfaces apple-release.mjs asks the sales list about for each platforms choice.
+  for (const choice of PLATFORM_CHOICES)
+    assert.deepEqual(appleSurfaces(choice), checkInputs({ RELEASE_MODE: "status", RELEASE_PLATFORMS: choice }).platforms.map((p) => SALES_SURFACE[p]), choice);
 });
 
 /** Every outside answer in a world where everything is right. */
@@ -447,7 +558,7 @@ function world(overrides = {}) {
     registry,
     versions: { extension: "3.1.2", apple: "3.1.0", appleBuild: 17, paidTier: true },
     readGrammarRevisions: () => [revision(), revision({ commit: "HEAD" })],
-    loadGrammar: load,
+    evaluateGrammar: evaluate,
     coverage: () => [],
     runParsers: allPass,
     stripeVersion: "2026-09-30.endive",
@@ -507,6 +618,100 @@ test("a proposed body with an offer the shipped clients do not know is refused",
   writeFileSync(file, JSON.stringify(policyBody({ channels: { apple: { enabled: true, offer: "still-pro-yearly" }, web: { enabled: true, offer: "still-pro-v3" } } })));
   const results = await runGate(parseArgs(["check", "--only", "shipped-grammars", "--proposed-sales-body", file]), world());
   assert.deepEqual(codes(results[0]), ["shipped-grammar-refuses"]);
+});
+
+test("an iOS-only Apple release passes when production lists only apple_mobile_host for its version", async () => {
+  const listed = policyBody({ builds: [...policyBody().builds, { surface: "apple_mobile_host", build: "3.1.3" }] });
+  const deps = world({ route: (url, init) => (url.endsWith("/product-policy") ? { body: listed } : defaultRoute(url, init)) });
+  const ios = await runGate(parseArgs(["check", "--only", "sales-list", "--surface", "apple=3.1.3", "--apple-platforms", "ios"]), deps);
+  assert.equal(ios[0].status, "pass", JSON.stringify(ios[0].problems));
+  // Without the platforms input both hosts are required, and the Mac one is not listed.
+  const both = await runGate(parseArgs(["check", "--only", "sales-list", "--surface", "apple=3.1.3"]), deps);
+  assert.deepEqual(codes(both[0]), ["sales-surface-not-admitted"]);
+});
+
+/** A live body every shipped client refuses (an offer id they do not know) and whose list is short. */
+const brokenLive = policyBody({ builds: [], channels: { apple: { enabled: true, offer: "still-pro-yearly" }, web: { enabled: true, offer: "still-pro-v3" } } });
+const SECRET_FREE = "sales-list,shipped-grammars,access-mappings,checkout-probe";
+
+test("a production-sales-policy repair passes while the live body is broken: the live body is advisory", async () => {
+  const deps = world({ route: (url, init) => (url.endsWith("/product-policy") ? { body: brokenLive } : defaultRoute(url, init)) });
+  const out = sink();
+  const code = await main(["check", "--only", SECRET_FREE, "--surface", "server", "--sales-source", "proposed", "--sales-mode", "on", "--advisory", "checkout-probe"], { ...deps, out });
+  assert.equal(code, 0, out.text);
+  assert.match(out.text, /shipped-grammars: WARN shipped-grammar-refuses \(advisory\)/);
+  assert.match(out.text, /refuse the live production sales body \(invalid\); .*advisory: this run does not publish that body/);
+  // The same repair with the live body unreadable also passes.
+  const down = world({ route: (url, init) => (url.endsWith("/product-policy") ? { status: 503, body: "" } : defaultRoute(url, init)) });
+  assert.equal(await main(["check", "--only", SECRET_FREE, "--surface", "server", "--sales-source", "proposed", "--sales-mode", "on"], { ...down, out: sink() }), 0);
+});
+
+test("an off run always passes the gate, whatever else is broken", async () => {
+  const deps = world({
+    coverage: () => [{ identifier: "still_pro_v4", field: "productId", source: "x.ts" }],
+    route: (url, init) => {
+      if (url.endsWith("/product-policy")) return { body: brokenLive };
+      if (url.endsWith("/create-web-checkout")) throw new Error("Supabase is down");
+      return defaultRoute(url, init);
+    },
+    // Even the committed off body is refused by a shipped grammar here.
+    committedSalesBody: async () => bytes(brokenLive),
+  });
+  const out = sink();
+  const code = await main(["check", "--only", SECRET_FREE, "--surface", "server", "--sales-source", "proposed", "--sales-mode", "off"], { ...deps, out });
+  assert.equal(code, 0, out.text);
+  assert.doesNotMatch(out.text, /: FAIL/);
+  for (const name of ["shipped-grammars", "access-mappings", "checkout-probe"]) assert.match(out.text, new RegExp(`${name}: WARN`));
+});
+
+test("a purchase operation is not blocked by the live body or a checkout outage, but still by its committed bodies", async () => {
+  const route = (url, init) => {
+    if (url.endsWith("/product-policy")) return { body: brokenLive };
+    if (url.endsWith("/create-web-checkout")) return { status: 503, body: "" };
+    return defaultRoute(url, init);
+  };
+  const args = ["check", "--only", "sales-list,shipped-grammars,checkout-probe", "--surface", "server", "--advisory", "sales-list", "--advisory", "checkout-probe", "--live-body-advisory"];
+  const out = sink();
+  assert.equal(await main(args, { ...world({ route }), out }), 0, out.text);
+  // Without --live-body-advisory the live body's refusal blocks, as on a release.
+  assert.equal(await main(args.filter((a) => a !== "--live-body-advisory"), { ...world({ route }), out: sink() }), 1);
+  // A committed body the shipped clients refuse still blocks.
+  assert.equal(await main(args, { ...world({ route, committedSalesBody: async () => bytes(brokenLive) }), out: sink() }), 1);
+});
+
+test("--fail-skipped turns a check that could not run into a refusal", async () => {
+  const out = sink();
+  assert.equal(await main(["check", "--only", "apple-iap", "--fail-skipped"], { ...world(), env: {}, out }), 1);
+  assert.match(out.text, /apple-iap: FAIL check-skipped/);
+  assert.equal(await main(["check", "--only", "apple-iap", "--fail-skipped"], { ...world(), out: sink() }), 0);
+  assert.equal(await main(["check", "--only", "stripe,revenuecat"], { ...world(), env: {}, out: sink() }), 0, "skipped stays a pass without the flag");
+});
+
+/** GitHub's environment answers (GET /repos/{repo}/environments/{name} and its branch policies). */
+function githubRoute({ bypass = false, custom = true, branches = ["main"], status = 200 } = {}) {
+  return (url) => {
+    if (status !== 200) return { status, body: {} };
+    const env = /\/environments\/([a-z-]+)(\/deployment-branch-policies)?/.exec(new URL(url).pathname);
+    if (!env) return { status: 404, body: {} };
+    if (env[2]) return { body: { total_count: branches.length, branch_policies: branches.map((name) => ({ name, type: "branch" })) } };
+    return { body: { id: 1, name: env[1], can_admins_bypass: bypass, protection_rules: [], deployment_branch_policy: { protected_branches: !custom, custom_branch_policies: custom } } };
+  };
+}
+
+test("protection reads the environment read-only and refuses anything but main-only with no admin bypass", async () => {
+  const fetcher = fakeFetch(githubRoute());
+  assert.deepEqual(await readEnvironmentProtection("payments-catalog", { env: { GH_TOKEN: "t" }, fetcher }), []);
+  assert.ok(fetcher.calls.every((c) => c.init.method === "GET" && c.url.startsWith("https://api.github.com/repos/ZackC-1/still-app/environments/payments-catalog")));
+  assert.deepEqual(await readEnvironmentProtection("apple-release", { env: {}, fetcher: fakeFetch(githubRoute({ bypass: true })) }), ["admin-bypass-not-disabled"]);
+  assert.deepEqual(await readEnvironmentProtection("apple-release", { env: {}, fetcher: fakeFetch(githubRoute({ custom: false })) }), ["deployment-branches-not-main-only"]);
+  assert.deepEqual(await readEnvironmentProtection("apple-release", { env: {}, fetcher: fakeFetch(githubRoute({ branches: ["main", "release/*"] })) }), ["deployment-branches-not-main-only"]);
+  assert.deepEqual(await readEnvironmentProtection("payments-catalog", { env: {}, fetcher: fakeFetch(githubRoute({ status: 403 })) }), ["github-unavailable"]);
+  await assert.rejects(readEnvironmentProtection("supabase-production", { env: {}, fetcher }), UsageError);
+  const out = sink();
+  assert.equal(await main(["protection", "--environment", "payments-catalog"], { env: {}, fetch: fakeFetch(githubRoute({ bypass: true })), out }), 1);
+  assert.match(out.text, /admin-bypass-not-disabled/);
+  assert.equal(await main(["protection", "--environment", "payments-catalog"], { env: {}, fetch: fakeFetch(githubRoute()), out: sink() }), 0);
+  assert.equal(await main(["protection"], { out: sink(), err: sink() }), 2);
 });
 
 test("the receipt holds names, outcomes and codes only", async () => {

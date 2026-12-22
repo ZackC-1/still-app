@@ -129,15 +129,20 @@ jobs:
       - name: Refuse a version production cannot sell
         if: inputs.mode == 'submit'
         run: node scripts/release/apple-release.mjs sales
-      # Every shipped client must still be able to buy after this release, and still_pro_v3 must be
-      # APPROVED (read-only App Store Connect GET). docs/release/purchase-gate.md
-      - name: Refuse a submission while anything would stop purchases (purchase gate)
+      # Every shipped client must still be able to buy after this release (docs/release/purchase-gate.md).
+      # No secret: this step runs historical grammar code from git. The surfaces follow the platforms
+      # input, as the sales check above does.
+      - name: Refuse a submission while anything would stop purchases (purchase gate, no secret)
+        if: inputs.mode == 'submit'
+        run: node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"
+      # still_pro_v3 must be APPROVED: one read-only App Store Connect GET, the only gate step with the key.
+      - name: Refuse a submission while Still Pro is not approved (purchase gate, read-only)
         if: inputs.mode == 'submit'
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-        run: node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"
+        run: node scripts/release/purchase-gate.mjs check --only apple-iap --fail-skipped
       - name: Read App Store Connect (read-only)
         if: inputs.mode == 'status'
         env:
@@ -216,12 +221,14 @@ jobs:
         run: node scripts/release/apple-release.mjs protection
       - name: Refuse a version production cannot sell
         run: node scripts/release/apple-release.mjs sales
-      - name: Refuse an upload while anything would stop purchases (purchase gate)
+      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)
+        run: node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"
+      - name: Refuse an upload while Still Pro is not approved (purchase gate, read-only)
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-        run: node scripts/release/purchase-gate.mjs check --surface "apple=$RELEASE_VERSION"
+        run: node scripts/release/purchase-gate.mjs check --only apple-iap --fail-skipped
       # Before anything is installed: version.json must match the inputs, and builds already in App
       # Store Connect are skipped.
       - name: Check the version and what App Store Connect already has (read-only)

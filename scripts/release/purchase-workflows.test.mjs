@@ -62,7 +62,7 @@ const GATE = {
     const job = w.jobs.providers;
     assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped");
     assert.equal(job.environment, "payments-catalog");
-    assert.deepEqual(job.permissions, { contents: "read" });
+    assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
     const holders = secretSteps(job);
     assert.equal(holders.length, 1);
     assert.deepEqual(holders[0].env, {
@@ -73,16 +73,26 @@ const GATE = {
       REVENUECAT_CATALOG_KEY: "${{ secrets.REVENUECAT_CATALOG_KEY }}",
       REVENUECAT_PROJECT_ID: "${{ vars.REVENUECAT_PROJECT_ID }}",
     });
-    assert.match(holders[0].run, /purchase-gate\.mjs check --only stripe,revenuecat --receipt/);
+    assert.match(holders[0].run, /purchase-gate\.mjs check --only stripe,revenuecat --fail-skipped --receipt/);
+  },
+  "each keyed job confirms its environment is main-only before any key, and fails when a check is skipped": (_t, w) => {
+    for (const [name, environment, only] of [["providers", "payments-catalog", "stripe,revenuecat"], ["apple", "apple-release", "apple-iap"]]) {
+      const job = w.jobs[name];
+      const protection = steps(job).findIndex((s) => (s.run ?? "").trim() === `node scripts/release/purchase-gate.mjs protection --environment ${environment}`);
+      const firstKey = steps(job).findIndex((s) => JSON.stringify(s).includes("secrets."));
+      assert.ok(protection > 0 && protection < firstKey, `${name}: protection runs before the key`);
+      assert.deepEqual(steps(job)[protection].env, { GH_TOKEN: "${{ github.token }}" });
+      assert.match(steps(job)[firstKey].run, new RegExp(`check --only ${only} --fail-skipped --receipt`));
+    }
   },
   "only the apple job reads the App Store Connect key, for the apple-iap check alone": (_t, w) => {
     const job = w.jobs.apple;
     assert.equal(job.environment, "apple-release");
-    assert.deepEqual(job.permissions, { contents: "read" });
+    assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
     const holders = secretSteps(job);
     assert.equal(holders.length, 1);
     assert.deepEqual(Object.keys(holders[0].env).sort(), ["ASC_ISSUER_ID", "ASC_KEY_ID", "ASC_PRIVATE_KEY"]);
-    assert.match(holders[0].run, /purchase-gate\.mjs check --only apple-iap --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
+    assert.match(holders[0].run, /purchase-gate\.mjs check --only apple-iap --fail-skipped --receipt "\$RUNNER_TEMP\/purchase-gate\/apple\.json"\s*$/);
     for (const [name, job2] of Object.entries(w.jobs)) if (name !== "apple") assert.ok(!JSON.stringify(job2).includes("ASC_") && job2.environment !== "apple-release", name);
   },
   "only the rehearsal dispatcher may write, and only to start workflows": (_t, w) => {
@@ -127,8 +137,10 @@ const GATE_BREAKS = [
   ["starts by hand or from another workflow, never on push, pull request or schedule", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
   ["the gate job holds no secret and runs every secret-free check with full history", (t) => t.replace("      GATE_SURFACE: ${{ inputs.surface }}", "      GATE_SURFACE: ${{ inputs.surface }}\n      LEAK: ${{ secrets.STRIPE_CATALOG_KEY }}")],
   ["provider keys reach one read-only step in payments-catalog", (t) => t.replace("    environment: payments-catalog\n", "")],
-  ["only the apple job reads the App Store Connect key, for the apple-iap check alone", (t) => t.replace("check --only apple-iap --receipt", "check --only apple-iap,stripe --receipt")],
-  ["only the rehearsal dispatcher may write, and only to start workflows", (t) => t.replace("    environment: payments-catalog\n    permissions:\n      contents: read\n", "    environment: payments-catalog\n    permissions:\n      contents: read\n      actions: write\n")],
+  ["only the apple job reads the App Store Connect key, for the apple-iap check alone", (t) => t.replace("check --only apple-iap --fail-skipped --receipt", "check --only apple-iap,stripe --fail-skipped --receipt")],
+  ["each keyed job confirms its environment is main-only before any key, and fails when a check is skipped", (t) => t.replace("check --only stripe,revenuecat --fail-skipped --receipt", "check --only stripe,revenuecat --receipt")],
+  ["each keyed job confirms its environment is main-only before any key, and fails when a check is skipped", (t) => t.replace("        run: node scripts/release/purchase-gate.mjs protection --environment apple-release\n", "        run: echo skipped\n")],
+  ["only the rehearsal dispatcher may write, and only to start workflows", (t) => t.replace("    environment: payments-catalog\n    permissions:\n      contents: read\n      actions: read\n", "    environment: payments-catalog\n    permissions:\n      contents: read\n      actions: write\n")],
   ["the closing record always combines every part", (t) => t.replace("needs: [gate, providers, apple]", "needs: [gate, providers]")],
   ["every action is pinned to a full commit", (t) => t.replace("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", "actions/setup-node@v7")],
   ["every job runs on main only, with no default token permissions", (t) => t.replace("    if: github.ref == 'refs/heads/main' && inputs.dispatch_rehearsals", "    if: inputs.dispatch_rehearsals")],

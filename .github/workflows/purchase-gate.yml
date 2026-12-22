@@ -13,8 +13,12 @@ name: Purchase gate
 #               client's sales-policy grammar against the live and committed bodies, customer
 #               protection coverage, and the anonymous checkout probe.
 #   providers   payments-catalog environment: Stripe (restricted key STRIPE_CATALOG_KEY) and
-#               RevenueCat (REVENUECAT_CATALOG_KEY, v2), each SKIPPED when its key is absent.
-#   apple       apple-release environment, read-only: still_pro_v3 must be APPROVED.
+#               RevenueCat (REVENUECAT_CATALOG_KEY, v2). This job exists only for those keyed checks,
+#               so a check that cannot run (a missing key) fails it.
+#   apple       apple-release environment, read-only: still_pro_v3 must be APPROVED (a missing key
+#               fails the job too).
+# Before either keyed job uses a secret it confirms, read-only with the run token, that its
+# environment is limited to main by a custom branch policy and that admins cannot bypass it.
 #   rehearsals  starts the Supabase rehearsal workflows on main, whatever files changed.
 #   receipt     always: one closing record of every check's outcome and refusal code.
 #
@@ -94,6 +98,7 @@ jobs:
     environment: payments-catalog
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Refuse anything but main
         run: test "$GITHUB_REF" = refs/heads/main
@@ -104,6 +109,10 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22.23.3"
+      - name: Confirm payments-catalog is main-only with no admin bypass (read-only, before any key)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment payments-catalog
       - name: Read the Stripe and RevenueCat catalogs (GET only)
         env:
           STRIPE_CATALOG_KEY: ${{ secrets.STRIPE_CATALOG_KEY }}
@@ -114,7 +123,7 @@ jobs:
           REVENUECAT_PROJECT_ID: ${{ vars.REVENUECAT_PROJECT_ID }}
         run: |
           mkdir -p "$RUNNER_TEMP/purchase-gate"
-          node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --receipt "$RUNNER_TEMP/purchase-gate/providers.json"
+          node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --fail-skipped --receipt "$RUNNER_TEMP/purchase-gate/providers.json"
       - name: Keep this part of the closing record
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -132,6 +141,7 @@ jobs:
     environment: apple-release
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Refuse anything but main
         run: test "$GITHUB_REF" = refs/heads/main
@@ -142,6 +152,10 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22.23.3"
+      - name: Confirm apple-release is main-only with no admin bypass (read-only, before the key)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment apple-release
       - name: Read the in-app purchase state (GET only)
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -149,7 +163,7 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
           mkdir -p "$RUNNER_TEMP/purchase-gate"
-          node scripts/release/purchase-gate.mjs check --only apple-iap --receipt "$RUNNER_TEMP/purchase-gate/apple.json"
+          node scripts/release/purchase-gate.mjs check --only apple-iap --fail-skipped --receipt "$RUNNER_TEMP/purchase-gate/apple.json"
       - name: Keep this part of the closing record
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
