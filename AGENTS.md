@@ -178,6 +178,13 @@ Apple changes also require the relevant StillKit/Xcode checks and the human-gate
 in `docs/release/`. Supabase changes require the relevant Deno checks, tests, migration review, and
 deployment gates.
 
+Any change a purchase depends on (a store release, a price, a store or payment catalog, a purchase
+secret, the production sales list or a store portal setting) must pass the
+[purchase gate](docs/release/purchase-gate.md) before and after it: run
+`gh workflow run purchase-gate.yml --ref main` and read its receipt, or
+`node scripts/release/purchase-gate.mjs check --offline` locally. The release and production deploy
+workflows run it themselves. A refusal is fixed at its cause, never by bypassing the gate.
+
 Do not claim completion without recording what was actually verified. If verification is impossible,
 state exactly what remains and why.
 

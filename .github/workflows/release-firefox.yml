@@ -150,6 +150,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          # Full history: the purchase gate reads every shipped sales-policy grammar from git.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -172,6 +174,11 @@ jobs:
       - name: Refuse a submission of a version production cannot sell
         if: inputs.mode == 'submit'
         run: node scripts/release/sales-admission.mjs live --only "firefox_desktop=$RELEASE_VERSION"
+      # Every shipped client must still be able to buy after this release (docs/release/purchase-gate.md).
+      # Read-only, no secret; the provider checks report SKIPPED here.
+      - name: Refuse a submission while anything would stop purchases (purchase gate)
+        if: inputs.mode == 'submit'
+        run: node scripts/release/purchase-gate.mjs check --surface "firefox_desktop=$RELEASE_VERSION"
       - name: Check the AMO credentials before any request
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
