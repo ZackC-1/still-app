@@ -102,6 +102,12 @@ jobs:
       - name: Refuse a store upload of a version production cannot sell
         if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'
         run: node scripts/release/sales-admission.mjs live --only "chrome_desktop=$RELEASE_VERSION"
+      # Every shipped client must still be able to buy after this release: the whole sales list, the
+      # sales-policy grammar of every installed version, the access mappings and the checkout route.
+      # Read-only, no secret (the provider checks report SKIPPED here). docs/release/purchase-gate.md
+      - name: Refuse a store upload while anything would stop purchases (purchase gate)
+        if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'
+        run: node scripts/release/purchase-gate.mjs check --surface "chrome_desktop=$RELEASE_VERSION"
       - name: Build the named commit and fingerprint the Chrome package
         id: package
         env:

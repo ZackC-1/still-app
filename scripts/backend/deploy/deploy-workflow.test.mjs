@@ -47,6 +47,23 @@ const SECRETS_ONLY = [
 ];
 /** The staged production purchase values (PROD_<NAME>), scoped to purchase-secrets alone. */
 const PURCHASE_ONLY = PURCHASE_STAGED_SECRETS.map((item) => item.from);
+/** The purchase gate's inputs: staged mapping and product identifiers only, never a credential. */
+const GATE_ONLY = [
+  "ACCESS_PROVIDER_PRODUCTS_JSON",
+  "ACCESS_APPLE_PRODUCTS_JSON",
+  "STRIPE_PRICE_ID",
+  "STRIPE_PRODUCT_ID",
+  "STRIPE_API_VERSION",
+  "STRIPE_ACCOUNT_ID",
+  "REVENUECAT_PROJECT_ID",
+  "WEB_RETURN_ORIGIN",
+  "WEB_RETURN_PATHS_JSON",
+].map((name) => `PROD_${name}`);
+const GATE_STEP = "Purchase gate before a purchase or sales-policy change (read-only, no secret)";
+const GATE_IF =
+  "inputs.operation == 'production-sales-policy' || inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
+const GATE_VALUES_STEP = "Purchase gate on the staged purchase values (read-only)";
+const GATE_VALUES_IF = "inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
 
 const WORKFLOWS = new URL("../../../.github/workflows/", import.meta.url);
 const DEPLOY = "supabase-production-deploy.yml";
@@ -159,6 +176,7 @@ test("only the approved apply job is bound to the environment and sees only the 
   assert.deepEqual(
     [...text.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]),
     [
+      ...GATE_ONLY,
       "SUPABASE_PRODUCTION_DB_URL",
       "SUPABASE_PRODUCTION_ACCESS_TOKEN",
       "QA_SANDBOX_SUBJECT_EMAILS_JSON",
@@ -166,16 +184,41 @@ test("only the approved apply job is bound to the environment and sees only the 
       ...PURCHASE_ONLY,
     ],
   );
-  const secretSteps = apply.steps.filter((s) =>
+  const allSecretSteps = apply.steps.filter((s) =>
     JSON.stringify(s).includes("secrets."),
   );
-  assert.equal(secretSteps.length, 1);
+  assert.equal(allSecretSteps.length, 2);
+  // The purchase gate's grammar part runs historical code from git, so it holds no secret at all.
+  const gate = apply.steps.find((s) => s.name === GATE_STEP);
+  assert.equal(gate.if, GATE_IF);
+  assert.equal(gate.env, undefined);
+  assert.doesNotMatch(JSON.stringify(gate), /secrets\.|PROD_|TOKEN/);
+  assert.match(
+    gate.run,
+    /node scripts\/release\/purchase-gate\.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface server --sales-source proposed --sales-mode "\$DEPLOY_POLICY_MODE" --advisory checkout-probe\n/,
+  );
+  assert.match(
+    gate.run,
+    /node scripts\/release\/purchase-gate\.mjs check --only sales-list,shipped-grammars,checkout-probe --surface server --advisory sales-list --advisory checkout-probe --live-body-advisory\n/,
+  );
+  // Its staged-values part sees only the staged mapping and product identifiers, never a credential
+  // or token, for the purchase operations alone, and runs only the check that reads them.
+  const values = allSecretSteps[0];
+  assert.equal(values.name, GATE_VALUES_STEP);
+  assert.equal(values.if, GATE_VALUES_IF);
+  assert.deepEqual(values.env, Object.fromEntries(GATE_ONLY.map((name) => [name, `\${{ secrets.${name} }}`])));
+  for (const name of GATE_ONLY) assert.ok(PURCHASE_ONLY.includes(name), name);
+  assert.doesNotMatch(JSON.stringify(values), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
+  assert.equal(values.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env PROD_");
+  assert.equal(apply.steps.indexOf(gate), apply.steps.indexOf(values) - 1, "the secret-free part runs first");
+  const secretSteps = allSecretSteps.slice(1);
   const applyStep = apply.steps.find((s) => s.id === "apply");
   assert.equal(
     secretSteps[0],
     applyStep,
-    "the secret reaches only the apply step",
+    "every other secret reaches only the apply step",
   );
+  assert.equal(apply.steps.indexOf(values), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
   assert.equal(applyStep["timeout-minutes"], "10");
   assert.match(
     applyStep.run,
@@ -398,7 +441,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
     const expected = new Map([
       [
         "denoland/setup-deno",
-        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'review-signin-function'",
+        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'",
       ],
       [
         "Install pinned Supabase CLI (checksum verified)",
@@ -424,6 +467,8 @@ test("every operation retains authority checks and uses only its fixed rehearsal
               "Extract the exact commit and re-verify every hash",
               "inputs.operation != 'qa-sandbox-functions'",
             ],
+            [GATE_STEP, GATE_IF],
+            [GATE_VALUES_STEP, GATE_VALUES_IF],
           ]),
     ]);
     assert.equal(conditionals.length, expected.size);
@@ -513,11 +558,17 @@ test("every operation retains authority checks and uses only its fixed rehearsal
     "deploy.mjs final-summary",
   ])
     assert.equal(applyRuns.filter((r) => r.includes(needle)).length, 1, needle);
+  const order = ["deploy.mjs freshness --plan", "scripts/release/purchase-gate.mjs check", "deploy.mjs apply --plan"].map(
+    (needle) => applyRuns.findIndex((r) => r.includes(needle)),
+  );
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "freshness, then the purchase gate, then apply");
 });
 
 test("the pull-request operation rehearsal has no environment or secret and covers every operation", async () => {
   const { text, workflow } = await load("supabase-operation-rehearsal.yml");
-  assert.deepEqual(Object.keys(workflow.on), ["pull_request"]);
+  // workflow_dispatch lets the purchase gate start it on main; it takes no input.
+  assert.deepEqual(Object.keys(workflow.on), ["pull_request", "workflow_dispatch"]);
+  assert.equal(workflow.on.workflow_dispatch, null);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.deepEqual(Object.keys(workflow.jobs), ["operation-rehearsal"]);
   const job = workflow.jobs["operation-rehearsal"];
@@ -527,7 +578,7 @@ test("the pull-request operation rehearsal has no environment or secret and cove
     text,
     /secrets\.|SUPABASE_PRODUCTION_DB_URL|id-token|: write\b/,
   );
-  assert.equal(job.if, "github.event_name == 'pull_request'");
+  assert.equal(job.if, "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'");
   // Every registry row (every operation and mode) is rehearsed exactly once, and the secrets
   // operation in each of its writing modes.
   const rows = job.strategy.matrix.include;
@@ -638,14 +689,15 @@ test("the pull-request operation rehearsal has no environment or secret and cove
 
 test("the purchase function rehearsal compiles the real routes with no environment, secret or production access", async () => {
   const { text, workflow } = await load("supabase-purchase-functions-rehearsal.yml");
-  assert.deepEqual(Object.keys(workflow.on), ["pull_request"]);
+  assert.deepEqual(Object.keys(workflow.on), ["pull_request", "workflow_dispatch"]);
+  assert.equal(workflow.on.workflow_dispatch, null);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   const jobs = Object.values(workflow.jobs);
   assert.equal(jobs.length, 1);
   const [job] = jobs;
   assert.equal(job.environment, undefined);
   assert.equal(job.permissions, undefined);
-  assert.equal(job.if, "github.event_name == 'pull_request'");
+  assert.equal(job.if, "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'");
   assert.doesNotMatch(text, /secrets\.|SUPABASE_PRODUCTION|PROD_|id-token|: write\b/);
   const deno = job.steps.find((s) => s.uses?.startsWith("denoland/setup-deno@"));
   assert.equal(deno.with["deno-version"], "2.8.3");
