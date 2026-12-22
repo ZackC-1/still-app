@@ -18,7 +18,7 @@ On every supported surface, a person who installs Still:
   locked Pro control;
 - can try every Pro extra free for 30 days with one tap and no payment;
 - can then buy Still Pro for life (recommended and preselected), or subscribe yearly or monthly;
-- sees, on day 31 without a plan, only the Pro extras switch off. Free blocking keeps working.
+- sees, on day 31 without a plan, only the Pro extras switch off. Free blocking of short videos keeps working.
 
 Everyone who already bought Still Pro, or the 1.x paid tier that restores as Still Pro, keeps lifetime
 access to every Pro feature, including features added later. Once Still knows a person owns lifetime
@@ -38,6 +38,7 @@ obvious deal. Experiments measure what helps, using early-funnel metrics so resu
 | Card in place of Shorts and Reels | Explore only: find out whether it is allowed and wise. Recommendation below: do not build it. |
 | Past buyers | Lifetime access to every Pro feature forever, enforced by `config/protected-purchases.json` and `scripts/release/customer-protection.mjs`. Never weakened. |
 | Experiments | Run them on the paywall; Claude reports statistically significant results. |
+| Mockup comments (21 Dec 2026, canvas) | Plans listed monthly, yearly, lifetime (lifetime last, still preselected and marked Best value). Copy says what Still Pro blocks. Keep the free Shorts and Reels switches on every Settings card. Say "Free blocking of short videos keeps working". Apple legal line: "Yearly and monthly renew automatically unless canceled via the App Store settings." Change plan when someone switches, automatically wherever the store allows. |
 
 ## Context and evidence
 
@@ -116,7 +117,8 @@ at once, no stranded checkouts) land before any work unit below that touches the
 **Recommendation: one Still Pro trial per person, with no payment, that ends by itself after 30
 days. It is not tied to a plan.** Lifetime is what we want people to buy, and a store trial on a
 subscription turns into that subscription by default. A plan-free trial ends in a choice where
-lifetime is preselected.
+lifetime is preselected. The plans are listed monthly, yearly, lifetime (owner decision), so lifetime
+reads as the last and best step; it stays preselected and marked Best value.
 
 | Surface | How the trial starts | Why |
 |---|---|---|
@@ -170,7 +172,8 @@ is the second choice. The server and clients handle both shapes, so only store s
 | Past buyer (Still Pro or 1.x tier) | Lifetime screen: "You have Still Pro for life". No trial, no subscription offer, ever. |
 | Lifetime buyer from now on | Same as above. |
 | Subscriber | Sees their plan and renewal date, Switch to lifetime and Manage subscription. |
-| Subscriber buys lifetime | Lifetime right starts at once. Web: the server stops the Stripe renewal at the period end automatically. Apple: Still cannot cancel for them, so the app explains and opens Apple's Manage Subscriptions. |
+| Subscriber buys lifetime | Lifetime right starts at once, on every surface, with no action from the person. Web: the server cancels the Stripe renewal automatically (whether to refund unused time is an owner decision). Apple: no app may cancel a person's subscription, so right after the purchase Still opens Apple's subscription screen inside the app (iPhone and iPad) or the App Store subscriptions page (Mac), and keeps a reminder on the Still Pro screen while a renewal is still on. |
+| Subscriber switches monthly and yearly | Automatic. Apple handles both directions inside one subscription group (upgrade at once with a prorated refund, downgrade at the next renewal); the server follows Apple's notices and access never gaps. Web: Stripe changes the price on the same subscription. |
 | Lifetime owner tries to subscribe | Refused by the server and never offered by clients. |
 | Subscription ends (cancelled, lapsed or refunded) | Only that subscription right ends. A lifetime right on the same account is never touched. |
 
@@ -266,14 +269,13 @@ better spent on the places above, where the person is already looking at Still.
 
 Run one experiment at a time, only on devices with usage sharing on, using PostHog feature flags and
 experiments. Primary metrics are early in the funnel so results arrive sooner; purchases and lifetime
-share are secondary. Every variant keeps lifetime preselected and marked as the recommended plan. Claude reports a result only when PostHog shows it as significant and
+share are secondary. Every variant keeps the owner's plan order (monthly, yearly, lifetime) and keeps lifetime preselected and marked as the recommended plan. Claude reports a result only when PostHog shows it as significant and
 the planned sample is reached; otherwise "no winner yet".
 
 | Order | Experiment | Variants | Primary metric | Guardrail |
 |---|---|---|---|---|
 | E1 | End-of-setup offer | Shown (default) vs not shown (20% holdout) | New installs that start a trial within 7 days | Safari extension or browser extension still active on day 7 |
 | E2 | Paywall emphasis | Trial first (default) vs lifetime first (Get lifetime as the main button, trial as a link) | Paywall views that start a trial or a checkout | Share of purchases that are lifetime |
-| E3 | Plan order | Lifetime first vs monthly first (lifetime stays preselected and marked Best value in both) | Checkouts started that are lifetime | Paywall closes |
 
 The flag call sends only the existing analytics identity and the flag key; no page, video or search.
 This needs the same ADR 0004 privacy note and store declaration check as new events.
@@ -336,7 +338,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
 8. **Chrome and Firefox.** First-run offer, Settings panel, popup, checkout modes, sign-in before
    trial or purchase.
 9. **Analytics and experiments.** Events above with the ADR 0004 note, privacy policy and store
-   declarations; PostHog flags and experiments E1 to E3 (configured only through the PostHog job).
+   declarations; PostHog flags and experiments E1 and E2 (configured only through the PostHog job).
 10. **Store and payment setup (owner says yes in chat for each).** App Store Connect subscription
     group, two subscriptions and the trial purchase; Stripe recurring prices; RevenueCat products and
     offering. Each through the agent jobs with the customer-protection check, and each new product
@@ -363,6 +365,8 @@ gate passing. No sales, download or conversion numbers go in any of them.
    subscription? Recommended.
 2. Approve not building the card in place of Shorts and Reels? Recommended.
 3. Is the end-of-setup offer copy on the canvas right ("Want even fewer distractions?")?
+4. When a web subscriber buys lifetime, refund the unused part of their subscription? Not
+   recommended for the first version: cancelling the renewal is enough and keeps it simple.
 
 ## Status and verification
 
@@ -370,3 +374,6 @@ gate passing. No sales, download or conversion numbers go in any of them.
   code (token grammar, Apple refund keying, protection registry terms, Managed Payments, Apple
   ownership scans, Family Sharing, grace period, deletion and client constants added); mockup canvas
   created and waiting for the owner's comments. No code, store, payment or production change made.
+- 21 Dec 2026: owner's seven canvas comments applied (plan order, blocking wording, free
+  Shorts and Reels switches kept, free-blocking wording, Apple legal line, automatic plan changes);
+  experiment E3 dropped because the owner chose the order.
