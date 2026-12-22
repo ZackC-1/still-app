@@ -207,6 +207,32 @@ describe("release env guard", () => {
     noSecrets(`${refused.stdout}${refused.stderr}`);
   });
 
+  test("an archive refuses without the app's public RevenueCat key, and never prints it", () => {
+    const dir = temp("still-rc-key-");
+    const local = join(dir, "Secrets.local.xcconfig");
+    const value = ["appl", "fixturepublickey"].join("_");
+    const check = (env = {}) => {
+      const r = spawnSync("bash", ["-c", 'source "$1"; release_revenuecat_key_guard "$2"', "guard", GUARD, local], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+      assert.ok(!(r.stdout + r.stderr).includes("fixturepublickey"), "the key was printed");
+      return r;
+    };
+    assert.equal(check().status, 1);
+    assert.match(check().stderr, /REVENUECAT_PUBLIC_API_KEY/);
+    assert.equal(check({ REVENUECAT_PUBLIC_API_KEY: ["sk", "fixturepublickey"].join("_") }).status, 1, "a secret key is refused");
+    assert.equal(check({ REVENUECAT_PUBLIC_API_KEY: value }).status, 0);
+    writeFileSync(local, "REVENUECAT_PUBLIC_API_KEY =\n");
+    assert.equal(check().status, 1, "an empty local value is not a key");
+    writeFileSync(local, `REVENUECAT_PUBLIC_API_KEY = ${value}\n`);
+    assert.equal(check().status, 0);
+  });
+
+  test("archive.sh asks for the RevenueCat key before it builds, and gives an exported one to Xcode", () => {
+    const text = readFileSync(ARCHIVE, "utf8");
+    const guard = text.indexOf("release_revenuecat_key_guard ");
+    assert.ok(guard > 0 && guard < text.indexOf("pnpm --filter"));
+    assert.match(text, /xcodebuild archive \\\n[\s\S]*?REVENUECAT_PUBLIC_API_KEY=\$REVENUECAT_PUBLIC_API_KEY/);
+  });
+
   test("archive.sh runs the guard before it builds anything", () => {
     const script = readFileSync(ARCHIVE, "utf8");
     const guard = script.indexOf("release_env_guard ");

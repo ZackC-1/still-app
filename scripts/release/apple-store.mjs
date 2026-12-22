@@ -107,8 +107,11 @@ export function makeToken({ issuerId, keyId, privateKey, now = Date.now(), lifet
 }
 
 // The only writes any job may send, as METHOD and path pattern. Nothing touches in-app purchases,
-// prices, availability or a submission's cancellation.
+// prices, availability or a submission's cancellation. The subscription group entry can only name a
+// group that does not exist: the `abilities` mode uses it to see whether the key's role is refused.
 const ID = "[A-Za-z0-9_-]+";
+/** Apple's IDs are large numbers, so no subscription group has this one. */
+export const ABSENT_ID = "0";
 export const ALLOWED_WRITES = Object.freeze([
   ["POST", /^\/v1\/appStoreVersions$/],
   ["PATCH", new RegExp(`^/v1/appStoreVersions/${ID}$`)],
@@ -118,6 +121,7 @@ export const ALLOWED_WRITES = Object.freeze([
   ["POST", /^\/v1\/reviewSubmissions$/],
   ["POST", /^\/v1\/reviewSubmissionItems$/],
   ["PATCH", new RegExp(`^/v1/reviewSubmissions/${ID}$`)],
+  ["PATCH", new RegExp(`^/v1/subscriptionGroups/${ABSENT_ID}$`)],
 ]);
 
 /** Refuse a write outside ALLOWED_WRITES, or one that would cancel a submission or change a price. */
@@ -190,6 +194,7 @@ export function createAscClient({ fetchImpl, tokenFor, readOnly = true, origin =
     }
     if (response.status === 401) throw new AppleRefusal("asc-unauthorized", "App Store Connect refused the key (401). Check ASC_ISSUER_ID, ASC_KEY_ID and ASC_PRIVATE_KEY, and that the key is active.");
     if (response.status === 403) throw new AppleRefusal("asc-forbidden", `${method} ${parsed.pathname}: the key's role does not allow this (403): ${await errorSummary(response)}`);
+    if (response.status === 404) throw new AppleRefusal("asc-not-found", `${method} ${parsed.pathname} answered 404: ${await errorSummary(response)}`);
     if (!response.ok) throw new AppleRefusal("asc-error", `${method} ${parsed.pathname} answered ${response.status}: ${await errorSummary(response)}`);
     if (response.status === 204) return null;
     const text = await response.text();

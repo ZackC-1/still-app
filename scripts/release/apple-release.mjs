@@ -8,6 +8,7 @@
 //   node scripts/release/apple-release.mjs protection
 //   node scripts/release/apple-release.mjs sales                       production must sell the version
 //   node scripts/release/apple-release.mjs status       --dir <work>   read-only
+//   node scripts/release/apple-release.mjs abilities    --dir <work>   changes nothing; can the key do a release?
 //   node scripts/release/apple-release.mjs iap-plan     --dir <work>   read-only
 //   node scripts/release/apple-release.mjs submit       --dir <work>
 //   node scripts/release/apple-release.mjs build-check  --dir <work>   read-only (before build-upload)
@@ -36,6 +37,7 @@ import { checkPlan, loadRegistry, resolveRegistry } from "./customer-protection.
 import { adviceFor, describeMissing, liveSalesProblems } from "./sales-admission.mjs";
 import { readVersions, ROOT } from "./version.mjs";
 import {
+  ABSENT_ID,
   APP,
   AppleRefusal,
   checkKeyValues,
@@ -68,7 +70,7 @@ export const EXPECTED = Object.freeze({
   workflowPath: ".github/workflows/release-apple.yml",
   ref: "refs/heads/main",
 });
-export const MODES = Object.freeze(["status", "submit", "iap-plan", "build-upload"]);
+export const MODES = Object.freeze(["status", "submit", "iap-plan", "build-upload", "abilities"]);
 export const PLATFORM_CHOICES = Object.freeze(["both", "ios", "macos"]);
 export const MAC_RELEASE_CHOICES = Object.freeze(["manual", "automatic"]);
 // Apple marketing versions as the apps send them to the sales policy: 3.1 or 3.1.3.
@@ -82,7 +84,7 @@ export function checkInputs(env) {
   if (!MODES.includes(mode)) throw new AppleRefusal("input-invalid", `mode must be one of ${MODES.join(", ")}`);
   const version = env.RELEASE_VERSION ?? "";
   const build = env.RELEASE_BUILD ?? "";
-  const needsBuild = mode === "submit" || mode === "build-upload";
+  const needsBuild = mode === "submit" || mode === "build-upload" || mode === "abilities";
   if ((needsBuild || version !== "") && !APPLE_VERSION.test(version)) throw new AppleRefusal("input-invalid", "version must be the marketing version, like 3.1.3 (or 3.1)");
   if ((needsBuild || build !== "") && !BUILD_NUMBER.test(build)) throw new AppleRefusal("input-invalid", "build_number must be the App Store build number, a whole number like 18");
   const platformChoice = env.RELEASE_PLATFORMS || "both";
@@ -212,6 +214,27 @@ export async function runStatus({ client, dir, log }) {
   if (!result.openSubmissions.length) log("Open review submissions: none");
   for (const s of result.openSubmissions) log(`Open review submission ${s.id} (${s.platform}): ${s.state}${s.submittedDate ? `, submitted ${s.submittedDate}` : ", not submitted"}`);
   writeJson(dir, "status.json", result);
+  return result;
+}
+
+/**
+ * Can this key do what a subscription release needs? Reads the subscription groups, then sends one
+ * update naming a group that does not exist: a role that may not manage subscriptions is refused
+ * (403), and any other role gets "not found". Nothing is created or changed.
+ */
+export async function runAbilities({ client, dir, log }) {
+  await readApp(client);
+  const { data } = await client.list(`/v1/apps/${APP.id}/subscriptionGroups`, { limit: 50 });
+  log(`Subscription groups: ${data.length}`);
+  try {
+    await client.patch(`/v1/subscriptionGroups/${ABSENT_ID}`, { data: { type: "subscriptionGroups", id: ABSENT_ID, attributes: { referenceName: "ability check" } } });
+    throw new AppleRefusal("abilities-unexpected", "App Store Connect accepted an update of a subscription group that should not exist");
+  } catch (error) {
+    if (error.code !== "asc-not-found") throw error;
+  }
+  log("The key's role may manage subscriptions; nothing was changed");
+  const result = { subscriptionGroups: data.length, canWriteSubscriptions: true };
+  writeJson(dir, "abilities.json", result);
   return result;
 }
 
@@ -408,6 +431,11 @@ export async function runBuildCheck({ client, inputs, versions, dir, log }) {
   if (inputs.version !== versions.apple || inputs.build !== String(versions.appleBuild))
     throw new AppleRefusal("version-mismatch", `This commit builds ${versions.apple} (${versions.appleBuild}) from version.json, not ${inputs.version} (${inputs.build})`);
   await readApp(client);
+  if (inputs.mode === "abilities") {
+    writeJson(dir, "build-check.json", { pending: inputs.platforms, uploaded: [] });
+    log(`To build and sign, without uploading: ${inputs.platforms.join(", ")}`);
+    return { pending: inputs.platforms, uploaded: [] };
+  }
   const pending = [];
   const uploaded = [];
   for (const platform of inputs.platforms) {
@@ -539,11 +567,13 @@ export async function runWebBundles({ inputs, env, dir, log, runArchive = runArc
  * (web-bundles). For each platform the key is written to the one place altool reads it, readable only
  * by this user, when archive.sh asks for it just before xcodebuild, and removed as soon as that
  * platform's archive.sh ends (and again when this command ends, and in an always-run step).
+ * In `abilities` mode it signs and exports each app and uploads nothing.
  */
 export async function runBuildUpload({ inputs, env, dir, log, runArchive = runArchiveScript, home = homedir() }) {
   const check = readJson(join(dir, "build-check.json"));
   if (!check || !Array.isArray(check.pending)) throw new AppleRefusal("build-check-missing", "Run build-check first");
   const pending = check.pending.filter((p) => inputs.platforms.includes(p));
+  const upload = inputs.mode === "build-upload";
   const record = { platforms: [] };
   if (!pending.length) {
     writeJson(dir, "build-upload.json", record);
@@ -568,9 +598,10 @@ export async function runBuildUpload({ inputs, env, dir, log, runArchive = runAr
       record.platforms.push(entry);
       rmSync(path, { force: true });
       const childEnv = childEnvFrom(env);
+      delete childEnv.UPLOAD;
       Object.assign(childEnv, {
         ASC_KEY_PATH: path,
-        UPLOAD: "1",
+        ...(upload ? { UPLOAD: "1" } : {}),
         STILL_ARCHIVE_PLATFORM: platform === PLATFORMS.ios ? "ios" : "macos",
         STILL_BUILD_DIR: join(dir, `build-${platform}`),
         STILL_WEB_BUNDLES: "prebuilt",
@@ -579,7 +610,8 @@ export async function runBuildUpload({ inputs, env, dir, log, runArchive = runAr
         ...(env.ACCESS_PROOF_SERVER_DIGESTS_JSON ? { ACCESS_SERVER_DIGESTS_FILE: digestsPath } : {}),
       });
       const tail = [];
-      const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL];
+      // The RevenueCat key is public (it ships in the app), but xcodebuild echoes it: keep it out of the log.
+      const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL, env.REVENUECAT_PUBLIC_API_KEY];
       let code;
       try {
         code = await runArchive({
@@ -607,10 +639,11 @@ export async function runBuildUpload({ inputs, env, dir, log, runArchive = runAr
       if (!entry.artifact || !existsSync(entry.artifact)) throw new AppleRefusal("artifact-missing", `${platform}: archive.sh finished but no exported package was found`);
       entry.sha256 = createHash("sha256").update(readFileSync(entry.artifact)).digest("hex");
       entry.artifact = entry.artifact.split("/").pop();
-      entry.uploaded = true;
-      entry.outcome = "uploaded";
+      entry.uploaded = upload;
+      entry.outcome = upload ? "uploaded" : "signed";
       writeJson(dir, "build-upload.json", record);
-      log(`${platform} ${inputs.version} (${inputs.build}) uploaded: ${entry.artifact} ${entry.sha256}. Apple processes it next; run status to see it become VALID.`);
+      if (!upload) log(`${platform} ${inputs.version} (${inputs.build}) signed and exported; not uploaded.`);
+      else log(`${platform} ${inputs.version} (${inputs.build}) uploaded: ${entry.artifact} ${entry.sha256}. Apple processes it next; run status to see it become VALID.`);
     }
   } finally {
     rmSync(path, { force: true });
@@ -626,6 +659,7 @@ export function buildReceipt({ inputs, dir, outcome }) {
   const iapPlan = readJson(join(dir, "iap-plan.json"));
   const buildCheck = readJson(join(dir, "build-check.json"));
   const upload = readJson(join(dir, "build-upload.json"));
+  const abilities = readJson(join(dir, "abilities.json"));
   return {
     mode: inputs?.mode ?? null,
     version: inputs?.version || null,
@@ -643,6 +677,7 @@ export function buildReceipt({ inputs, dir, outcome }) {
       iapStateAfter: submit.iapStateAfter ?? null,
       platforms: submit.platforms?.map((p) => ({ platform: p.platform, action: p.action, buildNumber: p.buildNumber, versionId: p.versionId, submissionId: p.submissionId, steps: p.steps, readBack: p.readBack })),
     },
+    abilities: abilities && { subscriptionGroups: abilities.subscriptionGroups, canWriteSubscriptions: abilities.canWriteSubscriptions },
     buildCheck: buildCheck && { pending: buildCheck.pending, uploaded: buildCheck.uploaded },
     buildUpload: upload && { platforms: upload.platforms?.map((p) => ({ platform: p.platform, artifact: p.artifact, sha256: p.sha256, uploaded: p.uploaded, outcome: p.outcome })) },
     outcome: outcome || "unknown",
@@ -658,7 +693,8 @@ function summaryMarkdown(receipt) {
   ];
   for (const p of receipt.submit?.platforms ?? []) rows.push([`${p.platform} submission`, p.readBack ? `${p.readBack.versionState}, build ${p.readBack.buildNumber}, review ${p.readBack.submissionState ?? "none"}` : `stopped after: ${p.steps.join(", ") || "nothing"}`]);
   if (receipt.submit) rows.push(["Still Pro purchase", `${receipt.submit.iapState ?? "unread"}${receipt.submit.iapStateAfter ? ` then ${receipt.submit.iapStateAfter}` : ""}`]);
-  for (const p of receipt.buildUpload?.platforms ?? []) rows.push([`${p.platform} upload`, `${p.outcome}${p.sha256 ? `, ${p.artifact} ${p.sha256}` : ""}`]);
+  for (const p of receipt.buildUpload?.platforms ?? []) rows.push([`${p.platform} build`, `${p.outcome}${p.sha256 ? `, ${p.artifact} ${p.sha256}` : ""}`]);
+  if (receipt.abilities) rows.push(["Key may manage subscriptions", receipt.abilities.canWriteSubscriptions ? "yes" : "no"]);
   if (receipt.iapPlan) rows.push(["Plan check", receipt.iapPlan.allowed === null ? "no plan given" : receipt.iapPlan.allowed ? "allowed" : "refused"]);
   rows.push(["Job outcome", receipt.outcome]);
   return `## Apple App Store release\n\n| | |\n|---|---|\n${rows.map(([k, v]) => `| ${k} | ${String(v ?? "").replace(/\|/g, "/").replace(/\n/g, " ")} |`).join("\n")}\n`;
@@ -672,13 +708,14 @@ function argValue(argv, flag) {
 const COMMANDS = Object.freeze({
   "check-inputs": { dir: false, modes: MODES },
   protection: { dir: false, modes: MODES },
-  sales: { dir: false, modes: ["submit", "build-upload"] },
+  sales: { dir: false, modes: ["submit", "build-upload", "abilities"] },
   status: { dir: true, modes: ["status"] },
+  abilities: { dir: true, modes: ["abilities"] },
   "iap-plan": { dir: true, modes: ["iap-plan"] },
   submit: { dir: true, modes: ["submit"] },
-  "build-check": { dir: true, modes: ["build-upload"] },
-  "web-bundles": { dir: true, modes: ["build-upload"] },
-  "build-upload": { dir: true, modes: ["build-upload"] },
+  "build-check": { dir: true, modes: ["build-upload", "abilities"] },
+  "web-bundles": { dir: true, modes: ["build-upload", "abilities"] },
+  "build-upload": { dir: true, modes: ["build-upload", "abilities"] },
   cleanup: { dir: false, modes: MODES },
   receipt: { dir: true, modes: MODES },
 });
@@ -755,6 +792,10 @@ export async function main(argv, deps = {}) {
     const tokenFor = () => makeToken({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY, now: now() });
     if (command === "status") {
       await runStatus({ client: createAscClient({ fetchImpl, tokenFor, readOnly: true }), dir, log: say });
+      return 0;
+    }
+    if (command === "abilities") {
+      await runAbilities({ client: createAscClient({ fetchImpl, tokenFor, readOnly: false }), dir, log: say });
       return 0;
     }
     if (command === "iap-plan") {

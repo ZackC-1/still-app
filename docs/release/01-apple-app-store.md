@@ -118,6 +118,7 @@ run is the key check.
 | `submit` | Submits one version and build for review (details below) | Version, notes, build, release type, phased release, review submission |
 | `iap-plan` | Lists every in-app purchase and runs the [customer-protection check](../../scripts/release/customer-protection.mjs) on an optional plan (JSON) | None |
 | `build-upload` | Experimental. Archives, exports and uploads on a macOS runner (details below) | Uploads a build |
+| `abilities` | Checks that the key's role may manage subscriptions, then builds and signs both apps on a macOS runner and uploads nothing ([why and when](agent-operations.md)) | None in App Store Connect; `xcodebuild` may register signing certificates and profiles |
 
 Start a run with `gh`, for example:
 
@@ -203,7 +204,8 @@ copy and re-sign scripts) and `xcodebuild` itself do.
 Environment values it needs (names only): secrets `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY`,
 `VITE_REVIEW_SIGNIN_EMAIL`; variables `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`,
 `VITE_POSTHOG_KEY`, `VITE_POSTHOG_HOST`, `VITE_MODERN_SETTINGS_SYNC_ENABLED`,
-`ACCESS_PROOF_SERVER_DIGESTS_JSON`. `status`, `submit` and `iap-plan` need only the three `ASC_*`
+`ACCESS_PROOF_SERVER_DIGESTS_JSON`, `REVENUECAT_PUBLIC_API_KEY` (RevenueCat's public Apple key; without
+it `archive.sh` refuses, because nobody could buy in the app). `status`, `submit` and `iap-plan` need only the three `ASC_*`
 secrets.
 
 ### App Store Connect endpoints used
@@ -219,6 +221,8 @@ the token follows [Generating Tokens for API Requests](https://developer.apple.c
 | `GET /v1/appStoreVersions/{id}` | [Read app store version information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appstoreversions-_id_) |
 | `GET /v1/builds` | [List builds](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds) |
 | `GET /v1/apps/{id}/inAppPurchasesV2` | [List all In-App Purchases for an app](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-inapppurchasesv2) |
+| `GET /v1/apps/{id}/subscriptionGroups` | [List all subscription groups for an app](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-subscriptiongroups) |
+| `PATCH /v1/subscriptionGroups/{id}` (`abilities` only, for an ID that does not exist) | [Modify a subscription group](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-subscriptiongroups-_id_) |
 | `GET /v1/reviewSubmissions` | [List Review Submissions for an App](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions) |
 | `GET /v1/reviewSubmissions/{id}` | [Read Review Submission Information](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions-_id_) |
 | `GET /v1/reviewSubmissions/{id}/items` | [List the Items in a Review Submission](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-reviewsubmissions-_id_-items) |

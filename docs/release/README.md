@@ -53,6 +53,7 @@ once a version ships.
 | Auth and reviewer access | [Account/reviewer reference](extension-purchase-deploy-checklist.md): OTP and private fixed-code configuration. |
 | Backend retention | [Counter runbook](counter-retention.md): current behavior, safe maintenance and recovery. |
 | QA database checks | [Read-only check route](qa-readonly-database-checks.md): owner-approved, read-only verification of the owner QA programme's DB-xx steps. |
+| Before a build or release | [Abilities check](agent-operations.md): proves every release job has the keys and permissions it needs, and names the owner's step for each gap. |
 | Purchase safety | [Purchase gate and purchase watch](purchase-gate.md): the read-only checks every release, catalog, secret and portal change must pass, what each refusal means, and the 6-hourly watch for failed purchases. |
 | Production purchase routes and secrets | [Protected operations](purchase-routes-and-secrets.md): deploy the purchase routes and `sync-settings`, and copy the `PROD_*` environment secrets to the function secrets, each as a planned run on `main` (no owner approval since 21 Dec 2026). |
 | Sync log noise | [Expected log noise](sync-log-noise.md): why older 2.1 apps' refused saves show up in server logs after new sync, and how to filter them. |

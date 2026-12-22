@@ -22,6 +22,8 @@
 #   VITE_REVIEW_SIGNIN_EMAIL  the App Review sign-in address (owner-supplied, never committed); required.
 #                     Exported or in packages/app-webview/.env. The archive refuses without it, and
 #                     after the web build checks the built page carries it exactly once (count only).
+#   REVENUECAT_PUBLIC_API_KEY  RevenueCat's public Apple key (appl_...), when it is not in
+#                     Still/Config/Secrets.local.xcconfig. The archive refuses with neither.
 #   UPLOAD=1          also upload the .ipa (or .pkg) to App Store Connect via altool. altool finds the
 #                     key by ASC_KEY_ID in ~/.appstoreconnect/private_keys (or ./private_keys).
 #   STILL_ARCHIVE_PLATFORM  ios (default) or macos. macos archives "Still (macOS)" and exports the
@@ -70,6 +72,7 @@ mkdir -p "$BUILD_DIR"
 source "$HERE/release-env-guard.sh"
 release_env_guard "$REPO/packages/app-webview" "$REPO/packages/ext-safari" "$HERE/modern-sync-shipped" \
   || exit 1
+release_revenuecat_key_guard "$PROJECT_DIR/Config/Secrets.local.xcconfig" || exit 1
 # App Review must be able to sign in: refuse a release archive whose web bundle has no review address.
 # Presence and shape only; the value is never printed. See review-email-check.mjs.
 node "$HERE/review-email-check.mjs" env "$REPO/packages/app-webview"
@@ -145,7 +148,8 @@ xcodebuild archive \
   -authenticationKeyPath "$ASC_KEY_PATH" \
   -authenticationKeyID "$ASC_KEY_ID" \
   -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-  DEVELOPMENT_TEAM="$TEAM"
+  DEVELOPMENT_TEAM="$TEAM" \
+  ${REVENUECAT_PUBLIC_API_KEY:+"REVENUECAT_PUBLIC_API_KEY=$REVENUECAT_PUBLIC_API_KEY"}
 
 echo "==> Exporting a signed App Store package ($PACKAGE_GLOB)…"
 xcodebuild -exportArchive \

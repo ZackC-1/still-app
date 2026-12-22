@@ -826,7 +826,7 @@ test("protection reads the environment read-only and refuses anything but main-o
   assert.deepEqual(await readEnvironmentProtection("apple-release", { env: {}, fetcher: fakeFetch(githubRoute({ custom: false })) }), ["deployment-branches-not-main-only"]);
   assert.deepEqual(await readEnvironmentProtection("apple-release", { env: {}, fetcher: fakeFetch(githubRoute({ branches: ["main", "release/*"] })) }), ["deployment-branches-not-main-only"]);
   assert.deepEqual(await readEnvironmentProtection("payments-catalog", { env: {}, fetcher: fakeFetch(githubRoute({ status: 403 })) }), ["github-unavailable"]);
-  await assert.rejects(readEnvironmentProtection("supabase-production", { env: {}, fetcher }), UsageError);
+  await assert.rejects(readEnvironmentProtection("chrome-release", { env: {}, fetcher }), UsageError);
   const out = sink();
   assert.equal(await main(["protection", "--environment", "payments-catalog"], { env: {}, fetch: fakeFetch(githubRoute({ bypass: true })), out }), 1);
   assert.match(out.text, /admin-bypass-not-disabled/);
