@@ -214,6 +214,8 @@ for (const name of WRITABLE_SECRETS) {
 export const SECRETS_TOKEN_ENV = "SUPABASE_QA_SECRETS_ACCESS_TOKEN";
 export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
+/** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
+const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
 export const PURCHASE_TOOLING = Object.freeze(
   [
     ...new Set([
@@ -227,6 +229,7 @@ export const PURCHASE_TOOLING = Object.freeze(
       "scripts/backend/deploy/qa-secrets-operation.mjs",
       "scripts/backend/plan.mjs",
       HISTORY_SQL,
+      UNADOPTED_SQL,
     ]),
   ].sort(),
 );
@@ -527,7 +530,11 @@ export function retiredPriceIds(text, activePriceId) {
  *     price once and every retired price once, with no other Stripe price.
  *   - The retired list only grows: replacing it, the current value must be a whole-entry prefix of the
  *     staged one (matched by digest), so no retired price is ever dropped.
- * Returns refusal codes (names and fixed rules only).
+ *   - STRIPE_PRICE_AMOUNT_MINOR changes only together with STRIPE_PRICE_ID: a Stripe Price's unit
+ *     amount can never change, so a new amount for the same price is always a mistake, and the
+ *     checkout would refuse every sale while it stood.
+ * Returns refusal codes (names and fixed rules only). A switch is also refused while any checkout
+ * operation still carries an unadopted fingerprint (unadoptedOperationIssues, read in the apply step).
  */
 export function priceSwitchIssues(digest, values) {
   const issues = [];
@@ -552,6 +559,10 @@ export function priceSwitchIssues(digest, values) {
       }
     }
   }
+  if (!priceChanges && values.has("STRIPE_PRICE_AMOUNT_MINOR") && digest.has("STRIPE_PRICE_AMOUNT_MINOR") &&
+    digest.get("STRIPE_PRICE_AMOUNT_MINOR") !== sha256(values.get("STRIPE_PRICE_AMOUNT_MINOR"))) {
+    issues.push("price-amount-changes-only-with-a-new-price");
+  }
   if (retired && digest.has("STRIPE_RETIRED_PRICE_IDS") && digest.get("STRIPE_RETIRED_PRICE_IDS") !== sha256(retiredText)) {
     const prefixes = retired.map((_, i) => retired.slice(0, i + 1).join(","));
     if (!prefixes.some((prefix) => sha256(prefix) === digest.get("STRIPE_RETIRED_PRICE_IDS"))) {
@@ -559,6 +570,28 @@ export function priceSwitchIssues(digest, values) {
     }
   }
   return issues;
+}
+
+/** True when this run replaces the live STRIPE_PRICE_ID (matched by digest). */
+export function switchesPrice(digest, values) {
+  return values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
+    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
+}
+
+/**
+ * Refusal codes from the read-only purchase-unadopted-operations.sql answer. A Price switch changes
+ * the legacy configuration fingerprint that checkout operations created before migration 0030 carry;
+ * the checkout server moves them to the current fingerprint (adopts it) while the legacy one still
+ * matches. Until every operation is on an adopted fingerprint, a switch would strand one: its refund
+ * or completion would fail and its holder could not buy again.
+ */
+export function unadoptedOperationIssues(line) {
+  let answer;
+  try { answer = JSON.parse(String(line).trim()); } catch { answer = null; }
+  if (!answer || typeof answer !== "object" || !Number.isSafeInteger(answer.unadopted) || answer.unadopted < 0) {
+    return ["unadopted-operations-unreadable"];
+  }
+  return answer.unadopted === 0 ? [] : ["checkout-operations-not-adopted"];
 }
 
 /**
@@ -570,8 +603,7 @@ export function decideSecrets(mode, digest, values) {
   const conflicts = [];
   const noCurrent = [];
   const missing = [];
-  const switchingPrice = values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
-    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
+  const switchingPrice = switchesPrice(digest, values);
   const consider = (name, value, required) => {
     const present = digest.get(name);
     if (value === undefined) {
@@ -724,7 +756,10 @@ export async function runPurchaseOperation({
         receipt, step, progress });
     } else {
       values = readStaged(env);
-      await writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values });
+      // Read-only, and only for a Price switch: every checkout operation must be on an adopted
+      // fingerprint first (unadoptedOperationIssues).
+      const unadopted = () => runReadOnlySql({ exec, conn, target: "production", cwd, file: join(sourceDir, UNADOPTED_SQL) });
+      await writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values, unadopted });
     }
     if (receipt.status !== "no-change") receipt.status = "verified";
     await progress();
@@ -864,7 +899,7 @@ async function deployRoute({
   await progress();
 }
 
-async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values }) {
+async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values, unadopted }) {
   // The Secrets-only token must not reach functions.
   const probe = await secretsTokenProbe({
     fetchImpl,
@@ -877,6 +912,10 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
   const before = await api.list();
   const digest = new Map(before.map((item) => [item.name, item.digest]));
   const items = decideSecrets(plan.mode, digest, values);
+  if (switchesPrice(digest, values)) {
+    const issues = unadoptedOperationIssues(await unadopted());
+    if (issues.length) refuse("purchase-price-switch-unsafe", issues);
+  }
   for (const item of items) step(item.name, NOOP[item.action] ?? `pending-${item.action}`);
   for (const name of SHARED_SECRETS) {
     step(name, digest.has(name) ? "present-not-managed" : "absent-not-managed");

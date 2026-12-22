@@ -52,6 +52,7 @@ import {
   validateStaged,
   WRITABLE_SECRETS,
   priceSwitchIssues,
+  unadoptedOperationIssues,
 } from "./purchase-operations.mjs";
 import {
   PURCHASE_BUNDLE_SET,
@@ -146,14 +147,18 @@ function refusesSync(fn, category, codes) {
 }
 
 /** The hosted history the read-only gate sees. */
-function database({ history = ["0023", "0024"] } = {}) {
-  const state = { history, files: [] };
+function database({ history = ["0023", "0024"], unadopted = 0 } = {}) {
+  const state = { history, files: [], unadopted };
   const exec = async (cmd, args, opts) => {
     if (cmd !== "psql") return defaultExec(cmd, args, opts);
     const file = args.includes("-f") ? basename(args[args.indexOf("-f") + 1]) : null;
     state.files.push(file);
     if (file === "migration-history.sql") {
       return { code: 0, stdout: `${JSON.stringify(state.history.map((version) => ({ version, name: "m" })))}\n`, stderr: "" };
+    }
+    if (file === "purchase-unadopted-operations.sql") {
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      return { code: 0, stdout: `${JSON.stringify({ unadopted: state.unadopted })}\n`, stderr: "" };
     }
     return { code: 3, stdout: "", stderr: "ERROR:  42P01" };
   };
@@ -415,10 +420,10 @@ test("purchase-functions deploys exactly its routes in order with their verify_j
     ["verify-apple-access", "created"],
     ["link-apple-access", "created"],
     ["reconcile-entitlement", "deployed"],
-    ["create-web-checkout", "deployed"],
     ["complete-web-checkout", "created"],
     ["revenuecat-webhook", "deployed"],
     ["stripe-webhook", "created"],
+    ["create-web-checkout", "deployed"],
   ]);
   for (const { name, verifyJwt } of PURCHASE_FUNCTIONS) {
     assert.equal(h.api.functions.get(name).verify_jwt, verifyJwt, name);
@@ -894,6 +899,56 @@ test("rotating STRIPE_PRICE_ID is allowed only when the outgoing price is retire
   assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_PRICE_ID", OLD_PRICE]])), []);
 });
 
+test("a Stripe Price's amount never changes: a new STRIPE_PRICE_AMOUNT_MINOR is refused unless STRIPE_PRICE_ID changes with it", () => {
+  const live = current({ STRIPE_PRICE_AMOUNT_MINOR: "999" });
+  // Amount alone, or with the same price restaged: refused before any write.
+  for (const staged of [new Map([["STRIPE_PRICE_AMOUNT_MINOR", "1500"]]), new Map([["STRIPE_PRICE_ID", OLD_PRICE], ["STRIPE_PRICE_AMOUNT_MINOR", "1500"]])]) {
+    refusesSync(() => decideSecrets("rotate", live, staged), "purchase-price-switch-unsafe", ["price-amount-changes-only-with-a-new-price"]);
+  }
+  // The same amount restaged is no change; with a new price it is part of a switch.
+  assert.deepEqual(priceSwitchIssues(live, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"]])), []);
+  assert.deepEqual(priceSwitchIssues(live, switchTo()), []);
+  // The first install (the one-time setup) has no current amount to protect.
+  const setup = current();
+  setup.delete("STRIPE_PRICE_AMOUNT_MINOR");
+  assert.deepEqual(priceSwitchIssues(setup, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"]])), []);
+});
+
+test("a price switch is refused while any checkout operation is still on an unadopted fingerprint", async (t) => {
+  for (const [unadopted, expected] of [[1, ["purchase-price-switch-unsafe", "checkout-operations-not-adopted"]], [0, []]]) {
+    const h = await harness(t, { unadopted });
+    const values = syntheticStaged();
+    assert.equal((await h.run(SECRETS_OP, values)).status, "verified");
+    const blank = Object.fromEntries(Object.keys(values).map((key) => [key, ""]));
+    const next = `${values.PROD_STRIPE_PRICE_ID}Next`;
+    const mapping = (price, product) => ({ product_id: product, app_id: "app", store: "stripe", store_identifier: price, entitlement_lookup_key: "still_pro_v3", benefit_product: "still_pro_v3" });
+    const before = new Map(h.api.secrets);
+    const receipt = await h.run("rotate", { ...blank, PROD_STRIPE_PRICE_ID: next, PROD_STRIPE_PRICE_AMOUNT_MINOR: "1500",
+      PROD_STRIPE_RETIRED_PRICE_IDS: values.PROD_STRIPE_PRICE_ID,
+      PROD_ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([mapping(values.PROD_STRIPE_PRICE_ID, "rc-old"), mapping(next, "rc-new")]) });
+    assert.ok(h.db.state.files.includes("purchase-unadopted-operations.sql"));
+    if (expected.length) {
+      assert.deepEqual(receipt.issues, expected);
+      assert.equal(receipt.writeAttempted, false);
+      assert.deepEqual(new Map(h.api.secrets), before);
+    } else {
+      assert.equal(receipt.status, "verified", receipt.issues.join(" "));
+      assert.equal(h.api.secrets.get("STRIPE_PRICE_ID"), next);
+    }
+  }
+  // An unreadable answer refuses too; a rotation that is not a switch never asks.
+  assert.deepEqual(unadoptedOperationIssues("not json"), ["unadopted-operations-unreadable"]);
+  assert.deepEqual(unadoptedOperationIssues('{"unadopted":-1}'), ["unadopted-operations-unreadable"]);
+  const h = await harness(t, { unadopted: 5 });
+  const values = syntheticStaged();
+  await h.run(SECRETS_OP, values);
+  const fresh = syntheticStaged();
+  const blank = Object.fromEntries(Object.keys(values).map((key) => [key, ""]));
+  const rotated = await h.run("rotate", { ...blank, PROD_APP_STORE_SERVER_KEY_ID: fresh.PROD_APP_STORE_SERVER_KEY_ID, PROD_APP_STORE_SERVER_PRIVATE_KEY: fresh.PROD_APP_STORE_SERVER_PRIVATE_KEY });
+  assert.equal(rotated.status, "verified", rotated.issues.join(" "));
+  assert.ok(!h.db.state.files.includes("purchase-unadopted-operations.sql"));
+});
+
 test("the retired price list only grows: a rotation can append, never drop or reorder", () => {
   const existing = current({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE });
   const grown = switchTo({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},${OLD_PRICE}`,
@@ -903,6 +958,14 @@ test("the retired price list only grows: a rotation can append, never drop or re
   refusesSync(() => decideSecrets("rotate", existing, switchTo()), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
   refusesSync(() => decideSecrets("rotate", current({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest` }),
     new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  // Reordering (every entry kept, plus the outgoing price appended) is refused: the current list is not a prefix.
+  const two = current({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest` });
+  const reordered = switchTo({ STRIPE_RETIRED_PRICE_IDS: `price_SyntheticOldest,${OLDER_PRICE},${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry("price_SyntheticOldest", "rc-oldest"), stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) });
+  refusesSync(() => decideSecrets("rotate", two, reordered), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  // The same list in its original order, with the outgoing price appended, is accepted.
+  assert.deepEqual(priceSwitchIssues(two, switchTo({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest,${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry("price_SyntheticOldest", "rc-oldest"), stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) })), []);
   // A first install of the list has nothing to preserve.
   assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), []);
 });
