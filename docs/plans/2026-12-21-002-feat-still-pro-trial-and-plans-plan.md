@@ -445,3 +445,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
   fallback is unchanged. Awaiting owner sign-off.
 - 22 Dec 2026: owner: the Send code and Verify code buttons on every sign-in sheet are full width
   and centered, matching the email field.
+- 22 Dec 2026: owner: the browser Still Pro page shows each service's logo in line before its
+  "Blocking Options" heading, as the Apple Still Pro screen does. The plans sheet buy button is full
+  width and centered. The browser day-31 card shows Get Still Pro with a See plans link (Restore
+  purchase kept, owner asked).
