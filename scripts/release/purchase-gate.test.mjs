@@ -252,7 +252,9 @@ const mapping = (extra = []) =>
     ...extra,
   ]);
 const without = (predicate) => JSON.stringify(JSON.parse(mapping()).filter((e) => !predicate(e)));
-const proposed = (overrides = {}) => ({ ACCESS_PROVIDER_PRODUCTS_JSON: mapping(), STRIPE_PRICE_ID: "price_Live1", STRIPE_PRODUCT_ID: "prod_Live1", ...overrides });
+const proposed = (overrides = {}) => ({ ACCESS_PROVIDER_PRODUCTS_JSON: mapping(), STRIPE_PRICE_ID: "price_Live1", STRIPE_PRODUCT_ID: "prod_Live1", STRIPE_PRICE_AMOUNT_MINOR: "999", ...overrides });
+/** A Stripe mapping entry for `price` (a retired or unknown price), as the server's list holds it. */
+const stripeEntry = (price, productId = "p7") => ({ product_id: productId, app_id: "a3", store_identifier: price, entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" });
 const allPass = async (values) => ["provider-mappings-parse", "checkout-bindings"].filter(() => values).map((name) => ({ name, pass: true }));
 const deno = spawnSync("deno", ["--version"], { stdio: "ignore" }).status === 0;
 const NO_DENO = !deno && "deno is not installed";
@@ -275,9 +277,18 @@ test("access-mappings reports coverage gaps and skips the dry run without propos
 });
 
 test("access-mappings maps each server parser refusal to its code", async () => {
-  const runParsers = async () => [{ name: "provider-mappings-parse", pass: false }, { name: "apple-products-parse", pass: false }, { name: "checkout-bindings", pass: false }];
+  const runParsers = async () => [
+    { name: "provider-mappings-parse", pass: false },
+    { name: "apple-products-parse", pass: false },
+    { name: "provider-mappings-bound", pass: false, reason: "retired_0:no_mapping" },
+    { name: "checkout-bindings", pass: false, reason: "price_LeakedValue1 is not a code\n" },
+  ];
   const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed(), runParsers });
-  assert.deepEqual(codes(r), ["mapping-parse-refused", "apple-products-refused", "checkout-bindings-refused"]);
+  assert.deepEqual(codes(r), ["mapping-parse-refused", "apple-products-refused", "mapping-binding-refused", "checkout-bindings-refused"]);
+  // The server's fixed reason code is shown; anything not shaped like one is dropped, never printed.
+  assert.match(r.problems[2].detail, /\(provider-mappings-bound: retired_0:no_mapping\)/);
+  assert.match(r.problems[3].detail, /\(checkout-bindings\)$/);
+  assert.doesNotMatch(JSON.stringify(r), /LeakedValue/);
 });
 
 test("access-mappings fails closed when the parsers cannot run, and refuses a price or product changed without the mapping", async () => {
@@ -316,21 +327,57 @@ test("access-mappings refuses a proposal that drops a past buyer's product, with
   const dropped = without((e) => e.store_identifier === "still_sync");
   const r = await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: dropped }), runParsers: denoParsers(ROOT) });
   assert.deepEqual([...new Set(codes(r))], ["mapping-missing-protected-product"]);
-  assert.match(r.notes.join(" "), /provider-mappings-parse accepts, checkout-bindings accepts/);
+  assert.match(r.notes.join(" "), /provider-mappings-parse accepts, provider-mappings-bound accepts, checkout-bindings accepts/);
 });
 
-test("a retired Stripe price is not required in the mapping: the real server parsers accept only one price", { skip: NO_DENO }, async () => {
-  // TODO(claude/server-multi-price): re-add the retired-price mapping requirement with server support.
-  const retiredRegistry = registryWithRetiredPrice();
+test("every retired Stripe price keeps exactly one mapping entry, with the real server parsers", { skip: NO_DENO }, async () => {
   const run = denoParsers(ROOT);
-  // The configured price alone: the server accepts it, and the gate passes it.
-  const current = await checkAccessMappings({ registry: retiredRegistry, coverage: () => [], proposed: proposed(), runParsers: run });
-  assert.equal(current.status, "pass", JSON.stringify(current.problems));
-  // Keeping the retired price as a second Stripe entry is what the server refuses, so requiring it
-  // could never pass once a price is retired.
-  const withRetired = mapping([{ product_id: "p7", app_id: "a3", store_identifier: "price_Old1", entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" }]);
-  const both = await checkAccessMappings({ registry: retiredRegistry, coverage: () => [], proposed: proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: withRetired }), runParsers: run });
-  assert.deepEqual(codes(both), ["checkout-bindings-refused"]);
+  const check = (values, reg = registry) => checkAccessMappings({ registry: reg, coverage: () => [], proposed: proposed(values), runParsers: run });
+  const kept = mapping([stripeEntry("price_Old1")]);
+  // A retired price listed and kept: the server accepts it and the gate passes it.
+  const pass = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept, STRIPE_RETIRED_PRICE_IDS: "price_Old1" });
+  assert.equal(pass.status, "pass", JSON.stringify(pass.problems));
+  assert.match(pass.notes.join(" "), /provider-mappings-bound accepts, checkout-bindings accepts/);
+  assert.match(pass.notes.join(" "), /1 retired Stripe price\(s\) required/);
+  // The same when the retired price is also registered (retired_live_ids).
+  assert.equal((await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept, STRIPE_RETIRED_PRICE_IDS: "price_Old1" }, registryWithRetiredPrice())).status, "pass");
+  // A retired price whose entry is dropped: its buyers would no longer be recognised.
+  const dropped = await check({ STRIPE_RETIRED_PRICE_IDS: "price_Old1" });
+  assert.deepEqual(codes(dropped), ["mapping-binding-refused", "checkout-bindings-refused", "mapping-missing-protected-product"]);
+  assert.match(dropped.problems[0].detail, /provider-mappings-bound: retired_0:no_mapping/);
+  assert.match(dropped.problems[1].detail, /checkout-bindings: ACCESS_PROVIDER_PRODUCTS_JSON:retired_0:no_mapping/);
+  assert.match(dropped.problems[2].detail, /retired Stripe price 1 of 1\) is no longer mapped exactly once/);
+  assert.doesNotMatch(JSON.stringify(dropped), /price_Old1/, "a live price ID is never printed");
+  // Kept twice: the server refuses, and so does the gate.
+  const twice = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: mapping([stripeEntry("price_Old1"), stripeEntry("price_Old1", "p8")]), STRIPE_RETIRED_PRICE_IDS: "price_Old1" });
+  assert.deepEqual(codes(twice), ["mapping-binding-refused", "checkout-bindings-refused", "mapping-missing-protected-product"]);
+  assert.match(twice.problems[0].detail, /retired_0:mapped_twice/);
+  assert.match(twice.problems[2].detail, /mapped 2 times instead of once/);
+  // A second Stripe price that is neither active nor retired never grants: refused.
+  const unknown = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept });
+  assert.deepEqual(codes(unknown), ["mapping-binding-refused", "checkout-bindings-refused"]);
+  assert.match(unknown.problems[0].detail, /entry_6:stripe_price_not_active_or_retired/);
+  // A registered retired price missing from the staged list: the server would refuse its entry.
+  const unlisted = await check({ ACCESS_PROVIDER_PRODUCTS_JSON: kept }, registryWithRetiredPrice());
+  assert.deepEqual(codes(unlisted), ["mapping-binding-refused", "checkout-bindings-refused", "retired-price-not-listed"]);
+  // ...and the registered retired price dropped from both is refused as well.
+  const lost = await check({}, registryWithRetiredPrice());
+  assert.deepEqual(codes(lost), ["retired-price-not-listed", "mapping-missing-protected-product"]);
+});
+
+test("the checkout binding needs the configured amount, with the server's reason", { skip: NO_DENO }, async () => {
+  const run = denoParsers(ROOT);
+  const check = (values) => checkAccessMappings({ registry, coverage: () => [], proposed: proposed(values), runParsers: run });
+  for (const amount of [undefined, "9.99", "0", "100000001"]) {
+    const r = await check({ STRIPE_PRICE_AMOUNT_MINOR: amount });
+    assert.deepEqual(codes(r), ["checkout-bindings-refused"], String(amount));
+    assert.match(r.problems[0].detail, /\(checkout-bindings: STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid\)/);
+    assert.doesNotMatch(JSON.stringify(r), /9\.99|100000001/, "the amount is never printed");
+  }
+  assert.equal((await check({ STRIPE_PRICE_AMOUNT_MINOR: "1500" })).status, "pass");
+  // The retired list follows the server's rules too: never the active price, never twice.
+  const self = await check({ STRIPE_RETIRED_PRICE_IDS: "price_Live1" });
+  assert.match(self.problems.map((p) => p.detail).join(" "), /retired_0:is_the_active_price/);
 });
 
 test("proposed values come from PREFIX<NAME> environment variables, only the mapping names", () => {
@@ -343,17 +390,24 @@ test("the real server parsers refuse duplicate, over-cap, malformed and unbound 
   const run = denoParsers(ROOT);
   const verdicts = async (values) => Object.fromEntries((await run(values)).map(({ name, pass }) => [name, pass]));
   const apple = JSON.stringify([{ bundleId: "com.chartash.still", appAppleId: 1, productId: "still_pro_v3" }]);
-  assert.deepEqual(await verdicts({ ...proposed(), ACCESS_APPLE_PRODUCTS_JSON: apple }), { "provider-mappings-parse": true, "apple-products-parse": true, "checkout-bindings": true });
+  assert.deepEqual(await verdicts({ ...proposed(), ACCESS_APPLE_PRODUCTS_JSON: apple }), { "provider-mappings-parse": true, "apple-products-parse": true, "provider-mappings-bound": true, "checkout-bindings": true });
   const entries = JSON.parse(mapping());
   const duplicate = JSON.stringify([...entries, { ...entries[0] }]);
   assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: duplicate })))["provider-mappings-parse"], false);
-  const overCap = JSON.stringify(Array.from({ length: 17 }, (_, i) => ({ ...entries[0], product_id: `p${i}` })));
-  assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: overCap })))["provider-mappings-parse"], false);
+  const reasons = async (values) => Object.fromEntries((await run(values)).filter((c) => !c.pass).map(({ name, reason }) => [name, reason]));
+  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: duplicate })))["provider-mappings-parse"], "entry_6:duplicate_product_id");
+  // The cap is 64 entries (MAX_ACCESS_PRODUCT_MAPPINGS), room for many price changes.
+  const sized = (length) => JSON.stringify(Array.from({ length }, (_, i) => ({ ...entries[0], product_id: `p${i}` })));
+  assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: sized(64) })))["provider-mappings-parse"], true);
+  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: sized(65) })))["provider-mappings-parse"], "too_many_entries:65>64");
   const malformed = JSON.stringify([{ ...entries[0], store_identifier: "still_pro_v4", entitlement_lookup_key: "still_pro_v4" }]);
-  assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: malformed })))["provider-mappings-parse"], false);
-  assert.equal((await verdicts(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: "[" })))["provider-mappings-parse"], false);
-  // The mapping names another Stripe price than the configured one: the checkout binding refuses.
-  assert.equal((await verdicts(proposed({ STRIPE_PRICE_ID: "price_Other1" })))["checkout-bindings"], false);
+  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: malformed })))["provider-mappings-parse"], "entry_0:store_identifier_or_entitlement");
+  assert.equal((await reasons(proposed({ ACCESS_PROVIDER_PRODUCTS_JSON: "[" })))["provider-mappings-parse"], "not_json");
+  // The mapping names another Stripe price than the configured one: both bindings refuse.
+  assert.deepEqual(await reasons(proposed({ STRIPE_PRICE_ID: "price_Other1" })), {
+    "provider-mappings-bound": "entry_5:stripe_price_not_active_or_retired",
+    "checkout-bindings": "ACCESS_PROVIDER_PRODUCTS_JSON:entry_5:stripe_price_not_active_or_retired",
+  });
   assert.equal((await verdicts({ ACCESS_APPLE_PRODUCTS_JSON: JSON.stringify([{ bundleId: "com.chartash.still", appAppleId: 1, productId: "still_sync" }]) }))["apple-products-parse"], false);
 });
 
@@ -362,15 +416,16 @@ test("the real server parsers refuse duplicate, over-cap, malformed and unbound 
 const STRIPE_KEY = ["rk", "live", "TestOnlyNotAKey123"].join("_");
 const stripeEnv = { STRIPE_CATALOG_KEY: STRIPE_KEY, PROD_STRIPE_PRICE_ID: "price_Live1", PROD_STRIPE_PRODUCT_ID: "prod_Live1" };
 const stripeRoute = (overrides = {}) => (url) => {
-  if (url.endsWith("/prices/price_Live1")) return { body: { object: "price", active: true, product: "prod_Live1", type: "one_time", livemode: true, ...overrides.price } };
+  if (url.endsWith("/prices/price_Live1"))
+    return { body: { object: "price", active: true, product: "prod_Live1", type: "one_time", livemode: true, currency: "usd", unit_amount: 999, ...overrides.price } };
   if (url.endsWith("/products/prod_Live1")) return { body: { object: "product", active: true, ...overrides.product } };
   if (url.endsWith("/prices/price_Old1")) return overrides.old ?? { body: { object: "price", active: false, product: "prod_Live1" } };
   return { status: 404, body: { error: { type: "invalid_request_error" } } };
 };
 
 test("the live Stripe IDs come from the catalog names first, then the deploy's staged names", () => {
-  assert.deepEqual(liveStripeIds({ STRIPE_LIVE_PRICE_ID: "price_A", PROD_STRIPE_PRICE_ID: "price_B", PROD_STRIPE_PRODUCT_ID: "prod_B", STRIPE_RETIRED_PRICE_IDS: "price_C, price_D" }), { price: "price_A", product: "prod_B", retired: ["price_C", "price_D"] });
-  assert.deepEqual(liveStripeIds({ PROD_STRIPE_RETIRED_PRICE_IDS: '["price_E"]' }), { price: "", product: "", retired: ["price_E"] });
+  assert.deepEqual(liveStripeIds({ STRIPE_LIVE_PRICE_ID: "price_A", PROD_STRIPE_PRICE_ID: "price_B", PROD_STRIPE_PRODUCT_ID: "prod_B", STRIPE_RETIRED_PRICE_IDS: "price_C, price_D", PROD_STRIPE_PRICE_AMOUNT_MINOR: "999" }), { price: "price_A", product: "prod_B", retired: ["price_C", "price_D"], amount: "999" });
+  assert.deepEqual(liveStripeIds({ PROD_STRIPE_RETIRED_PRICE_IDS: '["price_E"]', STRIPE_LIVE_PRICE_AMOUNT_MINOR: "1500", PROD_STRIPE_PRICE_AMOUNT_MINOR: "999" }), { price: "", product: "", retired: ["price_E"], amount: "1500" });
 });
 
 test("stripe is skipped without its key or the configured IDs", async () => {
@@ -402,6 +457,26 @@ test("stripe refuses an inactive, moved, recurring or test price, an inactive pr
   assert.deepEqual(codes(await run({ old: { status: 404, body: {} } }, withRetired)), ["stripe-retired-price-missing"]);
   assert.deepEqual(codes(await run({ old: { status: 500, body: {} } }, withRetired)), ["stripe-unreadable"]);
   assert.deepEqual(codes(await run({}, { ...stripeEnv, PROD_STRIPE_PRICE_ID: "nope" })), ["stripe-config-invalid"]);
+});
+
+test("stripe compares the price's unit amount with the configured amount, and refuses another currency", async () => {
+  const run = (overrides, env = stripeEnv) => checkStripe({ env, fetcher: fakeFetch(stripeRoute(overrides)), registry });
+  // No configured amount: not compared, and the note says so.
+  const unknown = await run({ price: { unit_amount: 1500 } });
+  assert.equal(unknown.status, "pass");
+  assert.match(unknown.notes.join(" "), /unit amount was not compared/);
+  for (const env of [{ ...stripeEnv, STRIPE_LIVE_PRICE_AMOUNT_MINOR: "999" }, { ...stripeEnv, PROD_STRIPE_PRICE_AMOUNT_MINOR: "999" }]) {
+    const same = await run({}, env);
+    assert.equal(same.status, "pass", JSON.stringify(same.problems));
+    assert.match(same.notes.join(" "), /compared with the configured amount/);
+    const other = await run({ price: { unit_amount: 1500 } }, env);
+    assert.deepEqual(codes(other), ["stripe-price-amount-mismatch"]);
+    assert.doesNotMatch(JSON.stringify(other), /999|1500/, "no amount is printed");
+  }
+  const invalid = await run({}, { ...stripeEnv, STRIPE_LIVE_PRICE_AMOUNT_MINOR: "9.99" });
+  assert.deepEqual(codes(invalid), ["stripe-config-invalid"]);
+  assert.match(invalid.problems[0].detail, /STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid/);
+  assert.deepEqual(codes(await run({ price: { currency: "eur" } })), ["stripe-price-not-usd"]);
 });
 
 const RC_KEY = ["sk", "TestOnlyNotARevenueCatKey"].join("_");
@@ -454,6 +529,15 @@ test("revenuecat refuses a detached product, a missing or archived entitlement a
   assert.equal(chosen.status, "pass");
   const unreadable = await checkRevenueCat({ env: rcEnv, fetcher: fakeFetch(() => ({ status: 403, body: {} })), registry });
   assert.deepEqual(codes(unreadable), ["revenuecat-unreadable"]);
+});
+
+test("revenuecat requires every retired Stripe price in STRIPE_RETIRED_PRICE_IDS to stay attached", async () => {
+  const env = { ...rcEnv, STRIPE_RETIRED_PRICE_IDS: "price_Old1" };
+  const attached = await checkRevenueCat({ env, fetcher: fakeFetch(rcRoute({ attached: { entl_pro: ["still_pro_v3", "price_Live1", "price_Old1"] } })), registry });
+  assert.equal(attached.status, "pass", JSON.stringify(attached.problems));
+  const detached = await checkRevenueCat({ env, fetcher: fakeFetch(rcRoute()), registry });
+  assert.deepEqual(codes(detached), ["revenuecat-product-detached"]);
+  assert.doesNotMatch(JSON.stringify(detached), /price_Old1/, "a live price ID is never printed");
 });
 
 test("revenuecat surfaces a proposed mapping whose product_id is not RevenueCat's product", async () => {

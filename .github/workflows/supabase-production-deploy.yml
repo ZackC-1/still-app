@@ -282,9 +282,10 @@ jobs:
           else
             node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,checkout-probe --surface server --advisory sales-list --advisory checkout-probe --live-body-advisory
           fi
-      # The staged mapping and product identifiers only (never a key, token or database URL), for the
-      # one check that reads them: the server parsers of the commit being deployed dry-run them under
-      # Deno with no permission, and every registered product must stay mapped. No value is printed.
+      # The staged mapping, product and price identifiers and the price amount only (never a key,
+      # token or database URL), for the one check that reads them: the server parsers of the commit
+      # being deployed dry-run them under Deno with no permission, every registered product must stay
+      # mapped, and every retired Stripe price must keep exactly one mapping entry. No value is printed.
       - name: Purchase gate on the staged purchase values (read-only)
         if: inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')
         env:
@@ -292,6 +293,8 @@ jobs:
           PROD_ACCESS_APPLE_PRODUCTS_JSON: ${{ secrets.PROD_ACCESS_APPLE_PRODUCTS_JSON }}
           PROD_STRIPE_PRICE_ID: ${{ secrets.PROD_STRIPE_PRICE_ID }}
           PROD_STRIPE_PRODUCT_ID: ${{ secrets.PROD_STRIPE_PRODUCT_ID }}
+          PROD_STRIPE_PRICE_AMOUNT_MINOR: ${{ secrets.PROD_STRIPE_PRICE_AMOUNT_MINOR }}
+          PROD_STRIPE_RETIRED_PRICE_IDS: ${{ secrets.PROD_STRIPE_RETIRED_PRICE_IDS }}
           PROD_STRIPE_API_VERSION: ${{ secrets.PROD_STRIPE_API_VERSION }}
           PROD_STRIPE_ACCOUNT_ID: ${{ secrets.PROD_STRIPE_ACCOUNT_ID }}
           PROD_REVENUECAT_PROJECT_ID: ${{ secrets.PROD_REVENUECAT_PROJECT_ID }}

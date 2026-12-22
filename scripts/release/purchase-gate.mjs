@@ -32,14 +32,18 @@
 //                     verdicts). A new offer id that shipped clients reject is refused here. The live
 //                     body's result is advisory with --sales-source proposed or --live-body-advisory.
 //   access-mappings   the customer-protection coverage check, and, for proposed values, the server's
-//                     own parsers (purchase-gate-parsers.ts under Deno) plus "every registered product
-//                     is still mapped on every store the registry lists".
+//                     own parsers (purchase-gate-parsers.ts under Deno: the mapping list, its binding
+//                     to the active and retired Stripe prices, and the checkout bindings with the
+//                     configured amount) plus "every registered product is still mapped on every
+//                     store the registry lists, and every retired Stripe price keeps exactly one entry".
 //   stripe            read-only, needs STRIPE_CATALOG_KEY and the live IDs (STRIPE_LIVE_PRICE_ID,
-//                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS): the configured price
-//                     and product exist and are active, and every registered retired price is still
-//                     retrievable.
-//   revenuecat        read-only, needs REVENUECAT_CATALOG_KEY: every registered product is attached to
-//                     its entitlement, and proposed mapping product IDs match RevenueCat's.
+//                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS and
+//                     STRIPE_LIVE_PRICE_AMOUNT_MINOR): the configured price and product exist and are
+//                     active, the price is in usd at the configured amount (when it is set), and every
+//                     registered or listed retired price is still retrievable.
+//   revenuecat        read-only, needs REVENUECAT_CATALOG_KEY: every registered product, the active
+//                     Stripe price and every retired one is attached to its entitlement, and proposed
+//                     mapping product IDs match RevenueCat's.
 //   apple-iap         read-only, needs ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY: still_pro_v3 is
 //                     APPROVED in App Store Connect.
 //   checkout-probe    an unauthenticated POST to the production create-web-checkout route answers 401
@@ -425,6 +429,8 @@ export const MAPPING_NAMES = Object.freeze([
   "ACCESS_APPLE_PRODUCTS_JSON",
   "STRIPE_PRICE_ID",
   "STRIPE_PRODUCT_ID",
+  "STRIPE_PRICE_AMOUNT_MINOR",
+  "STRIPE_RETIRED_PRICE_IDS",
   "STRIPE_API_VERSION",
   "STRIPE_ACCOUNT_ID",
   "REVENUECAT_PROJECT_ID",
@@ -476,8 +482,11 @@ export function denoParsers(root = ROOT, command = "deno") {
 const PARSER_CODES = Object.freeze({
   "provider-mappings-parse": "mapping-parse-refused",
   "apple-products-parse": "apple-products-refused",
+  "provider-mappings-bound": "mapping-binding-refused",
   "checkout-bindings": "checkout-bindings-refused",
 });
+/** The server's refusal reasons are fixed codes (setting, entry position, rule); anything else is dropped. */
+const SERVER_REASON = /^[A-Za-z0-9_:>]{1,120}$/;
 
 function listOf(value) {
   if (Array.isArray(value)) return value.map(String);
@@ -493,18 +502,22 @@ function listOf(value) {
   return text.split(/[\s,]+/).filter(Boolean);
 }
 
+/** The retired live Stripe prices a proposal must keep recognising: the registry's retired_live_ids
+ * plus the retired list (STRIPE_RETIRED_PRICE_IDS), never the configured price itself. */
+export function retiredStripePrices(registry, retired = [], priceId = "") {
+  const fromRegistry = registry.items.filter((i) => i.live_id_secret === "PROD_STRIPE_PRICE_ID").flatMap((i) => i.retired_live_ids ?? []);
+  return [...new Set([...fromRegistry, ...retired])].filter((id) => id && id !== priceId);
+}
+
 /**
  * Registered products that `mappingText` no longer maps (identifiers only). A registered RevenueCat
  * product needs one entry per store its registry item lists (still_sync on app_store AND on
- * mac_app_store), and the configured Stripe price needs a stripe entry.
- *
- * TODO(claude/server-multi-price): retired Stripe prices are not required here. The production
- * parsers accept exactly one Stripe price (stripeMappingsBoundTo in revenuecat-access.ts), so a
- * mapping that kept a retired price could never be deployed. Until the multi-price server change
- * lands, the revenuecat check is what keeps retired prices protected (each must stay attached to its
- * entitlement). That change re-adds the requirement together with server support.
+ * mac_app_store), the configured Stripe price needs a stripe entry, and every retired Stripe price
+ * (`retired`, from retiredStripePrices) needs exactly one stripe entry, as the server requires
+ * (checkStripeMappings in revenuecat-access.ts): its buyers are recognised only through that entry.
+ * Live price IDs are never committed, so a retired price is named by its position, not its ID.
  */
-export function unmappedRegistered(registry, mappingText, priceId) {
+export function unmappedRegistered(registry, mappingText, priceId, retired = []) {
   let entries;
   try {
     entries = JSON.parse(mappingText);
@@ -513,6 +526,7 @@ export function unmappedRegistered(registry, mappingText, priceId) {
   }
   if (!Array.isArray(entries)) return ["(the proposed mapping is not a list)"];
   const pairs = new Set(entries.map((e) => `${String(e?.store ?? "")} ${String(e?.store_identifier ?? "")}`));
+  const stripeCount = (id) => entries.filter((e) => e?.store === "stripe" && e?.store_identifier === id).length;
   const missing = [];
   for (const item of registry.items) {
     if (item.provider !== "revenuecat" || item.kind !== "product") continue;
@@ -520,6 +534,10 @@ export function unmappedRegistered(registry, mappingText, priceId) {
       for (const store of item.stores ?? []) if (!pairs.has(`${store} ${item.identifier}`)) missing.push(`${item.identifier} on ${store}`);
     } else if (item.stores?.includes("stripe")) {
       if (priceId && !pairs.has(`stripe ${priceId}`)) missing.push(`${item.logical_name} (the configured Stripe price)`);
+      retired.forEach((id, index) => {
+        const count = stripeCount(id);
+        if (count !== 1) missing.push(`${item.logical_name} (retired Stripe price ${index + 1} of ${retired.length}${count > 1 ? `, mapped ${count} times instead of once` : ""})`);
+      });
     }
   }
   return missing;
@@ -555,10 +573,25 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   } catch (error) {
     problems.push(problem("mapping-dry-run-unavailable", `${error.message}; the proposed values cannot be shown to parse`));
   }
-  for (const { name, pass } of checks) if (!pass) problems.push(problem(PARSER_CODES[name] ?? "mapping-parse-refused", `the production server's parser refuses the proposed values (${name})`));
+  for (const { name, pass, reason } of checks) {
+    if (pass) continue;
+    const why = typeof reason === "string" && SERVER_REASON.test(reason) ? `${name}: ${reason}` : name;
+    problems.push(problem(PARSER_CODES[name] ?? "mapping-parse-refused", `the production server's parser refuses the proposed values (${why})`));
+  }
+  // The retired list a full proposal stages; absent means none. A mapping-only proposal does not
+  // stage it, so only the registry's retired prices are required there.
+  const proposedRetired = listOf(proposed.STRIPE_RETIRED_PRICE_IDS);
+  if (hasPrice) {
+    const listed = new Set(proposedRetired);
+    const unlisted = retiredStripePrices(registry, [], proposed.STRIPE_PRICE_ID).filter((id) => !listed.has(id));
+    if (unlisted.length)
+      problems.push(problem("retired-price-not-listed", `${unlisted.length} registered retired Stripe price(s) are not in STRIPE_RETIRED_PRICE_IDS; the server would stop recognising their buyers`));
+  }
   if (hasMapping) {
-    for (const id of unmappedRegistered(registry, proposed.ACCESS_PROVIDER_PRODUCTS_JSON, proposed.STRIPE_PRICE_ID))
-      problems.push(problem("mapping-missing-protected-product", `${id} is no longer mapped; its past buyers would lose access`));
+    const retired = retiredStripePrices(registry, proposedRetired, proposed.STRIPE_PRICE_ID);
+    for (const id of unmappedRegistered(registry, proposed.ACCESS_PROVIDER_PRODUCTS_JSON, proposed.STRIPE_PRICE_ID, retired))
+      problems.push(problem("mapping-missing-protected-product", `${id} is no longer mapped exactly once; its past buyers would lose access`));
+    notes.push(`${retired.length} retired Stripe price(s) required to keep exactly one mapping entry`);
     notes.push("each mapping's product_id is compared with RevenueCat by the revenuecat check, in a run that has its key");
   }
   if (checks.length) notes.push(`server parsers: ${checks.map((c) => `${c.name} ${c.pass ? "accepts" : "refuses"}`).join(", ")}`);
@@ -605,7 +638,15 @@ export function liveStripeIds(env) {
     price: pick("STRIPE_LIVE_PRICE_ID", "PROD_STRIPE_PRICE_ID"),
     product: pick("STRIPE_LIVE_PRODUCT_ID", "PROD_STRIPE_PRODUCT_ID"),
     retired: listOf(pick("STRIPE_RETIRED_PRICE_IDS", "PROD_STRIPE_RETIRED_PRICE_IDS")),
+    amount: pick("STRIPE_LIVE_PRICE_AMOUNT_MINOR", "PROD_STRIPE_PRICE_AMOUNT_MINOR"),
   };
+}
+
+/** The server's STRIPE_PRICE_AMOUNT_MINOR rule (parsePriceAmountMinor): digits, at most 100,000,000. */
+export function amountMinor(text) {
+  if (!/^[1-9][0-9]{0,8}$/.test(text)) return null;
+  const amount = Number(text);
+  return amount <= 100_000_000 ? amount : null;
 }
 
 const STRIPE_ID = { price: /^price_[A-Za-z0-9]{1,200}$/, prod: /^prod_[A-Za-z0-9]{1,200}$/ };
@@ -614,10 +655,13 @@ const STRIPE_ID = { price: /^price_[A-Za-z0-9]{1,200}$/, prod: /^prod_[A-Za-z0-9
 export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
   const key = String(env.STRIPE_CATALOG_KEY ?? "").trim();
   if (!key) return skipped("stripe", "STRIPE_CATALOG_KEY is not set");
-  const { price, product, retired: retiredFromEnv } = liveStripeIds(env);
+  const { price, product, retired: retiredFromEnv, amount: amountText } = liveStripeIds(env);
   if (!price || !product) return skipped("stripe", "STRIPE_LIVE_PRICE_ID and STRIPE_LIVE_PRODUCT_ID are not both set");
   const problems = [];
   if (!STRIPE_ID.price.test(price) || !STRIPE_ID.prod.test(product)) return result("stripe", [problem("stripe-config-invalid", "the configured Stripe price or product ID is not a Stripe ID")]);
+  const amount = amountText ? amountMinor(amountText) : null;
+  if (amountText && amount === null)
+    problems.push(problem("stripe-config-invalid", "the configured amount is not whole minor units (the server refuses it: STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid)"));
   const headers = { Authorization: `Bearer ${key}`, ...(stripeVersion ? { "Stripe-Version": stripeVersion } : {}) };
   const priceRead = await readJson(fetcher, `${STRIPE_API}/prices/${price}`, headers);
   if (priceRead.missing) problems.push(problem("stripe-price-missing", "the configured price does not exist"));
@@ -628,6 +672,11 @@ export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
     if (p?.product !== product) problems.push(problem("stripe-product-mismatch", "the configured price belongs to another product"));
     if (p?.type !== "one_time") problems.push(problem("stripe-price-not-one-time", "the configured price is not a one-time price"));
     if (p?.livemode !== true) problems.push(problem("stripe-price-not-live", "the configured price is not a live-mode price"));
+    // The server sells in usd only and charges STRIPE_PRICE_AMOUNT_MINOR; a checkout whose price has
+    // another unit amount is refused at completion (lineItems in managed-checkout.ts).
+    if (p?.currency !== "usd") problems.push(problem("stripe-price-not-usd", "the configured price is not in usd, the only currency the server sells in"));
+    if (amount !== null && p?.unit_amount !== amount)
+      problems.push(problem("stripe-price-amount-mismatch", "the configured price's unit amount differs from the configured STRIPE_PRICE_AMOUNT_MINOR; the server would refuse every completed checkout"));
   }
   const productRead = await readJson(fetcher, `${STRIPE_API}/products/${product}`, headers);
   if (productRead.missing) problems.push(problem("stripe-product-missing", "the configured product does not exist"));
@@ -648,7 +697,10 @@ export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
     else if (read.error) problems.push(problem("stripe-unreadable", `${label} could not be read (${read.error})`));
     else if (!products.has(read.body?.product)) problems.push(problem("stripe-retired-price-moved", `${label} belongs to an unregistered product`));
   }
-  return result("stripe", problems, [`configured price and product read; ${retired.length} retired price(s) checked`]);
+  return result("stripe", problems, [
+    `configured price and product read; ${retired.length} retired price(s) checked`,
+    amountText ? "the price's unit amount was compared with the configured amount" : "no configured amount (STRIPE_LIVE_PRICE_AMOUNT_MINOR); the price's unit amount was not compared",
+  ]);
 }
 
 /** Follow RevenueCat v2 list pages (`next_page`, same origin only, at most 20 pages). */
@@ -687,13 +739,13 @@ export async function checkRevenueCat({ env, fetcher, registry, mapping = null }
   const project = encodeURIComponent(candidates[0].id);
   const entitlements = await rcList(fetcher, `/v2/projects/${project}/entitlements?limit=100`, headers);
   if (entitlements.error) return result("revenuecat", [problem("revenuecat-unreadable", `entitlements could not be listed (${entitlements.error})`)]);
-  const stripePrice = liveStripeIds(env).price;
+  const { price: stripePrice, retired: retiredFromEnv } = liveStripeIds(env);
   const attached = new Map();
   let checked = 0;
   for (const item of registry.items) {
     if (item.provider !== "revenuecat" || item.kind !== "product") continue;
     const lookup = registry.items.find((e) => e.provider === "revenuecat" && e.kind === "entitlement" && e.benefit === item.benefit)?.identifier;
-    const ids = item.identifier ? [item.identifier] : [...(stripePrice ? [stripePrice] : []), ...(item.retired_live_ids ?? [])];
+    const ids = item.identifier ? [item.identifier] : [...new Set([...(stripePrice ? [stripePrice] : []), ...(item.retired_live_ids ?? []), ...retiredFromEnv])];
     const label = (id) => (item.identifier ? id : `${item.logical_name}${id === stripePrice ? "" : " (retired)"}`);
     if (!item.identifier && !stripePrice) problems.push(problem("revenuecat-config-missing", `${item.logical_name} cannot be checked: STRIPE_LIVE_PRICE_ID is not set`));
     if (!lookup) {

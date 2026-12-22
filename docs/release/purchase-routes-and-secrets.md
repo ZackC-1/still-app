@@ -120,7 +120,11 @@ Each switch:
 2. Update the GitHub environment secrets together: append the outgoing price to
    `PROD_STRIPE_RETIRED_PRICE_IDS`, set `PROD_STRIPE_PRICE_ID` and `PROD_STRIPE_PRICE_AMOUNT_MINOR` to
    the new price, and add the new price's entry to `PROD_ACCESS_PROVIDER_PRODUCTS_JSON` (keep every
-   existing entry).
+   existing entry). Mirror the price, amount and retired list in the `payments-catalog` environment
+   (`STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRICE_AMOUNT_MINOR`, `STRIPE_RETIRED_PRICE_IDS`) so the
+   purchase gate's `stripe` and `revenuecat` checks read the same values. The deploy's purchase gate
+   dry-runs the staged values with the server's own parsers before the rotation writes anything
+   (`docs/release/purchase-gate.md`).
 3. The customer-protection plan names `set_active_price` with `previous_identifier` set to the outgoing
    price; it is refused unless that is the current live price and is already in the retired list.
 4. Run `purchase-secrets` `plan-only`, then `rotate` with only those four values staged. The rotation

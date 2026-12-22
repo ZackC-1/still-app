@@ -37,6 +37,7 @@ import {
   STAGED_SECRETS as PURCHASE_STAGED_SECRETS,
   SYNC_OP as PURCHASE_SYNC_OP,
 } from "./purchase-operations.mjs";
+import { MAPPING_NAMES } from "../../release/purchase-gate.mjs";
 
 /** Secrets that reach the apply step only for one operation, as `operation == X && secret || ''`. */
 const scoped = (operation, secret) =>
@@ -47,12 +48,15 @@ const SECRETS_ONLY = [
 ];
 /** The staged production purchase values (PROD_<NAME>), scoped to purchase-secrets alone. */
 const PURCHASE_ONLY = PURCHASE_STAGED_SECRETS.map((item) => item.from);
-/** The purchase gate's inputs: staged mapping and product identifiers only, never a credential. */
+/** The purchase gate's inputs: staged mapping, product and price identifiers and the price amount
+ * only, never a credential. */
 const GATE_ONLY = [
   "ACCESS_PROVIDER_PRODUCTS_JSON",
   "ACCESS_APPLE_PRODUCTS_JSON",
   "STRIPE_PRICE_ID",
   "STRIPE_PRODUCT_ID",
+  "STRIPE_PRICE_AMOUNT_MINOR",
+  "STRIPE_RETIRED_PRICE_IDS",
   "STRIPE_API_VERSION",
   "STRIPE_ACCOUNT_ID",
   "REVENUECAT_PROJECT_ID",
@@ -208,6 +212,8 @@ test("only the approved apply job is bound to the environment and sees only the 
   assert.equal(values.if, GATE_VALUES_IF);
   assert.deepEqual(values.env, Object.fromEntries(GATE_ONLY.map((name) => [name, `\${{ secrets.${name} }}`])));
   for (const name of GATE_ONLY) assert.ok(PURCHASE_ONLY.includes(name), name);
+  // Exactly the names the gate's access-mappings check reads (--proposed-mappings-env PROD_).
+  assert.deepEqual([...GATE_ONLY].sort(), MAPPING_NAMES.map((name) => `PROD_${name}`).sort());
   assert.doesNotMatch(JSON.stringify(values), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
   assert.equal(values.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env PROD_");
   assert.equal(apply.steps.indexOf(gate), apply.steps.indexOf(values) - 1, "the secret-free part runs first");
