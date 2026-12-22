@@ -224,6 +224,37 @@ customer bought**.
 - Change: `docs/release/agent-operations.md`: one table of every job, how to start it with `gh`, its
   guards, and what to check after; a pointer in `AGENTS.md`.
 
+### 11. Purchase safety
+
+- Change: owner requirement (21 Dec 2026) that no agent change to a release, price, catalog, secret or
+  portal may make a purchase fail, and that past buyers keep lifetime access to every Pro feature. A
+  read-only purchase gate (`scripts/release/purchase-gate.mjs check`) with seven checks: the live sales
+  list and its 32-entry cap; every shipped client's sales-policy grammar against the live and proposed
+  bodies (TypeScript from git at every paid `version.json` revision, Swift closed sets compared at the
+  same commit); customer-protection coverage plus a Deno dry run of the server's own mapping parsers
+  on proposed values; read-only Stripe, RevenueCat and App Store Connect checks that report SKIPPED
+  without their keys; and an anonymous checkout-route probe that must answer 401.
+  `.github/workflows/purchase-gate.yml` runs it with the provider keys and starts every Supabase
+  rehearsal (now dispatchable). The Chrome, Firefox and Apple release workflows and the production
+  deploy's purchase and sales-policy operations run it before any store or production write. A
+  6-hourly purchase watch (`scripts/release/purchase-watch.mjs`, `.github/workflows/purchase-watch.yml`)
+  reads PostHog and opens or closes one "Purchase watch alert" issue, printing no counts.
+- Files: `scripts/release/purchase-gate.mjs`, `purchase-gate-parsers.ts`, `purchase-watch.mjs` and
+  their tests, `purchase-workflows.test.mjs`, the two new workflows, the three release workflows, the
+  production deploy workflow, four rehearsal workflows (a `workflow_dispatch` trigger only),
+  `docs/release/purchase-gate.md`, `AGENTS.md`.
+- Verification: `node --test` on the three new test files; `pnpm test:release`; the deploy workflow
+  tests; `pnpm lint`. Every outside read in the tests is a fake; nothing called production or a
+  provider while building it.
+- Dependencies: the owner creates `payments-catalog` (main only) with `STRIPE_CATALOG_KEY` (restricted,
+  read products and prices), `STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRODUCT_ID`, optional
+  `STRIPE_RETIRED_PRICE_IDS`, `REVENUECAT_CATALOG_KEY` (v2, projects and entitlements read) and
+  optional variable `REVENUECAT_PROJECT_ID`; and `posthog-config` with `POSTHOG_AGENT_KEY` (Query Read).
+- Status (21 Dec 2026): code complete on `claude/purchase-safety-gate`, not yet run in GitHub.
+  Remaining: merge; the owner adds the environments and keys; a first `purchase-gate.yml` run and a
+  dry-run `purchase-watch.yml` run. Follow-up: a write-free database summary view (recovery-required
+  rights, stranded open checkouts, webhook failures) needs a migration and is not built.
+
 ## Acceptance scenarios
 
 1. Given a merged version bump on `main`, when an agent runs the Chrome, Firefox and Apple jobs, then
