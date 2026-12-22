@@ -40,6 +40,7 @@ obvious deal. Experiments measure what helps, using early-funnel metrics so resu
 | Experiments | Run them on the paywall; Claude reports statistically significant results. |
 | Mockup comments (21 Dec 2026, canvas) | Plans listed monthly, yearly, lifetime (lifetime last, still preselected and marked Best value). Copy says what Still Pro blocks. Keep the free Shorts and Reels switches on every Settings card. Say "Free blocking of short videos keeps working". Apple legal line: "Yearly and monthly renew automatically unless canceled via the App Store settings." Change plan when someone switches, automatically wherever the store allows. |
 | Setup copy (22 Dec 2026, canvas) | Apple welcome, two lines: “Still removes distractions like YouTube Shorts, Instagram + Facebook Reels and TikTok from Safari.” then “Still does not function inside your YouTube, Instagram, Facebook or TikTok apps.” Safari step subheading: “To use Still in Safari:”, with app and menu names in bold, on iPhone, iPad and Mac. Last setup step heading: “Distractions are now cleared away” (was “You’re set”), iPhone and Mac. The “Settings sync is free and optional” line on that step is removed. Trial card in Settings and on the Still Pro screen: one line “18 days left, ends 9 Jan”; the “Ends … Nothing is charged.” line is removed. Trial sign-in sheet title: “Sign In to try Still Pro for free” (Apple, Chrome and Firefox). Apple Settings Still Pro card follows the Settings sync card layout: button first, then the one-line description, then See plans. Trial button second line: “30 days · No payment required” on every surface. Day-27 Settings card: “Pro extras will turn off. Free blocking of short videos keeps working.” Day 31 everywhere: “Your free trial has ended. Free blocking of short videos keeps working.” Apple subscriber switching to lifetime: “Lifetime starts right away. Next, we’ll open Apple’s settings so you can stop your yearly plan.” Link-account screen: “Use this account to restore Still Pro in other browsers.” (was “You’ll use…”). No usage-data question during setup: sharing stays on by default with the Settings switch (ADR 0004). |
+| Trial needs an account (22 Dec 2026, chat) | Sign-in or sign-up is required before the free trial on every surface, Apple included. The trial belongs to the Still account and applies on every surface where the person signs in. Buying a plan on Apple can still skip sign-in (ADR 0005). |
 
 ## Context and evidence
 
@@ -123,36 +124,35 @@ reads as the last and best step; it stays preselected and marked Best value.
 
 | Surface | How the trial starts | Why |
 |---|---|---|
-| iPhone, iPad and Mac apps | A free non-consumable in-app purchase, "Still Pro 30-day Trial" (`still_pro_trial_30d`, price Free). The app shows the length, what ends and the later prices before Apple's sheet. | The only trial pattern 3.1.1 approves for an unlock that is not a subscription. No account and no payment needed. The Apple ID carries it, so it survives reinstall and reaches the person's other Apple devices through Restore, and it cannot be started twice on one Apple ID. |
+| iPhone, iPad and Mac apps | A server-issued trial right on the person's Still account, as on the browsers. Try free opens the email-code sign-in, which also creates an account; there is no skip link and no Apple sheet. Already signed in, Try free starts the trial at once. | Owner decision (22 Dec): one trial per account that follows the person to every surface. The trial is free and account-based, so no payment passes outside Apple; the paid plans stay in-app purchases. See the App Review risk below. |
 | Safari extension (iPhone, iPad, Mac) | Its card opens the Still app on the Still Pro screen. It reads access from the App Group as today, and must itself honor the end date of a trial or subscription right while offline. | Extensions may not include purchases or marketing (4.4). Same handoff as today. |
-| Chrome and Firefox | A server-issued trial right on the person's Still account. Signed out, Try free opens the existing email-code sign-in first. | Purchases there already need an account. A trial kept only in browser storage could be reset by reinstalling, and the server must stay the authority. Stripe's no-card trial would tie the trial to a subscription plan and create a Stripe subscription per trial, so it is not used. |
+| Chrome and Firefox | The same server-issued trial right on the person's Still account. Signed out, Try free opens the existing email-code sign-in first. | Purchases there already need an account. A trial kept only in browser storage could be reset by reinstalling, and the server must stay the authority. Stripe's no-card trial would tie the trial to a subscription plan and create a Stripe subscription per trial, so it is not used. |
 
 Rules for every surface:
 
-- The trial ends exactly 30 days after it starts: Apple from the trial transaction's purchase date,
-  browsers from the server's start time. The server issues a trial right with that end date; the
-  Apple app also reads the date on the device so the trial ends offline too.
-- One trial per person. A browser trial is refused for an account that already holds or used a trial
-  or a paid right. An Apple trial is bound to the Apple ID; when it is linked to an account (the
-  ADR 0005 link step), that account counts as having used its trial. A person with a new Apple ID and
-  a new email could get a second trial; that is accepted for a low-priced extra.
-- In RevenueCat the trial product is **not** attached to the Still Pro entitlement, because a
-  non-consumable there unlocks forever. The Still server times it out. The Apple app's own ownership
-  scans (StoreKit current entitlements, the RevenueCat entitlement read, the free-period restore)
-  must recognize the trial product and treat it as a 30-day right, never as lifetime.
-- Restore brings back an unexpired trial and tells the person when an expired one ended; it never
-  restarts a trial.
+- The trial ends exactly 30 days after the server starts it, on every surface. Each client keeps
+  the end date from its token, so the trial also ends offline. On Apple the app writes the end date to
+  the App Group so the Safari extension honors it.
+- One trial per account. The server refuses a trial for an account that already holds or used a
+  trial or a paid right, and for an account linked to an Apple purchase. A person with a new email
+  could get a second trial; that is accepted for a low-priced extra.
+- Signing in on another surface brings the running trial there; signing out removes it from that
+  surface only.
+- There is no trial product in App Store Connect or RevenueCat. The Apple app's ownership scans stay
+  as today; the trial comes only from the account's server right.
+- Restore stays a store action and never starts or restores a trial; signing in brings the trial back.
 - Family Sharing is off for the trial and for both subscriptions at first. The lifetime product keeps
   its current family-shared behavior.
 - Past buyers and lifetime owners never see the trial. A subscriber never sees it either.
 - Buying any plan during the trial ends the trial right at once; the plan's right takes over with no
   gap.
 
-**Fallback if App Review refuses the free trial non-consumable:** add a "1 Month" free introductory
-offer to the yearly and monthly subscriptions in App Store Connect, change the Apple paywall to say
-what is charged after the month, and keep lifetime with no trial on Apple. This converts better per
-trial but pushes people to a subscription instead of lifetime, and it charges people who forget, so it
-is the second choice. The server and clients handle both shapes, so only store setup and copy change.
+**App Review fallback.** Guideline 5.1.1(v) says an app must not require an account for features
+that are not account-based; Apple rejected Mac 1.0 for requiring sign-in before a purchase. The trial
+here is a free, account-based right that works across devices, which is the reason given in the
+review notes. If App Review still refuses it, keep sign-in for the trial everywhere else and, on Apple
+only, add a "1 Month" free introductory offer to the yearly and monthly subscriptions that needs no
+account. The server and clients handle both shapes.
 
 ### 2. Day 31 and the notices before it
 
@@ -200,11 +200,12 @@ change:
    getting `still-pro-v3` tokens for lifetime rights only; an account that holds only a trial or a
    subscription gets no Pro token on an old client (that client also never sold it).
 4. **Products.** Widen the product checks to `still_pro_monthly`, `still_pro_yearly` (one Apple
-   subscription group) and `still_pro_trial_30d`, plus the web recurring prices. Each new product is
+   subscription group), plus the web recurring prices. The trial has no store product; it is a server right
+   (`trial`) on the account. Each new product is
    added to `config/protected-purchases.json` in the same change, mapped onto the existing Still Pro
    benefit.
 5. **Apple.** Verification accepts auto-renewable subscriptions (expiry from the signed transaction)
-   and the free trial (price zero allowed only for that product). Subscription refunds are recorded
+. Subscription refunds are recorded
    per transaction, so a refunded renewal ends that period and does not block the subscription
    forever (lifetime keeps today's rule). Upgrades between monthly and yearly follow Apple's
    `isUpgraded` flag. During Apple's billing grace period access continues; during billing retry
@@ -334,16 +335,15 @@ gate passing. No sales, download or conversion numbers go in any of them.
 6. **Shared UI.** Still Pro screen with plans and trial, popup cards, locked controls,
    trial bar, day-27 and day-31 states, all strings in `packages/core/src/ui/strings.ts`, prices from
    the store or server. Fixes #650 for the shared paths.
-7. **Apple apps.** StoreKit products (two subscriptions, the free trial), end-of-setup step, Manage
-   Subscriptions, Restore, Safari handoff. Before submission, ask App Review (submission notes or the
-   App Review contact form) whether the free trial non-consumable is acceptable beside subscriptions;
-   switch to the fallback if not.
+7. **Apple apps.** StoreKit products (two subscriptions), the trial sign-in with no skip link,
+   end-of-setup step, Manage Subscriptions, Restore, Safari handoff. Explain the account-based trial in
+   the review notes; switch to the App Review fallback if it is refused.
 8. **Chrome and Firefox.** First-run offer, Settings panel, popup, checkout modes, sign-in before
    trial or purchase.
 9. **Analytics and experiments.** Events above with the ADR 0004 note, privacy policy and store
    declarations; PostHog flags and experiments E1 and E2 (configured only through the PostHog job).
 10. **Store and payment setup (owner says yes in chat for each).** App Store Connect subscription
-    group, two subscriptions and the trial purchase; Stripe recurring prices; RevenueCat products and
+    group and two subscriptions; Stripe recurring prices; RevenueCat products and
     offering. Each through the agent jobs with the customer-protection check, and each new product
     appended to `config/protected-purchases.json` first.
 11. **Release.** New versions added to the production sales list before any store release; release
@@ -353,13 +353,13 @@ gate passing. No sales, download or conversion numbers go in any of them.
 
 | Risk | Mitigation |
 |---|---|
-| App Review rejects the free trial purchase beside subscriptions | Ask first; fallback to a 1-month introductory offer is designed in. |
+| App Review rejects the required sign-in before the Apple trial (5.1.1(v)) | Review notes explain the trial is a free, account-based right on every device; purchases still skip sign-in; fallback to a 1-month introductory offer on Apple is designed in. |
 | A subscription change touches a lifetime right | Database constraint and trigger, union access read, customer-protection tests. |
 | Old app versions refuse all sales when the policy changes | Per-version offer bodies; the gate parses every shipped grammar first. |
 | A webhook arrives late or twice | Idempotent handlers keyed by provider event; expiry only moves to the provider's stated date. |
 | Old clients mishandle new tokens | Old grammar kept byte-identical; new grammar only for new versions; trial-only accounts get no old-grammar token. |
 | A refunded subscription renewal blocks the subscription | Per-transaction refunds for subscriptions; lifetime refund rule unchanged. |
-| Trial abuse with new emails or Apple IDs | Accepted for a low-priced extra; one trial per account and Apple ID. |
+| Trial abuse with new emails | Accepted for a low-priced extra; one trial per account. |
 | Paywall reads as pushy | Equal-size Not now, no countdowns, billed price shown plainly, nothing charged when a trial ends. |
 
 ## Open questions for the owner
@@ -408,3 +408,10 @@ gate passing. No sales, download or conversion numbers go in any of them.
   captions, restore and error lines, and the purchase page lede (“Free for 30 days. Then monthly,
   yearly or lifetime.”). Placeholder consent cards in the design fixtures are shown as the shipped
   “Share usage data” switch, on by default (ADR 0004); no setup step asks about usage data.
+- 22 Dec 2026: owner decision: the free trial needs sign-in or sign-up on every surface and follows
+  the account to every surface. The Apple trial purchase and Apple's trial sheet are removed; the
+  trial is a server right on all surfaces. Canvas: iPhone trial sign-in (I5) has no skip link and
+  says the code also creates an account; I6 is now the code step; Mac has its own trial sign-in and
+  code (M16, M17); trial cards say "Works on every device where you're signed in." Buying on Apple
+  keeps "Buy without an account". Owner page edits to the welcome card (no Optional tag, "your
+  attention traps", centered price line) carried to the matching cards.
