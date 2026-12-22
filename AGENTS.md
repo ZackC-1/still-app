@@ -147,8 +147,8 @@ with the code that proves it whenever practical.
   `scripts/release/customer-protection.test.mjs` fail if one is. No job or agent may delete, archive, rename, remap or
   unmap a product, price or entitlement that a past purchase depends on, or take away an access
   right. A subscription or trial never replaces, shortens or downgrades a lifetime right, its expiry
-  removes only the subscription or trial right, and nobody who owns lifetime is sold a
-  subscription. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and
+  removes only the subscription or trial right, Still never offers a trial or subscription to
+  anyone it knows owns lifetime, and the server refuses a web subscription checkout for them. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and
   is added to [`config/protected-purchases.json`](config/protected-purchases.json) in the same
   change. Payment and store jobs check every plan with `scripts/release/customer-protection.mjs`.
 - Mobile support means websites opened in Safari on iPhone and iPad. Firefox on Android is deferred

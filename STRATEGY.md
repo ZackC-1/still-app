@@ -62,12 +62,12 @@ negative reviews.
 |---|---|---|
 | Free blocking | Removes YouTube Shorts and Instagram/Facebook Reels; blocks the TikTok website. | None. Settings can remain local. |
 | Free settings sync | Carries Still settings across supported browsers and devices. | Optional email sign-in on the devices to sync. |
-| Still Pro (V3) | Twelve optional extras (Related videos, end-of-video suggestions, autoplay prevention, comments hiding, live chat hiding, Explore, Stories/Highlights, suggested accounts, Threads links, Facebook Stories/Videos/sidebar ads), fresh installs Off. | Purchase required after an optional 30-day trial; lifetime, yearly or monthly. One qualifying purchase covers supported surfaces via the approved Restore flow. |
+| Still Pro (V3) | Twelve optional extras (Related videos, end-of-video suggestions, autoplay prevention, comments hiding, live chat hiding, Explore, Stories/Highlights, suggested accounts, Threads links, Facebook Stories/Videos/sidebar ads), fresh installs Off. | Purchase required after an optional 30-day trial; lifetime, yearly or monthly. On Chrome and Firefox the trial and purchases need email sign-in. One qualifying purchase covers supported surfaces via the approved Restore flow. |
 
 Still 2.x shipped free to grow adoption, with both paid-tier flags disabled. The V3 direction,
 approved in [D514](docs/release/history/v3/README.md), activates paid behavior deliberately:
 a $9.99 US-base one-time lifetime Pro offer with a seven-day voluntary web refund window
-(Apple purchases follow Apple's refund process). This replaces the standing "do not enable paid
+(Apple purchases follow Apple's refund process). The trial and plans below extend this offer. This replaces the standing "do not enable paid
 behavior" guard for V3 preparation only; 2.x artifacts in review or in the stores keep their
 free behavior and must not gain paywalls through documentation or tooling commits.
 Preserve historical purchase identifiers alongside the separate V3 catalog; see

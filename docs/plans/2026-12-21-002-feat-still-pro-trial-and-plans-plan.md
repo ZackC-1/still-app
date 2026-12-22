@@ -21,11 +21,12 @@ On every supported surface, a person who installs Still:
 - sees, on day 31 without a plan, only the Pro extras switch off. Free blocking keeps working.
 
 Everyone who already bought Still Pro, or the 1.x paid tier that restores as Still Pro, keeps lifetime
-access to every Pro feature, including features added later, and is never shown a trial or a
-subscription.
+access to every Pro feature, including features added later. Once Still knows a person owns lifetime
+(on the device or on the account), it never shows them a trial or a subscription, and the server
+refuses a web subscription checkout for them.
 
 The goal is Still Pro purchases, chiefly lifetime. Monthly and yearly exist to make lifetime the
-obvious deal. Experiments measure what helps, using early-funnel metrics because sales volume is small.
+obvious deal. Experiments measure what helps, using early-funnel metrics so results arrive sooner.
 
 ## Owner decisions (21 Dec 2026, chat)
 
@@ -53,9 +54,8 @@ obvious deal. Experiments measure what helps, using early-funnel metrics because
 - A private read-only audit of the purchase path (kept outside the public repository) lists where the
   server and clients assume a single one-time lifetime product. Its findings that this plan acts on
   are summarized under "What the server assumes today".
-- Mockups for owner review: the Design canvas "Still Pro offer: trial and plans"
-  (https://claude.ai/artifact/PLbnKy6vc21nL2G6HCbHtF), built from the Still design system and the
-  8 Dec purchase flow board.
+- Mockups for owner review: the private Design canvas "Still Pro offer: trial and plans", built from
+  the Still design system and the 8 Dec purchase flow board.
 - Issue #650: on iPhone and iPad, tapping a locked Still Pro row should open the Still Pro screen.
 
 ### Store and payment rules read from the source (21 Dec 2026)
@@ -88,7 +88,20 @@ today would charge and grant nothing:
   RevenueCat handling accepts only one-time purchases with revenue above zero;
 - web checkout creates only `mode: payment` sessions for one fixed price and amount, and the
   checkout configuration fingerprint includes that amount;
-- every right signs the full Still Pro benefit list for a 30-day token;
+- every right signs the full Still Pro benefit list for a 30-day token, and every client (and the
+  issuer) refuses a token whose end is not exactly 30 days after its verification time
+  (`packages/core/src/entitlement/access-proof.ts`, `access-policy.ts`, `native/bridge.ts`,
+  `AccessProof.swift`, `AppleRightBinding.swift`, `access-issuer.ts`);
+- Apple rights are keyed by the original transaction id and a refunded transaction can never be
+  restored; for a subscription, renewals and resubscribes share that id;
+- web checkout uses Stripe Managed Payments and imports each receipt into RevenueCat
+  (`managed-checkout.ts`), with a fixed amount compiled in;
+- the browser price label (`ext-chromium/lib/still-pro-price.ts`), the native bridge's accepted
+  package (`$rc_lifetime` in `native/bridge.ts`), the sales offers list (`SALES_OFFERS`,
+  `ProductPolicy.swift`) and the analytics `product` values (`events.ts`) all assume the one
+  lifetime product;
+- `config/protected-purchases.json` and `customer-protection.mjs` accept only benefits with term
+  `lifetime`;
 - shipped clients accept only the offer id `still-pro-v3` compiled into them, so a production sales
   body that names a new offer can make shipped clients refuse all sales.
 
@@ -108,7 +121,7 @@ lifetime is preselected.
 | Surface | How the trial starts | Why |
 |---|---|---|
 | iPhone, iPad and Mac apps | A free non-consumable in-app purchase, "Still Pro 30-day Trial" (`still_pro_trial_30d`, price Free). The app shows the length, what ends and the later prices before Apple's sheet. | The only trial pattern 3.1.1 approves for an unlock that is not a subscription. No account and no payment needed. The Apple ID carries it, so it survives reinstall and reaches the person's other Apple devices through Restore, and it cannot be started twice on one Apple ID. |
-| Safari extension (iPhone, iPad, Mac) | Its card opens the Still app on the Still Pro screen. | Extensions may not include purchases or marketing (4.4). Same handoff as today. |
+| Safari extension (iPhone, iPad, Mac) | Its card opens the Still app on the Still Pro screen. It reads access from the App Group as today, and must itself honor the end date of a trial or subscription right while offline. | Extensions may not include purchases or marketing (4.4). Same handoff as today. |
 | Chrome and Firefox | A server-issued trial right on the person's Still account. Signed out, Try free opens the existing email-code sign-in first. | Purchases there already need an account. A trial kept only in browser storage could be reset by reinstalling, and the server must stay the authority. Stripe's no-card trial would tie the trial to a subscription plan and create a Stripe subscription per trial, so it is not used. |
 
 Rules for every surface:
@@ -121,7 +134,13 @@ Rules for every surface:
   ADR 0005 link step), that account counts as having used its trial. A person with a new Apple ID and
   a new email could get a second trial; that is accepted for a low-priced extra.
 - In RevenueCat the trial product is **not** attached to the Still Pro entitlement, because a
-  non-consumable there unlocks forever. The Still server times it out.
+  non-consumable there unlocks forever. The Still server times it out. The Apple app's own ownership
+  scans (StoreKit current entitlements, the RevenueCat entitlement read, the free-period restore)
+  must recognize the trial product and treat it as a 30-day right, never as lifetime.
+- Restore brings back an unexpired trial and tells the person when an expired one ended; it never
+  restarts a trial.
+- Family Sharing is off for the trial and for both subscriptions at first. The lifetime product keeps
+  its current family-shared behavior.
 - Past buyers and lifetime owners never see the trial. A subscriber never sees it either.
 - Buying any plan during the trial ends the trial right at once; the plan's right takes over with no
   gap.
@@ -171,32 +190,53 @@ change:
    lifetime right, as today.
 2. **Expiry removes only its own right.** Access is the union of current rights. An expired
    subscription or trial right is ignored; it never revokes, edits or hides a lifetime right.
-3. **Tokens.** The issuer signs the same Still Pro benefits for every term (one entitlement), with the
-   token ending at the earlier of 30 days and the right's expiry.
+3. **Tokens.** Clients today refuse any token that does not end exactly 30 days after verification,
+   so the plan does not change the existing token. It adds a versioned token grammar that only new
+   clients understand, with the end at the earlier of 30 days and the right's expiry. Old clients keep
+   getting `still-pro-v3` tokens for lifetime rights only; an account that holds only a trial or a
+   subscription gets no Pro token on an old client (that client also never sold it).
 4. **Products.** Widen the product checks to `still_pro_monthly`, `still_pro_yearly` (one Apple
    subscription group) and `still_pro_trial_30d`, plus the web recurring prices. Each new product is
    added to `config/protected-purchases.json` in the same change, mapped onto the existing Still Pro
    benefit.
 5. **Apple.** Verification accepts auto-renewable subscriptions (expiry from the signed transaction)
-   and the free trial (price zero allowed only for that product). RevenueCat webhooks for renewal,
-   expiry, cancellation and billing problems update only the matching subscription right's expiry.
-6. **Stripe.** Web checkout creates `mode: subscription` sessions for the recurring prices and keeps
-   `mode: payment` for lifetime. Webhooks extend a subscription right on each paid invoice and end it
-   when the subscription ends. Account Settings links to the Stripe Customer Portal to cancel. The
-   server refuses a subscription checkout for an account with a lifetime right, and stops an active
-   web subscription's renewal when that account buys lifetime.
+   and the free trial (price zero allowed only for that product). Subscription refunds are recorded
+   per transaction, so a refunded renewal ends that period and does not block the subscription
+   forever (lifetime keeps today's rule). Upgrades between monthly and yearly follow Apple's
+   `isUpgraded` flag. During Apple's billing grace period access continues; during billing retry
+   without grace it ends at the stated expiry. RevenueCat webhooks for renewal, expiry, cancellation
+   and billing problems update only the matching subscription right's expiry.
+6. **Web (Chrome and Firefox).** Checkout today uses Stripe Managed Payments and imports receipts into
+   RevenueCat. First confirm from Stripe's documentation that Managed Payments supports subscriptions
+   and a cancel page for the customer; if it does, keep one authority (the existing Managed Payments
+   and RevenueCat path) and add `mode: subscription` sessions for the recurring prices beside
+   `mode: payment` for lifetime. If it does not, decide with the owner before building a second path.
+   Either way: a subscription right is extended on each paid period and ended when the subscription
+   ends; Settings links to the cancel page; the server refuses a subscription checkout for an account
+   with a lifetime right and stops an active web renewal when that account buys lifetime. The
+   seven-day voluntary web refund window applies to a subscription's first payment.
 7. **Shipped clients keep working.** Clients up to the current version accept only offer
    `still-pro-v3`. The sales policy serves each client version the offer body it understands: old
    versions keep the lifetime-only `still-pro-v3` body; versions that ship this work get
    `still-pro-v4` (lifetime, yearly, monthly and trial). The purchase safety gate checks that every
    shipped client's policy grammar parses what production will serve before any policy change.
 8. **One trial per person**, recorded on the server (browser trials, and Apple trials once linked).
+   Account deletion removes the trial record with the account, so a deleted and recreated account can
+   try again; keeping a record after deletion would need a privacy-policy change and is not proposed.
+   `export-user-data` includes trial and subscription rights.
+9. **Customer protection for new terms.** Extend `config/protected-purchases.json` to a schema that
+   gives each item its own term (`lifetime`, `subscription`, `trial`), and extend
+   `customer-protection.mjs` and its tests so subscription and trial products can be registered
+   without being recorded as lifetime, while every lifetime rule stays as strict as today.
+10. **Client constants.** Replace the compiled price, the `$rc_lifetime`-only package check, the
+    single sales offer and the analytics `product` values with versioned, server- or store-supplied
+    values in the new clients.
 
 ### 5. Where the offer appears
 
 | Place | Apple apps (iPhone, iPad, Mac) | Safari extension | Chrome and Firefox |
 |---|---|---|---|
-| End of setup | Last step: "Want even fewer distractions?", Try Still Pro free and an equal-size Not now. Shown once. | n/a | First-run page ends with the same offer beside "You're all set". |
+| End of setup | Last step: “Want even fewer distractions?”, Try Still Pro free and an equal-size Not now. Shown once. | n/a | First-run page ends with the same offer beside “You’re all set”. |
 | Popup | n/a | A Still Pro card that opens the app | A Still Pro card: Try free, or the trial bar, or the day-27 and day-31 states |
 | Settings | Still Pro screen (plans, trial, Restore) | n/a | Still Pro panel on the Settings page; signed out, buttons say "Sign in to…" |
 | Locked Pro control | Tap opens a short sheet: Try free for 30 days, See plans, Not now (fixes #650) | Same sheet; opens the app | Same sheet inside the popup and Settings |
@@ -225,15 +265,15 @@ better spent on the places above, where the person is already looking at Still.
 ### 7. Experiments
 
 Run one experiment at a time, only on devices with usage sharing on, using PostHog feature flags and
-experiments. Primary metrics are early in the funnel because purchases are few; purchases and
-lifetime share are secondary. Claude reports a result only when PostHog shows it as significant and
+experiments. Primary metrics are early in the funnel so results arrive sooner; purchases and lifetime
+share are secondary. Every variant keeps lifetime preselected and marked as the recommended plan. Claude reports a result only when PostHog shows it as significant and
 the planned sample is reached; otherwise "no winner yet".
 
 | Order | Experiment | Variants | Primary metric | Guardrail |
 |---|---|---|---|---|
 | E1 | End-of-setup offer | Shown (default) vs not shown (20% holdout) | New installs that start a trial within 7 days | Safari extension or browser extension still active on day 7 |
 | E2 | Paywall emphasis | Trial first (default) vs lifetime first (Get lifetime as the main button, trial as a link) | Paywall views that start a trial or a checkout | Share of purchases that are lifetime |
-| E3 | Plan order | Lifetime first vs monthly first | Checkouts started that are lifetime | Paywall closes |
+| E3 | Plan order | Lifetime first vs monthly first (lifetime stays preselected and marked Best value in both) | Checkouts started that are lifetime | Paywall closes |
 
 The flag call sends only the existing analytics identity and the flag key; no page, video or search.
 This needs the same ADR 0004 privacy note and store declaration check as new events.
@@ -273,9 +313,11 @@ gate passing. No sales, download or conversion numbers go in any of them.
 1. **Product rules and plan** (this branch). Files: `AGENTS.md`, `STRATEGY.md`, `CONCEPTS.md`,
    `docs/PRODUCT.md`, this plan. Verification: docs review; no code changes.
 2. **Terms and expiry in the database.** Migration adding `term` and `expires_at`, the lifetime
-   constraint and trigger, the union access read, issuer token expiry. Tests: every existing row is
+   constraint and trigger, the union access read, the versioned token grammar (old grammar
+   unchanged), and the per-item term in the customer-protection registry. Tests: every existing row is
    lifetime; a lifetime row cannot gain an expiry or change term; an expired subscription leaves a
-   lifetime right active; token ends at the earlier date. Extend `customer-protection.test.mjs`.
+   lifetime right active; old clients get byte-identical lifetime tokens and none for trial-only
+   accounts; new tokens end at the earlier date. Extend `customer-protection.test.mjs`.
 3. **Trials on the server.** Browser trial issue on the account, one per person; Apple free trial
    verification with expiry; trial ended on purchase. Tests for reuse refusals and day-31 expiry.
 4. **Subscriptions on the server.** Apple auto-renewable verification and RevenueCat subscription
@@ -310,6 +352,8 @@ gate passing. No sales, download or conversion numbers go in any of them.
 | A subscription change touches a lifetime right | Database constraint and trigger, union access read, customer-protection tests. |
 | Old app versions refuse all sales when the policy changes | Per-version offer bodies; the gate parses every shipped grammar first. |
 | A webhook arrives late or twice | Idempotent handlers keyed by provider event; expiry only moves to the provider's stated date. |
+| Old clients mishandle new tokens | Old grammar kept byte-identical; new grammar only for new versions; trial-only accounts get no old-grammar token. |
+| A refunded subscription renewal blocks the subscription | Per-transaction refunds for subscriptions; lifetime refund rule unchanged. |
 | Trial abuse with new emails or Apple IDs | Accepted for a low-priced extra; one trial per account and Apple ID. |
 | Paywall reads as pushy | Equal-size Not now, no countdowns, billed price shown plainly, nothing charged when a trial ends. |
 
@@ -322,5 +366,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
 
 ## Status and verification
 
-- 21 Dec 2026: product rules updated; this plan drafted; mockup canvas created and waiting for the
-  owner's comments. No code, store, payment or production change made.
+- 21 Dec 2026: product rules updated; this plan drafted and reviewed once independently against the
+  code (token grammar, Apple refund keying, protection registry terms, Managed Payments, Apple
+  ownership scans, Family Sharing, grace period, deletion and client constants added); mockup canvas
+  created and waiting for the owner's comments. No code, store, payment or production change made.

@@ -2,8 +2,8 @@
 
 > **Shipped 2.x:** All four blocking services and optional settings sync are free. Sign-in gates
 > sync only. Both paid-tier flags are disabled.
-> **V3 direction (approved, in preparation):** free core unchanged, plus an optional one-time-purchase
-> Still Pro tier — see the [V3 release record](docs/release/history/v3/README.md).
+> **V3 direction (approved, in preparation):** free core unchanged, plus an optional Still Pro tier
+> (lifetime purchase; trial and monthly and yearly plans approved 21 Dec 2026) — see the [V3 release record](docs/release/history/v3/README.md).
 
 Shared domain vocabulary for this project — entities, named processes, and status concepts with
 project-specific meaning. Seeded with core domain vocabulary, then accretes as ce-compound and
