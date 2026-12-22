@@ -26,18 +26,27 @@ public.
 | Any time, everything | Before and after any release, price, catalog, secret or portal change | `gh workflow run purchase-gate.yml --ref main` (optionally `-f surface=chrome_desktop=3.1.2`). Reads the providers with their keys and starts every Supabase rehearsal. Read the run's `purchase-gate-receipt` artifact. |
 | Chrome release | `upload` and `upload-and-submit` modes, after the sales check, before the build | Built into `release-chrome.yml` (`--surface chrome_desktop=<version>`) |
 | Firefox release | `submit` mode, after the sales check, before any AMO request | Built into `release-firefox.yml` (`--surface firefox_desktop=<version>`) |
-| Apple release | `submit` (before the submission) and `build-upload` (before the build check) | Built into `release-apple.yml` (`--surface apple=<version>`); here the Apple check runs too |
+| Apple release | `submit` (before the submission) and `build-upload` (before the build check) | Built into `release-apple.yml` in two steps: the secret-free checks with `--surface apple=<version> --apple-platforms <platforms>` (the surfaces follow the `platforms` input, as the sales check does), then `--only apple-iap --fail-skipped`, the only step with the App Store Connect key |
 | Production deploy | `production-sales-policy`, `purchase-secrets`, `purchase-functions`, `purchase-functions-sync-settings`, just before the apply step | Built into `supabase-production-deploy.yml` (see below) |
 | A laptop | Checking committed files only | `node scripts/release/purchase-gate.mjs check --offline` (no network request at all) |
 
 Options: `--surface <surface>[=<version>]` (repeatable; `chrome_desktop`, `firefox_desktop`,
-`apple_mobile_host`, `apple_macos_host`, `apple` for both Apple hosts, or `server`), `--only <check>,...`,
-`--advisory <check>` (report a failure as a warning), `--proposed-sales-body <file>`,
-`--sales-source live|proposed` with `--sales-mode on|off`, `--proposed-mappings <file>` or
-`--proposed-mappings-env <PREFIX>`, `--receipt <file>`, `--offline`.
+`apple_mobile_host`, `apple_macos_host`, `apple` for the Apple hosts, or `server`),
+`--apple-platforms both|ios|macos` (narrows `--surface apple` exactly as `release-apple.yml`'s
+`platforms` input does: `ios` is `apple_mobile_host`, `macos` is `apple_macos_host`; default `both`),
+`--only <check>,...`, `--advisory <check>` (report a failure as a warning), `--proposed-sales-body <file>`,
+`--sales-source live|proposed` with `--sales-mode on|off` (`off` only with `proposed`),
+`--live-body-advisory` (the live body's grammar result is a warning, for runs that do not change it),
+`--proposed-mappings <file>` or `--proposed-mappings-env <PREFIX>`, `--fail-skipped`,
+`--receipt <file>`, `--offline`. `purchase-gate.mjs protection --environment payments-catalog|apple-release`
+confirms, read-only with `GH_TOKEN`, that the environment is limited to `main` by a custom branch
+policy and that admins cannot bypass it (the strict check `apple-release.mjs protection` makes).
 
 A failed check exits 1 and prints `FAIL <code>` with a one-line reason. A check whose credentials are
-absent prints `SKIPPED` with the reason and does not fail the gate. Fix the cause, never the gate.
+absent prints `SKIPPED` with the reason and does not fail the gate, unless `--fail-skipped` is given
+(the jobs that exist only for a keyed check pass it). `--sales-mode off`, the emergency sales-off
+switch, turns every failure into a warning: nothing may keep sales running once the owner turns them
+off. Fix the cause, never the gate.
 
 ## What each check proves
 
@@ -48,7 +57,10 @@ Production sells and admits every version on the reviewed list (the same questio
 the 32 entries production accepts (it warns from 28). With `--sales-source proposed` it checks the
 body a production-sales-policy change is about to publish instead of the live one, so a job that is
 about to fix the live list is not blocked by it; an `off` body stops sales on purpose and is not
-checked for admission.
+checked for admission. A proposed body must enable sales and admit each `--surface` version. Only a
+body given with `--proposed-sales-body` is also compared with the reviewed list
+(`proposed-body-drops-listed`): the committed body the deploy publishes is rendered from that list
+itself, so comparing the two would always pass, and the deploy does not claim that check.
 
 | Code | Meaning | Fix |
 |---|---|---|
@@ -57,7 +69,7 @@ checked for admission.
 | `sales-off` | Live sales are off | Apply `production-sales-policy` with `policy_mode=on` |
 | `sales-list-unreadable` | The product-policy function did not answer | Retry; check the function is deployed |
 | `sales-list-over-cap` | More than 32 entries | Retire old entries (runbook retirement procedure) |
-| `proposed-body-drops-listed`, `proposed-body-sales-off`, `proposed-body-missing`, `proposed-body-unreadable` | The body about to be published would refuse a listed version, or is not a sales body | Regenerate it with `sales-admission.mjs sync` |
+| `proposed-body-drops-listed` (only with `--proposed-sales-body`), `proposed-body-sales-off`, `proposed-body-missing`, `proposed-body-unreadable` | The body about to be published would refuse a listed version, or is not a sales body | Regenerate it with `sales-admission.mjs sync` |
 
 ### `shipped-grammars`
 
@@ -69,7 +81,11 @@ How: the shipped commits are every `version.json` revision that declared the pai
 unsold revisions named in `scripts/release/sales-list.mjs`), every later commit that changed either
 grammar file, and HEAD. For each distinct revision of `packages/shared-types/src/product-policy.ts`
 the gate compiles the committed source with Node's own TypeScript stripper and parses the body with
-it. The Swift grammar (`StillKit/ProductPolicy.swift`) cannot run on a Linux runner, so the gate reads
+it in an isolated child process: an empty environment, Node's permission model with read access to
+the one compiled file only (no write, child process, worker or addon), the network globals deleted,
+every module import refused and `process.getBuiltinModule` withdrawn. Old code from git never runs
+in the gate's own process or sees its variables, and every step that runs this check holds no
+secret. The Swift grammar (`StillKit/ProductPolicy.swift`) cannot run on a Linux runner, so the gate reads
 its closed sets (schema, limits, environments, surfaces, channels, offers, sales fields) at the same
 commit and refuses when they differ from the TypeScript twin's. That is faithful because both
 implementations are pinned to identical verdicts by the shared vectors in
@@ -80,6 +96,10 @@ compiles the same TypeScript file.
 | Code | Meaning | Fix |
 |---|---|---|
 | `shipped-grammar-refuses` | Clients built at the named commit refuse the body | Do not publish it. A new offer must first ship in every client and stay out of production until old versions are retired |
+
+The live body's result is advisory (a warning) when the run is about to replace it
+(`--sales-source proposed`) or does not change it (`--live-body-advisory`, the deploy's purchase
+operations): a broken live body must never block its own repair or an unrelated fix.
 | `swift-grammar-drift` | Swift and TypeScript closed sets differ at a commit | Fix the twin and its vectors |
 | `grammar-unreadable`, `swift-grammar-unreadable` | A grammar file is missing or cannot be read | Investigate before any sales change |
 
@@ -89,17 +109,34 @@ The customer-protection coverage check (`customer-protection.mjs coverage`): eve
 and apps recognise is in `config/protected-purchases.json`. With proposed values it also dry-runs the
 production server's own parsers (`parseAccessProductMappings`, `parseAppleProducts`,
 `readManagedCheckoutBindings`) under Deno through `scripts/release/purchase-gate-parsers.ts`, with
-placeholder credentials that only satisfy their shape, and checks that every registered RevenueCat
-product, the configured Stripe price and every retired Stripe price is still mapped. One bad,
-duplicate or over-cap entry makes the server reject the whole mapping, which turns web checkout off
-for everyone and can block past buyers' access renewals.
+placeholder credentials that only satisfy their shape (Deno runs with no permission and receives only
+the values, on stdin), and checks that every registered RevenueCat product is still mapped once on
+every store its registry item lists (`still_sync` and `still_pro_v3` on `app_store` and on
+`mac_app_store`, `still_sync_web` on `rc_billing`) and that the configured Stripe price is mapped.
+One bad, duplicate or over-cap entry makes the server reject the whole mapping, which turns web
+checkout off for everyone and can block past buyers' access renewals.
+
+The mapping may change on its own (a mapping-only rotation passes). A changed `STRIPE_PRICE_ID` or
+`STRIPE_PRODUCT_ID` needs the mapping and both IDs in the same proposal, because the server binds the
+mapping's Stripe entry to the price and a value not proposed cannot be read.
+
+Retired Stripe prices are not required in the mapping for now. The production parsers accept exactly
+one Stripe price (`stripeMappingsBoundTo`), so a mapping that kept a retired price could never be
+deployed; the `revenuecat` check keeps retired prices protected by requiring each to stay attached to
+its entitlement. The multi-price server change (branch `claude/server-multi-price`) re-adds the
+mapping requirement together with server support.
+
+The proposed product IDs are compared with RevenueCat's by the `revenuecat` check in a run that has
+both the proposal and `REVENUECAT_CATALOG_KEY` (`revenuecat-mapping-id-changed`); the deploy holds no
+RevenueCat key, so run the gate with `--proposed-mappings <file>` and the key before staging a new
+mapping.
 
 | Code | Meaning |
 |---|---|
 | `coverage-missing` | Code recognises a product the registry does not protect |
 | `mapping-parse-refused`, `apple-products-refused`, `checkout-bindings-refused` | The server would reject the proposed values |
 | `mapping-missing-protected-product` | A product a past buyer owns would no longer grant access |
-| `mapping-pair-incomplete` | The mapping, `STRIPE_PRICE_ID` and `STRIPE_PRODUCT_ID` must change together |
+| `mapping-pair-incomplete` | A changed price or product was proposed without the mapping and both IDs |
 | `mapping-dry-run-unavailable` | Deno is missing, so the proposed values cannot be shown to parse |
 
 ### `stripe` (needs `STRIPE_CATALOG_KEY`)
@@ -121,12 +158,14 @@ Codes: `stripe-price-missing`, `stripe-price-inactive`, `stripe-product-mismatch
 Read-only, with a v2 secret key holding `project_configuration:projects:read` and
 `project_configuration:entitlements:read`: every registered RevenueCat product, the configured Stripe
 price and every retired Stripe price is attached to its benefit's entitlement, and the entitlement is
-active. The project is `REVENUECAT_PROJECT_ID` when set, otherwise the key's only project. Endpoints:
+active. With proposed mapping values in the same run, each entry's `product_id` must be the RevenueCat
+product with that store identifier (and app, when RevenueCat names one). The project is
+`REVENUECAT_PROJECT_ID` when set, otherwise the key's only project. Endpoints:
 [List projects](https://www.revenuecat.com/docs/api-v2/project) (`GET /v2/projects`),
 [List entitlements and Get products attached to an entitlement](https://www.revenuecat.com/docs/api-v2/entitlement)
 (`GET /v2/projects/{project_id}/entitlements`,
 `GET /v2/projects/{project_id}/entitlements/{entitlement_id}/products`), following `next_page`.
-Codes: `revenuecat-product-detached`, `revenuecat-entitlement-missing`,
+Codes: `revenuecat-product-detached`, `revenuecat-mapping-id-changed`, `revenuecat-entitlement-missing`,
 `revenuecat-entitlement-archived`, `revenuecat-project-ambiguous`, `revenuecat-config-missing`,
 `revenuecat-unreadable`.
 
@@ -147,7 +186,8 @@ the route is deployed and refuses anonymous callers. It writes nothing: the plat
 request before the function runs, and the function itself refuses an unauthenticated caller before
 any read or write. It does not prove the checkout configuration is complete (an unconfigured route
 also answers 401 to an anonymous caller; it answers 502 only to a signed-in one). Codes:
-`checkout-probe-unexpected`, `checkout-probe-unreachable`, `checkout-route-unconfigured`.
+`checkout-probe-unexpected`, `checkout-probe-unreachable`, `checkout-route-unconfigured`. The
+production deploy runs it as advisory: a Supabase outage must not block a repair or the off switch.
 
 ## What is skipped without keys
 
@@ -158,28 +198,44 @@ also answers 401 to an anonymous caller; it answers 502 only to a signed-in one)
 | `apple-iap` | `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` | `apple-release` environment |
 | `access-mappings` dry run | proposed values (file or `PROD_*` staged secrets) and Deno | the deploy's purchase operations |
 
-The release workflows hold no Stripe or RevenueCat key, so those checks report `SKIPPED` there; run
-`purchase-gate.yml` for them. Create `payments-catalog` limited to `main` before adding its secrets
+The release workflows hold no Stripe or RevenueCat key, so those checks are not run there; run
+`purchase-gate.yml` for them. Its `providers` and `apple` jobs exist only for the keyed checks, so
+they pass `--fail-skipped`: a missing key fails the job instead of reporting a pass. Create `payments-catalog` with a custom deployment branch policy that lists only `main` and admin
+bypass off, before adding its secrets
 (the owner adds them with `gh secret set --env payments-catalog`; agents never type keys).
 
 ## In the production deploy
 
-The apply job runs the gate after the freshness check and immediately before the apply step:
+The apply job runs the gate after the freshness check and immediately before the apply step, in two
+steps:
 
-- `production-sales-policy`: `--surface server --sales-source proposed --sales-mode <policy_mode>`. The
-  body being published must admit every listed version and parse on every shipped client.
-- `purchase-secrets`, `purchase-functions`, `purchase-functions-sync-settings`:
-  `--surface server --advisory sales-list --proposed-mappings-env PROD_`. The gate step receives only
-  the staged mapping and product identifiers (never a key, token or database URL) and dry-runs the
-  server parsers of the commit being deployed against them. For the functions operations that proves
-  the new parsers still accept the values the last rotation staged; when those are not held, the dry
-  run is skipped and said so. The live sales list is advisory here because these operations do not
-  change it, and a broken list must not block the fix of something else.
+1. **No secret** (the step runs every shipped grammar from git):
+   - `production-sales-policy`: `--only sales-list,shipped-grammars,access-mappings,checkout-probe
+     --surface server --sales-source proposed --sales-mode <policy_mode> --advisory checkout-probe`. The
+     committed body being published must enable sales and parse on every shipped client. The live
+     body is advisory, so a broken live body never blocks its repair. With `policy_mode=off` (the
+     emergency switch) every failure is a warning, so an off run always passes.
+   - `purchase-secrets`, `purchase-functions`, `purchase-functions-sync-settings`: `--only
+     sales-list,shipped-grammars,checkout-probe --surface server --advisory sales-list --advisory
+     checkout-probe --live-body-advisory`. These operations do not change the sales list or the live
+     body, so neither may block them; the committed bodies must still parse on every shipped client.
+2. **The staged values only** (`purchase-secrets` and the functions operations): `--only
+   access-mappings --surface server --proposed-mappings-env PROD_`. The step receives only the staged
+   mapping and product identifiers (never a key, token or database URL) and dry-runs the server
+   parsers of the commit being deployed against them. For the functions operations that proves the
+   new parsers still accept the values the last rotation staged; when those are not held, the dry
+   run is skipped and said so.
+
+The checkout probe is advisory in both, because a Supabase outage must not block a repair or the off
+switch. `proposed-body-drops-listed` is not claimed here (see `sales-list`).
 
 ## The workflow
 
 `purchase-gate.yml` (manual or `workflow_call`, main only): `gate` (no environment, no secret),
-`providers` (`payments-catalog`), `apple` (`apple-release`, the key reaches one read-only step),
+`providers` (`payments-catalog`), `apple` (`apple-release`, the key reaches one read-only step). Each
+keyed job first runs `purchase-gate.mjs protection` with the run token (read-only) and stops unless
+its environment is main-only by a custom branch policy with no admin bypass, then runs its checks with
+`--fail-skipped`. Then
 `rehearsals` (starts every `supabase-*-rehearsal.yml` on main with the run token, whatever files
 changed; each accepts `workflow_dispatch` and does exactly what it does on a pull request), and an
 always-run `receipt` job that combines every part into the `purchase-gate-receipt` artifact.
@@ -190,20 +246,31 @@ always-run `receipt` job that combines every part into the `purchase-gate-receip
 `posthog-config` environment with `POSTHOG_AGENT_KEY` (a personal key with Query Read). It sends
 HogQL to PostHog project 624923 ([query API](https://posthog.com/docs/api/queries):
 `POST /api/projects/624923/query/`) and counts devices (`properties.$device_id`) for the last 72 hours
-by surface and `app_version`:
+by surface, `app_version` and channel: `apple` for `app_store` and `mac_app_store` purchases, `web`
+for web checkout (`purchase_origin` `web` or `account`), judged apart so a failure on one channel is
+not hidden by the other:
 
 | Check | Alarms when | Likely cause |
 |---|---|---|
-| `not-allowed` | Any device gets `purchase_failed` with reason `not_allowed` | A version missing from the production sales list, or sales off |
-| `failure-rate` | At least 5 devices started and 2 failed, and the failure share is at least twice the same surface's previous 14 days and 25 points above it (or half, with no baseline) | A price, catalog, secret or portal change |
+| `not-allowed` | `purchase_failed` with reason `not_allowed` on a version the reviewed sales list (`PRODUCTION_SALES_BUILDS`) admits, from at least 2 devices and at least a fifth of that version's starting devices on that channel | The live sales list differs from the reviewed one, or sales are off |
+| `failure-rate` | At least 5 devices started and 2 failed, and the failure share is at least twice the same surface and channel's previous 14 days and 25 points above it (or half, with no baseline) | A price, catalog, secret or portal change |
 | `no-outcome` | At least 3 devices, and half of those that started more than 2 hours ago, have no completed, cancelled, failed, pending or checkout-returned event | A hung purchase or a lost result |
 
-On an alarm it opens or updates the single open issue titled **Purchase watch alert** and the run
-fails; when every check is clear it closes the issue. The issue and the log name only the check, the
-surface and the version, and link the run; read the numbers in PostHog. Surface and version strings
-come from analytics events anyone could send, so anything outside the closed surface list or the
-version shape is printed as "unrecognised". Without the key the run prints a warning and changes
-nothing.
+A `not_allowed` refusal of a version the list does not admit (a test build, a retired version) is
+expected: the log names it and nothing alarms. The release tests already refuse a version that is not
+on the list, so a listed version refused is the signal that matters.
+
+On an alarm it opens or updates the single open issue titled **Purchase watch alert** that the
+workflow's bot (`app/github-actions`) opened, and the run fails; when every check is clear it closes
+that issue. An issue with the same title opened by anyone else is ignored, never edited or closed.
+The issue and the log name only the check, the surface, the version and the channel, and link the
+run; read the numbers in PostHog. Without the key a scheduled run fails (the watch would otherwise be
+off without anyone noticing) and a manual run prints a warning and changes nothing.
+
+The PostHog project key ships inside every client, so anyone can send purchase events, including
+forged `purchase_failed` ones. The watch is a prompt to look, never proof: nothing acts on it
+automatically, every alarm needs several devices, and surface, version and channel strings outside
+the closed sets or the version shape are printed as "unrecognised".
 
 Follow-up, not built: a write-free database summary (recovery-required rights, open checkouts
 stranded by a configuration change, webhook failures) needs a migration with a read-only view and is
