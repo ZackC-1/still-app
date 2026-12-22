@@ -307,3 +307,14 @@ Deno.test("the webhook verifies a Session against the operation's recorded Price
   assertEquals((await handleProductionStripeWebhook(await request(event("charge.refunded")),ok.deps)).status,200);
   assertEquals(ok.state.row.status,"refunded");
 });
+
+Deno.test("a Session for a checkout closed as never started is never acknowledged, so a payment is not dropped", async () => {
+  for (const type of ["checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.expired"]) {
+    const s=setup(); Object.assign(s.state.row,{ status:"closed_unpaid",stripe_session_id:null,paid_at:null });
+    assertEquals((await handleProductionStripeWebhook(await request(event(type)),s.deps)).status,502,type);
+    assertEquals([s.state.mutations,s.state.imports,s.state.recoveries],[[],0,0],type);
+  }
+  // A checkout closed unpaid with its own Session is still acknowledged as before.
+  const bound=setup(); Object.assign(bound.state.row,{ status:"closed_unpaid",paid_at:null });
+  assertEquals((await handleProductionStripeWebhook(await request(event("checkout.session.expired")),bound.deps)).status,200);
+});

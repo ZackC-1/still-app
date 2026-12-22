@@ -168,6 +168,12 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     const checkout = deps.checkout;
     const operation = await checkout.operations.read(operationId, holder);
     if (!scoped(operation, operationId, holder, checkout, hint.id,checkout.environment)) return reply(502);
+    if (operation.status === "closed_unpaid" && operation.stripe_session_id === null) {
+      // Closed because Stripe proved no Session existed for this claim. A Still-owned Session naming it
+      // means that proof was wrong: never acknowledge it, so Stripe keeps retrying and an operator sees it.
+      console.error("stripe webhook received a Session for a checkout closed as never started", { event: event.id, type: event.type });
+      return reply(502);
+    }
     if (operation.status === "refunded" || operation.status === "closed_unpaid") return reply(200);
     // Verified against the Price recorded on this operation, not the currently active Price.
     const identity = checkoutIdentity(operation);
