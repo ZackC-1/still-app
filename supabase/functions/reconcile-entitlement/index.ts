@@ -7,7 +7,7 @@ import { PgAppleAccessStore } from "../_shared/apple-access-store.ts";
 import { createAppleAccessVerifier } from "../_shared/apple-access.ts";
 import { VerifiedAppleAccountRefresher } from "../_shared/apple-account-access.ts";
 import { PgAccessRightStore } from "../_shared/pg-access-store.ts";
-import { HttpRevenueCatAccessClient, parseAccessProductMappings, stripeMappingsBoundTo } from "../_shared/revenuecat-access.ts";
+import { HttpRevenueCatAccessClient, readAccessProductMappings } from "../_shared/revenuecat-access.ts";
 
 // Entrypoint (config.toml: verify_jwt=true). The platform verifies the JWT; the handler verifies it
 // again and derives the subject only from it. Writes via the narrow entitlement-writer role.
@@ -29,8 +29,9 @@ const signer = await createAccessSigner({
   privateKeyPkcs8Base64: Deno.env.get("ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64"),
   publicKeyHex: Deno.env.get("ACCESS_PROOF_PUBLIC_KEY_HEX"),
 });
-const products = stripeMappingsBoundTo(parseAccessProductMappings(Deno.env.get("ACCESS_PROVIDER_PRODUCTS_JSON") ?? ""),
-  Deno.env.get("STRIPE_PRICE_ID") ?? "");
+// Buyers of the active Stripe price and of every retired one stay recognised (STRIPE_RETIRED_PRICE_IDS).
+const products = readAccessProductMappings(Deno.env.get("ACCESS_PROVIDER_PRODUCTS_JSON") ?? "",
+  Deno.env.get("STRIPE_PRICE_ID") ?? "", Deno.env.get("STRIPE_RETIRED_PRICE_IDS") ?? "");
 const project = Deno.env.get("REVENUECAT_PROJECT_ID") ?? "";
 const accessSecret = Deno.env.get("REVENUECAT_ACCESS_SECRET_API_KEY") ?? "";
 const appleVerifier = createAppleAccessVerifier({ environment: signer?.environment,

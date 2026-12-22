@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import { HttpRevenueCatAccessClient, parseAccessProductMappings, stripeMappingsBoundTo, type AccessProductMapping } from "./revenuecat-access.ts";
+import { checkAccessProductMappings, checkRetiredStripePriceIds, HttpRevenueCatAccessClient, MAX_ACCESS_PRODUCT_MAPPINGS, parseAccessProductMappings,
+  readAccessProductMappings, stripeMappingsBoundTo, type AccessProductMapping } from "./revenuecat-access.ts";
 
 const HOLDER = "11111111-1111-1111-1111-111111111111";
 const MAPPING: AccessProductMapping = { product_id: "prod-current", app_id: "app-still", store_identifier: "still_pro_v3",
@@ -529,4 +530,81 @@ Deno.test("purchases sharing an entitlement read it once; more than four distinc
   const five = spread(5), fiveCalls: Call[] = [];
   assertEquals(await read(five.items, {}, five.mappings, five.c, fiveCalls), { status: "unavailable" });
   assertEquals(fiveCalls.length, 5);
+});
+
+// ── More than one Stripe price: retired prices stay recognised forever ─────────────────────────────
+
+const ACTIVE = "price_SyntheticNew2027", RETIRED = "price_SyntheticOld2026";
+const stripeFor = (price: string, product: string) =>
+  ({ product_id: product, app_id: "rc-stripe-app", store_identifier: price, entitlement_lookup_key: "still_pro_v3", store: "stripe", benefit_product: "still_pro_v3" }) as const;
+const NEW_STRIPE = stripeFor(ACTIVE, "rc-stripe-new"), OLD_STRIPE = stripeFor(RETIRED, "rc-stripe-old");
+
+Deno.test("a refused mapping list names the exact entry and field, never a value, and is logged", () => {
+  const cases: [unknown, string][] = [
+    ["not json", "not_json"], [{}, "not_a_list"], [[], "empty"],
+    [[MAPPING, { ...MAPPING, product_id: "secret value!" }], "entry_1:product_id"],
+    [[MAPPING, MAPPING], "entry_1:duplicate_product_id"],
+    [[MAPPING, { ...NEW_STRIPE, store_identifier: "bad price!" }], "entry_1:stripe_store_identifier"],
+    [[{ ...NEW_STRIPE, extra: true }], "entry_0:stripe_keys"],
+    [[{ ...MAPPING, store: "play_store" }], "entry_0:store"],
+    [[{ ...MAPPING, entitlement_lookup_key: "still_sync" }], "entry_0:store_identifier_or_entitlement"],
+    [Array.from({ length: MAX_ACCESS_PRODUCT_MAPPINGS + 1 }, (_, i) => ({ ...MAPPING, product_id: `p${i}` })), `too_many_entries:${MAX_ACCESS_PRODUCT_MAPPINGS + 1}>${MAX_ACCESS_PRODUCT_MAPPINGS}`],
+  ];
+  for (const [value, reason] of cases) {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    assertEquals(checkAccessProductMappings(text).error, reason);
+    const logged: string[] = [];
+    assertEquals(parseAccessProductMappings(text, r => logged.push(r)), null);
+    assertEquals(logged, [reason]);
+    assert(!logged[0]!.includes("secret value"));
+  }
+});
+
+Deno.test("the mapping cap is no longer 16: one entry per price ever sold fits, up to the bound", () => {
+  const many = [MAPPING, ...Array.from({ length: MAX_ACCESS_PRODUCT_MAPPINGS - 1 }, (_, i) => stripeFor(`price_Synthetic${i}`, `rc-stripe-${i}`))];
+  assert(MAX_ACCESS_PRODUCT_MAPPINGS >= 64);
+  assertEquals(parseAccessProductMappings(JSON.stringify(many))?.length, MAX_ACCESS_PRODUCT_MAPPINGS);
+});
+
+Deno.test("retired price ids: comma list of distinct live-shaped ids that never include the active price", () => {
+  assertEquals(checkRetiredStripePriceIds("", ACTIVE).ids, []);
+  assertEquals(checkRetiredStripePriceIds(`${RETIRED}, price_Older1`, ACTIVE).ids, [RETIRED, "price_Older1"]);
+  for (const [text, reason] of [[`${RETIRED},`, "retired_1:not_a_price_id"], [`${RETIRED},${RETIRED}`, "retired_1:duplicate"],
+    [ACTIVE, "retired_0:is_the_active_price"], ["prod_Wrong", "retired_0:not_a_price_id"],
+    [Array.from({ length: 33 }, (_, i) => `price_R${i}`).join(","), "too_many_retired_prices:33>32"]] as const) {
+    assertEquals(checkRetiredStripePriceIds(text, ACTIVE).error, reason);
+  }
+});
+
+Deno.test("Stripe mappings bind to the active price and every retired price; any other price refuses with a reason", () => {
+  const both = [MAPPING, NEW_STRIPE, OLD_STRIPE];
+  assertEquals(stripeMappingsBoundTo(both, ACTIVE, [RETIRED]), both);
+  const logged: string[] = [];
+  // A mapping for a price that is neither active nor retired.
+  assertEquals(stripeMappingsBoundTo(both, ACTIVE, [], r => logged.push(r)), null);
+  // A retired price whose buyers would no longer be recognised.
+  assertEquals(stripeMappingsBoundTo([MAPPING, NEW_STRIPE], ACTIVE, [RETIRED], r => logged.push(r)), null);
+  assertEquals(stripeMappingsBoundTo([MAPPING, NEW_STRIPE, OLD_STRIPE, stripeFor(RETIRED, "rc-stripe-dup")], ACTIVE, [RETIRED], r => logged.push(r)), null);
+  assertEquals(stripeMappingsBoundTo([NEW_STRIPE, stripeFor(ACTIVE, "rc-stripe-dup")], ACTIVE, [], r => logged.push(r)), null);
+  assertEquals(logged, ["entry_2:stripe_price_not_active_or_retired", "retired_0:no_mapping", "retired_0:mapped_twice", "active_price_mapped_twice"]);
+  assertEquals(readAccessProductMappings(JSON.stringify(both), ACTIVE, RETIRED, () => {}), both);
+  assertEquals(readAccessProductMappings(JSON.stringify(both), ACTIVE, `${RETIRED},bad`, () => {}), null);
+  assertEquals(readAccessProductMappings(JSON.stringify(both), ACTIVE, "", () => {}), null);
+});
+
+Deno.test("a buyer of a retired Stripe price keeps the Still Pro right after the active price changes", async () => {
+  const c = catalog();
+  c[ENT_PRO]!.products.items.push(product(NEW_STRIPE.product_id, NEW_STRIPE.app_id, ACTIVE, null), product(OLD_STRIPE.product_id, OLD_STRIPE.app_id, RETIRED, null));
+  const mappings = readAccessProductMappings(JSON.stringify([MAPPING, NEW_STRIPE, OLD_STRIPE]), ACTIVE, RETIRED, () => {});
+  assert(mappings);
+  const old = { ...stripePurchase(), id: "rc-old-price-purchase", product_id: OLD_STRIPE.product_id };
+  const fresh = { ...stripePurchase(), id: "rc-new-price-purchase", product_id: NEW_STRIPE.product_id };
+  const result = await read([old, fresh], {}, mappings, c);
+  assertEquals(result.status, "verified");
+  if (result.status !== "verified") throw new Error("Expected verified");
+  assertEquals(result.rights.map(right => right.product), ["still_pro_v3", "still_pro_v3"]);
+  assertEquals(result.complete, true);
+  // Without the retired entry the old buyer's purchase is simply not Still's (and the config is refused).
+  const withoutRetired = await read([old], {}, [MAPPING, NEW_STRIPE], c);
+  assertEquals(withoutRetired.status === "verified" && withoutRetired.rights.length, 0);
 });
