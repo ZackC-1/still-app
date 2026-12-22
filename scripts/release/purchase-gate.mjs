@@ -825,12 +825,34 @@ export async function checkRevenueCat({ env, fetcher, registry, mapping = null }
     }
   }
   const notes = [`${checked} registered product(s) checked against their entitlements`];
+  notes.push(...(await storeCoverageNotes(fetcher, project, headers, registry, attached)));
   if (mapping) {
     const read = [...attached.values()].filter((e) => e.products).flatMap((e) => e.products);
     problems.push(...changedMappingIds(mapping, read));
     notes.push("the proposed mapping's product IDs were compared with RevenueCat");
   }
   return result("revenuecat", dedupe(problems), notes);
+}
+
+/**
+ * Report only: for each registered RevenueCat product with a fixed identifier, the store types of
+ * the RevenueCat apps that carry it, next to the stores the registry expects. Identifiers and store
+ * types only. https://www.revenuecat.com/docs/api-v2/app (GET /v2/projects/{id}/apps).
+ */
+export async function storeCoverageNotes(fetcher, project, headers, registry, attached) {
+  const apps = await rcList(fetcher, `/v2/projects/${project}/apps?limit=100`, headers);
+  if (apps.error) return [`store coverage not read (apps: ${apps.error})`];
+  const typeOf = new Map(apps.items.map((a) => [a?.id, typeof a?.type === "string" ? safeId(a.type) : "(unrecognised)"]));
+  const read = [...attached.values()].filter((e) => e.products).flatMap((e) => e.products);
+  const notes = [];
+  for (const item of registry.items) {
+    if (item.provider !== "revenuecat" || item.kind !== "product" || !item.identifier) continue;
+    const found = [...new Set(read.filter((p) => p?.store_identifier === item.identifier).map((p) => typeOf.get(p?.app_id) ?? "(no app)"))].sort();
+    const expected = [...(item.stores ?? [])].sort();
+    const missing = expected.filter((s) => !found.includes(s));
+    notes.push(`store coverage: ${safeId(item.identifier)} is on ${found.join(", ") || "no store"}; registry expects ${expected.join(", ") || "none"}${missing.length ? `; not in RevenueCat: ${missing.join(", ")}` : ""}`);
+  }
+  return notes;
 }
 
 /**
