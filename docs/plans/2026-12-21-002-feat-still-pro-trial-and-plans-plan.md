@@ -159,7 +159,7 @@ is the second choice. The server and clients handle both shapes, so only store s
 - From day 27: one trial-ending notice in the app and popup, with Not now. No push notification and
   no email in the first version (no new data processing). Nothing is ever charged because a trial
   ends.
-- Day 31: the trial right expires. Pro controls switch off and show an Off pill; the person's Pro
+- Day 31: the trial right expires. Pro controls switch off and show the Pro pill again; the person's Pro
   choices are kept, so buying turns them straight back on. Shorts, Reels and TikTok stay blocked. One
   card says the trial has ended and offers the plans, lifetime first.
 - The access token a device holds ends at the earlier of its usual 30-day validity and the right's end
@@ -237,12 +237,14 @@ change:
 
 ### 5. Where the offer appears
 
+Every screen keeps today’s production layout (Still 3.1). Only the Still Pro parts change; the locked-row pill becomes a blue lock with “Pro” (owner review, 21 Dec 2026).
+
 | Place | Apple apps (iPhone, iPad, Mac) | Safari extension | Chrome and Firefox |
 |---|---|---|---|
-| End of setup | Last step: “Want even fewer distractions?”, Try Still Pro free and an equal-size Not now. Shown once. | n/a | First-run page ends with the same offer beside “You’re all set”. |
+| End of setup | The last step (“You’re set”) gains one Still Pro card with Try Still Pro free; Open Safari stays the main button, so the offer is easy to skip. Shown once. | n/a | The welcome page that opens after install gains the same card, with the site icons, under the setup steps. |
 | Popup | n/a | A Still Pro card that opens the app | A Still Pro card: Try free, or the trial bar, or the day-27 and day-31 states |
 | Settings | Still Pro screen (plans, trial, Restore) | n/a | Still Pro panel on the Settings page; signed out, buttons say "Sign in to…" |
-| Locked Pro control | Tap opens a short sheet: Try free for 30 days, See plans, Not now (fixes #650) | Same sheet; opens the app | Same sheet inside the popup and Settings |
+| Locked Pro control | Tap opens the Still Pro screen (fixes #650) | Opens the Still app on the Still Pro screen | Popup: opens the Still Pro section of Settings, as today; Settings: scrolls to it |
 
 ### 6. A Still Pro card in place of removed Shorts and Reels
 
@@ -328,7 +330,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
    including out-of-order and repeated webhooks.
 5. **Per-version offers in the sales policy.** `still-pro-v4` for new versions only; old versions keep
    `still-pro-v3`; the purchase gate parses every shipped client's grammar against the planned body.
-6. **Shared UI.** Still Pro screen with plans and trial, popup cards, locked controls and lock sheet,
+6. **Shared UI.** Still Pro screen with plans and trial, popup cards, locked controls,
    trial bar, day-27 and day-31 states, all strings in `packages/core/src/ui/strings.ts`, prices from
    the store or server. Fixes #650 for the shared paths.
 7. **Apple apps.** StoreKit products (two subscriptions, the free trial), end-of-setup step, Manage
@@ -377,3 +379,6 @@ gate passing. No sales, download or conversion numbers go in any of them.
 - 21 Dec 2026: owner's seven canvas comments applied (plan order, blocking wording, free
   Shorts and Reels switches kept, free-blocking wording, Apple legal line, automatic plan changes);
   experiment E3 dropped because the owner chose the order.
+- 21 Dec 2026: owner asked that every mockup start from the live product. The canvas was rebuilt
+  from the production screen code of Still 3.1 (Firefox 3.1.2, iPhone and Mac 3.1.0), with only
+  the Still Pro parts added; the lock sheet was dropped in favour of the existing Still Pro screens.
