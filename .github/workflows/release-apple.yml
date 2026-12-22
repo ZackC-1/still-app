@@ -15,8 +15,10 @@ name: Apple App Store release
 #                 version, sets What's New in every language, attaches the build, sets the release
 #                 (iOS phased after approval; Mac manual or automatic), submits, and reads it back.
 #   iap-plan      read-only: lists the in-app purchases and runs the customer-protection check on a plan.
-#   build-upload  experimental, macOS runner: archives, exports and uploads with archive.sh and the key
-#                 (cloud signing). Apple may refuse cloud signing for an App Manager key; the job then
+#   build-upload  experimental, macOS runner: builds the web bundles with no key anywhere on the
+#                 machine, then archives, exports and uploads with archive.sh and the key (cloud
+#                 signing), writing the key file just before xcodebuild and removing it after each
+#                 platform. Apple may refuse cloud signing for an App Manager key; the job then
 #                 stops with signing-refused and the owner's Mac remains the way to build.
 #
 # Never: changes an in-app purchase, price or availability, cancels a review, releases an approved
@@ -213,8 +215,21 @@ jobs:
         run: node scripts/release/apple-release.mjs build-check --dir "$RUNNER_TEMP/apple-release"
       - name: Install the workspace (before the key exists on disk)
         run: pnpm install --frozen-lockfile
+      # The web build tooling runs here, in a step without the key, before any key file exists.
+      - name: Build the web bundles (no key in this step or on disk)
+        env:
+          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
+          VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
+          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"
       - name: Show the Xcode in use
         run: xcodebuild -version
+      # archive.sh checks the bundles built above without rebuilding them, then asks for the key; the
+      # key file exists only from then until that platform's upload ends.
       - name: Archive, export and upload with archive.sh
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}

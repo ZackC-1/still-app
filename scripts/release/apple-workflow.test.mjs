@@ -125,11 +125,23 @@ const checks = {
     assert.ok(!runText(w.jobs.connect).includes("pnpm"), "the connect job installs nothing");
   },
   "the build step gets exactly the public build values, the review address and the digests": (_t, w) => {
-    const step = steps(w.jobs["build-upload"])[at(w.jobs["build-upload"], "build-upload")];
-    const expected = [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON", "VITE_REVIEW_SIGNIN_EMAIL", ...Object.keys(KEY_SECRETS)];
-    assert.deepEqual(Object.keys(step.env).sort(), [...expected].sort());
-    for (const key of [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) assert.equal(step.env[key], `\${{ vars.${key} }}`);
-    assert.equal(step.env.VITE_REVIEW_SIGNIN_EMAIL, "${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}");
+    const build = w.jobs["build-upload"];
+    for (const [name, extra] of [["web-bundles", []], ["build-upload", Object.keys(KEY_SECRETS)]]) {
+      const step = steps(build)[at(build, name)];
+      const expected = [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON", "VITE_REVIEW_SIGNIN_EMAIL", ...extra];
+      assert.deepEqual(Object.keys(step.env).sort(), [...expected].sort(), name);
+      for (const key of [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) assert.equal(step.env[key], `\${{ vars.${key} }}`);
+      assert.equal(step.env.VITE_REVIEW_SIGNIN_EMAIL, "${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}");
+    }
+  },
+  "the web bundles are built in their own step, without the key, before the archive": (_t, w) => {
+    const build = w.jobs["build-upload"];
+    const web = at(build, "web-bundles");
+    const install = steps(build).findIndex((s) => /\bpnpm install\b/.test(s.run ?? ""));
+    assert.ok(web > install && web < at(build, "build-upload"));
+    assert.ok(!JSON.stringify(steps(build)[web].env ?? {}).includes("ASC_"), "no App Store Connect value in the web build step");
+    assert.equal(steps(build)[web].if, undefined);
+    assert.ok(!/\bpnpm\b(?! install)/.test(runText(build)), "no other step runs pnpm");
   },
   "nothing silences failures or turns on debug output": (t) => {
     for (const forbidden of ["continue-on-error", "set -x", "ACTIONS_STEP_DEBUG", "ACTIONS_RUNNER_DEBUG", "::stop-commands::"]) assert.ok(!t.includes(forbidden), forbidden);
@@ -182,6 +194,9 @@ const BREAKS = [
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Remove the key file (always)\n        if: always()\n", "      - name: Remove the key file (always)\n")],
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Install the workspace (before the key exists on disk)\n        run: pnpm install --frozen-lockfile\n", "").replace("      - name: Remove the key file (always)\n", "      - name: Install after the key\n        run: pnpm install --frozen-lockfile\n      - name: Remove the key file (always)\n")],
   ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}", "          VITE_REVIEW_SIGNIN_EMAIL: ${{ vars.VITE_REVIEW_SIGNIN_EMAIL }}")],
+  ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
+  ["the web bundles are built in their own step, without the key, before the archive", (t) => t.replace("          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
+  ["the web bundles are built in their own step, without the key, before the archive", (t) => t.replace('        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"\n', '        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"\n      - name: Rebuild the web bundle\n        run: pnpm --filter @still/app-webview build\n')],
   ["nothing silences failures or turns on debug output", (t) => t.replace("        if: inputs.mode == 'submit'\n        env:", "        if: inputs.mode == 'submit'\n        continue-on-error: true\n        env:")],
   ["checkouts keep no credentials and use the dispatched main commit", (t) => t.replace("persist-credentials: false", "persist-credentials: true")],
   ["a closing record is always written", (t) => t.replace("      - name: Closing record (always; no secret)\n        if: always()\n", "      - name: Closing record (always; no secret)\n")],

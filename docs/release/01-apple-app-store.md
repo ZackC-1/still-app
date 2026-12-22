@@ -180,19 +180,25 @@ Mac version, and pausing a phased release, stay in App Store Connect.
 
 It runs on a `macos-26` GitHub runner: the sales check, then `build-check` (the inputs must equal
 `version.json` `apple` and `appleBuild`; a platform whose build is already in App Store Connect is
-skipped), then `pnpm install`, then [`archive.sh`](../../apps/apple/scripts/archive.sh) once per
-platform with `UPLOAD=1`. The key is written to `~/.appstoreconnect/private_keys/AuthKey_<id>.p8`
-(owner-only permissions) after the install, passed to `xcodebuild -allowProvisioningUpdates
--authenticationKey*` for automatic signing and to `xcrun altool --upload-app`, and removed when the
-step ends and again in an always-run step. `STILL_ARCHIVE_PLATFORM=macos` makes `archive.sh` archive
-`Still (macOS)` and export the Mac App Store `.pkg` with the same export options.
+skipped), then `pnpm install`, then `web-bundles`, a step with no App Store Connect value that runs
+[`archive.sh`](../../apps/apple/scripts/archive.sh) with `STILL_WEB_BUNDLES=only`: every archive check
+and both web builds, once, and nothing else. Then `archive.sh` runs once per platform with `UPLOAD=1`,
+`STILL_WEB_BUNDLES=prebuilt` (it checks the built bundles, including the review address count and the
+web build stamp, without rebuilding; the Xcode phase copies the Safari extension without rebuilding
+it) and `STILL_KEY_HANDSHAKE=1`. Only when `archive.sh` has finished its checks and asks for it is the
+key written to `~/.appstoreconnect/private_keys/AuthKey_<id>.p8` (owner-only permissions); it is passed
+to `xcodebuild -allowProvisioningUpdates -authenticationKey*` for automatic signing and to `xcrun altool
+--upload-app`, and removed as soon as that platform's `archive.sh` ends, again when the step ends, and
+again in an always-run step. `STILL_ARCHIVE_PLATFORM=macos` makes `archive.sh` archive `Still (macOS)`
+and export the Mac App Store `.pkg` with the same export options. Run locally without these variables,
+`archive.sh` builds the bundles itself as before.
 
 Why experimental: cloud signing needs Apple's cloud-managed distribution certificates, which Apple
 ties to the Admin role or a signing permission. An App Manager key may be refused. The job then stops
 with `signing-refused`, uploads nothing, and the owner's Mac (`archive.sh` with local signing) stays
-the way to build. The Mac `.pkg` also needs installer signing, which no run has proven. While
-`archive.sh` runs, the key file and the workspace's npm packages are on the same machine; installing
-first keeps install scripts from seeing it, but build scripts that run inside the archive could.
+the way to build. The Mac `.pkg` also needs installer signing, which no run has proven. No npm
+install or web build runs while the key file exists, but Xcode's own build phases (the repository's
+copy and re-sign scripts) and `xcodebuild` itself do.
 
 Environment values it needs (names only): secrets `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY`,
 `VITE_REVIEW_SIGNIN_EMAIL`; variables `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`,

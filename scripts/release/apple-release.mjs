@@ -11,6 +11,7 @@
 //   node scripts/release/apple-release.mjs iap-plan     --dir <work>   read-only
 //   node scripts/release/apple-release.mjs submit       --dir <work>
 //   node scripts/release/apple-release.mjs build-check  --dir <work>   read-only (before build-upload)
+//   node scripts/release/apple-release.mjs web-bundles  --dir <work>   builds the web bundles, no key
 //   node scripts/release/apple-release.mjs build-upload --dir <work>   experimental, macOS runner
 //   node scripts/release/apple-release.mjs cleanup                     removes the key file
 //   node scripts/release/apple-release.mjs receipt      --dir <work>
@@ -439,32 +440,107 @@ export function classifyBuildFailure(lines) {
   return new AppleRefusal("build-failed", "The archive or export failed (see the output above). Nothing was uploaded for this platform.");
 }
 
-function defaultRunArchive({ env, onLine }) {
-  return new Promise((resolveRun) => {
-    const child = spawn("bash", [join(ROOT, "apps/apple/scripts/archive.sh")], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
-    let buffered = "";
-    const feed = (chunk) => {
-      buffered += chunk.toString("utf8");
-      const parts = buffered.split("\n");
-      buffered = parts.pop();
-      for (const line of parts) onLine(line);
+export const ARCHIVE_SCRIPT = join(ROOT, "apps/apple/scripts/archive.sh");
+// archive.sh with STILL_KEY_HANDSHAKE=1 prints this, then waits for one line on stdin before xcodebuild.
+export const KEY_REQUEST = "==> Ready for the App Store Connect key";
+
+/**
+ * Run archive.sh (or `script`), feeding each output line to onLine. When it asks for the key
+ * (KEY_REQUEST on stdout), provideKey() writes it and the script is told to go on; if that fails, the
+ * script is stopped and the promise rejects. Resolves with the exit code.
+ */
+export function runArchiveScript({ env, onLine, provideKey, script = ARCHIVE_SCRIPT }) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn("bash", [script], { cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin.on("error", () => {});
+    let keyError = null;
+    let keyGiven = false;
+    const lines = (stream, isStdout) => {
+      let buffered = "";
+      const handle = (line) => {
+        onLine(line);
+        if (!isStdout || keyGiven || line.trim() !== KEY_REQUEST) return;
+        keyGiven = true;
+        try {
+          provideKey();
+          child.stdin.end("go\n");
+        } catch (error) {
+          keyError = error;
+          child.kill("SIGTERM");
+        }
+      };
+      stream.on("data", (chunk) => {
+        buffered += chunk.toString("utf8");
+        const parts = buffered.split("\n");
+        buffered = parts.pop();
+        for (const line of parts) handle(line);
+      });
+      stream.on("end", () => {
+        if (buffered) handle(buffered);
+        buffered = "";
+      });
     };
-    child.stdout.on("data", feed);
-    child.stderr.on("data", feed);
-    child.on("close", (code) => {
-      if (buffered) onLine(buffered);
-      resolveRun(code ?? 1);
-    });
+    lines(child.stdout, true);
+    lines(child.stderr, false);
+    child.on("close", (code) => (keyError ? rejectRun(keyError) : resolveRun(code ?? 1)));
     child.on("error", () => resolveRun(1));
   });
 }
 
+const childEnvFrom = (env) => {
+  const childEnv = { ...env };
+  for (const name of ["ASC_PRIVATE_KEY", "GH_TOKEN", "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) delete childEnv[name];
+  return childEnv;
+};
+
+/**
+ * Build both web bundles once, with archive.sh's checks (STILL_WEB_BUNDLES=only), before the key is
+ * anywhere on the machine. Refuses if the key is in its environment or already on disk. build-upload
+ * then archives with STILL_WEB_BUNDLES=prebuilt and writes the key only when archive.sh asks for it.
+ */
+export async function runWebBundles({ inputs, env, dir, log, runArchive = runArchiveScript, home = homedir() }) {
+  const check = readJson(join(dir, "build-check.json"));
+  if (!check || !Array.isArray(check.pending)) throw new AppleRefusal("build-check-missing", "Run build-check first");
+  const pending = check.pending.filter((p) => inputs.platforms.includes(p));
+  if (!pending.length) {
+    writeJson(dir, "web-bundles.json", { built: false });
+    log("Nothing to upload, so no web bundles are built");
+    return { built: false };
+  }
+  if (env.ASC_PRIVATE_KEY) throw new AppleRefusal("key-present", "The web bundles are built without the App Store Connect key; remove ASC_PRIVATE_KEY from this step");
+  if (env.ASC_KEY_ID && existsSync(keyPath(env.ASC_KEY_ID, home))) throw new AppleRefusal("key-present", "An App Store Connect key file is already on disk; refusing to run web builds next to it");
+  const digestsPath = join(dir, "server-digests.json");
+  const childEnv = childEnvFrom(env);
+  for (const name of ["ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_PATH", "STILL_KEY_HANDSHAKE"]) delete childEnv[name];
+  Object.assign(childEnv, { STILL_WEB_BUNDLES: "only", DEVELOPMENT_TEAM: APP.team, ...(env.ACCESS_PROOF_SERVER_DIGESTS_JSON ? { ACCESS_SERVER_DIGESTS_FILE: digestsPath } : {}) });
+  const secrets = [env.VITE_REVIEW_SIGNIN_EMAIL];
+  try {
+    mkdirSync(dir, { recursive: true });
+    if (env.ACCESS_PROOF_SERVER_DIGESTS_JSON) writeFileSync(digestsPath, env.ACCESS_PROOF_SERVER_DIGESTS_JSON);
+    const code = await runArchive({
+      env: childEnv,
+      onLine: (line) => log(redact(line, secrets).slice(0, 1000)),
+      provideKey: () => {
+        throw new AppleRefusal("key-requested", "archive.sh asked for the key while only building the web bundles");
+      },
+    });
+    if (code !== 0) throw new AppleRefusal("web-build-failed", "The web bundles did not build or did not pass archive.sh's checks (see the output above). Nothing was archived or uploaded.");
+  } finally {
+    rmSync(digestsPath, { force: true });
+  }
+  writeJson(dir, "web-bundles.json", { built: true });
+  log("Web bundles built and checked, with no App Store Connect key on this machine");
+  return { built: true };
+}
+
 /**
  * Experimental: archive, export and upload each pending platform with apps/apple/scripts/archive.sh,
- * using the App Store Connect key for automatic (cloud) signing. The key is written to the one place
- * altool reads it, readable only by this user, and removed when this command ends.
+ * using the App Store Connect key for automatic (cloud) signing. The web bundles are already built
+ * (web-bundles). For each platform the key is written to the one place altool reads it, readable only
+ * by this user, when archive.sh asks for it just before xcodebuild, and removed as soon as that
+ * platform's archive.sh ends (and again when this command ends, and in an always-run step).
  */
-export async function runBuildUpload({ inputs, env, dir, log, runArchive = defaultRunArchive, home = homedir() }) {
+export async function runBuildUpload({ inputs, env, dir, log, runArchive = runArchiveScript, home = homedir() }) {
   const check = readJson(join(dir, "build-check.json"));
   if (!check || !Array.isArray(check.pending)) throw new AppleRefusal("build-check-missing", "Run build-check first");
   const pending = check.pending.filter((p) => inputs.platforms.includes(p));
@@ -474,42 +550,54 @@ export async function runBuildUpload({ inputs, env, dir, log, runArchive = defau
     log("Nothing to upload");
     return record;
   }
+  if (readJson(join(dir, "web-bundles.json"))?.built !== true) throw new AppleRefusal("web-bundles-missing", "Run web-bundles first: the web bundles are built before the key is written");
   checkKeyValues({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY });
   const path = keyPath(env.ASC_KEY_ID, home);
   const digestsPath = join(dir, "server-digests.json");
-  mkdirSync(join(home, ".appstoreconnect", "private_keys"), { recursive: true, mode: 0o700 });
   const pem = String(env.ASC_PRIVATE_KEY).includes("\n") ? String(env.ASC_PRIVATE_KEY).trim() : String(env.ASC_PRIVATE_KEY).trim().replace(/\\n/g, "\n");
   readPrivateKey(pem);
-  writeFileSync(path, pem + "\n", { mode: 0o600 });
-  chmodSync(path, 0o600);
+  const writeKey = () => {
+    mkdirSync(join(home, ".appstoreconnect", "private_keys"), { recursive: true, mode: 0o700 });
+    writeFileSync(path, pem + "\n", { mode: 0o600 });
+    chmodSync(path, 0o600);
+  };
   try {
     if (env.ACCESS_PROOF_SERVER_DIGESTS_JSON) writeFileSync(digestsPath, env.ACCESS_PROOF_SERVER_DIGESTS_JSON);
     for (const platform of pending) {
       const entry = { platform, artifact: null, sha256: null, uploaded: false, outcome: null };
       record.platforms.push(entry);
-      const childEnv = { ...env };
-      for (const name of ["ASC_PRIVATE_KEY", "GH_TOKEN", "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) delete childEnv[name];
+      rmSync(path, { force: true });
+      const childEnv = childEnvFrom(env);
       Object.assign(childEnv, {
         ASC_KEY_PATH: path,
         UPLOAD: "1",
         STILL_ARCHIVE_PLATFORM: platform === PLATFORMS.ios ? "ios" : "macos",
         STILL_BUILD_DIR: join(dir, `build-${platform}`),
+        STILL_WEB_BUNDLES: "prebuilt",
+        STILL_KEY_HANDSHAKE: "1",
         DEVELOPMENT_TEAM: APP.team,
         ...(env.ACCESS_PROOF_SERVER_DIGESTS_JSON ? { ACCESS_SERVER_DIGESTS_FILE: digestsPath } : {}),
       });
       const tail = [];
       const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL];
-      const code = await runArchive({
-        env: childEnv,
-        onLine: (line) => {
-          const clean = redact(line, secrets);
-          tail.push(clean);
-          if (tail.length > 400) tail.shift();
-          log(clean.slice(0, 1000));
-          const exported = /^==> Exported: (.+\.(ipa|pkg))$/.exec(line.trim());
-          if (exported) entry.artifact = exported[1];
-        },
-      });
+      let code;
+      try {
+        code = await runArchive({
+          env: childEnv,
+          provideKey: writeKey,
+          onLine: (line) => {
+            const clean = redact(line, secrets);
+            tail.push(clean);
+            if (tail.length > 400) tail.shift();
+            log(clean.slice(0, 1000));
+            const exported = /^==> Exported: (.+\.(ipa|pkg))$/.exec(line.trim());
+            if (exported) entry.artifact = exported[1];
+          },
+        });
+      } finally {
+        // This platform's upload has ended: the key leaves the disk before anything else runs.
+        rmSync(path, { force: true });
+      }
       if (code !== 0) {
         const failure = classifyBuildFailure(tail);
         entry.outcome = failure.code;
@@ -589,6 +677,7 @@ const COMMANDS = Object.freeze({
   "iap-plan": { dir: true, modes: ["iap-plan"] },
   submit: { dir: true, modes: ["submit"] },
   "build-check": { dir: true, modes: ["build-upload"] },
+  "web-bundles": { dir: true, modes: ["build-upload"] },
   "build-upload": { dir: true, modes: ["build-upload"] },
   cleanup: { dir: false, modes: MODES },
   receipt: { dir: true, modes: MODES },
@@ -653,6 +742,11 @@ export async function main(argv, deps = {}) {
     const versions = deps.versions ?? readVersions();
     if (command === "sales") {
       say(`Sales check: ${await assertSales({ inputs, versions, fetchImpl })}.`);
+      return 0;
+    }
+
+    if (command === "web-bundles") {
+      await runWebBundles({ inputs, env, dir, log: say, ...(deps.runArchive ? { runArchive: deps.runArchive } : {}), ...(deps.home ? { home: deps.home } : {}) });
       return 0;
     }
 

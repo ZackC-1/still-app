@@ -3,13 +3,13 @@
 // injection fails loudly instead of reaching Apple. The signing key is generated per run.
 import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { checkEnvironmentProtection } from "./chrome-release.mjs";
-import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, keyPath, main } from "./apple-release.mjs";
+import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, KEY_REQUEST, keyPath, main, runArchiveScript } from "./apple-release.mjs";
 import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decideVersion, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
 
 const { privateKey: KEY_OBJECT, publicKey: PUBLIC_KEY } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -729,14 +729,63 @@ test("build-check refuses inputs that differ from version.json and skips builds 
   assert.equal(unlisted.ascCalls().length, 0);
 });
 
-test("build-upload writes the key only for archive.sh, hides it from the child, records the package and removes the key", async () => {
+test("web-bundles builds both bundles with archive.sh's checks, with no key in its environment or on disk", async () => {
   const home = mkdtempSync(join(tmpdir(), "apple-home-"));
   const dir = workDir();
   writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS", "MAC_OS"], uploaded: [] }));
   const seen = [];
-  const runArchive = async ({ env, onLine }) => {
+  const runArchive = async ({ env }) => {
+    seen.push({ mode: env.STILL_WEB_BUNDLES, names: ["ASC_PRIVATE_KEY", "ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_PATH", "STILL_KEY_HANDSHAKE", "GH_TOKEN"].filter((n) => n in env), digests: Boolean(env.ACCESS_SERVER_DIGESTS_FILE) });
+    return 0;
+  };
+  // The workflow gives this step no ASC_* secret; an ASC_KEY_ID here only proves the child never sees it.
+  const env = uploadEnv({ ASC_PRIVATE_KEY: "", ASC_ISSUER_ID: "", ASC_KEY_ID: KEY_ID, GH_TOKEN: "ghs_x", ACCESS_PROOF_SERVER_DIGESTS_JSON: "[]" });
+  const result = await run(["web-bundles", "--dir", dir], { env, world: makeWorld(), runArchive, home });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(seen, [{ mode: "only", names: [], digests: true }], "one build, for both platforms");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "web-bundles.json"), "utf8")), { built: true });
+
+  // The key in the environment, or already on disk, refuses before any build.
+  const withKey = await run(["web-bundles", "--dir", dir], { env: uploadEnv(), world: makeWorld(), runArchive, home });
+  assert.equal(withKey.code, 1);
+  assert.match(withKey.err, /STOP \(key-present\)/);
+  mkdirSync(join(home, ".appstoreconnect", "private_keys"), { recursive: true });
+  writeFileSync(keyPath(KEY_ID, home), "stale");
+  const onDisk = await run(["web-bundles", "--dir", dir], { env, world: makeWorld(), runArchive, home });
+  assert.equal(onDisk.code, 1);
+  assert.match(onDisk.err, /STOP \(key-present\)/);
+  assert.equal(seen.length, 1);
+  rmSync(home, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("build-upload refuses to write the key before the web bundles are built", async () => {
+  const home = mkdtempSync(join(tmpdir(), "apple-home-"));
+  const dir = workDir();
+  writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS"], uploaded: [] }));
+  let ran = false;
+  const result = await run(["build-upload", "--dir", dir], { env: uploadEnv({ RELEASE_PLATFORMS: "ios" }), world: makeWorld(), runArchive: async () => ((ran = true), 0), home });
+  assert.equal(result.code, 1);
+  assert.match(result.err, /STOP \(web-bundles-missing\)/);
+  assert.equal(ran, false);
+  assert.ok(!existsSync(keyPath(KEY_ID, home)));
+  rmSync(home, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("build-upload writes the key only when archive.sh asks for it, per platform, hides it from the child, and removes it after each upload", async () => {
+  const home = mkdtempSync(join(tmpdir(), "apple-home-"));
+  const dir = workDir();
+  writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS", "MAC_OS"], uploaded: [] }));
+  writeFileSync(join(dir, "web-bundles.json"), JSON.stringify({ built: true }));
+  const seen = [];
+  const runArchive = async ({ env, onLine, provideKey }) => {
     const path = keyPath(KEY_ID, home);
-    seen.push({ platform: env.STILL_ARCHIVE_PLATFORM, keyPath: env.ASC_KEY_PATH, mode: statSync(path).mode & 0o777, hasPrivateKey: "ASC_PRIVATE_KEY" in env, upload: env.UPLOAD, digests: env.ACCESS_SERVER_DIGESTS_FILE });
+    // archive.sh's checks run here, before the key exists. Before, the key was already on disk.
+    const before = existsSync(path);
+    onLine("==> Using the web bundles built earlier (not rebuilding)…");
+    provideKey();
+    seen.push({ platform: env.STILL_ARCHIVE_PLATFORM, before, keyPath: env.ASC_KEY_PATH, mode: statSync(path).mode & 0o777, hasPrivateKey: "ASC_PRIVATE_KEY" in env, upload: env.UPLOAD, web: env.STILL_WEB_BUNDLES, handshake: env.STILL_KEY_HANDSHAKE, digests: env.ACCESS_SERVER_DIGESTS_FILE });
     const pkg = join(dir, `Still-${env.STILL_ARCHIVE_PLATFORM}.${env.STILL_ARCHIVE_PLATFORM === "ios" ? "ipa" : "pkg"}`);
     writeFileSync(pkg, `bytes for ${env.STILL_ARCHIVE_PLATFORM}`);
     onLine(`==> Exported: ${pkg}`);
@@ -745,9 +794,9 @@ test("build-upload writes the key only for archive.sh, hides it from the child, 
   const env = uploadEnv({ ACCESS_PROOF_SERVER_DIGESTS_JSON: "[]", VITE_REVIEW_SIGNIN_EMAIL: "review@example.invalid" });
   const result = await run(["build-upload", "--dir", dir], { env, world: makeWorld(), runArchive, home });
   assert.equal(result.code, 0, result.err);
-  assert.deepEqual(seen.map((s) => [s.platform, s.keyPath, s.mode, s.hasPrivateKey, s.upload, Boolean(s.digests)]), [
-    ["ios", keyPath(KEY_ID, home), 0o600, false, "1", true],
-    ["macos", keyPath(KEY_ID, home), 0o600, false, "1", true],
+  assert.deepEqual(seen.map((s) => [s.platform, s.before, s.keyPath, s.mode, s.hasPrivateKey, s.upload, s.web, s.handshake, Boolean(s.digests)]), [
+    ["ios", false, keyPath(KEY_ID, home), 0o600, false, "1", "prebuilt", "1", true],
+    ["macos", false, keyPath(KEY_ID, home), 0o600, false, "1", "prebuilt", "1", true],
   ]);
   assert.ok(!existsSync(keyPath(KEY_ID, home)), "key removed");
   const record = JSON.parse(readFileSync(join(dir, "build-upload.json"), "utf8"));
@@ -763,7 +812,9 @@ test("build-upload stops with a clear message when Apple refuses cloud signing, 
   const home = mkdtempSync(join(tmpdir(), "apple-home-"));
   const dir = workDir();
   writeFileSync(join(dir, "build-check.json"), JSON.stringify({ pending: ["IOS"], uploaded: [] }));
-  const runArchive = async ({ onLine }) => {
+  writeFileSync(join(dir, "web-bundles.json"), JSON.stringify({ built: true }));
+  const runArchive = async ({ onLine, provideKey }) => {
+    provideKey();
     onLine('error: exportArchive: Cloud signing permission error. You haven\'t been given access to cloud-managed distribution certificates.');
     return 70;
   };
@@ -778,6 +829,45 @@ test("build-upload stops with a clear message when Apple refuses cloud signing, 
   assert.equal(cleanup.code, 0);
   rmSync(home, { recursive: true, force: true });
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("the archive runner writes the key only at archive.sh's request and stops the script if it cannot", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "apple-handshake-"));
+  const key = join(scratch, "AuthKey.p8");
+  const script = join(scratch, "fake-archive.sh");
+  writeFileSync(script, ['set -euo pipefail', '[ ! -f "$ASC_KEY_PATH" ] || { echo "key present during checks" >&2; exit 3; }', 'echo "==> Building nothing"', `echo "${KEY_REQUEST}"`, 'IFS= read -r _', '[ -f "$ASC_KEY_PATH" ] || exit 4', 'echo "==> Exported: /x/Still.ipa"'].join("\n") + "\n");
+  const lines = [];
+  let asked = 0;
+  const env = { PATH: process.env.PATH, ASC_KEY_PATH: key };
+  const code = await runArchiveScript({ script, env, onLine: (l) => lines.push(l), provideKey: () => (asked++, writeFileSync(key, "k")) });
+  assert.equal(code, 0, lines.join("\n"));
+  assert.equal(asked, 1);
+  assert.deepEqual(lines, ["==> Building nothing", KEY_REQUEST, "==> Exported: /x/Still.ipa"]);
+  rmSync(key);
+  await assert.rejects(
+    runArchiveScript({ script, env, onLine: () => {}, provideKey: () => { throw new AppleRefusal("key-write", "no"); } }),
+    (e) => e.code === "key-write",
+  );
+  assert.ok(!existsSync(key));
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+test("archive.sh asks for the key only after every check and web step, and the prebuilt path runs no web build", () => {
+  const script = readFileSync(new URL("../../apps/apple/scripts/archive.sh", import.meta.url), "utf8");
+  const ask = script.indexOf(`echo "${KEY_REQUEST}"`);
+  const firstXcode = script.indexOf("xcodebuild archive");
+  assert.ok(ask > 0 && ask < firstXcode, "the request comes before the first xcodebuild");
+  for (const step of ["pnpm --filter @still/app-webview build", "pnpm --filter @still/ext-safari build", 'review-email-check.mjs" bundle', "apple-apply", "sales-admission.mjs\" live"])
+    assert.ok(script.lastIndexOf(step) < ask, `${step} runs before the key is asked for`);
+  const prebuilt = script.slice(script.indexOf('if [ "$WEB_BUNDLES" = prebuilt ]; then'), script.indexOf("\nelse\n", script.indexOf('if [ "$WEB_BUNDLES" = prebuilt ]; then')));
+  assert.ok(prebuilt.length > 0 && !prebuilt.includes("pnpm"), "prebuilt runs no pnpm");
+  assert.ok(prebuilt.includes("dist/.env-state"), "prebuilt proves the bundle matches this environment");
+  // Xcode's extension phase rebuilds the Safari bundle with pnpm unless the bundles are prebuilt.
+  const phases = readFileSync(new URL("../../apps/apple/Still/Still.xcodeproj/project.pbxproj", import.meta.url), "utf8")
+    .split("\n")
+    .filter((line) => line.includes("shellScript") && line.includes("@still/ext-safari build"));
+  assert.equal(phases.length, 2);
+  for (const phase of phases) assert.ok(phase.includes('if [ \\"${STILL_WEB_BUNDLES:-}\\" != \\"prebuilt\\" ]; then\\n  ( cd \\"${REPO}\\" && \\"${PNPM}\\" --filter @still/ext-safari build )\\nfi'), "the rebuild is skipped when prebuilt");
 });
 
 // ── Coverage of the documented endpoints ────────────────────────────────────────────────────────

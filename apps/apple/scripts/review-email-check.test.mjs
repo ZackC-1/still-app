@@ -109,11 +109,15 @@ describe("review sign-in email check", () => {
     const script = readFileSync(ARCHIVE, "utf8");
     const envCheck = script.indexOf('review-email-check.mjs" env');
     const webBuild = script.indexOf("pnpm --filter @still/app-webview build");
-    const bundleCheck = script.indexOf('review-email-check.mjs" bundle');
+    const bundleCheck = script.indexOf('review-email-check.mjs" bundle', webBuild);
     assert.ok(envCheck > 0 && bundleCheck > 0, "both checks run");
     assert.ok(envCheck < webBuild, "the env check runs before anything is built");
     assert.ok(webBuild < bundleCheck, "the bundle check runs after the web build");
     assert.ok(bundleCheck < script.indexOf("xcodebuild archive"), "and before the archive");
+    // STILL_WEB_BUNDLES=prebuilt skips the build but still counts the address in the built page.
+    const prebuilt = script.slice(script.indexOf('if [ "$WEB_BUNDLES" = prebuilt ]; then'), script.indexOf("pnpm --filter @still/app-webview build"));
+    assert.ok(prebuilt.includes('review-email-check.mjs" bundle'), "the prebuilt path checks the built page too");
+    assert.ok(script.indexOf('review-email-check.mjs" env') < script.indexOf('if [ "$WEB_BUNDLES" = prebuilt ]'), "after the env check");
     assert.ok(script.includes("set -euo pipefail"), "a refusal stops the script");
   });
 });
