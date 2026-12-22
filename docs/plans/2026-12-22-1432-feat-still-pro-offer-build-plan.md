@@ -18,10 +18,10 @@ execution: code
 - **Execution profile:** three PRs, in order (see Implementation Units). PR1 is the server and store tooling. PR2 is every client. PR3 is release preparation. Rebase on `origin/main` first; this branch is 31 commits behind and both branches the origin plan waited for (#659, #660) are merged.
 - **Stop conditions:**
   - Any change would alter, shorten or hide a past buyer's lifetime right. Stop and fix.
-  - Stripe Managed Payments cannot sell subscriptions with a customer cancel page (U7 step 1). Stop and ask the owner before building a second payment path.
-  - App Review refuses the account trial. Ship the flagged backup (R21) only after the owner says yes in chat.
-  - Any store, payment, production database, DNS or release action. Do it only after the owner says yes in chat for that action.
-- **Who finishes:** an implementing session runs `ce-work` on this plan, opens each PR, fixes review findings and merges after checks pass. The owner approves every external action listed under Operational Notes.
+  - U0 finds a missing ability. Report every gap in one message and wait until the owner fixes them; write no code before that.
+  - A store rejects a build for any reason other than the account trial. Report it with a proposed fix and wait.
+  - Anything would change the publishing packet after the owner approved it (U23). Send the change and wait.
+- **Who finishes:** an implementing session runs `ce-work` on this plan and finishes the whole job, from merge through release to every store, under the owner's standing approvals (Owner Approvals). The owner is asked only at U0 (missing abilities), at U23 (the publishing packet) and on a stop condition.
 
 ---
 
@@ -47,6 +47,12 @@ Still Pro sells one $9.99 lifetime product, and sales are near zero. The owner a
 - **Lifecycle tracked as daily totals from payment records** (owner, 22 Dec; chosen over per-person server events and an ADR 0004 change). Governs R16.
 - **No rating prompt on any surface** (owner, 22 Dec). Governs R13.
 - **No Still Pro card in place of removed Shorts or Reels** (origin plan section 6). Governs Scope Boundaries.
+- **Chrome and Firefox sell the same monthly and yearly plans as Apple, through Stripe and RevenueCat** (owner, 22 Dec; chosen over lifetime-only on the web). Governs R5, R8.
+- **Apple versions roll out in phases over 7 days** (owner, 22 Dec). Governs R20.
+- **If App Review rejects the account trial, the agent turns on the backup and resubmits without asking** (owner, 22 Dec). Governs R21.
+- **Experiments start automatically after release, one at a time: E1, then E2** (owner, 22 Dec). Governs R17.
+- **A second trial through a deleted and re-created account is an accepted risk** (owner, 22 Dec). Governs R3.
+- **One owner review before publishing; everything else runs on standing approvals** (owner, 22 Dec). Governs R18, R20.
 
 ### Requirements
 
@@ -112,13 +118,9 @@ Still Pro sells one $9.99 lifetime product, and sales are near zero. The owner a
 
 ### Open Questions
 
-- Q1 (owner, gates PR2 merge). Approve the shorter browser consent line "By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync."? Until then U12 keeps the current `purchaseNotice` text.
-- Q2 (owner, gates PR2 merge). Keep Restore purchase on the browser day-31 card? U18 keeps it until the owner says otherwise.
-- Q3 (owner, before release). Confirm the iOS 27 Settings wording for allowing Still on sites, on a device; U16 uses "allow it on YouTube, Instagram, Facebook and TikTok" until then.
-- Q4 (implementation, U7 step 1). Does Stripe Managed Payments sell subscriptions with a customer cancel page? A no stops U7 and goes to the owner.
-- Q5 (implementation, U6). Does StoreKit give an upgraded monthly transaction a `revocationDate`? Verify in sandbox before relying on the U15 fence rule.
-- Q6 (owner, gates PR2 merge). Approve the new line for a signed-in account whose trial is used: "You’ve used your free trial." (KTD20).
-- Q7 (owner, gates PR2 merge). Approve four proposed lines for states the canvas did not show (Appendix A1, marked Q7): a lapsed subscription, a monthly subscriber switching to lifetime, a browser lifetime owner whose Apple plan still renews, and an account that ends up with two renewing plans after linking.
+- Q3 (before release, no owner action needed). Confirm the iOS 27 Settings wording for allowing Still on sites on a device during U22; if Settings uses other words, the publishing packet (U23) proposes the change.
+- Q4 (U7 step 1). Stripe Managed Payments supports subscriptions through Stripe Billing (`mode: subscription` with Managed Payments enabled). Confirm whether RevenueCat follows those renewals or a direct Stripe read is needed. Either way the web sells monthly and yearly; this question decides only the read.
+- Q5 (U6). Does StoreKit give an upgraded monthly transaction a `revocationDate`? Verify in sandbox before relying on the U15 fence rule.
 
 ### Sources
 
@@ -126,6 +128,22 @@ Still Pro sells one $9.99 lifetime product, and sales are near zero. The owner a
 - Agent jobs this plan builds: `docs/plans/2026-12-21-agent-operations.md` units 6, 7, 8 and 10 (on main).
 - ADRs: `docs/adr/0003-entitlement-authority-receipt-and-server.md`, `0004-first-party-usage-analytics.md`, `0005-apple-still-pro-purchase-starts-with-sign-in.md`.
 - Release truth: `docs/release/production-sales-policy.md`, `docs/release/purchase-gate.md`, `docs/release/posthog-analytics.md`, `docs/release/03-firefox-amo.md`, `docs/release/store-listing-copy.md`.
+
+### Owner Approvals
+
+Recorded 22 Dec 2026 from the owner's own answers in chat. The implementing session acts on them without asking again.
+
+- Merge its pull requests once checks and reviews pass.
+- Deploy server changes to production, including finishing the checkout-price deploy from 21-22 Dec (#660) that failed on 22 Dec.
+- Create the new products at the approved prices: Apple monthly ($0.99) and yearly ($5.99) subscriptions, the backup trial held out of review, Stripe recurring prices, and the RevenueCat entitlement, products and offering packages.
+- Bump versions and add them to the production sales list.
+- Turn on `TRIAL_ENABLED` before the first store submission.
+- Upload builds, submit to the App Store, Chrome Web Store and Firefox, and release when approved, with Apple phased over 7 days.
+- Turn on the Apple backup trial and resubmit if App Review rejects the account trial.
+- Start experiment E1 after release, then E2 after E1 ends.
+- Approved copy: every line in Appendix A1, including the four added for states the canvas did not show, the shorter consent line and "You’ve used your free trial."; Restore purchase stays on the browser day-31 card.
+
+Never, whatever the approval: change, archive or remove anything a past buyer relies on, or change the $9.99 lifetime price.
 
 ---
 
@@ -138,7 +156,7 @@ Still Pro sells one $9.99 lifetime product, and sales are near zero. The owner a
 - KTD3. **New clients ask for token schema 2; old clients see nothing new.** Reconcile, checkout and the Apple routes accept `{"access_schema":2}`. Schema-2 claims add kinds for trial and subscription, a `term`, and `expires_at = min(verified_at + 30 days, right end)`. A schema-1 reply contains only lifetime proofs, byte-identical to today, because an old client marks the whole reply unavailable if one proof fails (`packages/core/src/entitlement/account-access-transport.ts`). A schema-2 reply also carries the account's offer facts: trial `never`, `running`, `used` or `unavailable` (the trial switch is off), and for a subscription its store (`apple` or `web`), term (`monthly` or `yearly`), period end and whether it renews, so a client never offers Try free to an account that cannot start one and sends Manage subscription to the store that bills. A subscription that renews and is not in billing retry is signed with the full `verified_at + 30 days` window, the staleness bound ADR 0003 already accepts for lifetime; its token is capped at the period end only when renewal is off or billing retry has started, so a Safari subscriber does not lose Pro at each renewal. The server deploys first, because today it returns 400 for any schema but 1.
 - KTD4. **The sales offer stays `still-pro-v3`; plan lists come from the store and the server.** The product-policy request carries no client version and the database pins `offer = "still-pro-v3"`, so a per-version offer body is not possible (research, 22 Dec). The sales switch keeps meaning "Still Pro may be sold"; new clients read Apple packages from the RevenueCat offering and web prices from the server price configuration. Old Apple clients already filter the offering to the one lifetime package, so adding packages is safe.
 - KTD5. **Apple subscriptions use their own RevenueCat entitlement and their own right key.** Subscriptions attach to a new RevenueCat entitlement, not `still_pro_v3`, so shipped clients never treat a subscriber as a lifetime owner (`PurchaseManager.sellableEntitlementIsActive`). The server maps both onto the Still Pro benefit with term `subscription`. The right key is `["apple", env, bundle, subscription group, originalTransactionId]`, so monthly and yearly share one right. Expiry comes from the App Store Server API subscription status, not `getTransactionInfo`. Matching uses Apple's original transaction id, because V3 Apple purchases use an anonymous RevenueCat id. A subscription bought without an account is device evidence with its expiration date, like lifetime today (ADR 0008 amends ADR 0003), and links to the account when the person signs in.
-- KTD6. **Web subscriptions stay on the existing Managed Payments and RevenueCat path, if Stripe allows it.** Checkout adds `mode: subscription` for the two recurring prices beside `mode: payment` for lifetime, and the Stripe webhook handles invoice and subscription events as cache invalidation that triggers a canonical read. The one-open-checkout index is narrowed so a subscriber can still buy lifetime. When an account gains a lifetime right from any source (web checkout, Apple verify or link), or is deleted, the server writes a holder-free pending-cancel row keyed by the Stripe subscription and calls Stripe. A scheduled database job and each later Stripe webhook retry open rows until Stripe confirms, and the purchase watch alarms on any row older than one day. The server refuses a web subscription checkout for a lifetime owner and for an account with an active subscription on either store (R23). Account deletion cancels a web subscription at once; refunds follow the existing seven-day web window. If Q4 is no, stop (Goal Capsule).
+- KTD6. **Web subscriptions stay on the existing Managed Payments and RevenueCat path, if Stripe allows it.** Checkout adds `mode: subscription` for the two recurring prices beside `mode: payment` for lifetime, and the Stripe webhook handles invoice and subscription events as cache invalidation that triggers a canonical read. The one-open-checkout index is narrowed so a subscriber can still buy lifetime. When an account gains a lifetime right from any source (web checkout, Apple verify or link), or is deleted, the server writes a holder-free pending-cancel row keyed by the Stripe subscription and calls Stripe. A scheduled database job and each later Stripe webhook retry open rows until Stripe confirms, and the purchase watch alarms on any row older than one day. The server refuses a web subscription checkout for a lifetime owner and for an account with an active subscription on either store (R23). Account deletion cancels a web subscription at once; refunds follow the existing seven-day web window. Stripe Managed Payments supports subscriptions with Stripe Billing; Q4 decides only whether RevenueCat or a direct Stripe read follows renewals.
 - KTD7. **The customer-protection registry moves to item-level terms.** `config/protected-purchases.json` goes to `schema_version: 2`, where each item carries its own term. `scripts/release/customer-protection.mjs` keeps every lifetime rule as strict as today and lets subscription and trial items register without being recorded as lifetime.
 - KTD8. **Trials start through one authenticated route.** A new `start-trial` edge function (with a QA sandbox twin) requires a JWT, confirms the account live before the grant, is rate limited and idempotent, obeys the production sales switch and build admission, and is off behind a server flag `TRIAL_ENABLED` until just before the first store submission (U22). It returns the schema-2 token. Firefox classifies it with no data-collection grant, like reconcile and Restore.
 - KTD9. **Apple setup switches to the web D12 presenter.** Info.plist sets `StillOnboardingPresenter = web`, so new installs see Welcome, Turn on Still in Safari, then "Distractions are now cleared away" with the Still Pro card. The gate key `still.onboarding.completed.v1` keeps existing users out of setup. The SwiftUI flow stays for the Settings Help "Safari setup" sheet, and its Safari-step copy changes with the web copy. (session-settled: user-directed — chosen over editing the shipped native setup: the web setup matches the approved canvas and can carry the trial card, flags and analytics)
@@ -244,7 +262,8 @@ flowchart TB
 
 | U-ID | Title | Key files | Depends on |
 |---|---|---|---|
-| U1 | Rebase, ADR 0008, product docs | `docs/adr/0008-*.md`, `CONCEPTS.md`, `docs/PRODUCT.md` | none |
+| U0 | Ability check before any code | `scripts/release/abilities-check.mjs`, `.github/workflows/abilities-check.yml` | none |
+| U1 | Rebase, ADR 0008, product docs | `docs/adr/0008-*.md`, `CONCEPTS.md`, `docs/PRODUCT.md` | U0 |
 | U2 | Registry with item terms | `config/protected-purchases.json`, `scripts/release/customer-protection.mjs` | U1 |
 | U3 | Rights migration 0031 | `supabase/migrations/0031_*.sql`, `scripts/backend/deploy/verify/0031_*` | U1 |
 | U4 | Union read and token schema 2 | `reconcile-entitlement/handler.ts`, `_shared/access-issuer.ts`, `packages/shared-types/src/access.ts` | U3 |
@@ -265,17 +284,37 @@ flowchart TB
 | U18 | Chrome and Firefox Still Pro | `packages/ext-chromium/entrypoints/*`, `lib/browser-pro*.ts` | U13 |
 | U19 | Analytics schema, producers, privacy | `analytics/events.ts`, `client.ts`, `docs/privacy.html`, privacy manifests | U13 |
 | U20 | Experiments, dashboards, lifecycle importer | `scripts/analytics/*`, `docs/release/posthog-analytics.md` | U9, U19 |
-| U22 | Release preparation | `scripts/release/sales-list.mjs`, versions, store copy | PR2, owner yes |
+| U23 | Publishing packet and owner review | a private review page, `docs/release/store-listing-copy.md`, `docs/privacy.html` | PR2 merged |
+| U22 | Release preparation | `scripts/release/sales-list.mjs`, versions, store copy | PR2, U23 |
 
 ### PR1: Server, rights, tokens and store tooling
 
 Waits on: nothing.
 
+### U0. Ability check before any code
+
+- **Goal:** prove the session can do every step of the build and release before it writes code, and report every gap to the owner in one message.
+- **Requirements:** Owner Approvals; R20.
+- **Dependencies:** none.
+- **Files:** `scripts/release/abilities-check.mjs` (new), `.github/workflows/abilities-check.yml` (new, read-only), `docs/release/agent-operations.md`.
+- **Approach:**
+  1. Check GitHub: `gh` signed in as the owner with `repo` and `workflow` scopes; every workflow this plan dispatches exists on main and can be dispatched; branch rules allow the agent's merges.
+  2. Check each environment's secrets and variables by name and with one read-only call each: App Store Connect (read the app, its in-app purchases and subscription groups, and the key's role allows creating subscriptions), Stripe (`STRIPE_CATALOG_KEY` can read products and prices; its write scopes are recorded), RevenueCat (v2 key can read the project's products, entitlements and offerings), PostHog (`POSTHOG_CONFIG_KEY` scopes read from the key itself), Supabase production (plan-only deploy run), Chrome and Firefox (status runs), Vercel (website deploy access for the privacy policy).
+  3. Check the Apple build path: a `release-apple` status run and a build-upload dry run on the macOS runner.
+  4. Check the sign-up email: request a code for a fresh QA test address and confirm the "Confirm signup" email contains only the code.
+  5. Check the 22 Dec failed `purchase-secrets` apply (#660 deploy) and plan its completion.
+  6. Write one report: every ability as ok or missing, and for each missing one the exact owner step. Send it to the owner and wait only if something is missing.
+- **Test scenarios:**
+  - With every secret present, the report lists all abilities as ok and exits zero.
+  - With a secret removed in a dry run, the report names it and the owner step, and exits non-zero.
+  - The workflow prints no secret values.
+- **Verification:** the report shows every ability ok, or the owner has fixed each gap and a rerun shows ok.
+
 ### U1. Rebase, ADR 0008 and product docs
 
 - **Goal:** start from current main and record the account trial and subscriptions as architecture.
 - **Requirements:** R2, R4, R6, R19; KTD19.
-- **Dependencies:** none.
+- **Dependencies:** U0.
 - **Files:** `docs/adr/0008-account-trial-and-subscriptions.md` (new), `docs/adr/0005-apple-still-pro-purchase-starts-with-sign-in.md` (amendment link), `docs/adr/0003-entitlement-authority-receipt-and-server.md` (amendment link), `CONCEPTS.md` (Still Pro trial, subscription, term), `docs/PRODUCT.md`, `docs/plans/2026-12-21-002-feat-still-pro-trial-and-plans-plan.md` (pointer to this plan).
 - **Approach:**
   1. Rebase this branch on `origin/main`; the next migration number is `0031`.
@@ -527,7 +566,7 @@ This group is a separate PR because it cannot merge until PR1 is deployed: today
   1. The trial purpose has the title "Sign In to try Still Pro for free", the body in Appendix A1, no skip link, and the Chrome email notice on its email step.
   2. Send code and Verify code are full width and centered on every sheet.
   3. After the code, the tapped Try free continues by itself (`docs/solutions/logic-errors/keep-a-deliberate-request-across-transient-access-rechecks.md`).
-  4. The consent line changes only after Q1.
+  4. Use the approved shorter consent line, and update its quote in `docs/release/03-firefox-amo.md`.
 - **Test scenarios:**
   - Opening with purpose `trial` shows the trial title and no "Buy without an account".
   - A purchase-purpose sheet on Apple still shows "Buy without an account".
@@ -549,7 +588,7 @@ This group is a separate PR because it cannot merge until PR1 is deployed: today
   5. Extend the copy test to pin Appendix A1 (KTD11).
   6. One shared trial-button state set: busy while starting; `not_available`, network and rate-limit failures show "Still Pro can’t be started right now." with Try again, without asking for a new code.
   7. Render the E2 variant (Get lifetime as the main button, trial as a link) from the assigned variant, keeping plan order and lifetime preselection.
-  8. Show the Q7 lines for `plan_ended`, a still-renewing Apple plan on a browser, and two renewing plans after a link, once the owner approves them.
+  8. Show the approved lines for `plan_ended`, a still-renewing Apple plan on a browser, and two renewing plans after a link.
 - **Test scenarios:**
   - The plan picker preselects lifetime and its button reads "Get lifetime · $9.99"; selecting monthly changes it to "Subscribe · $0.99 a month".
   - Prices render from props, and the component has no price literal.
@@ -713,20 +752,34 @@ This group is a separate PR because it cannot merge until PR1 is deployed: today
 
 ### PR3: Release preparation
 
-Waits on: PR2, merge order only; and production state, needed before this group can start: the new products exist in App Store Connect, Stripe and RevenueCat (owner yes in chat for each).
+Waits on: PR2, merge order only; and production state, needed before this group can start: the new products exist in App Store Connect, Stripe and RevenueCat (created by U21's jobs under Owner Approvals).
 
 This group is a separate PR because it cannot start until the products exist in production.
+
+### U23. Publishing packet and owner review
+
+- **Goal:** get one owner approval for everything the public will read, then publish without further questions.
+- **Requirements:** R12, R18; Owner Approvals.
+- **Dependencies:** PR2 merged.
+- **Files:** a private review page (artifact) holding the packet, `docs/privacy.html`, `docs/release/store-listing-copy.md`, App Review notes in `docs/release/`.
+- **Approach:**
+  1. Sweep every public text for accuracy against the built product: privacy policy, Apple privacy labels and in-app purchase descriptions, Chrome privacy tab, Firefox data-collection answers, each store listing and screenshot caption, the website pages that describe Still Pro, and the App Review notes. Flag anything now wrong (for example "No subscription", a missing trial or subscription, an event the policy does not list).
+  2. For each finding, write a suggested fix.
+  3. Publish the packet as one private review page: what changes on each store and on the website, before and after, and the device check for Q3.
+  4. Send it to the owner and wait for a yes. After the yes, change nothing in it without sending the change.
+- **Test expectation:** none -- an owner review step; the sweep's list is the record.
+- **Verification:** the owner has approved the packet, and every approved change is in the repository.
 
 ### U22. Release preparation
 
 - **Goal:** ship the new versions safely to every store.
 - **Requirements:** R19, R20, R21.
-- **Dependencies:** PR2, products live.
+- **Dependencies:** PR2, products live, U23 approved.
 - **Files:** `scripts/release/sales-list.mjs`, version files through `scripts/release/version.mjs`, `docs/release/store-listing-copy.md`, `docs/release/production-sales-policy.md`, App Review notes in `docs/release/`.
 - **Approach:**
   1. Bump versions with the writing version command, which appends sales admissions; run `sales-admission.mjs live` before any submission.
   2. App Review notes explain the account trial (ADR 0008) and that buying needs no account.
-  3. Store listings and privacy labels follow U19.
+  3. Publish the approved packet: the privacy policy on the website, store listings, privacy labels and review notes.
   4. Check that the archived Apple app contains the web setup marker (`OnboardingGate.webD12Marker`), so the presenter switch cannot fall back to the native setup.
   5. Turn on `TRIAL_ENABLED` after PR1 is deployed and before the first store submission, so App Review can start a trial; build admission keeps the route to listed new builds, and the switch stays the kill switch.
 - **Test scenarios:**
@@ -762,18 +815,19 @@ This group is a separate PR because it cannot start until the products exist in 
 - `TRIAL_ENABLED` is on before the first store submission, and every new version is on the sales list before it is submitted.
 - Dead-end and experimental code from abandoned approaches is removed from the diff.
 - ADR 0008 is merged and the origin plan points to this plan.
+- U0 showed every ability ok before code started, and the owner approved the U23 packet before any store submission.
 
 ## Operational Notes
 
-Owner says yes in chat before each step:
+The implementing session runs these itself under Owner Approvals, in this order:
 
-1. Deploy PR1 to production through the protected workflow, `TRIAL_ENABLED` off.
-2. Create the App Store Connect subscription group, monthly and yearly subscriptions (Family Sharing off) and the backup trial purchase, held out of review.
-3. Create Stripe recurring prices and RevenueCat products, the subscription entitlement and offering packages, each registered in `config/protected-purchases.json` first.
-4. Check the Supabase "Confirm signup" and "Magic Link" email templates live; the trial brings many first-time sign-ups (`docs/solutions/conventions/hosted-portal-config-drifts-verify-live.md`).
-5. Submit each store version; verify through the App Store Connect API that both subscriptions are in review with the version.
-6. Turn on `TRIAL_ENABLED` before the first store submission; turn on the PostHog experiments after the versions are live.
-7. Watch the purchase watch and the daily lifecycle dashboard for the first week.
+1. U0 ability check; wait for the owner only if something is missing.
+2. Finish the #660 checkout-price deploy, then deploy PR1 to production through the protected workflow, `TRIAL_ENABLED` off.
+3. Create the App Store Connect subscription group, monthly and yearly subscriptions (Family Sharing off) and the backup trial purchase held out of review; Stripe recurring prices; the RevenueCat subscription entitlement, products and offering packages. Register each in `config/protected-purchases.json` first.
+4. Merge PR2; build every client; send the U23 publishing packet and wait for the owner's yes.
+5. Publish the approved packet, bump versions onto the sales list, turn on `TRIAL_ENABLED`, and submit to every store. Verify through the App Store Connect API that both subscriptions are in review with the version.
+6. Release when approved: Chrome and Firefox at once, Apple phased over 7 days. If App Review rejects the account trial, turn on the backup and resubmit.
+7. Start E1 after release, then E2 after E1 ends; watch the purchase watch and the daily lifecycle dashboard for the first week and report to the owner.
 
 ---
 
@@ -786,7 +840,7 @@ Owner says yes in chat before each step:
 | Apple welcome, line 1 | Still removes distractions like YouTube Shorts, Instagram + Facebook Reels and TikTok from Safari. |
 | Apple welcome, line 2 | Still does not function inside your YouTube, Instagram, Facebook or TikTok apps. |
 | Safari step subheading | To use Still in Safari: |
-| Safari step, iPhone and iPad | Open the **Settings** app. / Go to **Apps**, then **Safari**, then **Extensions**. / Turn on **Still** and allow it on YouTube, Instagram, Facebook and TikTok. (Q3) |
+| Safari step, iPhone and iPad | Open the **Settings** app. / Go to **Apps**, then **Safari**, then **Extensions**. / Turn on **Still** and allow it on YouTube, Instagram, Facebook and TikTok. |
 | Safari step, Mac | Open **Safari**, then **Settings**, then **Extensions**. / Turn on **Still**. / Allow it on YouTube, Instagram, Facebook and TikTok. |
 | Last setup step heading | Distractions are now cleared away |
 | Setup offer card | Want even fewer distractions? / Still Pro blocks the rest of your attention traps. Try it free for 30 days. |
@@ -801,16 +855,16 @@ Owner says yes in chat before each step:
 | Day 27 | Your trial ends in N days ("1 day" when one is left) / Pro extras will turn off. Free blocking of short video always works for free. |
 | Trial can’t start | Still Pro can’t be started right now. / Try again |
 | Day 31 | Your free trial has ended. Free blocking of short video always works for free. |
-| Browser day-31 card | Get Still Pro / See plans / Restore purchase (Q2) |
+| Browser day-31 card | Get Still Pro / See plans / Restore purchase |
 | Plan buttons | Get lifetime · $9.99 / Subscribe · $5.99 a year / Subscribe · $0.99 a month (from the store or server) |
 | Apple legal line | Lifetime is a one-time payment. Yearly and monthly renew automatically unless canceled via the App Store settings. Payment is handled by Apple. |
 | Browser purchase page lede | Free for 30 days. Then monthly, yearly or lifetime. |
-| Subscriber to lifetime (Apple) | Lifetime starts right away. Next, we’ll open Apple’s settings so you can stop your yearly plan. (monthly: "…your monthly plan.", Q7) |
-| Plan ended (Q7) | Your plan has ended. Free blocking of short video always works for free. |
-| Lifetime owner, Apple plan still renewing, on a browser (Q7) | Your Apple plan keeps renewing. Stop it in your Apple settings. |
-| Two renewing plans after linking (Q7) | You have two plans that renew. Stop the one you don’t need in its store’s settings. |
+| Subscriber to lifetime (Apple) | Lifetime starts right away. Next, we’ll open Apple’s settings so you can stop your yearly plan. (monthly: "…your monthly plan.") |
+| Plan ended | Your plan has ended. Free blocking of short video always works for free. |
+| Lifetime owner, Apple plan still renewing, on a browser | Your Apple plan keeps renewing. Stop it in your Apple settings. |
+| Two renewing plans after linking | You have two plans that renew. Stop the one you don’t need in its store’s settings. |
 | Link-account screen | Use this account to restore Still Pro in other browsers. |
-| Browser consent line (Q1) | By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync. |
+| Browser consent line | By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync. |
 | Usage switch | Share usage data / Helps to improve Still. Never shares the websites, pages or videos you visit. |
 
 ### A2. Copy and layout rules
