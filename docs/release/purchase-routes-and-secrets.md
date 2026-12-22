@@ -108,7 +108,22 @@ currency, one-time type, product and active flag match configuration. A wrong
 `STRIPE_PRICE_AMOUNT_MINOR` therefore stops new sales until it is corrected; it never strands a
 checkout. A checkout whose Session disagrees with its recorded price is never fulfilled: while unpaid
 the server expires the Session and closes the checkout (`closed_unpaid`), which frees the customer to
-try again.
+try again. A checkout whose one creation request Stripe refused (for example, the price was archived
+in the minutes the server still trusted its last price check) has no Session at all; fifteen minutes
+after its creation claim, once a complete Stripe list of that window shows no Session for it, the
+server closes it the same way.
+
+**Correcting a wrong `STRIPE_PRICE_AMOUNT_MINOR`.** A Stripe price's amount never changes, so a new
+amount without a new price is always a correction. Read the price's amount in the Stripe dashboard,
+set `PROD_STRIPE_PRICE_AMOUNT_MINOR` (and `STRIPE_LIVE_PRICE_AMOUNT_MINOR` in the `payments-catalog`
+environment) to it, run `purchase-gate.yml` (its `stripe` check fails if the mirrored amount differs
+from the price), then run `purchase-secrets` `plan-only` and `rotate` with only that one value staged.
+The rotation refuses a correction staged with any other changed value
+(`price-amount-correction-must-stand-alone`), so a half-staged price switch cannot pass as one. It
+strands nothing: the amount is outside the configuration fingerprint and every checkout records its
+own price. A wrong correction cannot overcharge anyone either: the server keeps refusing every
+checkout until the amount matches Stripe. Sales resume within ten minutes, when each running
+instance next reads the price.
 
 One-time setup, in this order:
 
@@ -119,13 +134,26 @@ One-time setup, in this order:
    resolving: the server accepts their legacy fingerprint while it still matches, and on its first
    use (then every ten minutes per instance) moves every operation carrying the legacy fingerprint to
    the current one and records the current one as adopted (`production_adopt_checkout_binding`).
-4. Precondition for the first price switch, checked automatically: every checkout operation carries
-   an adopted fingerprint. The `purchase-secrets` rotation that switches the price runs
-   `scripts/backend/deploy/sql/purchase-unadopted-operations.sql` (read-only, counts only) and refuses
-   (`purchase-price-switch-unsafe`, `checkout-operations-not-adopted`) while the count is not zero. It
-   becomes zero once any purchase route has served a request after step 3 (a sign-in check or a
-   checkout is enough). If it stays above zero, an operation still carries a fingerprint that no
-   longer matches the configuration (a non-price setting changed since it was created); stop and ask
+4. Precondition for every price switch, checked automatically: the adoption sweep has run at least
+   once, and no unresolved checkout operation (any status but `refunded` and `closed_unpaid`) still
+   carries a legacy fingerprint a sweep recorded. Those are operations the old code wrote after the
+   last sweep; a switch changes the legacy fingerprint, so it would strand them. The `purchase-secrets`
+   rotation that switches the price runs `scripts/backend/deploy/sql/purchase-unadopted-operations.sql`
+   (read-only, counts only) and refuses (`purchase-price-switch-unsafe`) with
+   `checkout-binding-never-adopted` until a sweep has run, or `checkout-operations-not-adopted` while
+   such an operation remains. Operations stranded earlier by other secret changes, and resolved ones,
+   do not count: a switch changes nothing for them.
+
+   The sweep runs only where the server reads or prepares a checkout operation: `create-web-checkout`
+   and `complete-web-checkout` (once per function instance on its first such read, then at most every
+   ten minutes), and `stripe-webhook` when it handles a Checkout Session event. A sign-in, an access
+   check or a RevenueCat webhook does not run it. Ordinary checkout traffic after step 3 is enough. To
+   run it without starting a checkout, a signed-in account with a confirmed email can POST
+   `complete-web-checkout` with `access_schema` 1, its released `surface` and `build`, and a freshly
+   generated random `operation_id`: the server sweeps, finds no such operation and answers 404
+   (`checkout_operation_not_found`); nothing is created, claimed or charged. If the rotation still
+   refuses with `checkout-operations-not-adopted`, wait ten minutes (the old code may have written an
+   operation after the last sweep), trigger it again and retry; if it keeps refusing, stop and ask
    engineering, and do not switch the price.
 
 Each switch:
@@ -138,13 +166,17 @@ Each switch:
    buyer of that price. Each price change adds a product to the entitlement; the server reads the
    entitlement's product list through all its pages (RevenueCat pages it,
    https://www.revenuecat.com/docs/api-v2/entitlement), up to 500 products after the first page.
-2. For a price increase, change the browser label setting first:
-   `packages/ext-chromium/lib/still-pro-web-price.json`, set to the new amount, merged and released to
-   the Chrome and Firefox stores before step 4, so no customer is shown less than they will be charged.
-   For a decrease, keep the old label until after step 4, then release the new one. Released
-   extensions keep their label until they update, and Stripe Checkout shows the charged amount before
-   payment. The deploy's purchase gate fails a staged amount above the committed label
-   (`web-price-label-below-charge`) and allows a label above it during this window.
+2. Change the browser label setting, `packages/ext-chromium/lib/still-pro-web-price.json`, to the
+   new amount and merge it before step 5: the rotation refuses a switch whose new amount differs from
+   the label committed at the commit it runs (`price-switch-amount-above-web-price-label`,
+   `price-switch-amount-below-web-price-label`). For a price increase, also release the extensions to
+   the Chrome and Firefox stores before step 5, so no customer is shown less than they will be charged.
+   For a decrease, release them only after step 5, and cut no extension release between merging the
+   label and the rotation. Released extensions keep their label until they update, and Stripe Checkout
+   shows the charged amount before payment. The deploy's purchase gate fails a staged amount above the
+   committed label (`web-price-label-below-charge`) in every run; it cannot tell whether a run switches
+   the price, so it only notes a staged amount below the label (the window of an increase whose label
+   is already released).
 3. Update the GitHub environment secrets together: append the outgoing price to
    `PROD_STRIPE_RETIRED_PRICE_IDS`, set `PROD_STRIPE_PRICE_ID` and `PROD_STRIPE_PRICE_AMOUNT_MINOR` to
    the new price, and add the new price's entry to `PROD_ACCESS_PROVIDER_PRODUCTS_JSON` (keep every
@@ -164,10 +196,10 @@ Each switch:
    refuses (`purchase-price-switch-unsafe`) unless the outgoing price (matched by digest) is in the
    staged retired list, the amount and mapping list are staged with it, the mapping list names the new
    price and every retired price exactly once, the retired list only grew, and no checkout operation
-   is on an unadopted fingerprint (setup step 4). It also refuses a new `STRIPE_PRICE_AMOUNT_MINOR`
-   without a new `STRIPE_PRICE_ID`, because a Stripe Price's amount never changes. The first switch
-   creates `STRIPE_RETIRED_PRICE_IDS` in the same write.
-6. For a decrease, now change the browser label setting and release the extensions (step 2).
+   is on an unadopted fingerprint (setup step 4), and the new amount equals the committed browser label
+   (step 2). A new `STRIPE_PRICE_AMOUNT_MINOR` without a new `STRIPE_PRICE_ID` is a correction, not a
+   switch (see above). The first switch creates `STRIPE_RETIRED_PRICE_IDS` in the same write.
+6. For a decrease, now release the extensions with the new label (step 2).
 
 Apple review access requires migration 0027 and the matching native binding verifier. Enable the
 separate review switch only after those gates pass. Apple sandbox transactions then issue local

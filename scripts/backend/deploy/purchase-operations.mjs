@@ -216,6 +216,8 @@ export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
 /** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
 const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
+/** The browser Still Pro price label the planned commit builds into the next extension release. */
+export const WEB_PRICE_LABEL = "packages/ext-chromium/lib/still-pro-web-price.json";
 export const PURCHASE_TOOLING = Object.freeze(
   [
     ...new Set([
@@ -368,6 +370,8 @@ export async function createPurchasePlan({
     migrations: spec.set ? versions : [],
     requiredSecrets: spec.set ? [...ROUTE_SECRETS[operation]] : [],
     secrets: spec.set ? null : secretsManifest(),
+    // The committed browser price label (public), for the price-switch check (switchLabelIssues).
+    webPriceLabel: spec.set ? null : webPriceLabelAmount(await git.blob(revision, WEB_PRICE_LABEL) ?? ""),
     recovery:
       "stop; a run that began writing records outcome-unknown; recover with a reviewed fix-forward through the same operation; never blindly retry",
   };
@@ -530,11 +534,17 @@ export function retiredPriceIds(text, activePriceId) {
  *     price once and every retired price once, with no other Stripe price.
  *   - The retired list only grows: replacing it, the current value must be a whole-entry prefix of the
  *     staged one (matched by digest), so no retired price is ever dropped.
- *   - STRIPE_PRICE_AMOUNT_MINOR changes only together with STRIPE_PRICE_ID: a Stripe Price's unit
- *     amount can never change, so a new amount for the same price is always a mistake, and the
- *     checkout would refuse every sale while it stood.
+ *   - A new STRIPE_PRICE_AMOUNT_MINOR without a new STRIPE_PRICE_ID is a correction: a Stripe Price's
+ *     unit amount never changes, so the only reason to change the amount alone is that the current
+ *     value is wrong (and the server's pre-claim check, verifyActivePrice, is then refusing every
+ *     sale). It is allowed in rotate, but only on its own: every other staged value must be unchanged.
+ *     The amount is outside both configuration fingerprints, and each checkout records its own Price
+ *     and amount, so a correction strands no checkout; staged together with other changes it could
+ *     hide a half-staged switch or a fingerprint change that does. A wrong correction is never
+ *     charged either: the pre-claim check refuses a checkout unless the amount matches Stripe.
  * Returns refusal codes (names and fixed rules only). A switch is also refused while any checkout
- * operation still carries an unadopted fingerprint (unadoptedOperationIssues, read in the apply step).
+ * operation could be stranded by it (unadoptedOperationIssues) or while its new amount is below the
+ * committed browser price label (switchLabelIssues), both checked in the apply step.
  */
 export function priceSwitchIssues(digest, values) {
   const issues = [];
@@ -561,7 +571,11 @@ export function priceSwitchIssues(digest, values) {
   }
   if (!priceChanges && values.has("STRIPE_PRICE_AMOUNT_MINOR") && digest.has("STRIPE_PRICE_AMOUNT_MINOR") &&
     digest.get("STRIPE_PRICE_AMOUNT_MINOR") !== sha256(values.get("STRIPE_PRICE_AMOUNT_MINOR"))) {
-    issues.push("price-amount-changes-only-with-a-new-price");
+    // An amount correction stands alone: any other staged value that differs from its current one
+    // (or has none yet) refuses it, by name only.
+    const others = [...values.keys()].filter((name) => name !== "STRIPE_PRICE_AMOUNT_MINOR" &&
+      digest.get(name) !== sha256(values.get(name))).sort();
+    if (others.length) issues.push(...others.map((name) => `price-amount-correction-must-stand-alone:${STAGE_PREFIX}${name}`));
   }
   if (retired && digest.has("STRIPE_RETIRED_PRICE_IDS") && digest.get("STRIPE_RETIRED_PRICE_IDS") !== sha256(retiredText)) {
     const prefixes = retired.map((_, i) => retired.slice(0, i + 1).join(","));
@@ -581,17 +595,51 @@ export function switchesPrice(digest, values) {
 /**
  * Refusal codes from the read-only purchase-unadopted-operations.sql answer. A Price switch changes
  * the legacy configuration fingerprint that checkout operations created before migration 0030 carry;
- * the checkout server moves them to the current fingerprint (adopts it) while the legacy one still
- * matches. Until every operation is on an adopted fingerprint, a switch would strand one: its refund
- * or completion would fail and its holder could not buy again.
+ * the checkout server moves them to the current fingerprint (its adoption sweep) while the legacy one
+ * still matches, recording each legacy fingerprint it swept. A switch is refused until a sweep has run
+ * at least once, and while any unresolved operation still carries a recorded legacy fingerprint (the
+ * old code wrote it after the sweep): the switch would strand it, its refund or completion would fail
+ * and its holder could not buy again. Operations stranded earlier on other fingerprints, and resolved
+ * ones, do not count: the switch changes nothing for them.
  */
 export function unadoptedOperationIssues(line) {
   let answer;
   try { answer = JSON.parse(String(line).trim()); } catch { answer = null; }
-  if (!answer || typeof answer !== "object" || !Number.isSafeInteger(answer.unadopted) || answer.unadopted < 0) {
+  if (!answer || typeof answer !== "object" || typeof answer.swept !== "boolean" ||
+    !Number.isSafeInteger(answer.unadopted) || answer.unadopted < 0) {
     return ["unadopted-operations-unreadable"];
   }
+  if (!answer.swept) return ["checkout-binding-never-adopted"];
   return answer.unadopted === 0 ? [] : ["checkout-operations-not-adopted"];
+}
+
+/**
+ * Refusal codes for a Price switch's staged STRIPE_PRICE_AMOUNT_MINOR against the committed browser
+ * label (the label's still-pro-v3 USD amount, or null when unreadable). The deploy's purchase gate
+ * already fails an amount above the label in every run; it cannot tell a switch from any other run, so
+ * only a note marks an amount below the label there. Here the switch is known: its new amount must
+ * not be below the committed label either, because the next extension release would show customers
+ * more than the new price. A decrease commits the new label before this rotation (and releases it
+ * after); an increase commits and releases it before. Names and fixed rules only, never an amount.
+ */
+export function switchLabelIssues(amountText, label) {
+  if (!Number.isSafeInteger(label) || label <= 0) return ["price-switch-web-price-label-unreadable"];
+  // A missing or malformed amount is refused by validateStaged and priceSwitchIssues already.
+  if (!/^[1-9][0-9]{0,8}$/.test(String(amountText ?? ""))) return [];
+  const amount = Number(amountText);
+  if (amount > label) return ["price-switch-amount-above-web-price-label"];
+  if (amount < label) return ["price-switch-amount-below-web-price-label"];
+  return [];
+}
+
+/** The label's still-pro-v3 USD amount in minor units, or null when the file has none. Public. */
+export function webPriceLabelAmount(bytes) {
+  try {
+    const entry = JSON.parse(String(bytes))?.["still-pro-v3"];
+    return entry?.currency === "USD" && Number.isSafeInteger(entry.amountMinor) && entry.amountMinor > 0 ? entry.amountMinor : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -686,7 +734,9 @@ function assertPlanShape(plan) {
           spec.set.routes.map(({ name, verifyJwt }) => ({ name, verifyJwt })),
         )
       : !same(plan.secrets, secretsManifest()) || !same(plan.migrations, []) ||
-        !same(plan.requiredSecrets, []))
+        !same(plan.requiredSecrets, []) ||
+        (plan.webPriceLabel !== null && !(Number.isSafeInteger(plan.webPriceLabel) && plan.webPriceLabel > 0))) ||
+    (spec.set !== null && plan.webPriceLabel !== null)
   ) refuse("purchase-plan-invalid");
   return spec;
 }
@@ -913,7 +963,7 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
   const digest = new Map(before.map((item) => [item.name, item.digest]));
   const items = decideSecrets(plan.mode, digest, values);
   if (switchesPrice(digest, values)) {
-    const issues = unadoptedOperationIssues(await unadopted());
+    const issues = [...switchLabelIssues(values.get("STRIPE_PRICE_AMOUNT_MINOR"), plan.webPriceLabel), ...unadoptedOperationIssues(await unadopted())];
     if (issues.length) refuse("purchase-price-switch-unsafe", issues);
   }
   for (const item of items) step(item.name, NOOP[item.action] ?? `pending-${item.action}`);
@@ -1220,6 +1270,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
       migrations: operation === SECRETS_OP ? [] : history,
       requiredSecrets: operation === SECRETS_OP ? [] : [...ROUTE_SECRETS[operation]],
       secrets: operation === SECRETS_OP ? secretsManifest() : null,
+      webPriceLabel: operation === SECRETS_OP ? plan.webPriceLabel ?? null : null,
       ...changes,
     });
   const stagedValues = syntheticStaged();

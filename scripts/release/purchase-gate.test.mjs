@@ -279,10 +279,20 @@ test("access-mappings compares the browser price label with the staged amount: a
   assert.match((await run("999", 999)).notes.join(" "), /label equals the staged/);
   // Charged more than the released label shows: refused.
   assert.deepEqual(codes(await run("1500", 999)), ["web-price-label-below-charge"]);
-  // The label already shows the higher new price (an increase, released before the rotation): allowed, with a note.
+  // Below the label: a failure only in a price switch (the deployed commit must carry the new label).
+  // Outside one (an increase whose label is released first, or a mistyped correction the server
+  // refuses at checkout) it passes with a note; unknown (the deploy) says the rotation decides.
+  const below = (priceSwitch) => checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ STRIPE_PRICE_AMOUNT_MINOR: "999" }), runParsers: allPass, webPriceLabel: () => 1500, priceSwitch });
+  assert.deepEqual(codes(await below(true)), ["web-price-label-above-new-price"]);
+  const correction = await below(false);
+  assert.equal(correction.status, "pass");
+  assert.match(correction.notes.join(" "), /not a price switch/);
   const window = await run("999", 1500);
   assert.equal(window.status, "pass");
-  assert.match(window.notes.join(" "), /price change is under way/);
+  assert.match(window.notes.join(" "), /refused by the purchase-secrets rotation/);
+  // Above the label fails whether or not it is a switch.
+  for (const priceSwitch of [true, false, null]) assert.deepEqual(webPriceLabelCheck("1500", 999, priceSwitch).problems.map((p) => p.code), ["web-price-label-below-charge"]);
+  assert.doesNotMatch(JSON.stringify([await below(true), correction, window]), /1500|999|15\.00|9\.99/);
   assert.deepEqual(codes(await run("999", null)), ["web-price-label-invalid"]);
   // No amount, no price is printed.
   assert.doesNotMatch(JSON.stringify(await run("1500", 999)), /1500|999|15\.00|9\.99/);

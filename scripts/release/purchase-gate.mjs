@@ -37,7 +37,8 @@
 //                     configured amount) plus "every registered product is still mapped on every
 //                     store the registry lists, and every retired Stripe price keeps exactly one entry",
 //                     and a proposed STRIPE_PRICE_AMOUNT_MINOR is not above the committed browser price
-//                     label (packages/ext-chromium/lib/still-pro-web-price.json).
+//                     label (packages/ext-chromium/lib/still-pro-web-price.json); below it is a note
+//                     (the purchase-secrets rotation refuses a price switch below it).
 //   stripe            read-only, needs STRIPE_CATALOG_KEY and the live IDs (STRIPE_LIVE_PRICE_ID,
 //                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS and
 //                     STRIPE_LIVE_PRICE_AMOUNT_MINOR): the configured price and product exist and are
@@ -559,30 +560,46 @@ export function webPriceLabelAmount(root = ROOT) {
 
 /**
  * The browser label (WEB_PRICE_LABEL_PATH) against a proposed STRIPE_PRICE_AMOUNT_MINOR. Equal passes.
- * A charge above the label fails: a customer would pay more than the released extension shows. A
- * label above the charge passes with a note: it is the documented window of a price change (an
- * increase releases the new label before the rotation; a decrease rotates first, then releases the
- * label), in which the customer is never charged more than shown. Stripe Checkout shows the charged
- * amount before payment either way. Returns { problems, notes }.
+ *
+ * Which direction is safe: whenever checkout is open, the charge equals the configured amount (the
+ * server refuses every checkout whose Stripe Price amount differs, verifyActivePrice), so the
+ * configured amount is what a customer pays.
+ *   - Above the label always fails: a customer would pay more than the extension shows, whether this
+ *     is a price switch or a correction of a mistyped amount to the real (higher) Stripe amount.
+ *   - Below the label never overcharges anyone, so it fails only in a price switch (`priceSwitch`
+ *     true): the commit a switch deploys must carry the new label, or the next extension release
+ *     would keep showing the old, higher price. A decrease therefore commits its new label before the
+ *     rotation and releases it after. Outside a switch it passes with a note: it is the window of an
+ *     increase (the higher label is released before the rotation), or a mistyped correction, which
+ *     the server's pre-claim check refuses at checkout instead of charging.
+ * This gate cannot read the current values, so in the deploy it does not know whether a run switches
+ * the price (`priceSwitch` null): below the label is then a note, and the purchase-secrets rotation,
+ * which compares digests and knows, refuses a switch to an amount that differs from the committed
+ * label (switchLabelIssues in scripts/backend/deploy/purchase-operations.mjs). Stripe Checkout shows
+ * the charged amount before payment either way. Returns { problems, notes }; never an amount.
  */
-export function webPriceLabelCheck(amountText, label) {
+export function webPriceLabelCheck(amountText, label, priceSwitch = null) {
   const amount = amountMinor(String(amountText ?? ""));
   if (amount === null) return { problems: [], notes: ["no valid proposed STRIPE_PRICE_AMOUNT_MINOR; the browser price label was not compared"] };
   if (label === null) return { problems: [problem("web-price-label-invalid", `${WEB_PRICE_LABEL_PATH} has no valid still-pro-v3 USD amount`)], notes: [] };
   if (amount > label) return { problems: [problem("web-price-label-below-charge", `the staged STRIPE_PRICE_AMOUNT_MINOR is above the browser label in ${WEB_PRICE_LABEL_PATH}; release the extensions with the new label before the price rotation`)], notes: [] };
-  if (amount < label) return { problems: [], notes: [`the browser label in ${WEB_PRICE_LABEL_PATH} is above the staged amount: allowed only while a price change is under way (customers are never charged more than shown)`] };
+  if (amount < label && priceSwitch === true) return { problems: [problem("web-price-label-above-new-price", `a price switch stages a STRIPE_PRICE_AMOUNT_MINOR below the browser label in ${WEB_PRICE_LABEL_PATH}; commit the new label before the rotation (release it after), or the next extension release shows the old, higher price`)], notes: [] };
+  if (amount < label && priceSwitch === false) return { problems: [], notes: [`the browser label in ${WEB_PRICE_LABEL_PATH} is above the staged amount and this is not a price switch: either an increase whose higher label is already released (expected until the rotation), or a wrong amount, which the server refuses at checkout; no customer is charged more than shown`] };
+  if (amount < label) return { problems: [], notes: [`the browser label in ${WEB_PRICE_LABEL_PATH} is above the staged amount: fine outside a price switch (an increase whose label is released first, or a wrong amount the server refuses at checkout); a price switch to this amount is refused by the purchase-secrets rotation until the new label is committed; no customer is charged more than shown`] };
   return { problems: [], notes: ["the browser price label equals the staged STRIPE_PRICE_AMOUNT_MINOR"] };
 }
 
 /**
  * @param {{ registry, coverage: () => {identifier, field, source}[], proposed: object|null,
- *   runParsers: (values) => Promise<{name, pass}[]>, webPriceLabel?: () => number|null }} input
+ *   runParsers: (values) => Promise<{name, pass}[]>, webPriceLabel?: () => number|null,
+ *   priceSwitch?: boolean|null }} input (priceSwitch: whether the proposal switches the live price;
+ *   null when unknown, as in the deploy, which cannot read the current values)
  *
  * Proposed values may change the mapping alone (a mapping-only rotation). A changed Stripe price or
  * product needs the mapping and both IDs in the same proposal: the server binds the mapping's Stripe
  * entry to the price, and a value not proposed here cannot be read.
  */
-export async function checkAccessMappings({ registry, coverage, proposed, runParsers, webPriceLabel = () => webPriceLabelAmount() }) {
+export async function checkAccessMappings({ registry, coverage, proposed, runParsers, webPriceLabel = () => webPriceLabelAmount(), priceSwitch = null }) {
   const problems = [];
   const notes = [];
   const missing = coverage();
@@ -627,7 +644,7 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   }
   if (checks.length) notes.push(`server parsers: ${checks.map((c) => `${c.name} ${c.pass ? "accepts" : "refuses"}`).join(", ")}`);
   if (proposed.STRIPE_PRICE_AMOUNT_MINOR) {
-    const label = webPriceLabelCheck(proposed.STRIPE_PRICE_AMOUNT_MINOR, webPriceLabel());
+    const label = webPriceLabelCheck(proposed.STRIPE_PRICE_AMOUNT_MINOR, webPriceLabel(), priceSwitch);
     problems.push(...label.problems);
     notes.push(...label.notes);
   }

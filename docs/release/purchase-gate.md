@@ -137,11 +137,17 @@ needs `STRIPE_PRICE_AMOUNT_MINOR` with the price; without it the server refuses 
 When `STRIPE_PRICE_AMOUNT_MINOR` is proposed, it is compared with the browser Still Pro price label
 this commit builds into the next Chrome and Firefox release
 (`packages/ext-chromium/lib/still-pro-web-price.json`). Equal passes. A staged amount above the label
-fails (`web-price-label-below-charge`): customers would be charged more than the released extension
-shows. A label above the staged amount passes with a note, because it is the documented window of a
-price change: for an increase the extensions are released with the new label before the rotation,
-and for a decrease the rotation comes first and the label follows. In both, nobody is charged more
-than the label says, and Stripe Checkout shows the charged amount before payment.
+fails (`web-price-label-below-charge`) in every run: whenever checkout is open the charge equals the
+configured amount, so customers would be charged more than the extension shows. A staged amount below
+the label never overcharges anyone, so it fails only in a price switch
+(`web-price-label-above-new-price`): the commit a switch deploys must carry the new label, or the next
+extension release keeps showing the old, higher price. Outside a switch it passes with a note: it is
+the window of an increase whose higher label is released before the rotation, or a mistyped amount
+that the server refuses at checkout. The deploy cannot read the current values, so it cannot tell
+whether a run switches the price: there a staged amount below the label is a note, and the
+`purchase-secrets` rotation, which knows, refuses a switch whose new amount differs from the committed
+label (runbook `docs/release/purchase-routes-and-secrets.md`). Stripe Checkout shows the charged
+amount before payment either way.
 
 The proposed product IDs are compared with RevenueCat's by the `revenuecat` check in a run that has
 both the proposal and `REVENUECAT_CATALOG_KEY` (`revenuecat-mapping-id-changed`); the deploy holds no
