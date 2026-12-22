@@ -443,3 +443,5 @@ gate passing. No sales, download or conversion numbers go in any of them.
   proposed shorter: “By sending the code, you agree that Still uses your email for sign-in, Still Pro
   and sync.” It stays visible beside Send code, whose click is the consent; the AMO runbook's tick-box
   fallback is unchanged. Awaiting owner sign-off.
+- 22 Dec 2026: owner: the Send code and Verify code buttons on every sign-in sheet are full width
+  and centered, matching the email field.
