@@ -439,3 +439,7 @@ gate passing. No sales, download or conversion numbers go in any of them.
   Chrome and Firefox popup. Removed from the canvas. Open: whether the Apple apps' review prompt
   (`RatingPrompt.swift`) goes too. The browser Still Pro card no longer has the "Sign in with your
   email first" line.
+- 22 Dec 2026: browser sign-in consent line (`purchaseNotice` in `packages/core/src/ui/strings.ts`)
+  proposed shorter: “By sending the code, you agree that Still uses your email for sign-in, Still Pro
+  and sync.” It stays visible beside Send code, whose click is the consent; the AMO runbook's tick-box
+  fallback is unchanged. Awaiting owner sign-off.
