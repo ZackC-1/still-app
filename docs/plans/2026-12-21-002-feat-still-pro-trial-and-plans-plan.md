@@ -397,3 +397,14 @@ gate passing. No sales, download or conversion numbers go in any of them.
   “every website”, which mirrors Safari’s “Always Allow on Every Website” button; confirm the iOS 27
   Settings wording on a device before release. Mac setup and the in-app help text use the same
   strings and change with them.
+- 22 Dec 2026: owner asked that the direction of the setup and trial comments be applied to the
+  screens not yet reviewed. Direction taken from the comments: say plainly what Still does and does
+  not do; one clear benefit per heading; app, menu and button names in bold; name the four sites,
+  never “every website”; repeat “no payment required” and “Free blocking of short videos keeps
+  working” wherever a trial or plan is mentioned; one line for trial status; text below the button
+  in Still Pro cards, as in Settings sync; fewer lines and no setup friction. Applied across iPhone,
+  iPad, Mac, Chrome and Firefox: the Safari setup notice in Settings, Safari’s permission hint, the
+  browser pin and permission steps, every Still Pro card and popup line, the trial and plan
+  captions, restore and error lines, and the purchase page lede (“Free for 30 days. Then monthly,
+  yearly or lifetime.”). Placeholder consent cards in the design fixtures are shown as the shipped
+  “Share usage data” switch, on by default (ADR 0004); no setup step asks about usage data.
