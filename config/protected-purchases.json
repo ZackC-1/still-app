@@ -71,8 +71,7 @@
       "kind": "product",
       "identifier": "still_sync",
       "stores": [
-        "app_store",
-        "mac_app_store"
+        "app_store"
       ],
       "benefit": "still_sync"
     },
@@ -91,8 +90,7 @@
       "kind": "product",
       "identifier": "still_pro_v3",
       "stores": [
-        "app_store",
-        "mac_app_store"
+        "app_store"
       ],
       "benefit": "still_pro_v3"
     },
