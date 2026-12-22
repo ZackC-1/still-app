@@ -21,11 +21,6 @@
 
 _GUARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# A raw Xcode Release build copies a PREBUILT app-webview/dist, so the env the web bundle would use
-# now is not what it was built with. When a 4th argument names the build stamp (dist/.env-state,
-# written after `vite build` by the app-webview build script: state tokens only), the web side is
-# read from that stamp instead of re-resolved; a missing, malformed or differing stamp refuses.
-#
 # release_revenuecat_key_guard <Secrets.local.xcconfig>
 # An app archived without RevenueCat's public Apple key starts with purchases switched off, so every
 # Buy in it fails. Passes when the key is exported or in the local xcconfig; never prints it.
@@ -38,6 +33,11 @@ release_revenuecat_key_guard() {
   return 1
 }
 
+# A raw Xcode Release build copies a PREBUILT app-webview/dist, so the env the web bundle would use
+# now is not what it was built with. When a 4th argument names the build stamp (dist/.env-state,
+# written after `vite build` by the app-webview build script: state tokens only), the web side is
+# read from that stamp instead of re-resolved; a missing, malformed or differing stamp refuses.
+#
 # release_env_guard <app-webview-dir> <ext-safari-dir> <shipped-marker-file> [<web-build-stamp>]
 # Returns 0 when the two builds agree (and, once shipped, are configured with the modern flag);
 # otherwise prints a reason naming packages and variables only, and returns 1.

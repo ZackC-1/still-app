@@ -71,7 +71,8 @@ const checks = {
       assert.equal(job.environment, "apple-release");
       assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
     }
-    assert.match(w.jobs.connect.if, /inputs\.mode != 'build-upload'/);
+    assert.match(w.jobs.connect.if, /&& inputs\.mode != 'build-upload'$/);
+    assert.equal(steps(w.jobs.connect)[at(w.jobs.connect, "abilities")].if, "inputs.mode == 'abilities'");
     assert.match(w.jobs["build-upload"].if, /\(inputs\.mode == 'build-upload' \|\| inputs\.mode == 'abilities'\)$/);
   },
   "every action is pinned to a full commit, and only three actions are used": (_t, w) => {
@@ -259,6 +260,8 @@ const BREAKS = [
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("          JOB_STATUS: ${{ job.status }}\n        run: node scripts/release/apple-release.mjs receipt", "          JOB_STATUS: ${{ job.status }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs receipt")],
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n    steps:", "      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n    steps:")],
   ["the sales check runs before submitting and before building", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/apple-release.mjs sales", "        if: inputs.mode == 'status'\n        run: node scripts/release/apple-release.mjs sales")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("if: inputs.mode == 'abilities'", "if: inputs.mode == 'status'")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("&& inputs.mode != 'build-upload'", "&& inputs.mode != 'build-upload' && inputs.mode != 'abilities'")],
   ["the sales check runs before submitting and before building", (t) => t.replace("      - name: Refuse a version production cannot sell\n        run: node scripts/release/apple-release.mjs sales\n", "")],
   ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n        if: inputs.mode == 'status'\n")],
   ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace('--surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"', '--surface "apple=$RELEASE_VERSION"')],

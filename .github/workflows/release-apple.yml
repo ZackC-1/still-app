@@ -21,8 +21,9 @@ name: Apple App Store release
 #                 platform. Apple may refuse cloud signing for an App Manager key; the job then
 #                 stops with signing-refused and the owner's Mac remains the way to build.
 #
-#   abilities     changes nothing: whether the key's role may manage subscriptions, and whether both
-#                 apps build and sign on the macOS runner (the build-upload steps without the upload).
+#   abilities     whether the key's role may manage subscriptions (changes nothing), and whether both
+#                 apps build and sign on the macOS runner: the build-upload steps without the upload.
+#                 As in any cloud build, xcodebuild may register a signing certificate and profiles.
 #
 # Never: changes an in-app purchase, price or availability, cancels a review, releases an approved
 # version, or retries a write. See docs/release/01-apple-app-store.md.

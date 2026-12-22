@@ -71,7 +71,7 @@ const template = (method, path) =>
  * A small, stateful App Store Connect. It answers the documented paths with documented fields and
  * enforces "one open version per platform". `calls` records every request.
  */
-function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false, roleRefused = false, hits = null } = {}) {
+function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false, roleRefused = false, absentAccepted = false, hits = null } = {}) {
   const state = {
     builds: builds ?? [
       { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
@@ -87,6 +87,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     ],
     subscriptionGroups: [],
     roleRefused,
+    absentAccepted,
     policyBuilds: policyBuilds ?? [
       { surface: "apple_mobile_host", build: VERSION },
       { surface: "apple_macos_host", build: VERSION },
@@ -150,7 +151,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       return json(200, { data: data.map((i) => ({ type: "inAppPurchases", id: i.id, attributes: { productId: i.productId, name: i.name, inAppPurchaseType: i.type, state: i.state } })) });
     }
     if (method === "GET" && path === `/v1/apps/${APP.id}/subscriptionGroups`) return json(200, { data: state.subscriptionGroups.map((g) => ({ type: "subscriptionGroups", id: g.id, attributes: { referenceName: g.referenceName } })) });
-    if (method === "PATCH" && path === `/v1/subscriptionGroups/${ABSENT_ID}`) return state.roleRefused ? json(403, { errors: [{ code: "FORBIDDEN_ERROR", title: "role" }] }) : json(404, { errors: [{ code: "NOT_FOUND", title: "no such group" }] });
+    if (method === "PATCH" && path === `/v1/subscriptionGroups/${ABSENT_ID}`) return state.absentAccepted ? json(200, { data: {} }) : state.roleRefused ? json(403, { errors: [{ code: "FORBIDDEN_ERROR", title: "role" }] }) : json(404, { errors: [{ code: "NOT_FOUND", title: "no such group" }] });
     if (method === "GET" && path === "/v1/reviewSubmissions") {
       assert.equal(q.get("filter[app]"), APP.id);
       const states = list(q, "filter[state]");
@@ -845,9 +846,17 @@ test("abilities proves the key can work on subscriptions, and changes nothing", 
   assert.deepEqual(world.writes().map((c) => `${c.method} ${c.path}`), [`PATCH /v1/subscriptionGroups/${ABSENT_ID}`], "the one write names a group that cannot exist");
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "abilities.json"), "utf8")), { subscriptionGroups: 0, canWriteSubscriptions: true });
 
-  const refused = await run(["abilities", "--dir", workDir()], { env: abilitiesEnv(), world: makeWorld({ roleRefused: true }) });
+  const refusedDir = workDir();
+  const refused = await run(["abilities", "--dir", refusedDir], { env: abilitiesEnv(), world: makeWorld({ roleRefused: true }) });
   assert.equal(refused.code, 1);
   assert.match(refused.err, /STOP \(asc-forbidden\)/);
+  const summary = join(refusedDir, "summary.md");
+  assert.equal((await run(["receipt", "--dir", refusedDir], { env: abilitiesEnv({ GITHUB_STEP_SUMMARY: summary }), world: makeWorld() })).code, 0);
+  assert.match(readFileSync(summary, "utf8"), /\| Key may manage subscriptions \| no\. Owner: store .*App Manager role/);
+
+  const accepted = await run(["abilities", "--dir", workDir()], { env: abilitiesEnv(), world: makeWorld({ absentAccepted: true }) });
+  assert.equal(accepted.code, 1);
+  assert.match(accepted.err, /STOP \(abilities-unexpected\)/);
 });
 
 test("abilities signs both apps even when the build is already uploaded, and uploads nothing", async () => {

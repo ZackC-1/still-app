@@ -38,7 +38,9 @@ Options: `--surface <surface>[=<version>]` (repeatable; `chrome_desktop`, `firef
 `--sales-source live|proposed` with `--sales-mode on|off` (`off` only with `proposed`),
 `--live-body-advisory` (the live body's grammar result is a warning, for runs that do not change it),
 `--proposed-mappings <file>` or `--proposed-mappings-env <PREFIX>`, `--fail-skipped`,
-`--receipt <file>`, `--offline`. `purchase-gate.mjs protection --environment payments-catalog|apple-release`
+`--receipt <file>`, `--offline`. `purchase-gate.mjs protection --environment <name>`
+(`payments-catalog`, `apple-release`, `supabase-production` or `posthog-config`; the last two are for the
+[abilities check](agent-operations.md))
 confirms, read-only with `GH_TOKEN`, that the environment is limited to `main` by a custom branch
 policy and that admins cannot bypass it (the strict check `apple-release.mjs protection` makes).
 
@@ -228,6 +230,10 @@ production deploy runs it as advisory: a Supabase outage must not block a repair
 | `revenuecat` | `REVENUECAT_CATALOG_KEY` (optional variable `REVENUECAT_PROJECT_ID`) | `payments-catalog` environment |
 | `apple-iap` | `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` | `apple-release` environment |
 | `access-mappings` dry run | proposed values (file or `PROD_*` staged secrets) and Deno | the deploy's purchase operations |
+
+The gate only reads, but the two catalog keys are shared with the jobs that create products and
+prices, so they also need write access: the [abilities check](agent-operations.md) names each
+permission and proves it.
 
 The release workflows hold no Stripe or RevenueCat key, so those checks are not run there; run
 `purchase-gate.yml` for them. Its `providers` and `apple` jobs exist only for the keyed checks, so

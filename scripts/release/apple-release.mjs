@@ -230,12 +230,11 @@ export async function runAbilities({ client, dir, log }) {
     await client.patch(`/v1/subscriptionGroups/${ABSENT_ID}`, { data: { type: "subscriptionGroups", id: ABSENT_ID, attributes: { referenceName: "ability check" } } });
     throw new AppleRefusal("abilities-unexpected", "App Store Connect accepted an update of a subscription group that should not exist");
   } catch (error) {
-    if (error.code !== "asc-not-found") throw error;
+    if (error.code !== "asc-not-found" && error.code !== "asc-forbidden") throw error;
+    writeJson(dir, "abilities.json", { subscriptionGroups: data.length, canWriteSubscriptions: error.code === "asc-not-found" });
+    if (error.code === "asc-forbidden") throw error;
   }
-  log("The key's role may manage subscriptions; nothing was changed");
-  const result = { subscriptionGroups: data.length, canWriteSubscriptions: true };
-  writeJson(dir, "abilities.json", result);
-  return result;
+  log("The key's role is not refused for subscriptions; nothing was changed");
 }
 
 /** Read-only: list the in-app purchases and check an optional plan against the customer-protection registry. */
@@ -610,8 +609,7 @@ export async function runBuildUpload({ inputs, env, dir, log, runArchive = runAr
         ...(env.ACCESS_PROOF_SERVER_DIGESTS_JSON ? { ACCESS_SERVER_DIGESTS_FILE: digestsPath } : {}),
       });
       const tail = [];
-      // The RevenueCat key is public (it ships in the app), but xcodebuild echoes it: keep it out of the log.
-      const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL, env.REVENUECAT_PUBLIC_API_KEY];
+      const secrets = [env.ASC_PRIVATE_KEY, env.VITE_REVIEW_SIGNIN_EMAIL];
       let code;
       try {
         code = await runArchive({
@@ -694,7 +692,7 @@ function summaryMarkdown(receipt) {
   for (const p of receipt.submit?.platforms ?? []) rows.push([`${p.platform} submission`, p.readBack ? `${p.readBack.versionState}, build ${p.readBack.buildNumber}, review ${p.readBack.submissionState ?? "none"}` : `stopped after: ${p.steps.join(", ") || "nothing"}`]);
   if (receipt.submit) rows.push(["Still Pro purchase", `${receipt.submit.iapState ?? "unread"}${receipt.submit.iapStateAfter ? ` then ${receipt.submit.iapStateAfter}` : ""}`]);
   for (const p of receipt.buildUpload?.platforms ?? []) rows.push([`${p.platform} build`, `${p.outcome}${p.sha256 ? `, ${p.artifact} ${p.sha256}` : ""}`]);
-  if (receipt.abilities) rows.push(["Key may manage subscriptions", receipt.abilities.canWriteSubscriptions ? "yes" : "no"]);
+  if (receipt.abilities) rows.push(["Key may manage subscriptions", receipt.abilities.canWriteSubscriptions ? "yes" : "no. Owner: store an App Store Connect key with the App Manager role in the apple-release environment (ASC_KEY_ID, ASC_PRIVATE_KEY)"]);
   if (receipt.iapPlan) rows.push(["Plan check", receipt.iapPlan.allowed === null ? "no plan given" : receipt.iapPlan.allowed ? "allowed" : "refused"]);
   rows.push(["Job outcome", receipt.outcome]);
   return `## Apple App Store release\n\n| | |\n|---|---|\n${rows.map(([k, v]) => `| ${k} | ${String(v ?? "").replace(/\|/g, "/").replace(/\n/g, " ")} |`).join("\n")}\n`;

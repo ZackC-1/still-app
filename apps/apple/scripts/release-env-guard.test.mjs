@@ -228,7 +228,7 @@ describe("release env guard", () => {
 
   test("archive.sh asks for the RevenueCat key before it builds, and gives an exported one to Xcode", () => {
     const text = readFileSync(ARCHIVE, "utf8");
-    const guard = text.indexOf("release_revenuecat_key_guard ");
+    const guard = text.indexOf('\nrelease_revenuecat_key_guard "$PROJECT_DIR/Config/Secrets.local.xcconfig" || exit 1\n');
     assert.ok(guard > 0 && guard < text.indexOf("pnpm --filter"));
     assert.match(text, /xcodebuild archive \\\n[\s\S]*?REVENUECAT_PUBLIC_API_KEY=\$REVENUECAT_PUBLIC_API_KEY/);
   });
