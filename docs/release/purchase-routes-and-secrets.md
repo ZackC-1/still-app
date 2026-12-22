@@ -15,7 +15,7 @@ The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route l
 
 | Operation | What it does | Modes |
 |---|---|---|
-| `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `create-web-checkout` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false). Read-only routes first, provider webhooks last. A route already at the planned source is left alone. | `plan-only`, `apply` |
+| `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Read-only routes first; the routes that read checkout operations (completion and the webhooks) before `create-web-checkout`, the one route that writes new ones, so a run that stops part-way never leaves a new-form operation with an old reader. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
 | `purchase-functions-sync-settings` | Deploys `sync-settings` (verify_jwt true) alone. It serves the released 2.x apps' free sync, so it is a separate run with its own approval. | `plan-only`, `apply` |
 | `purchase-secrets` | Copies each GitHub environment secret `PROD_<NAME>` to the function secret `<NAME>`, and sets `ACCESS_PROOF_ENVIRONMENT` to `production` itself. `apply` installs absent names and refuses if a name already holds a different value. `rotate` replaces only names that already hold a value. | `plan-only`, `apply`, `rotate` |
 | `review-signin-function` | Deploys `review-signin` (verify_jwt false) alone, the same way as `sync-settings`: a sealed single-file bundle built from the planned commit and read back byte for byte, left alone if already at that source. It serves the App Review sign-in, so it is a separate run with its own approval. It never sets, rotates or changes a secret. | `plan-only`, `apply` |
@@ -99,7 +99,16 @@ The server accepts the active price (`STRIPE_PRICE_ID` at `STRIPE_PRICE_AMOUNT_M
 price (`STRIPE_RETIRED_PRICE_IDS`). Each production checkout records the price it was created with
 (migration 0030) and is checked against that record, and the configuration fingerprint excludes the
 price settings, so a switch strands no open checkout. Every past buyer keeps access: the retired list
-only grows, and each retired price keeps its `ACCESS_PROVIDER_PRODUCTS_JSON` entry.
+only grows, and each retired price keeps its `ACCESS_PROVIDER_PRODUCTS_JSON` entry and its RevenueCat
+product.
+
+Before every creation claim the server reads the active Price from Stripe and refuses the checkout
+(502; nothing is recorded and the customer's one open checkout is not used) unless its amount,
+currency, one-time type, product and active flag match configuration. A wrong
+`STRIPE_PRICE_AMOUNT_MINOR` therefore stops new sales until it is corrected; it never strands a
+checkout. A checkout whose Session disagrees with its recorded price is never fulfilled: while unpaid
+the server expires the Session and closes the checkout (`closed_unpaid`), which frees the customer to
+try again.
 
 One-time setup, in this order:
 
@@ -107,34 +116,58 @@ One-time setup, in this order:
    `apply` (it installs the absent name; the running code ignores it). The route gate now requires it.
 2. Apply migration 0030 (`operation=migrations`, plan-only then apply).
 3. Deploy `purchase-functions` at the merged commit. Checkouts opened before this deploy keep
-   resolving: the server also accepts their legacy fingerprint while the configuration is unchanged.
-4. Before the first price switch, confirm no checkout opened before step 3 is still unresolved
-   (wait at least 24 hours for open Sessions to expire, and confirm a read-only count of unresolved
-   operations created before the deploy is zero). A switch changes the legacy fingerprint, so such an
-   operation could not be resolved afterwards.
+   resolving: the server accepts their legacy fingerprint while it still matches, and on its first
+   use (then every ten minutes per instance) moves every operation carrying the legacy fingerprint to
+   the current one and records the current one as adopted (`production_adopt_checkout_binding`).
+4. Precondition for the first price switch, checked automatically: every checkout operation carries
+   an adopted fingerprint. The `purchase-secrets` rotation that switches the price runs
+   `scripts/backend/deploy/sql/purchase-unadopted-operations.sql` (read-only, counts only) and refuses
+   (`purchase-price-switch-unsafe`, `checkout-operations-not-adopted`) while the count is not zero. It
+   becomes zero once any purchase route has served a request after step 3 (a sign-in check or a
+   checkout is enough). If it stays above zero, an operation still carries a fingerprint that no
+   longer matches the configuration (a non-price setting changed since it was created); stop and ask
+   engineering, and do not switch the price.
 
 Each switch:
 
-1. In Stripe, add the new one-time price to the same product (never delete or archive the old one). In
-   RevenueCat, add a product for the new price and attach it to the `still_pro_v3` entitlement.
-2. Update the GitHub environment secrets together: append the outgoing price to
+1. In Stripe, add the new one-time price to the same product. Never delete or archive the old price.
+   In RevenueCat, add a product for the new price and attach it to the `still_pro_v3` entitlement.
+   Never archive, delete or detach the old RevenueCat product: the server grants a purchase only when
+   its product is listed on the entitlement as `active` (`getRights` in
+   `supabase/functions/_shared/revenuecat-access.ts`), so archiving it would stop recognising every
+   buyer of that price. Each price change adds a product to the entitlement; the server reads the
+   entitlement's product list through all its pages (RevenueCat pages it,
+   https://www.revenuecat.com/docs/api-v2/entitlement), up to 500 products after the first page.
+2. For a price increase, change the browser label setting first:
+   `packages/ext-chromium/lib/still-pro-web-price.json`, set to the new amount, merged and released to
+   the Chrome and Firefox stores before step 4, so no customer is shown less than they will be charged.
+   For a decrease, keep the old label until after step 4, then release the new one. Released
+   extensions keep their label until they update, and Stripe Checkout shows the charged amount before
+   payment. The deploy's purchase gate fails a staged amount above the committed label
+   (`web-price-label-below-charge`) and allows a label above it during this window.
+3. Update the GitHub environment secrets together: append the outgoing price to
    `PROD_STRIPE_RETIRED_PRICE_IDS`, set `PROD_STRIPE_PRICE_ID` and `PROD_STRIPE_PRICE_AMOUNT_MINOR` to
    the new price, and add the new price's entry to `PROD_ACCESS_PROVIDER_PRODUCTS_JSON` (keep every
    existing entry). Mirror the price, amount and retired list in the `payments-catalog` environment
-   (`STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRICE_AMOUNT_MINOR`, `STRIPE_RETIRED_PRICE_IDS`) so the
-   purchase gate's `stripe` and `revenuecat` checks read the same values. The deploy's purchase gate
-   dry-runs the staged values with the server's own parsers before the rotation writes anything
-   (`docs/release/purchase-gate.md`).
-3. The customer-protection plan names `set_active_price` with `previous_identifier` set to the outgoing
-   price; it is refused unless that is the current live price and is already in the retired list.
-4. Run `purchase-secrets` `plan-only`, then `rotate` with only those four values staged. The rotation
+   (`STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRICE_AMOUNT_MINOR`, `STRIPE_RETIRED_PRICE_IDS`) and run
+   `purchase-gate.yml`: its `stripe` check reads the new Price and fails if its amount differs from the
+   mirrored amount, and its `revenuecat` check confirms every price's product is on the entitlement.
+   The deploy's purchase gate dry-runs the staged values with the server's own parsers before the
+   rotation writes anything (`docs/release/purchase-gate.md`); it holds no Stripe key, so the
+   `purchase-gate.yml` run above is the provider read-back, and the server's pre-claim check is the
+   last guard.
+4. Check the customer-protection plan against the updated secrets: `set_active_price` with
+   `identifier` set to the new price and `previous_identifier` set to the outgoing price. It is refused
+   unless the new price is the live price in `PROD_STRIPE_PRICE_ID`, the outgoing price is in
+   `PROD_STRIPE_RETIRED_PRICE_IDS`, and the new price is not a retired one.
+5. Run `purchase-secrets` `plan-only`, then `rotate` with only those four values staged. The rotation
    refuses (`purchase-price-switch-unsafe`) unless the outgoing price (matched by digest) is in the
    staged retired list, the amount and mapping list are staged with it, the mapping list names the new
-   price and every retired price exactly once, and the retired list only grew. The first switch
+   price and every retired price exactly once, the retired list only grew, and no checkout operation
+   is on an unadopted fingerprint (setup step 4). It also refuses a new `STRIPE_PRICE_AMOUNT_MINOR`
+   without a new `STRIPE_PRICE_ID`, because a Stripe Price's amount never changes. The first switch
    creates `STRIPE_RETIRED_PRICE_IDS` in the same write.
-5. Change the browser label setting, `packages/ext-chromium/lib/still-pro-web-price.json`, to the new
-   amount and release the extensions. Released extensions keep their old label until they update;
-   Stripe Checkout shows the charged amount before payment.
+6. For a decrease, now change the browser label setting and release the extensions (step 2).
 
 Apple review access requires migration 0027 and the matching native binding verifier. Enable the
 separate review switch only after those gates pass. Apple sandbox transactions then issue local

@@ -134,6 +134,15 @@ are required then, because the retired list is not proposed). A changed `STRIPE_
 mapping's Stripe entry to the price and a value not proposed cannot be read. The checkout binding
 needs `STRIPE_PRICE_AMOUNT_MINOR` with the price; without it the server refuses checkout.
 
+When `STRIPE_PRICE_AMOUNT_MINOR` is proposed, it is compared with the browser Still Pro price label
+this commit builds into the next Chrome and Firefox release
+(`packages/ext-chromium/lib/still-pro-web-price.json`). Equal passes. A staged amount above the label
+fails (`web-price-label-below-charge`): customers would be charged more than the released extension
+shows. A label above the staged amount passes with a note, because it is the documented window of a
+price change: for an increase the extensions are released with the new label before the rotation,
+and for a decrease the rotation comes first and the label follows. In both, nobody is charged more
+than the label says, and Stripe Checkout shows the charged amount before payment.
+
 The proposed product IDs are compared with RevenueCat's by the `revenuecat` check in a run that has
 both the proposal and `REVENUECAT_CATALOG_KEY` (`revenuecat-mapping-id-changed`); the deploy holds no
 RevenueCat key, so run the gate with `--proposed-mappings <file>` and the key before staging a new
@@ -147,6 +156,8 @@ mapping.
 | `retired-price-not-listed` | A registered retired Stripe price is missing from the proposed `STRIPE_RETIRED_PRICE_IDS` |
 | `mapping-pair-incomplete` | A changed price or product was proposed without the mapping and both IDs |
 | `mapping-dry-run-unavailable` | Deno is missing, so the proposed values cannot be shown to parse |
+| `web-price-label-below-charge` | The proposed amount is above the committed browser price label |
+| `web-price-label-invalid` | The browser price label setting has no valid `still-pro-v3` USD amount |
 
 ### `stripe` (needs `STRIPE_CATALOG_KEY`)
 
@@ -240,7 +251,19 @@ steps:
    secret or database URL) and dry-runs the server
    parsers of the commit being deployed against them. For the functions operations that proves the
    new parsers still accept the values the last rotation staged; when those are not held, the dry
-   run is skipped and said so.
+   run is skipped and said so. The same check compares the staged amount with the browser price label
+   (see `access-mappings`).
+
+   **This step does not compare the staged amount with Stripe.** It deliberately holds no credential,
+   so it cannot read the Price. Two other guards cover a wrong `PROD_STRIPE_PRICE_AMOUNT_MINOR`:
+   - Before staging, run `purchase-gate.yml` (its `stripe` check, `payments-catalog` environment) with
+     the mirrored `STRIPE_LIVE_PRICE_ID` and `STRIPE_LIVE_PRICE_AMOUNT_MINOR`; it reads the Price and
+     fails `stripe-price-amount-mismatch` when they differ.
+   - The authoritative guard is the checkout server itself: before every creation claim it reads the
+     active Price from Stripe and refuses the checkout (502, nothing recorded, no claim spent) unless
+     its amount, currency, type, product and active flag match configuration
+     (`verifyActivePrice` in `supabase/functions/_shared/managed-checkout.ts`). A wrong amount stops
+     new sales until it is fixed; it can never strand a customer's checkout.
 
 The checkout probe is advisory in both, because a Supabase outage must not block a repair or the off
 switch. `proposed-body-drops-listed` is not claimed here (see `sales-list`).

@@ -18,6 +18,9 @@ import {
   cachingPolicyFetch,
   changedMappingIds,
   checkAccessMappings,
+  webPriceLabelAmount,
+  webPriceLabelCheck,
+  WEB_PRICE_LABEL_PATH,
   checkAppleIap,
   checkCheckoutProbe,
   checkRevenueCat,
@@ -270,6 +273,27 @@ test("access-mappings passes a full proposal the server parsers accept", async (
   assert.equal(r.status, "pass");
 });
 
+test("access-mappings compares the browser price label with the staged amount: a charge above the label fails", async () => {
+  const run = (amount, label) => checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ STRIPE_PRICE_AMOUNT_MINOR: amount }), runParsers: allPass, webPriceLabel: () => label });
+  assert.equal((await run("999", 999)).status, "pass");
+  assert.match((await run("999", 999)).notes.join(" "), /label equals the staged/);
+  // Charged more than the released label shows: refused.
+  assert.deepEqual(codes(await run("1500", 999)), ["web-price-label-below-charge"]);
+  // The label already shows the higher new price (an increase, released before the rotation): allowed, with a note.
+  const window = await run("999", 1500);
+  assert.equal(window.status, "pass");
+  assert.match(window.notes.join(" "), /price change is under way/);
+  assert.deepEqual(codes(await run("999", null)), ["web-price-label-invalid"]);
+  // No amount, no price is printed.
+  assert.doesNotMatch(JSON.stringify(await run("1500", 999)), /1500|999|15\.00|9\.99/);
+  // The committed label (this commit's next extension release) is the default.
+  assert.equal(webPriceLabelAmount(), JSON.parse(readFileSync(join(ROOT, WEB_PRICE_LABEL_PATH), "utf8"))["still-pro-v3"].amountMinor);
+  const committed = webPriceLabelAmount();
+  assert.equal((await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ STRIPE_PRICE_AMOUNT_MINOR: String(committed) }), runParsers: allPass })).status, "pass");
+  assert.deepEqual(codes(await checkAccessMappings({ registry, coverage: () => [], proposed: proposed({ STRIPE_PRICE_AMOUNT_MINOR: String(committed + 1) }), runParsers: allPass })), ["web-price-label-below-charge"]);
+  assert.deepEqual(webPriceLabelCheck("", 999), { problems: [], notes: ["no valid proposed STRIPE_PRICE_AMOUNT_MINOR; the browser price label was not compared"] });
+});
+
 test("access-mappings reports coverage gaps and skips the dry run without proposed values", async () => {
   const r = await checkAccessMappings({ registry, coverage: () => [{ identifier: "still_pro_v4", field: "productId", source: "x.ts" }], proposed: null, runParsers: allPass });
   assert.deepEqual(codes(r), ["coverage-missing"]);
@@ -367,7 +391,9 @@ test("every retired Stripe price keeps exactly one mapping entry, with the real 
 
 test("the checkout binding needs the configured amount, with the server's reason", { skip: NO_DENO }, async () => {
   const run = denoParsers(ROOT);
-  const check = (values) => checkAccessMappings({ registry, coverage: () => [], proposed: proposed(values), runParsers: run });
+  // The browser label is compared in its own test; here it always shows the proposed amount.
+  const check = (values) => checkAccessMappings({ registry, coverage: () => [], proposed: proposed(values), runParsers: run,
+    webPriceLabel: () => Number(proposed(values).STRIPE_PRICE_AMOUNT_MINOR) || 999 });
   for (const amount of [undefined, "9.99", "0", "100000001"]) {
     const r = await check({ STRIPE_PRICE_AMOUNT_MINOR: amount });
     assert.deepEqual(codes(r), ["checkout-bindings-refused"], String(amount));

@@ -35,7 +35,9 @@
 //                     own parsers (purchase-gate-parsers.ts under Deno: the mapping list, its binding
 //                     to the active and retired Stripe prices, and the checkout bindings with the
 //                     configured amount) plus "every registered product is still mapped on every
-//                     store the registry lists, and every retired Stripe price keeps exactly one entry".
+//                     store the registry lists, and every retired Stripe price keeps exactly one entry",
+//                     and a proposed STRIPE_PRICE_AMOUNT_MINOR is not above the committed browser price
+//                     label (packages/ext-chromium/lib/still-pro-web-price.json).
 //   stripe            read-only, needs STRIPE_CATALOG_KEY and the live IDs (STRIPE_LIVE_PRICE_ID,
 //                     STRIPE_LIVE_PRODUCT_ID, optional STRIPE_RETIRED_PRICE_IDS and
 //                     STRIPE_LIVE_PRICE_AMOUNT_MINOR): the configured price and product exist and are
@@ -543,15 +545,44 @@ export function unmappedRegistered(registry, mappingText, priceId, retired = [])
   return missing;
 }
 
+/** The browser Still Pro price label this commit builds into the next Chrome and Firefox release. */
+export const WEB_PRICE_LABEL_PATH = "packages/ext-chromium/lib/still-pro-web-price.json";
+/** The label's amount in minor units (USD), or null when the setting has no valid still-pro-v3 entry. */
+export function webPriceLabelAmount(root = ROOT) {
+  try {
+    const entry = JSON.parse(readFileSync(join(root, WEB_PRICE_LABEL_PATH), "utf8"))?.["still-pro-v3"];
+    return entry?.currency === "USD" && Number.isSafeInteger(entry.amountMinor) && entry.amountMinor > 0 ? entry.amountMinor : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The browser label (WEB_PRICE_LABEL_PATH) against a proposed STRIPE_PRICE_AMOUNT_MINOR. Equal passes.
+ * A charge above the label fails: a customer would pay more than the released extension shows. A
+ * label above the charge passes with a note: it is the documented window of a price change (an
+ * increase releases the new label before the rotation; a decrease rotates first, then releases the
+ * label), in which the customer is never charged more than shown. Stripe Checkout shows the charged
+ * amount before payment either way. Returns { problems, notes }.
+ */
+export function webPriceLabelCheck(amountText, label) {
+  const amount = amountMinor(String(amountText ?? ""));
+  if (amount === null) return { problems: [], notes: ["no valid proposed STRIPE_PRICE_AMOUNT_MINOR; the browser price label was not compared"] };
+  if (label === null) return { problems: [problem("web-price-label-invalid", `${WEB_PRICE_LABEL_PATH} has no valid still-pro-v3 USD amount`)], notes: [] };
+  if (amount > label) return { problems: [problem("web-price-label-below-charge", `the staged STRIPE_PRICE_AMOUNT_MINOR is above the browser label in ${WEB_PRICE_LABEL_PATH}; release the extensions with the new label before the price rotation`)], notes: [] };
+  if (amount < label) return { problems: [], notes: [`the browser label in ${WEB_PRICE_LABEL_PATH} is above the staged amount: allowed only while a price change is under way (customers are never charged more than shown)`] };
+  return { problems: [], notes: ["the browser price label equals the staged STRIPE_PRICE_AMOUNT_MINOR"] };
+}
+
 /**
  * @param {{ registry, coverage: () => {identifier, field, source}[], proposed: object|null,
- *   runParsers: (values) => Promise<{name, pass}[]> }} input
+ *   runParsers: (values) => Promise<{name, pass}[]>, webPriceLabel?: () => number|null }} input
  *
  * Proposed values may change the mapping alone (a mapping-only rotation). A changed Stripe price or
  * product needs the mapping and both IDs in the same proposal: the server binds the mapping's Stripe
  * entry to the price, and a value not proposed here cannot be read.
  */
-export async function checkAccessMappings({ registry, coverage, proposed, runParsers }) {
+export async function checkAccessMappings({ registry, coverage, proposed, runParsers, webPriceLabel = () => webPriceLabelAmount() }) {
   const problems = [];
   const notes = [];
   const missing = coverage();
@@ -595,6 +626,11 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
     notes.push("each mapping's product_id is compared with RevenueCat by the revenuecat check, in a run that has its key");
   }
   if (checks.length) notes.push(`server parsers: ${checks.map((c) => `${c.name} ${c.pass ? "accepts" : "refuses"}`).join(", ")}`);
+  if (proposed.STRIPE_PRICE_AMOUNT_MINOR) {
+    const label = webPriceLabelCheck(proposed.STRIPE_PRICE_AMOUNT_MINOR, webPriceLabel());
+    problems.push(...label.problems);
+    notes.push(...label.notes);
+  }
   return result("access-mappings", problems, notes);
 }
 

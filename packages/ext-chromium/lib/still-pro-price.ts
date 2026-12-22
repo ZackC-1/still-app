@@ -43,8 +43,9 @@ export function readWebOfferPrices(config: unknown): Readonly<Record<SalesOffer,
  *
  * The amount comes from one build setting, lib/still-pro-web-price.json, not from code. It must equal
  * the server's STRIPE_PRICE_AMOUNT_MINOR (the amount every new web checkout charges, which Stripe
- * Checkout itself shows before payment). Change both together when the web price changes; see
- * docs/release/purchase-routes-and-secrets.md. Why a build setting and not the server: the remote
+ * Checkout itself shows before payment). For a price increase, release the new label before the server
+ * switches; for a decrease, switch first (the deploy's purchase gate fails a server amount above this
+ * label); see docs/release/purchase-routes-and-secrets.md. Why a build setting and not the server: the remote
  * sales policy grammar is closed and carries no prices, and shipped extensions refuse a policy with an
  * unknown field, so a price there would stop sales on every released version. Released extensions keep
  * showing the label they were built with until they update.

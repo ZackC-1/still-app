@@ -42,9 +42,21 @@ The mapping parser also refused the whole list for one bad entry, duplicate or a
   active or a retired price at its own unit amount.
 - The fingerprint excludes the price settings and the Stripe entries of the mapping list. The server
   also accepts the legacy fingerprint, computed from the current values, so the deploy itself strands
-  nothing; that match lasts only until the first price switch.
-- The amount comes from `STRIPE_PRICE_AMOUNT_MINOR` and must equal the Stripe price's unit amount, so a
-  misconfigured price is caught before a checkout URL is returned.
+  nothing. That match lasts only until the first price switch, so the server also moves every operation
+  on the legacy fingerprint to the current one while it still matches
+  (`production_adopt_checkout_binding`, run on each instance's first operation read and every ten
+  minutes), and the price-switch rotation refuses while any operation is on an unadopted fingerprint
+  (`sql/purchase-unadopted-operations.sql`). A runbook step of "confirm nothing is left" was not
+  checkable; a check the rotation runs itself is.
+- The amount comes from `STRIPE_PRICE_AMOUNT_MINOR`. Recording it at the one-way claim made a wrong
+  value worse than a refusal: the claim was spent, the Session was created at Stripe's true amount,
+  every read refused the mismatch and the operation held the holder's only open-checkout slot forever.
+  So the route reads the active Price from Stripe before the claim (`verifyActivePrice`, cached ten
+  minutes like the account check) and refuses unless amount, currency, type, product and active flag
+  match; and a Session that is provably the operation's own but disagrees with its recorded price is
+  expired (if open) and closed unpaid, never fulfilled.
+- A Stripe Price's amount is immutable, so the rotation refuses a new `STRIPE_PRICE_AMOUNT_MINOR`
+  without a new `STRIPE_PRICE_ID`.
 - One parser path (`readAccessProductMappings`) binds the active and retired prices for every route,
   logs a specific reason (entry position and field, never a value) and allows 64 entries.
 - The secret rotation refuses to replace `STRIPE_PRICE_ID` unless the outgoing price (matched by its
@@ -69,6 +81,10 @@ rehearsal asserts the released RPCs still return exactly their old keys.
   disposable database (concurrent claims record one price; legacy fingerprints resume; released RPC
   replies keep their keys); CI reruns it in the production checkout ledger rehearsal.
 - `node --test` for `purchase-operations` and `customer-protection`.
+- Review fixes (pre-claim Price read, mismatch closure, adoption): Deno handler tests cover a wrong
+  amount refusing before the claim, a mismatched Session closing unpaid, and a refund and a new checkout
+  for pre-0030 customers after a switch; the SQL additions are pinned in the 0030 verification and
+  exercised in the rehearsal test (CI only).
 
 ## Related
 
