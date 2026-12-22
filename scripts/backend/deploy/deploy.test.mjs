@@ -2940,3 +2940,21 @@ test("the deploy CLI still plans migrations and writes a closing record as a sub
   assert.equal(closing.status, 0, closing.stderr);
   assert.match(closing.stdout, /## Deploy closing record/);
 });
+
+test("0030 pins every routine it creates at the exact body, and its adoption sweep yields before deadlock detection", async () => {
+  const read = (path) => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
+  const source = await read("supabase/migrations/0030_production_checkout_prices.sql");
+  const gate = await read("scripts/backend/deploy/verify/0030_production_checkout_prices.sql");
+  assert.equal(lintVerificationSql(gate), true);
+  const bodies = [...source.matchAll(/create function ([\w.]+)\(([^)]*)\)[\s\S]*?as \$\$([\s\S]*?)\$\$;/g)];
+  assert.deepEqual(bodies.map((m) => m[1]).sort(), [...routinesChanged(source)].sort());
+  assert.equal(bodies.length, 6);
+  for (const [, name, , body] of bodies) {
+    assert.match(gate, new RegExp(`\\('${name.replace(".", "\\.")}\\([^']*\\)','${createHash("md5").update(body).digest("hex")}'`), name);
+  }
+  // A sweep waiting on a busy row must give up before PostgreSQL's deadlock check (deadlock_timeout,
+  // 1s by default) could choose the other transaction, such as an account deletion, as the victim.
+  const adopt = bodies.find((m) => m[1] === "public.production_adopt_checkout_binding")[3];
+  const [, value, unit] = /set_config\('lock_timeout','(\d+)(ms|s)',true\)/.exec(adopt);
+  assert.ok(Number(value) * (unit === "s" ? 1000 : 1) < 1000);
+});

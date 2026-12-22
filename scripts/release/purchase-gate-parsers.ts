@@ -5,21 +5,24 @@
 //     scripts/release/purchase-gate-parsers.ts < proposed.json
 //
 // Input on stdin: one JSON object whose string values use the function secret names
-// (ACCESS_PROVIDER_PRODUCTS_JSON, ACCESS_APPLE_PRODUCTS_JSON, STRIPE_PRICE_ID, STRIPE_PRODUCT_ID and
-// optionally WEB_RETURN_ORIGIN, WEB_RETURN_PATHS_JSON, STRIPE_API_VERSION, REVENUECAT_PROJECT_ID,
-// STRIPE_ACCOUNT_ID). Credentials are never an input: the checkout binding check fills the key
-// slots with placeholders that only satisfy their shape, so it proves the product, price and
-// mapping values the server would accept, never a key. Output on stdout: {"checks":[{name,pass}]}.
-// No value, count or error message is printed. No network, file or environment permission is
-// needed beyond what the module graph itself asks for.
+// (ACCESS_PROVIDER_PRODUCTS_JSON, ACCESS_APPLE_PRODUCTS_JSON, STRIPE_PRICE_ID, STRIPE_PRODUCT_ID,
+// STRIPE_PRICE_AMOUNT_MINOR, STRIPE_RETIRED_PRICE_IDS and optionally WEB_RETURN_ORIGIN,
+// WEB_RETURN_PATHS_JSON, STRIPE_API_VERSION, REVENUECAT_PROJECT_ID, STRIPE_ACCOUNT_ID). Credentials
+// are never an input: the checkout binding check fills the key slots with placeholders that only
+// satisfy their shape, so it proves the product, price, amount and mapping values the server would
+// accept, never a key. Output on stdout: {"checks":[{name,pass,reason?}]}. A refusal carries the
+// server's own fixed reason code (setting, entry position and rule, the same text the server logs),
+// never a value. No network, file or environment permission is needed beyond what the module graph
+// itself asks for.
 import { parseAppleProducts } from "../../supabase/functions/_shared/apple-access.ts";
 import { readManagedCheckoutBindings } from "../../supabase/functions/_shared/managed-checkout-config.ts";
 import { STRIPE_API_VERSION } from "../../supabase/functions/_shared/managed-checkout.ts";
-import { parseAccessProductMappings } from "../../supabase/functions/_shared/revenuecat-access.ts";
+import { checkAccessProductMappings, readAccessProductMappings } from "../../supabase/functions/_shared/revenuecat-access.ts";
 
 export interface ParserCheck {
   readonly name: string;
   readonly pass: boolean;
+  readonly reason?: string;
 }
 
 // Built at run time so no key-shaped literal sits in the repository (push protection).
@@ -35,15 +38,20 @@ const PLACEHOLDERS: Readonly<Record<string, string>> = Object.freeze({
 });
 const CREDENTIALS = ["STRIPE_SECRET_API_KEY", "REVENUECAT_STRIPE_PUBLIC_API_KEY", "REVENUECAT_ACCESS_SECRET_API_KEY"];
 
-const attempt = (check: () => boolean): boolean => {
+/** Run one parser. `refuse` records the reason the server would log; a throw refuses with none. */
+const attempt = (name: string, check: (refuse: (reason: string) => void) => boolean): ParserCheck => {
+  let reason: string | undefined;
   try {
-    return check() === true;
+    if (check((r) => (reason ??= r)) === true) return { name, pass: true };
   } catch {
-    return false;
+    // Fail closed: an exception is a refusal.
   }
+  return reason === undefined ? { name, pass: false } : { name, pass: false, reason };
 };
 
-/** Run every parser the proposed values reach. A value that is absent is not checked. */
+/** Run every parser the proposed values reach. A value that is absent is not checked, except the
+ * amount and retired list, which the server reads as empty (no amount refuses checkout; no retired
+ * list means no retired price). */
 export function checkProposed(input: unknown): ParserCheck[] {
   const values: Record<string, string> = {};
   if (input && typeof input === "object" && !Array.isArray(input)) {
@@ -52,16 +60,25 @@ export function checkProposed(input: unknown): ParserCheck[] {
   const has = (name: string) => typeof values[name] === "string" && values[name] !== "";
   const checks: ParserCheck[] = [];
   if (has("ACCESS_PROVIDER_PRODUCTS_JSON"))
-    checks.push({ name: "provider-mappings-parse", pass: attempt(() => parseAccessProductMappings(values.ACCESS_PROVIDER_PRODUCTS_JSON) !== null) });
+    checks.push(attempt("provider-mappings-parse", (refuse) => {
+      const checked = checkAccessProductMappings(values.ACCESS_PROVIDER_PRODUCTS_JSON);
+      if (checked.error !== undefined) refuse(checked.error);
+      return checked.error === undefined;
+    }));
   if (has("ACCESS_APPLE_PRODUCTS_JSON"))
-    checks.push({ name: "apple-products-parse", pass: attempt(() => parseAppleProducts(values.ACCESS_APPLE_PRODUCTS_JSON) !== null) });
+    checks.push(attempt("apple-products-parse", () => parseAppleProducts(values.ACCESS_APPLE_PRODUCTS_JSON) !== null));
+  // The binding every access route reads (reconcile-entitlement, revenuecat-webhook): the product list,
+  // the active Stripe price and the retired Stripe prices, each retired price with exactly one entry.
+  if (has("ACCESS_PROVIDER_PRODUCTS_JSON") && has("STRIPE_PRICE_ID"))
+    checks.push(attempt("provider-mappings-bound", (refuse) =>
+      readAccessProductMappings(values.ACCESS_PROVIDER_PRODUCTS_JSON, values.STRIPE_PRICE_ID, values.STRIPE_RETIRED_PRICE_IDS ?? "", refuse) !== null));
   if (has("ACCESS_PROVIDER_PRODUCTS_JSON") && has("STRIPE_PRICE_ID") && has("STRIPE_PRODUCT_ID")) {
     const get = (suffix: string): string => {
       if (CREDENTIALS.includes(suffix)) return PLACEHOLDERS[suffix];
       if (suffix === "STRIPE_API_VERSION") return has(suffix) ? values[suffix] : STRIPE_API_VERSION;
       return has(suffix) ? values[suffix] : (PLACEHOLDERS[suffix] ?? "");
     };
-    checks.push({ name: "checkout-bindings", pass: attempt(() => readManagedCheckoutBindings(get, "production") !== null) });
+    checks.push(attempt("checkout-bindings", (refuse) => readManagedCheckoutBindings(get, "production", refuse) !== null));
   }
   return checks;
 }

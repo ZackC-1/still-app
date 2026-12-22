@@ -15,6 +15,8 @@ on:
       - "supabase/functions/analytics-apple-purchase/**"
       - "supabase/tests/apple_purchase_analytics_test.ts"
       - "scripts/backend/deploy/verify/0029*"
+      - "scripts/backend/deploy/verify/0030*"
+      - "supabase/tests/production_checkout_prices_test.ts"
       - "supabase/functions/_shared/apple-review-access-store.ts"
       - "scripts/backend/deploy/verify/0026*"
       - "scripts/backend/deploy/verify/0027*"
@@ -91,10 +93,22 @@ jobs:
             node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/$stem.after"
             cmp -s "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after" || { echo 'Analytics migration changed existing rows.' >&2; exit 1; }
           done
+          # 0030 (recorded checkout Prices) is additive: snapshot on its 0029 baseline, apply, compare.
+          supabase db reset --local --no-seed --version 0029 >/dev/null
+          prior="$(psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 --file=scripts/backend/deploy/verify/0030_production_checkout_prices.sql)"
+          test "$(printf '%s' "$prior" | jq 'index("routine_missing_or_changed") != null and index("migration_version") != null')" = true
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 \
+            --file=scripts/backend/deploy/verify/0030_production_checkout_prices.invariant.sql > "$RUNNER_TEMP/0030.before"
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/0030.before"
+          supabase migration up --local >/dev/null
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 \
+            --file=scripts/backend/deploy/verify/0030_production_checkout_prices.invariant.sql > "$RUNNER_TEMP/0030.after"
+          cmp -s "$RUNNER_TEMP/0030.before" "$RUNNER_TEMP/0030.after" || { echo 'Checkout price migration changed existing rows.' >&2; exit 1; }
           STILL_PRODUCTION_CHECKOUT_TEST_DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres' \
             deno test --frozen --config supabase/functions/deno.json --allow-env --allow-net=127.0.0.1:54322 \
-              --allow-read=scripts/backend/deploy/verify/ \
-              supabase/tests/production_purchase_operations_test.ts supabase/tests/apple_sandbox_review_access_test.ts supabase/tests/purchase_analytics_test.ts supabase/tests/apple_purchase_analytics_test.ts
+              --allow-read=scripts/backend/deploy/verify/,scripts/backend/deploy/sql/purchase-unadopted-operations.sql \
+              supabase/tests/production_purchase_operations_test.ts supabase/tests/apple_sandbox_review_access_test.ts supabase/tests/purchase_analytics_test.ts supabase/tests/apple_purchase_analytics_test.ts \
+              supabase/tests/production_checkout_prices_test.ts
       - name: Failure or cancellation cleanup
         if: always()
         run: supabase stop --project-id still-app --no-backup

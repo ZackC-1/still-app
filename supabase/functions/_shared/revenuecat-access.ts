@@ -27,13 +27,15 @@ interface StripeAccessProductMapping {
 export type AccessProductMapping = LegacyAccessProductMapping | StripeAccessProductMapping;
 const ID = /^[A-Za-z0-9_-]{1,96}$/;
 const STRIPE_STORE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** Further pages of one entitlement's product list (100 products each) read before giving up. */
+const MAX_PRODUCT_PAGES = 5;
 /** Distinct entitlement reads allowed in one getRights call; Still maps at most two lookup keys. */
 const MAX_ENTITLEMENT_READS = 4;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 // RevenueCat v2 reports App Store and RevenueCat Billing lifetime products as one_time or
 // non_consumable, and both must state is_consumable false. RevenueCat cannot record that flag for a
 // Stripe price (its Stripe apps allow only subscription or one_time, and the flag stays null), so
-// for the one exact mapped Stripe price an unknown flag is accepted; an explicit consumable never
+// for an exactly mapped Stripe price (the active one or a listed retired one) an unknown flag is accepted; an explicit consumable never
 // grants. Repeat purchases are refused by checkout (already_entitled), not by the provider.
 function lifetimeProduct(product: Record<string, unknown>, store: AccessProductMapping["store"]): boolean {
   if (!object(product.one_time)) return false;
@@ -42,39 +44,129 @@ function lifetimeProduct(product: Record<string, unknown>, store: AccessProductM
   return (product.type === "one_time" || product.type === "non_consumable") && consumable === false;
 }
 
-export function parseAccessProductMappings(text: string): readonly AccessProductMapping[] | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 16) return null;
-    for (const mapping of parsed) {
-      if (!object(mapping) ||
-          typeof mapping.product_id !== "string" || !ID.test(mapping.product_id) ||
-          typeof mapping.app_id !== "string" || !ID.test(mapping.app_id)) return null;
-      if (mapping.store === "stripe") {
-        if (Object.keys(mapping).length !== 6 || typeof mapping.store_identifier !== "string" ||
-            !STRIPE_STORE_ID.test(mapping.store_identifier) || mapping.entitlement_lookup_key !== "still_pro_v3" ||
-            mapping.benefit_product !== "still_pro_v3") return null;
-      } else {
-        // Live catalog read-back: the historical Web Billing SKU has a suffix, while its
-        // entitlement and Still benefit remain still_sync. No other alias is accepted.
-        const historicalWeb = mapping.store === "rc_billing" && mapping.store_identifier === "still_sync_web" &&
-          mapping.entitlement_lookup_key === "still_sync";
-        const sameIdentifier = ["still_pro_v3", "still_sync"].includes(mapping.store_identifier as string) &&
-          mapping.entitlement_lookup_key === mapping.store_identifier;
-        if (Object.keys(mapping).length !== 5 || !(historicalWeb || sameIdentifier) ||
-            !["app_store", "mac_app_store", "rc_billing"].includes(mapping.store as string)) return null;
-      }
+/** Most mapping entries accepted. Each Stripe price ever sold needs one entry, and the legacy Apple and
+ * Web Billing products need theirs, so this leaves room for many price changes. */
+export const MAX_ACCESS_PRODUCT_MAPPINGS = 64;
+/** Most retired Stripe prices accepted alongside the active one. */
+export const MAX_RETIRED_STRIPE_PRICES = 32;
+const STRIPE_PRICE_ID = /^price_[A-Za-z0-9]{1,200}$/;
+
+export type MappingCheck = { readonly mappings: readonly AccessProductMapping[]; readonly error?: undefined } |
+  { readonly mappings?: undefined; readonly error: string };
+
+/** The reason a mapping list is refused, by entry position and field only: never a value, because the
+ * list is a staged secret. Any doubt refuses the whole list (fail closed); the caller logs the reason
+ * so one bad entry is visible instead of silently turning purchases off. */
+export function checkAccessProductMappings(text: string): MappingCheck {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return { error: "not_json" }; }
+  if (!Array.isArray(parsed)) return { error: "not_a_list" };
+  if (parsed.length === 0) return { error: "empty" };
+  if (parsed.length > MAX_ACCESS_PRODUCT_MAPPINGS) return { error: `too_many_entries:${parsed.length}>${MAX_ACCESS_PRODUCT_MAPPINGS}` };
+  const products = new Set<string>();
+  for (const [index, mapping] of parsed.entries()) {
+    const at = `entry_${index}`;
+    if (!object(mapping)) return { error: `${at}:not_an_object` };
+    if (typeof mapping.product_id !== "string" || !ID.test(mapping.product_id)) return { error: `${at}:product_id` };
+    if (typeof mapping.app_id !== "string" || !ID.test(mapping.app_id)) return { error: `${at}:app_id` };
+    if (mapping.store === "stripe") {
+      if (Object.keys(mapping).length !== 6) return { error: `${at}:stripe_keys` };
+      if (typeof mapping.store_identifier !== "string" || !STRIPE_STORE_ID.test(mapping.store_identifier)) return { error: `${at}:stripe_store_identifier` };
+      if (mapping.entitlement_lookup_key !== "still_pro_v3" || mapping.benefit_product !== "still_pro_v3") return { error: `${at}:stripe_benefit` };
+    } else {
+      if (!["app_store", "mac_app_store", "rc_billing"].includes(mapping.store as string)) return { error: `${at}:store` };
+      // Live catalog read-back: the historical Web Billing SKU has a suffix, while its
+      // entitlement and Still benefit remain still_sync. No other alias is accepted.
+      const historicalWeb = mapping.store === "rc_billing" && mapping.store_identifier === "still_sync_web" &&
+        mapping.entitlement_lookup_key === "still_sync";
+      const sameIdentifier = ["still_pro_v3", "still_sync"].includes(mapping.store_identifier as string) &&
+        mapping.entitlement_lookup_key === mapping.store_identifier;
+      if (Object.keys(mapping).length !== 5) return { error: `${at}:keys` };
+      if (!(historicalWeb || sameIdentifier)) return { error: `${at}:store_identifier_or_entitlement` };
     }
-    if (new Set(parsed.map(mapping => mapping.product_id)).size !== parsed.length) return null;
-    return parsed as AccessProductMapping[];
-  } catch { return null; }
+    if (products.has(mapping.product_id)) return { error: `${at}:duplicate_product_id` };
+    products.add(mapping.product_id);
+  }
+  return { mappings: parsed as AccessProductMapping[] };
 }
 
-/** RevenueCat identifies an imported Stripe item by its price ID, so a Stripe mapping must name the
- * exact configured sandbox price; another price on the same Stripe product never grants. */
+/** The list or null. A refusal is logged with its specific reason (position and field, no values). */
+export function parseAccessProductMappings(text: string, log: (reason: string) => void = logRefusal("access product mappings")):
+  readonly AccessProductMapping[] | null {
+  const checked = checkAccessProductMappings(text);
+  if (checked.error !== undefined) { log(checked.error); return null; }
+  return checked.mappings;
+}
+
+function logRefusal(what: string): (reason: string) => void {
+  return reason => console.error(`${what} refused; purchases and access checks that need it stay off until it is fixed`, { reason });
+}
+
+export type RetiredPriceCheck = { readonly ids: readonly string[]; readonly error?: undefined } |
+  { readonly ids?: undefined; readonly error: string };
+
+/** Comma-separated live Stripe price IDs that are no longer sold but whose buyers keep access forever.
+ * Empty means none. Spaces around a comma are allowed; anything else unexpected refuses the list. */
+export function checkRetiredStripePriceIds(text: string, activePriceId: string): RetiredPriceCheck {
+  if (typeof text !== "string" || text.trim() === "") return { ids: [] };
+  const ids = text.split(",").map(part => part.trim());
+  if (ids.length > MAX_RETIRED_STRIPE_PRICES) return { error: `too_many_retired_prices:${ids.length}>${MAX_RETIRED_STRIPE_PRICES}` };
+  for (const [index, id] of ids.entries()) {
+    if (!STRIPE_PRICE_ID.test(id)) return { error: `retired_${index}:not_a_price_id` };
+    if (id === activePriceId) return { error: `retired_${index}:is_the_active_price` };
+    if (ids.indexOf(id) !== index) return { error: `retired_${index}:duplicate` };
+  }
+  return { ids: Object.freeze(ids) };
+}
+
+/** Every Stripe price whose buyers are recognised: the active one first, then the retired ones. */
+export function acceptedStripePrices(activePriceId: string, retired: readonly string[]): readonly string[] {
+  return Object.freeze([activePriceId, ...retired]);
+}
+
+/** RevenueCat identifies an imported Stripe item by its price ID, so every Stripe mapping must name
+ * the active price or a listed retired price, and every retired price must keep exactly one mapping so
+ * its buyers are still recognised. Another price on the same Stripe product never grants. The active
+ * price may have at most one mapping here; the checkout route separately requires exactly one. */
+export function checkStripeMappings(mappings: readonly AccessProductMapping[], activePriceId: string,
+  retired: readonly string[] = []): MappingCheck {
+  const accepted = acceptedStripePrices(activePriceId, retired);
+  const counts = new Map<string, number>();
+  for (const [index, mapping] of mappings.entries()) {
+    if (mapping.store !== "stripe") continue;
+    if (!accepted.includes(mapping.store_identifier)) return { error: `entry_${index}:stripe_price_not_active_or_retired` };
+    counts.set(mapping.store_identifier, (counts.get(mapping.store_identifier) ?? 0) + 1);
+  }
+  if ((counts.get(activePriceId) ?? 0) > 1) return { error: "active_price_mapped_twice" };
+  for (const [index, id] of retired.entries()) {
+    const count = counts.get(id) ?? 0;
+    if (count === 0) return { error: `retired_${index}:no_mapping` };
+    if (count > 1) return { error: `retired_${index}:mapped_twice` };
+  }
+  return { mappings };
+}
+
+/** The mappings bound to the configured Stripe prices, or null (logged with the specific reason). */
 export function stripeMappingsBoundTo(mappings: readonly AccessProductMapping[] | null,
-  priceId: string): readonly AccessProductMapping[] | null {
-  return mappings?.every(mapping => mapping.store !== "stripe" || mapping.store_identifier === priceId) ? mappings : null;
+  priceId: string, retired: readonly string[] = [],
+  log: (reason: string) => void = logRefusal("Stripe price mappings")): readonly AccessProductMapping[] | null {
+  if (!mappings) return null;
+  const checked = checkStripeMappings(mappings, priceId, retired);
+  if (checked.error !== undefined) { log(checked.error); return null; }
+  return checked.mappings;
+}
+
+/** Parse and bind the provider mapping secrets the way every access route reads them: the product list,
+ * the active Stripe price and the retired Stripe prices. Null (logged) when any of them is refused. */
+export function readAccessProductMappings(productsJson: string, activePriceId: string, retiredPriceIds: string,
+  log: (reason: string) => void = logRefusal("access product configuration")): readonly AccessProductMapping[] | null {
+  const products = checkAccessProductMappings(productsJson);
+  if (products.error !== undefined) { log(products.error); return null; }
+  const retired = checkRetiredStripePriceIds(retiredPriceIds, activePriceId);
+  if (retired.error !== undefined) { log(retired.error); return null; }
+  const bound = checkStripeMappings(products.mappings, activePriceId, retired.ids);
+  if (bound.error !== undefined) { log(bound.error); return null; }
+  return bound.mappings;
 }
 
 /** RevenueCat v2's documented "customer not found": HTTP 404 whose error body has type
@@ -130,6 +222,14 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
     // call, under the same deadline, and never more than MAX_ENTITLEMENT_READS distinct entitlements.
     // A failed or malformed read is transient (null → unavailable), never absence.
     const entitlements = new Map<string, Record<string, unknown>>();
+    // The embedded product list is paginated: RevenueCat documents its `next_page` as the URL of the
+    // next page of the entitlement's products ("If not present / null, there is no next page"), served
+    // by GET /projects/{project_id}/entitlements/{entitlement_id}/products (limit 1 to 100, default 20).
+    // https://www.revenuecat.com/docs/api-v2/entitlement. Every Stripe Price ever sold keeps a product on
+    // the Pro entitlement, so the list grows with each price change and must be read to its end. Pages
+    // are followed only on that exact path, under the same deadline, for at most MAX_PRODUCT_PAGES.
+    const productsPath = (id: string) => `/v2/projects/${this.project}/entitlements/${encodeURIComponent(id)}/products`;
+    const lastPage = (list: Record<string, unknown>) => list.next_page === null || list.next_page === undefined;
     const readEntitlement = async (id: string): Promise<Record<string, unknown> | null> => {
       const known = entitlements.get(id);
       if (known) return known;
@@ -141,9 +241,28 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
       const body: unknown = await response.json();
       if (!object(body) || body.object !== "entitlement" || body.id !== id || body.project_id !== this.project ||
           body.state !== "active" || !object(body.products) || body.products.object !== "list" ||
-          body.products.next_page !== null || !Array.isArray(body.products.items)) return null;
-      entitlements.set(id, body);
-      return body;
+          !(lastPage(body.products) || typeof body.products.next_page === "string") || !Array.isArray(body.products.items)) return null;
+      const items: unknown[] = [...body.products.items];
+      let page: Record<string, unknown> = body.products;
+      const seen = new Set<string>();
+      for (let pages = 0; !lastPage(page); pages++) {
+        if (pages >= MAX_PRODUCT_PAGES) return null;
+        const url = new URL(page.next_page as string, "https://api.revenuecat.com");
+        if (url.origin !== "https://api.revenuecat.com" || url.pathname !== productsPath(id) || url.username || url.password || url.hash ||
+            seen.has(url.search)) return null;
+        seen.add(url.search);
+        url.searchParams.set("limit", "100");
+        const next = await fetch(url.href, { headers: { Authorization: `Bearer ${this.secret}` }, signal, redirect: "error" });
+        if (!next.ok) return null;
+        const list: unknown = await next.json();
+        if (!object(list) || list.object !== "list" || !Array.isArray(list.items) || list.items.length > 100 ||
+            !(lastPage(list) || typeof list.next_page === "string")) return null;
+        items.push(...list.items);
+        page = list;
+      }
+      const complete = { ...body, products: { ...body.products, items, next_page: null } };
+      entitlements.set(id, complete);
+      return complete;
     };
     try {
       for (let page = 0; page < 4; page++) {

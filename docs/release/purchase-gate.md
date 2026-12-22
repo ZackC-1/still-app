@@ -107,24 +107,47 @@ operations): a broken live body must never block its own repair or an unrelated 
 
 The customer-protection coverage check (`customer-protection.mjs coverage`): every product the server
 and apps recognise is in `config/protected-purchases.json`. With proposed values it also dry-runs the
-production server's own parsers (`parseAccessProductMappings`, `parseAppleProducts`,
-`readManagedCheckoutBindings`) under Deno through `scripts/release/purchase-gate-parsers.ts`, with
-placeholder credentials that only satisfy their shape (Deno runs with no permission and receives only
-the values, on stdin), and checks that every registered RevenueCat product is still mapped once on
-every store its registry item lists (`still_sync` and `still_pro_v3` on `app_store` and on
-`mac_app_store`, `still_sync_web` on `rc_billing`) and that the configured Stripe price is mapped.
+production server's own parsers under Deno through `scripts/release/purchase-gate-parsers.ts`:
+`checkAccessProductMappings` (the list itself, at most 64 entries), `parseAppleProducts`,
+`readAccessProductMappings` (the list bound to the active price `STRIPE_PRICE_ID` and the retired
+prices `STRIPE_RETIRED_PRICE_IDS`, as every access route reads it) and `readManagedCheckoutBindings`
+(the checkout bindings, including `STRIPE_PRICE_AMOUNT_MINOR`). Credentials are placeholders that
+only satisfy their shape; Deno runs with no permission and receives only the values, on stdin. A
+refusal shows the server's own reason code, the same text the server logs (setting, entry position
+and rule, such as `ACCESS_PROVIDER_PRODUCTS_JSON:retired_0:no_mapping` or
+`STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid`), never a value.
+
+The gate then checks that every registered RevenueCat product is still mapped once on every store
+its registry item lists (`still_sync` and `still_pro_v3` on `app_store` and on `mac_app_store`,
+`still_sync_web` on `rc_billing`), that the configured Stripe price is mapped, and that every retired
+Stripe price keeps exactly one stripe entry, matching the server (`checkStripeMappings`): its buyers
+are recognised only through that entry. The retired prices are the proposed `STRIPE_RETIRED_PRICE_IDS`
+plus the registry's `retired_live_ids`; they are named by position, never by ID. A proposal that
+changes the price must also list every registered retired price in `STRIPE_RETIRED_PRICE_IDS`
+(`retired-price-not-listed`), because the server refuses a Stripe entry for a price it does not list.
 One bad, duplicate or over-cap entry makes the server reject the whole mapping, which turns web
 checkout off for everyone and can block past buyers' access renewals.
 
-The mapping may change on its own (a mapping-only rotation passes). A changed `STRIPE_PRICE_ID` or
+The mapping may change on its own (a mapping-only rotation passes; only the registry's retired prices
+are required then, because the retired list is not proposed). A changed `STRIPE_PRICE_ID` or
 `STRIPE_PRODUCT_ID` needs the mapping and both IDs in the same proposal, because the server binds the
-mapping's Stripe entry to the price and a value not proposed cannot be read.
+mapping's Stripe entry to the price and a value not proposed cannot be read. The checkout binding
+needs `STRIPE_PRICE_AMOUNT_MINOR` with the price; without it the server refuses checkout.
 
-Retired Stripe prices are not required in the mapping for now. The production parsers accept exactly
-one Stripe price (`stripeMappingsBoundTo`), so a mapping that kept a retired price could never be
-deployed; the `revenuecat` check keeps retired prices protected by requiring each to stay attached to
-its entitlement. The multi-price server change (branch `claude/server-multi-price`) re-adds the
-mapping requirement together with server support.
+When `STRIPE_PRICE_AMOUNT_MINOR` is proposed, it is compared with the browser Still Pro price label
+this commit builds into the next Chrome and Firefox release
+(`packages/ext-chromium/lib/still-pro-web-price.json`). Equal passes. A staged amount above the label
+fails (`web-price-label-below-charge`) in every run: whenever checkout is open the charge equals the
+configured amount, so customers would be charged more than the extension shows. A staged amount below
+the label never overcharges anyone, so it fails only in a price switch
+(`web-price-label-above-new-price`): the commit a switch deploys must carry the new label, or the next
+extension release keeps showing the old, higher price. Outside a switch it passes with a note: it is
+the window of an increase whose higher label is released before the rotation, or a mistyped amount
+that the server refuses at checkout. The deploy cannot read the current values, so it cannot tell
+whether a run switches the price: there a staged amount below the label is a note, and the
+`purchase-secrets` rotation, which knows, refuses a switch whose new amount differs from the committed
+label (runbook `docs/release/purchase-routes-and-secrets.md`). Stripe Checkout shows the charged
+amount before payment either way.
 
 The proposed product IDs are compared with RevenueCat's by the `revenuecat` check in a run that has
 both the proposal and `REVENUECAT_CATALOG_KEY` (`revenuecat-mapping-id-changed`); the deploy holds no
@@ -134,22 +157,29 @@ mapping.
 | Code | Meaning |
 |---|---|
 | `coverage-missing` | Code recognises a product the registry does not protect |
-| `mapping-parse-refused`, `apple-products-refused`, `checkout-bindings-refused` | The server would reject the proposed values |
-| `mapping-missing-protected-product` | A product a past buyer owns would no longer grant access |
+| `mapping-parse-refused`, `apple-products-refused`, `mapping-binding-refused`, `checkout-bindings-refused` | The server would reject the proposed values (the server's reason follows the parser name) |
+| `mapping-missing-protected-product` | A product a past buyer owns would no longer grant access, or a retired Stripe price is not mapped exactly once |
+| `retired-price-not-listed` | A registered retired Stripe price is missing from the proposed `STRIPE_RETIRED_PRICE_IDS` |
 | `mapping-pair-incomplete` | A changed price or product was proposed without the mapping and both IDs |
 | `mapping-dry-run-unavailable` | Deno is missing, so the proposed values cannot be shown to parse |
+| `web-price-label-below-charge` | The proposed amount is above the committed browser price label |
+| `web-price-label-invalid` | The browser price label setting has no valid `still-pro-v3` USD amount |
 
 ### `stripe` (needs `STRIPE_CATALOG_KEY`)
 
 Read-only, with a restricted key that can read products and prices: the configured price
 (`STRIPE_LIVE_PRICE_ID`) is active, one-time, live and on the configured product
-(`STRIPE_LIVE_PRODUCT_ID`), the product is active, and every retired price (registry
-`retired_live_ids` plus `STRIPE_RETIRED_PRICE_IDS`) can still be retrieved on a registered product.
+(`STRIPE_LIVE_PRODUCT_ID`), the product is active, the price is in usd (the only currency the server
+sells in) and, when `STRIPE_LIVE_PRICE_AMOUNT_MINOR` is set, its `unit_amount` equals that configured
+amount (the server refuses a completed checkout whose price has another amount), and every retired
+price (registry `retired_live_ids` plus `STRIPE_RETIRED_PRICE_IDS`) can still be retrieved on a
+registered product. Without the amount the comparison is not made and the note says so.
 Requests use the API version the server pins. Endpoints:
 [Retrieve a price](https://docs.stripe.com/api/prices/retrieve) (`GET /v1/prices/{id}`) and
 [Retrieve a product](https://docs.stripe.com/api/products/retrieve) (`GET /v1/products/{id}`).
 Codes: `stripe-price-missing`, `stripe-price-inactive`, `stripe-product-mismatch`,
-`stripe-price-not-one-time`, `stripe-price-not-live`, `stripe-product-missing`,
+`stripe-price-not-one-time`, `stripe-price-not-live`, `stripe-price-not-usd`,
+`stripe-price-amount-mismatch`, `stripe-product-missing`,
 `stripe-product-inactive`, `stripe-retired-price-missing`, `stripe-retired-price-moved`,
 `stripe-config-invalid`, `stripe-unreadable`. Skipped without the key or the two live IDs.
 
@@ -157,7 +187,8 @@ Codes: `stripe-price-missing`, `stripe-price-inactive`, `stripe-product-mismatch
 
 Read-only, with a v2 secret key holding `project_configuration:projects:read` and
 `project_configuration:entitlements:read`: every registered RevenueCat product, the configured Stripe
-price and every retired Stripe price is attached to its benefit's entitlement, and the entitlement is
+price and every retired Stripe price (registry `retired_live_ids` plus `STRIPE_RETIRED_PRICE_IDS`) is
+attached to its benefit's entitlement, and the entitlement is
 active. With proposed mapping values in the same run, each entry's `product_id` must be the RevenueCat
 product with that store identifier (and app, when RevenueCat names one). The project is
 `REVENUECAT_PROJECT_ID` when set, otherwise the key's only project. Endpoints:
@@ -193,7 +224,7 @@ production deploy runs it as advisory: a Supabase outage must not block a repair
 
 | Check | Needs | Where it is held |
 |---|---|---|
-| `stripe` | `STRIPE_CATALOG_KEY`, `STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRODUCT_ID` (optional `STRIPE_RETIRED_PRICE_IDS`) | `payments-catalog` environment secrets |
+| `stripe` | `STRIPE_CATALOG_KEY`, `STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRODUCT_ID` (optional `STRIPE_RETIRED_PRICE_IDS`, `STRIPE_LIVE_PRICE_AMOUNT_MINOR`) | `payments-catalog` environment secrets, the same values as the deploy's `PROD_STRIPE_PRICE_ID`, `PROD_STRIPE_PRODUCT_ID`, `PROD_STRIPE_RETIRED_PRICE_IDS` and `PROD_STRIPE_PRICE_AMOUNT_MINOR` |
 | `revenuecat` | `REVENUECAT_CATALOG_KEY` (optional variable `REVENUECAT_PROJECT_ID`) | `payments-catalog` environment |
 | `apple-iap` | `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY` | `apple-release` environment |
 | `access-mappings` dry run | proposed values (file or `PROD_*` staged secrets) and Deno | the deploy's purchase operations |
@@ -221,10 +252,24 @@ steps:
      body, so neither may block them; the committed bodies must still parse on every shipped client.
 2. **The staged values only** (`purchase-secrets` and the functions operations): `--only
    access-mappings --surface server --proposed-mappings-env PROD_`. The step receives only the staged
-   mapping and product identifiers (never a key, token or database URL) and dry-runs the server
+   mapping, product and price identifiers, the retired price list and the price amount
+   (`PROD_STRIPE_PRICE_AMOUNT_MINOR`, `PROD_STRIPE_RETIRED_PRICE_IDS`; never a key, token, webhook
+   secret or database URL) and dry-runs the server
    parsers of the commit being deployed against them. For the functions operations that proves the
    new parsers still accept the values the last rotation staged; when those are not held, the dry
-   run is skipped and said so.
+   run is skipped and said so. The same check compares the staged amount with the browser price label
+   (see `access-mappings`).
+
+   **This step does not compare the staged amount with Stripe.** It deliberately holds no credential,
+   so it cannot read the Price. Two other guards cover a wrong `PROD_STRIPE_PRICE_AMOUNT_MINOR`:
+   - Before staging, run `purchase-gate.yml` (its `stripe` check, `payments-catalog` environment) with
+     the mirrored `STRIPE_LIVE_PRICE_ID` and `STRIPE_LIVE_PRICE_AMOUNT_MINOR`; it reads the Price and
+     fails `stripe-price-amount-mismatch` when they differ.
+   - The authoritative guard is the checkout server itself: before every creation claim it reads the
+     active Price from Stripe and refuses the checkout (502, nothing recorded, no claim spent) unless
+     its amount, currency, type, product and active flag match configuration
+     (`verifyActivePrice` in `supabase/functions/_shared/managed-checkout.ts`). A wrong amount stops
+     new sales until it is fixed; it can never strand a customer's checkout.
 
 The checkout probe is advisory in both, because a Supabase outage must not block a repair or the off
 switch. `proposed-body-drops-listed` is not claimed here (see `sales-list`).

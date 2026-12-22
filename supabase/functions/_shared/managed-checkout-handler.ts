@@ -3,8 +3,8 @@ import { isUuid } from "./types.ts";
 import { jsonResponse } from "./store.ts";
 import { enforceRateLimit, type RateLimiter } from "./rate-limit.ts";
 import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
-import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
-import { confirmedStatus, processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
+import type { CheckoutRecovery } from "./managed-checkout.ts";
+import { acceptsConfiguration, checkoutIdentity as identity, confirmedStatus, processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
 import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
 
@@ -59,15 +59,14 @@ async function body(req: Request, complete: boolean, environment: CheckoutEnviro
   } catch { return null; }
   finally { clearTimeout(timer); reader.releaseLock(); }
 }
-function identity(operation: PurchaseOperation): CheckoutOperation { return { operationId: operation.operation_id, holderId: operation.holder }; }
 function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
-  return operation.holder === holder && operation.environment === deps.environment && operation.configuration_hash === deps.configurationHash;
+  return operation.holder === holder && operation.environment === deps.environment && acceptsConfiguration(deps, operation.configuration_hash);
 }
 const unavailable = () => jsonResponse(502,{ error: "checkout_unavailable" });
 
 // Fixed step names for the create-web-checkout timing line (checkout-timing.ts).
 const OPERATION_STEPS = { prepare: "db.prepare", read: "db.read", claimCreation: "db.claim", bindSession: "db.bind", recordStatus: "db.status" } as const;
-const BILLING_STEPS = { verifyMerchant: "provider.merchant", createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
+const BILLING_STEPS = { verifyMerchant: "provider.merchant", verifyActivePrice: "provider.price", createCheckout: "provider.create", recoverCheckout: "provider.recover", recoverUnknownCheckout: "provider.discover", trackCompletedPurchase: "provider.import" } as const;
 const RIGHTS_STEPS = { begin: "access.begin", commit: "access.commit", confirm: "access.confirm", removals: "access.removals" } as const;
 
 function timedRuntime(runtime: ManagedCheckoutRequestDeps, timer: StepTimer): ManagedCheckoutRequestDeps {
@@ -132,7 +131,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
         if (complete || !await fence.grantReusing()) return jsonResponse(403,{ error: runtime.admissionError });
-        operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash);
+        operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash,deps.acceptedConfigurationHashes ?? [deps.configurationHash]);
       }
       if (!scoped(operation,holder,deps)) return unavailable();
       if (["refunded","closed_unpaid"].includes(operation.status)) return await confirmedStatus(fence, operation);
@@ -141,6 +140,9 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
       else if (operation.creation_started_at) recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at));
       else {
         if (complete || !await fence.grantReusing()) return await confirmedStatus(fence, operation);
+        // The active Price as Stripe reports it must match configuration BEFORE the one-way claim
+        // records it: a wrong amount must refuse the checkout, never spend the claim (managed-checkout.ts).
+        const priceMatches = () => deps.billing.verifyActivePrice ? deps.billing.verifyActivePrice().catch(() => false) : Promise.resolve(true);
         // Refuse a known current account purchase before a NEW payment handoff. An unknown
         // first-customer RC lookup cannot prove absence and supplies no grant, but is not a
         // blanket first-purchase prohibition. The one-open operation still fences retries.
@@ -149,19 +151,23 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
           // Live checks: the observation is committed and an already_entitled answer given only on a
           // confirmation made inside this check. Its lookups run together, so it is timed as one step.
           const access = deps.access;
-          // Start only a read of our merchant identity alongside the access lookup.
+          // Start only reads of our merchant identity and active Price alongside the access lookup.
           // createCheckout still enforces its own existing merchant check and TTL.
-          const [existing, merchant] = await step("access.check", () => Promise.all([
+          const [existing, merchant, priced] = await step("access.check", () => Promise.all([
             reconcileScopedAccess(holder,access,observation,{}, fence).then(response => response.json()),
             deps.billing.verifyMerchant?.().catch(() => false) ?? true,
+            priceMatches(),
           ]));
           if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
-          if (!merchant) return unavailable();
-        }
+          if (!merchant || !priced) return unavailable();
+        } else if (!await priceMatches()) return unavailable();
         // Live confirmation before the one-way claim. The check above ends with a database write after
         // its last confirmation, so this one cannot reuse it.
         if (!await fence.grant()) return await confirmedStatus(fence, operation);
-        const claim = await deps.operations.claimCreation(operation.operation_id,holder,deps.configurationHash);
+        // The claim records the active Price on the operation in the same transaction that wins it, so
+        // the Session, its recovery and its fulfilment all check against that Price, even after a switch.
+        const claim = await deps.operations.claimCreation(operation.operation_id,holder,operation.configuration_hash,deps.billing.activePrice);
+        if (claim.operation.configuration_hash !== operation.configuration_hash) return unavailable();
         operation = claim.operation;
         if (!scoped(operation,holder,deps)) return unavailable();
         if (claim.claimed) {

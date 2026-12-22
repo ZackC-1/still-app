@@ -25,10 +25,12 @@
 //                                benefit already exists and the registry at this commit already
 //                                lists the new item under that same benefit
 //   add_to_access_mapping        allowed only for an item already in the registry
-//   set_active_price             refused for now: the server recognises exactly one Stripe price
-//                                (stripeMappingsBoundTo), so switching it would stop recognising past
-//                                web buyers. Plan unit 6 lifts this with a protected list of retired
-//                                live price IDs kept in a secret, never in this public repository.
+//   set_active_price (+ previous_identifier)
+//                                allowed only when previous_identifier is the current live price
+//                                (PROD_STRIPE_PRICE_ID) and is already listed among the retired live
+//                                prices (PROD_STRIPE_RETIRED_PRICE_IDS, a secret: never committed). The
+//                                server accepts the active price and every retired one, so past web
+//                                buyers stay recognised and open checkouts still complete.
 //   attach_to_offering, update_display
 //                                allowed: they add or present, and remove nothing
 // Destructive actions must name a known provider, and (outside the access mapping) a known kind.
@@ -38,7 +40,8 @@
 //
 // Stripe IDs are not committed. A registry item with "identifier": null names the GitHub secret
 // that holds its live ID ("live_id_secret"); resolveRegistry() fills it in from the environment at
-// run time. If that secret is absent, every destructive Stripe action of that kind is refused,
+// run time. An item may also name the secret holding its retired live IDs ("retired_ids_secret", a
+// comma-separated list); those stay protected exactly like the live ID. If that secret is absent, every destructive Stripe action of that kind is refused,
 // because the check cannot prove the target is not the protected one.
 
 import { execFileSync } from "node:child_process";
@@ -96,6 +99,8 @@ export function validateRegistry(registry) {
     } else if (typeof item?.identifier !== "string" || !ID.test(item.identifier)) problems.push(`${label}: identifier must be a string or null`);
     if (item?.retired_live_ids !== undefined && (!Array.isArray(item.retired_live_ids) || item.retired_live_ids.some((id) => typeof id !== "string" || !ID.test(id))))
       problems.push(`${label}: retired_live_ids must be a list of identifiers`);
+    if (item?.retired_ids_secret !== undefined && (typeof item.retired_ids_secret !== "string" || !SECRET_NAME.test(item.retired_ids_secret)))
+      problems.push(`${label}: retired_ids_secret must be a PROD_* secret name`);
     if (seen.has(label)) problems.push(`${label}: listed twice`);
     seen.add(label);
   }
@@ -109,7 +114,8 @@ export function validateRegistry(registry) {
   return problems;
 }
 
-/** Copy of the registry with each live Stripe ID filled in from its secret, when the secret is set. */
+/** Copy of the registry with each live Stripe ID (and its retired live IDs) filled in from their
+ * secrets, when set. */
 export function resolveRegistry(registry, env = {}) {
   const copy = structuredClone(registry);
   for (const item of copy.items) {
@@ -117,13 +123,16 @@ export function resolveRegistry(registry, env = {}) {
       const value = String(env[item.live_id_secret] ?? "").trim();
       if (value && ID.test(value)) item.resolved_identifier = value;
     }
+    if (item.retired_ids_secret) {
+      item.resolved_retired_ids = String(env[item.retired_ids_secret] ?? "").split(",").map((id) => id.trim()).filter((id) => id && ID.test(id));
+    }
   }
   return copy;
 }
 
 /** Every identifier an item answers to: its committed id, live id, retired live ids and logical name. */
 function namesOf(item) {
-  return [item.identifier, item.resolved_identifier, item.logical_name, ...(item.retired_live_ids ?? [])]
+  return [item.identifier, item.resolved_identifier, item.logical_name, ...(item.retired_live_ids ?? []), ...(item.resolved_retired_ids ?? [])]
     .filter((n) => typeof n === "string" && n)
     .map((n) => n.toLowerCase());
 }
@@ -166,6 +175,34 @@ function protectedTargets(action, registry) {
   return hits;
 }
 
+/** Why a live Stripe price switch is unsafe, or null. Checked against the state AFTER the switch's
+ * secrets are updated (the runbook updates them first, then runs this check): the new price is the
+ * live price (PROD_STRIPE_PRICE_ID), the outgoing price is listed among the retired prices so the
+ * server keeps recognising its buyers, and the new price is not a retired one. A plan checked before
+ * the secrets are updated is refused, because the outgoing price is not yet retired. */
+function activePriceRefusal(action, registry) {
+  if (typeof action.identifier !== "string" || !ID.test(action.identifier) || typeof action.previous_identifier !== "string" || !ID.test(action.previous_identifier)) {
+    return { code: INVALID, reason: "set_active_price needs the new price identifier and previous_identifier, the price it replaces" };
+  }
+  const price = registry.items.find((item) => item.provider === "stripe" && item.kind === "price" && item.live_id_secret === "PROD_STRIPE_PRICE_ID");
+  if (!price) return { code: CODE, reason: "The registry has no live Stripe price item to switch" };
+  if (!price.resolved_identifier) return { code: CODE, reason: `${price.live_id_secret} is not set, so the live price cannot be checked` };
+  if (action.identifier === action.previous_identifier) {
+    return { code: CODE, reason: "The new price must differ from the outgoing price" };
+  }
+  if (action.identifier !== price.resolved_identifier) {
+    return { code: CODE, reason: `identifier is not the live price in ${price.live_id_secret}; update the secrets for the switch first, then check the plan` };
+  }
+  const retired = price.resolved_retired_ids ?? [];
+  if (!price.retired_ids_secret || !retired.includes(action.previous_identifier)) {
+    return { code: CODE, reason: `The outgoing price is not listed in ${price.retired_ids_secret ?? "the retired price secret"}; append it there in the same update so its buyers stay recognised` };
+  }
+  if (retired.includes(action.identifier)) {
+    return { code: CODE, reason: "The new price must not be a retired price" };
+  }
+  return null;
+}
+
 function refusal(code, index, action, reason) {
   return { code, action_index: index, action: action?.action ?? null, identifier: action?.identifier ?? action?.logical_name ?? null, reason };
 }
@@ -189,7 +226,8 @@ export function checkPlan(plan, registry) {
       return;
     }
     if (action.action === "set_active_price") {
-      refusals.push(refusal(CODE, index, action, "Switching the live Stripe price would stop the server recognising past web buyers (it accepts one price); build plan unit 6 first"));
+      const reason = activePriceRefusal(action, registry);
+      if (reason) refusals.push(refusal(reason.code, index, action, reason.reason));
       return;
     }
     if (action.action === "revoke_access") {

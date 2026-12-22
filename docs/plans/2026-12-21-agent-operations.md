@@ -96,6 +96,7 @@ customer bought**.
   `PROD_STRIPE_PRODUCT_ID` / `PROD_STRIPE_PRICE_ID` and a job resolves them at run time. Unit 6 must
   also allow more than one Stripe price in the runtime mapping (`stripeMappingsBoundTo` accepts only
   the current `STRIPE_PRICE_ID`), or a price change would drop past Stripe buyers from the mapping.
+  (Done in unit 6: `STRIPE_RETIRED_PRICE_IDS`.)
 
 ### 2. Remove the owner gate, keep the other safeguards
 
@@ -167,13 +168,26 @@ customer bought**.
 - Change: `payments-catalog.yml` operation `stripe`: create a product or price, switch the active
   price, update `PROD_STRIPE_PRICE_ID` through the existing `purchase-secrets` rotate path. Old
   prices are never deleted (Stripe keeps them; past buyers' access is tied to the registry).
-- Before any price switch: the server today recognises exactly one Stripe price
-  (`stripeMappingsBoundTo` in `supabase/functions/_shared/revenuecat-access.ts`), and the
-  customer-protection check refuses `set_active_price` until that changes. This unit makes the
-  server accept every retired live price too, keeps those IDs in a secret
-  (`PROD_STRIPE_RETIRED_PRICE_IDS`, never committed) that `resolveRegistry` reads, and makes the
-  `purchase-secrets` rotation of `STRIPE_PRICE_ID` refuse unless the outgoing price is already in that
-  list. Then `set_active_price` is allowed only with the outgoing price named and listed.
+- Server support for more than one price is in place (branch `claude/server-multi-price`): the
+  server accepts the active Stripe price (`STRIPE_PRICE_ID`, amount from `STRIPE_PRICE_AMOUNT_MINOR`)
+  and every retired live price (`STRIPE_RETIRED_PRICE_IDS`, a comma list kept in a secret, never
+  committed) for access, refunds and open checkouts. Each production checkout records the price it
+  was created with (migration 0030), and the configuration fingerprint no longer includes the price,
+  so a switch strands no open checkout. `resolveRegistry` reads `PROD_STRIPE_RETIRED_PRICE_IDS`, and
+  `set_active_price` is allowed only with `previous_identifier` naming the current live price, which
+  must already be in that list. The `purchase-secrets` rotation of `STRIPE_PRICE_ID` refuses unless the
+  outgoing price (matched by digest) is in the staged retired list, the amount and the mapping list are
+  staged with it, and the mappings name the new price and every retired price once; the retired list
+  may only grow.
+- Purchase gate integration (21 Dec 2026, after PR #659 merged into this branch): the gate's Deno dry
+  run passes `STRIPE_PRICE_AMOUNT_MINOR` and `STRIPE_RETIRED_PRICE_IDS` to the server's own parsers
+  (`checkAccessProductMappings`, `readAccessProductMappings`, `readManagedCheckoutBindings`) and shows
+  the server's refusal reason; the access-mappings check again requires every retired Stripe price
+  (staged list plus registry) to keep exactly one mapping entry; the deploy's gate step receives
+  `PROD_STRIPE_PRICE_AMOUNT_MINOR` and `PROD_STRIPE_RETIRED_PRICE_IDS` (still no key, token, webhook
+  secret or database URL); the `stripe` check compares the price's unit amount with
+  `STRIPE_LIVE_PRICE_AMOUNT_MINOR` when set and refuses a non-usd price; the `revenuecat` check
+  requires the retired prices in `STRIPE_RETIRED_PRICE_IDS` to stay attached as well.
 - Files: new workflow, new `scripts/release/payments-catalog.mjs` and test.
 - Verification: plan-only output; first apply when a price change is decided.
 - Dependencies: restricted Stripe key secret.
@@ -249,12 +263,13 @@ customer bought**.
 - Dependencies: the owner creates `payments-catalog` (a custom deployment branch policy listing only
   `main`, admin bypass off; the gate's `protection` step refuses anything else) with `STRIPE_CATALOG_KEY` (restricted,
   read products and prices), `STRIPE_LIVE_PRICE_ID`, `STRIPE_LIVE_PRODUCT_ID`, optional
-  `STRIPE_RETIRED_PRICE_IDS`, `REVENUECAT_CATALOG_KEY` (v2, projects and entitlements read) and
+  `STRIPE_RETIRED_PRICE_IDS` and `STRIPE_LIVE_PRICE_AMOUNT_MINOR`, `REVENUECAT_CATALOG_KEY` (v2,
+  projects and entitlements read) and
   optional variable `REVENUECAT_PROJECT_ID`; and `posthog-config` with `POSTHOG_AGENT_KEY` (Query Read).
 - Review fixes (21 Dec 2026, PR #659): the live body and the checkout probe no longer block a sales
   repair, the off switch or a purchase operation; Apple surfaces follow the `platforms` input; every
-  store a registered product lists must stay mapped and retired Stripe prices wait for the
-  multi-price server change; historical grammars run in an isolated child, and the gate steps that run
+  store a registered product lists must stay mapped and retired Stripe prices waited for the
+  multi-price server change (now required again, see unit 6); historical grammars run in an isolated child, and the gate steps that run
   them hold no secret; the keyed jobs fail on SKIPPED and check their environment first; the watch
   alarms only on listed versions, by channel, with at least two devices.
 - Status (21 Dec 2026): code complete on `claude/purchase-safety-gate`, not yet run in GitHub.

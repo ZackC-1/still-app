@@ -51,8 +51,8 @@ function setup() {
       recordDeletedAccountRefund: () => { throw new Error("checkout routes never settle a deleted account's refund"); },
     },
     billing: {
-      createCheckout: (operation,started) => { assert(Number.isSafeInteger(started) && started > 0 && started <= Date.now()); assertEquals(operation,{ operationId: OP, holderId: HOLDER }); state.creates++; if (state.disableOnCreate) state.enabled = false; return Promise.resolve(outcome()); },
-      recoverCheckout: (operation, session) => { assertEquals(operation,{ operationId: OP, holderId: HOLDER }); assertEquals(session,SESSION); state.recoveries++; return Promise.resolve(outcome()); },
+      createCheckout: (operation,started) => { assert(Number.isSafeInteger(started) && started > 0 && started <= Date.now()); assertEquals(operation,{ operationId: OP, holderId: HOLDER, price: null }); state.creates++; if (state.disableOnCreate) state.enabled = false; return Promise.resolve(outcome()); },
+      recoverCheckout: (operation, session) => { assertEquals(operation,{ operationId: OP, holderId: HOLDER, price: null }); assertEquals(session,SESSION); state.recoveries++; return Promise.resolve(outcome()); },
       recoverUnknownCheckout: (_operation, started) => { assert(Number.isSafeInteger(started)); state.discoveries++; return Promise.resolve(outcome()); },
       trackCompletedPurchase: (_operation, session) => { assertEquals(session,SESSION); state.imports++; if(state.disableOnImport) state.enabled = false; return Promise.resolve(state.importFails ? { status: "unavailable" as const } : { status: "tracked" as const }); },
     },
@@ -200,7 +200,7 @@ async function configurationInputs(): Promise<Record<string,string>> {
     STILL_QA_SANDBOX_APP_STORE_SERVER_PRIVATE_KEY:`-----BEGIN PRIVATE KEY-----\n${b64(await crypto.subtle.exportKey("pkcs8",apple.privateKey))}\n-----END PRIVATE KEY-----`,
     STILL_QA_SANDBOX_APP_STORE_SERVER_KEY_ID:"TESTKEY123",STILL_QA_SANDBOX_APP_STORE_SERVER_ISSUER_ID:HOLDER,
     STILL_QA_SANDBOX_STRIPE_SECRET_API_KEY:"sk_test_synthetic123",STILL_QA_SANDBOX_STRIPE_ACCOUNT_ID:"acct_synthetic",
-    STILL_QA_SANDBOX_STRIPE_API_VERSION:"2026-09-30.endive",STILL_QA_SANDBOX_STRIPE_PRICE_ID:"price_synthetic",STILL_QA_SANDBOX_STRIPE_PRODUCT_ID:"prod_synthetic",
+    STILL_QA_SANDBOX_STRIPE_API_VERSION:"2026-09-30.endive",STILL_QA_SANDBOX_STRIPE_PRICE_ID:"price_synthetic",STILL_QA_SANDBOX_STRIPE_PRICE_AMOUNT_MINOR:"999",STILL_QA_SANDBOX_STRIPE_PRODUCT_ID:"prod_synthetic",
     STILL_QA_SANDBOX_REVENUECAT_STRIPE_PUBLIC_API_KEY:"syntheticStripePublic",STILL_QA_SANDBOX_WEB_RETURN_ORIGIN:"https://return.example.test",
     STILL_QA_SANDBOX_WEB_RETURN_PATHS_JSON:JSON.stringify({ success:"/checkout/success",cancel:"/checkout/cancel" }),
     STILL_QA_SANDBOX_REVENUECAT_PROJECT_ID:"proj_synthetic",STILL_QA_SANDBOX_REVENUECAT_ACCESS_SECRET_API_KEY:"synthetic-qa-server",
@@ -372,6 +372,7 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
       assertEquals(new Headers(init?.headers).get("Stripe-Version"),"2026-09-30.endive");
       assertEquals(new Headers(init?.headers).get("Authorization"),"Bearer sk_test_synthetic123");
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.endsWith("/v1/prices/price_synthetic")) return respond({ object:"price",id:"price_synthetic",active:true,livemode:false,type:"one_time",recurring:null,currency:"usd",unit_amount:999,product:"prod_synthetic" });
       if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:false,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
       if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:false,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
       assert(operation);

@@ -1,11 +1,16 @@
 import { jsonResponse } from "./store.ts";
 import { type AccountFence, narrowFence } from "./auth.ts";
-import type { CheckoutOperation, CheckoutRecovery } from "./managed-checkout.ts";
+import type { CheckoutOperation, CheckoutPrice, CheckoutRecovery } from "./managed-checkout.ts";
 import type { CheckoutEnvironment, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { reconcileScopedAccess, type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
 
 export interface ManagedCheckoutBilling {
+  /** The Price NEW checkouts use, recorded on the operation by its creation claim. */
+  readonly activePrice?: CheckoutPrice;
   verifyMerchant?(): Promise<boolean>;
+  /** The active Price as the provider reports it matches configuration. Checked before every creation
+   * claim, so a misconfigured amount refuses the checkout without spending the claim. */
+  verifyActivePrice?(): Promise<boolean>;
   createCheckout(operation: CheckoutOperation, creationStartedAtMs: number): Promise<CheckoutRecovery | { readonly status: "unavailable" }>;
   recoverCheckout(operation: CheckoutOperation, session: string): Promise<CheckoutRecovery>;
   recoverUnknownCheckout(operation: CheckoutOperation, startedAtMs: number): Promise<CheckoutRecovery>;
@@ -13,16 +18,29 @@ export interface ManagedCheckoutBilling {
 }
 export interface ManagedCheckoutProcessingDeps {
   readonly environment: CheckoutEnvironment;
+  /** The fingerprint NEW operations are created with. */
   readonly configurationHash: string;
+  /** Every fingerprint an existing operation may carry and still be processed: the current one and,
+   * during the move to per-operation Prices, the legacy one computed from the same current values.
+   * Defaults to [configurationHash]. */
+  readonly acceptedConfigurationHashes?: readonly string[];
   readonly operations: PurchaseOperationStore;
   readonly billing: ManagedCheckoutBilling;
   readonly access?: ScopedReconcileAccess;
 }
 
-function identity(operation: PurchaseOperation): CheckoutOperation { return { operationId: operation.operation_id, holderId: operation.holder }; }
-function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
-  return operation.holder === holder && operation.environment === deps.environment && operation.configuration_hash === deps.configurationHash;
+/** The provider binding of an operation, with the Price recorded on it (null when none was recorded). */
+export function checkoutIdentity(operation: PurchaseOperation, price: CheckoutPrice | null | undefined = operation.price): CheckoutOperation {
+  return { operationId: operation.operation_id, holderId: operation.holder, price: price ?? null };
 }
+export function acceptsConfiguration(deps: Pick<ManagedCheckoutProcessingDeps, "configurationHash" | "acceptedConfigurationHashes">, hash: string): boolean {
+  return (deps.acceptedConfigurationHashes ?? [deps.configurationHash]).includes(hash);
+}
+function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
+  return operation.holder === holder && operation.environment === deps.environment && acceptsConfiguration(deps, operation.configuration_hash);
+}
+const samePrice = (a: CheckoutPrice | null, b: CheckoutPrice | null) =>
+  a === b || (!!a && !!b && a.priceId === b.priceId && a.amountMinor === b.amountMinor && a.currency === b.currency);
 const statusResponse = (operation: PurchaseOperation, extra: Record<string,unknown> = {}) => jsonResponse(200, {
   operation_id: operation.operation_id, status: operation.status, ...extra,
 });
@@ -39,9 +57,16 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
   deps: ManagedCheckoutProcessingDeps, fence: AccountFence): Promise<Response> {
   if (!scoped(operation,operation.holder,deps) || (deps.access && deps.access.signer.environment !== deps.environment)) return unavailable();
   let current = operation;
+  // The recorded Price is immutable once set; ledger writes that do not return it keep this copy.
+  let price = operation.price;
   const refresh = async () => {
     const stored = await deps.operations.read(current.operation_id,current.holder);
-    if (!stored || !scoped(stored,current.holder,deps) || stored.stripe_session_id !== current.stripe_session_id) throw new Error("checkout binding changed");
+    if (!stored || !scoped(stored,current.holder,deps) || stored.stripe_session_id !== current.stripe_session_id ||
+      stored.configuration_hash !== current.configuration_hash) throw new Error("checkout binding changed");
+    if (stored.price !== undefined) {
+      if (price !== undefined && !samePrice(price,stored.price)) throw new Error("checkout Price changed");
+      price = stored.price;
+    }
     current = stored;
   };
   const accessFence = narrowFence(fence, async () => {
@@ -53,9 +78,17 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
     if (recovery.sessionId) {
       // Preserve known IDs even if readback timed out, before recording uncertainty.
       if (current.stripe_session_id !== null && current.stripe_session_id !== recovery.sessionId) return unavailable();
-      if (!current.stripe_session_id) current = await deps.operations.bindSession(current.operation_id,current.holder,recovery.sessionId,deps.configurationHash);
+      if (!current.stripe_session_id) current = await deps.operations.bindSession(current.operation_id,current.holder,recovery.sessionId,current.configuration_hash);
     }
     if (["refunded","closed_unpaid"].includes(current.status)) return await confirmedStatus(fence, current);
+    if (recovery.status === "absent") {
+      // Proven: no Session was ever created for this claim. Close it unpaid so the holder can buy
+      // again. A ledger that cannot close (QA), a bound Session or a payment keeps it unresolved.
+      if (!deps.operations.closeUnstarted || current.stripe_session_id !== null || current.paid_at !== null) {
+        current = await deps.operations.recordStatus(current.operation_id,current.stripe_session_id,"recovery_required");
+      } else current = await deps.operations.closeUnstarted(current.operation_id,current.holder,current.configuration_hash);
+      return await confirmedStatus(fence, current);
+    }
     if (recovery.status === "unknown") {
       current = await deps.operations.recordStatus(current.operation_id,current.stripe_session_id,"recovery_required");
       return await confirmedStatus(fence, current);
@@ -65,7 +98,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       if (!await fence.grant()) return await confirmedStatus(fence, current);
       // Reuse the fixed claim RPC as the last atomic membership/configuration fence. The
       // one-way claim already exists, so this can never dispatch another provider POST.
-      const reclaim = await deps.operations.claimCreation(current.operation_id,current.holder,deps.configurationHash);
+      const reclaim = await deps.operations.claimCreation(current.operation_id,current.holder,current.configuration_hash);
       if (!scoped(reclaim.operation,current.holder,deps) || reclaim.operation.stripe_session_id !== recovery.sessionId ||
         reclaim.operation.paid_at !== null || !["session_bound","recovery_required"].includes(reclaim.operation.status) || !fence.current()) return unavailable();
       // A verified open Session can resume an uncertain operation. Keep the ledger
@@ -89,7 +122,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       await refresh();
       if (!["imported","access_observed"].includes(current.status)) {
         if (current.status !== "import_pending") return await confirmedStatus(fence, current);
-        const tracked = await deps.billing.trackCompletedPurchase(identity(current),current.stripe_session_id!);
+        const tracked = await deps.billing.trackCompletedPurchase(checkoutIdentity(current,price),current.stripe_session_id!);
         await refresh();
         if (["refunded","closed_unpaid"].includes(current.status)) return await confirmedStatus(fence, current);
         if (tracked.status !== "tracked") {

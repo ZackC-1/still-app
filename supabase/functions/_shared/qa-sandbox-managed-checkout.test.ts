@@ -4,7 +4,7 @@ import { QA_STRIPE_API_VERSION, QaSandboxManagedCheckout, type QaManagedCheckout
 const OP = { operationId: "22222222-2222-2222-2222-222222222222", holderId: "11111111-1111-1111-1111-111111111111" };
 const ID = "cs_test_Fixture123";
 const CONFIG: QaManagedCheckoutConfig = {
-  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
+  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", priceAmountMinor: 999, retiredPriceIds: [], productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
   revenueCatStripePublicKey: "syntheticStripePublic123", successUrl: "https://stillapp.fit/qa/success", cancelUrl: "https://stillapp.fit/qa/cancel",
 };
 const UNAVAILABLE = { status: "unavailable" };
@@ -123,11 +123,17 @@ Deno.test("unknown/live/unmanaged/wrong-identity session fields fail closed at c
 });
 Deno.test("creation verifies the create reply's identity, managed flag, Price and product before any URL", async () => {
   for (const patch of [{ id: "cs_live_Other" }, { livemode: true }, { managed_payments: { enabled: false } },
-    { client_reference_id: "33333333-3333-3333-3333-333333333333" }, { metadata: { operation_id: "other" } }, { amount_subtotal: 899 }]) {
+    { client_reference_id: "33333333-3333-3333-3333-333333333333" }, { metadata: { operation_id: "other" } }]) {
     const { client, calls } = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), ...patch, line_items: lines() })) : undefined });
     assertEquals(await client.createCheckout(OP, Date.now()), UNKNOWN);
     assertEquals(calls.filter((call) => !call.url.endsWith("/account") && !call.init.method).length, 0);
   }
+  // Provably this operation's Session, but at another amount than the active Price: never handed out.
+  // It is expired (so it can never be paid); here the provider still reports it open, so it stays unknown.
+  const wrongAmount = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), amount_subtotal: 899, line_items: lines() })) : undefined });
+  assertEquals(await wrongAmount.client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
+  assertEquals(wrongAmount.calls.filter((call) => call.init.method === "POST").map((call) => call.url),
+    ["https://api.stripe.com/v1/checkout/sessions", `https://api.stripe.com/v1/checkout/sessions/${ID}/expire`]);
   const base = (lines().data as Record<string, unknown>[])[0]!;
   const price = base.price as Record<string, unknown>;
   for (const items of [{ ...lines(), data: [{ ...base, price: { ...price, id: "price_Other" } }] },
@@ -288,8 +294,7 @@ Deno.test("current fixed offer requires 999-cent Price and consistent single-ite
     assertEquals(await fixture({ items, paid: true }).client.trackCompletedPurchase(OP, ID), UNAVAILABLE);
   }
   for (const patch of [{ amount_subtotal: 998 }, { amount_total: 1086 }]) {
-    assertEquals(await fixture({ session: { ...checkout(), ...patch } }).client.createCheckout(OP, Date.now()),
-      "amount_subtotal" in patch ? UNKNOWN : UNKNOWN_SESSION);
+    assertEquals(await fixture({ session: { ...checkout(), ...patch } }).client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
     assertEquals(await fixture({ session: { ...checkout(true), ...patch } }).client.trackCompletedPurchase(OP, ID), UNAVAILABLE);
   }
 });
@@ -478,7 +483,7 @@ function refundFixture(patch: { charge?: Record<string, unknown>; session?: Reco
 }
 Deno.test("canonical full refund readback binds Charge PaymentIntent to unique managed Session using GET only", async () => {
   const { client, calls } = refundFixture();
-  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000 });
+  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000, priceId: CONFIG.priceId, amountMinor: 999 });
   assertEquals(calls.map(c => c.url), ["https://api.stripe.com/v1/account", `https://api.stripe.com/v1/charges/${CHARGE}`,
     `https://api.stripe.com/v1/checkout/sessions?payment_intent=${INTENT}&limit=2`,
     // Line items decide ownership first and are reused by the strict Session check, never read twice.
