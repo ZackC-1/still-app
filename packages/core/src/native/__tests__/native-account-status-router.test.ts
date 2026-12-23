@@ -112,6 +112,27 @@ struct Shared {
       check(try s.store.observeAccess(wall: now).0.accountId == nil, "router left the account bound")
       check(try s.safariProRows(.mac) == ["locked"], "Safari did not lock after the session ended")
     }
+    // A failed entitlement write must not publish B over A. A retry must still clear A's session.
+    do {
+      let backing = InMemoryBacking(), store = SharedEntitlementStore(backing: backing)
+      let status = AccountSyncStatusStore(backing: InMemoryBacking())
+      let router = Router(store: store, status: status)
+      check(await send(router, signedIn).error == nil, "first account refused")
+      let first = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", second = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+      let bound = try store.changeAccessSession(accountId: first, sessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+      var next = account
+      next["accountId"] = second
+      let switchAccount: [String: Any] = ["kind": "setAccountSyncStatus", "status": next]
+      let previous = backing.read()!
+      backing.write(Data("unreadable".utf8))
+      check(await send(router, switchAccount).error != nil, "failed clear was acknowledged")
+      let publishedTooSoon = status.displayedAccount() == .account(second)
+      backing.write(previous)
+      check(await send(router, switchAccount).error == nil, "account switch could not retry")
+      let retried = try store.observeAccess(wall: now).0
+      check(retried.accountId == nil && retried.generation > bound.generation, "retry kept the old account bound")
+      check(!publishedTooSoon && status.displayedAccount() == .account(second), "new account must publish only after clear")
+    }
     // The router's signOut arm (clears the bound account, then the displayed status).
     do {
       let s = Shared(), router = Router(store: s.store, status: s.status)

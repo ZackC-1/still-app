@@ -845,17 +845,20 @@ final class WebBridgeRouter {
 
     case "setAccountSyncStatus":
       // Only the trusted bundled WK frame reaches this writer. The Safari native lane only reads.
-      let priorAccountId = accountSyncStatus.peek()?.accountId
-      guard frame.isTrusted, Set(dict.keys) == ["kind", "status"],
-        let status = dict["status"], accountSyncStatus.save(rawStatus: status) else {
+      guard frame.isTrusted, Set(dict.keys) == ["kind", "status"], let status = dict["status"] else {
         reply(nil, "still: malformed account sync status")
         return
       }
-      if accountSyncStatus.peek()?.accountId != priorAccountId {
-        lifetimeManagement = AppleLifetimeManagementHandoff()
-        accessAccountLineage += 1
-        do { try entitlement.clearAccessAccount() }
-        catch { reply(nil, "still: account access lineage requires verification"); return }
+      do {
+        let saved = try accountSyncStatus.save(rawStatus: status) {
+          lifetimeManagement = AppleLifetimeManagementHandoff()
+          accessAccountLineage += 1
+          try entitlement.clearAccessAccount()
+        }
+        guard saved else { reply(nil, "still: malformed account sync status"); return }
+      } catch {
+        reply(nil, "still: account access lineage requires verification")
+        return
       }
       reply(Self.json(["ok": true]), nil)
 
