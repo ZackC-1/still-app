@@ -569,13 +569,16 @@ export class ManagedCheckout {
     return { status: "unknown", sessionId: reply.id as string };
   }
 
-  async paidSubscription(operation: CheckoutOperation, sessionId: string): Promise<WebBinding> {
+  async paidSubscription(operation: CheckoutOperation, sessionId: string, creationStartedAtMs?: number): Promise<WebBinding> {
     if (!binding(operation) || !this.mode.sessionId.test(sessionId) || !operation.term || operation.term === "lifetime") {
       throw new Error("Invalid subscription checkout");
     }
     const frozen = freeze(operation), term = operation.term;
     const row = (await this.readSession(frozen, sessionId, false, performance.now() + this.timeoutMs))?.row;
     if (!row || row.status !== "complete" || row.payment_status !== "paid") throw new Error("Subscription payment unavailable");
+    if (creationStartedAtMs !== undefined && (!Number.isSafeInteger(creationStartedAtMs) || creationStartedAtMs <= 0 ||
+      creationStartedAtMs > Date.now() || typeof row.created !== "number" || !Number.isSafeInteger(row.created) || row.created <= 0 ||
+      Math.abs(row.created - Math.floor(creationStartedAtMs / 1000)) > 300)) throw new Error("Subscription creation window mismatch");
     return { operation_id: frozen.operationId, stripe_session_id: sessionId, term,
       subscription_id: subscriptionId(row.subscription), customer_id: customerId(row.customer) };
   }

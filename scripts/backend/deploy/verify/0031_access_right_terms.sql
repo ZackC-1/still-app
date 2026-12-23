@@ -13,15 +13,19 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.reset_review_account_trial(uuid,text)','postgres',true,'5e4d9444298c78e585f2b8d339aaf35a','service_role'),
  ('private.require_subscription_eligibility(uuid,text)','postgres',false,'18a82e55979b0f2c5390895c597e02b3','still_qa_sandbox_owner'),
  ('private.begin_web_subscription(text,text)','postgres',false,'2e0b83714caaea01fa8fd2f6ad90e73d','still_qa_sandbox_owner'),
- ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'03d4ff2a5582d7bdb63c5b9b7f46d276','still_qa_sandbox_owner'),
- ('private.record_paid_activation()','postgres',false,'1a191a3d54932687c34ac4f2964ee570','postgres'),
- ('private.checkout_receipt(jsonb)','postgres',false,'c8af6c181c07ad21c76aa361d440b5e2','still_qa_sandbox_owner'),
+ ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'862732c908299736ddec58d59da6385c','still_qa_sandbox_owner'),
+ ('private.record_paid_activation()','postgres',false,'43466103d4bd6926a52e167e2795b55c','postgres'),
+ ('private.checkout_receipt(jsonb)','postgres',false,'cea1449f8c590f95826e4998b1c8b892','still_qa_sandbox_owner'),
+ ('public.production_detached_web_checkout(uuid,text)','postgres',true,'09d6bb53208c9231f8ec50aa0e51cbdb','still_entitlement_writer'),
+ ('public.production_cancel_detached_web_checkout(uuid,text,text,text,text,text)','postgres',true,'d8a4f3a174a33fa76eae0853495cebd1','still_entitlement_writer'),
  ('public.production_begin_web_subscription(text)','postgres',true,'405bc01004d87799ed5e5f7c013eb64c','still_entitlement_writer'),
  ('public.production_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',true,'5f9f2c792ab3328cdeda75d140fd5c8a','still_entitlement_writer'),
  ('public.production_read_web_subscription(uuid)','postgres',true,'80fa9cb4908194d25c909398030fcb72','still_entitlement_writer'),
  ('public.production_find_web_subscription(text)','postgres',true,'511bb490a85f1149799f98fac4f3369f','still_entitlement_writer'),
  ('public.production_pending_subscription_cancellations()','postgres',true,'9aac70315cd917e7255e1e3124098c4b','still_entitlement_writer'),
  ('public.production_confirm_subscription_cancellation(text,boolean)','postgres',true,'edff9b5c057fdd192f55309f1521a649','still_entitlement_writer'),
+ ('public.qa_sandbox_detached_web_checkout(uuid,text)','still_qa_sandbox_owner',true,'de4e71dec5703833c53e0fcbb3fe06b9','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text)','still_qa_sandbox_owner',true,'6585488aad022eb4ff9a80d20aa06c0c','still_qa_sandbox_writer'),
  ('public.qa_sandbox_begin_web_subscription(text)','still_qa_sandbox_owner',true,'3ac3b78262400886ed430f0a7a44f0b0','still_qa_sandbox_writer'),
  ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
@@ -33,8 +37,8 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.production_prepare_term_checkout(uuid,uuid,text,text[],text,text,text)','postgres',true,'327d69a6e90b798dc9e159bbf2e2288c','still_entitlement_writer'),
  ('public.qa_sandbox_prepare_checkout_operation(uuid,uuid,text)','still_qa_sandbox_owner',true,'232cf1a958605b020ae223bf71811109','still_qa_sandbox_writer'),
  ('public.qa_sandbox_prepare_term_checkout(uuid,uuid,text,text)','still_qa_sandbox_owner',true,'1c7533d0ef3292cdb17246876e15c61d','still_qa_sandbox_writer'),
- ('public.production_claim_checkout_creation(uuid,uuid,text,text,text)','postgres',true,'68ba380841afde14a706e322a4d4bfde','still_entitlement_writer'),
- ('public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)','still_qa_sandbox_owner',true,'772026ffc5e1d7c7895ccdc7a90af879','still_qa_sandbox_writer'),
+ ('public.production_claim_checkout_creation(uuid,uuid,text,text,text)','postgres',true,'c6289739eb0a7cc4ed05d82a3ca5bae5','still_entitlement_writer'),
+ ('public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)','still_qa_sandbox_owner',true,'4aefad94683f014fef875935495e8a81','still_qa_sandbox_writer'),
  ('public.production_bind_checkout_session(uuid,uuid,text,text)','postgres',true,'b95711f731d9603ed5cd509ee0e847d8','still_entitlement_writer'),
  ('public.production_read_checkout_operation(uuid,uuid)','postgres',true,'56cded79928dd33d9c31f6cd170ba95a','still_entitlement_writer'),
  ('public.production_record_checkout_status(uuid,text,text)','postgres',true,'4947e276ecd2deb78c847f4b1ea65549','still_entitlement_writer'),
@@ -49,7 +53,7 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('private.valid_apple_period(jsonb,boolean,bigint)','postgres',false,'7fbbf7488e4df5c3f3c7d1bf913d6dd5','still_qa_sandbox_owner'),
  ('private.begin_apple_access_observation_core(text,text,text,text,text)','postgres',false,'43b2451598bc860269b0bd0b0ea45ba2','still_qa_sandbox_owner'),
  ('public.begin_apple_sandbox_review_observation(text,text,text,text)','postgres',true,'7e541a1278a2a84e7f93eeda2dc485c6','still_entitlement_writer'),
- ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'649f23087e6d6e4c0a1918c3550ef53a','still_qa_sandbox_owner'),
+ ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'19599fc89eaef09604bfcb0bd9d4b09b','still_qa_sandbox_owner'),
  ('private.commit_apple_access_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid)','postgres',false,'cbf910855b0c1b2e0bfb2f090398ccf2','still_qa_sandbox_owner'),
  ('private.confirm_apple_access_observation_core(text,text,uuid,uuid,uuid,bigint,bigint)','postgres',false,'861fa37704c076bfac225889d64711a0','still_qa_sandbox_owner'),
  ('private.read_linked_apple_transactions_core(uuid,text)','postgres',false,'734cdef01992ffd62c1b8f7f741432ed','still_qa_sandbox_owner'),
@@ -93,9 +97,11 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
     when signature='private.record_paid_activation()' then 'trigger'::regtype
     when signature='public.production_begin_web_subscription(text)' then 'uuid'::regtype
     when signature='public.production_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)' then 'boolean'::regtype
+    when signature='public.production_cancel_detached_web_checkout(uuid,text,text,text,text,text)' then 'boolean'::regtype
     when signature='public.production_confirm_subscription_cancellation(text,boolean)' then 'boolean'::regtype
     when signature='public.qa_sandbox_begin_web_subscription(text)' then 'uuid'::regtype
     when signature='public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)' then 'boolean'::regtype
+    when signature='public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text)' then 'boolean'::regtype
     when signature='public.qa_sandbox_confirm_subscription_cancellation(text,boolean)' then 'boolean'::regtype
  when signature in ('private.valid_apple_period(jsonb,boolean,bigint)', 'private.confirm_apple_access_observation_core(text,text,uuid,uuid,uuid,bigint,bigint)', 'public.confirm_apple_sandbox_review_observation(text,uuid,uuid,bigint,bigint)') then 'boolean'::regtype
  when signature in ('private.begin_apple_access_observation_core(text,text,text,text,text)', 'public.begin_apple_sandbox_review_observation(text,text,text,text)') then 'uuid'::regtype

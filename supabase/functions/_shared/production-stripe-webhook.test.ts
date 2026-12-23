@@ -324,6 +324,7 @@ Deno.test("verified subscription and invoice events only trigger a canonical rea
   let retries = 0;
   const deps: ManagedStripeWebhookDeps = { ...f.deps, checkout: { ...f.deps.checkout, subscriptions: {
     environment: "production", refresh: id => { ids.push(id); return Promise.resolve(); },
+    cancelDetachedCheckout: () => { throw Error("unexpected detached checkout"); },
     retryCancellations: () => { retries++; return Promise.resolve(false); },
     syncCheckout: () => { throw Error("new checkout"); }, portal: () => { throw Error("new portal"); },
   } } };
@@ -344,6 +345,7 @@ Deno.test("a slow cancellation does not delay the webhook or run twice before th
   const retry = Promise.withResolvers<boolean>();
   const checkout: ManagedStripeWebhookDeps["checkout"] = { ...deps.checkout, subscriptions: {
     environment: "production",
+    cancelDetachedCheckout: () => { throw Error("unexpected detached checkout"); },
     retryCancellations: () => { commits.push(state.commits); return retry.promise; },
     refresh: () => { throw Error("unexpected refresh"); },
     syncCheckout: () => { throw Error("unexpected subscription"); },
@@ -361,5 +363,37 @@ Deno.test("a slow cancellation does not delay the webhook or run twice before th
   } finally {
     clearTimeout(timer);
     retry.resolve(false);
+  }
+});
+
+Deno.test("late paid checkout after deletion must bind and queue the cancellation before acknowledgement", async () => {
+  for (const type of ["checkout.session.completed", "checkout.session.async_payment_succeeded"]) {
+    const { deps, state } = setup();
+    state.deleted = true;
+    state.readFails = type === "checkout.session.async_payment_succeeded";
+    const calls: unknown[] = [];
+    let queued = false;
+    const checkout: ManagedStripeWebhookDeps["checkout"] = { ...deps.checkout, subscriptions: {
+      environment: "production",
+      cancelDetachedCheckout: (op, holder, session, accepts) => {
+        calls.push([op, holder, session, accepts(HASH), accepts(LEGACY_KEY)]);
+        return Promise.resolve(queued);
+      },
+      retryCancellations: () => { calls.push("retry"); return Promise.resolve(false); },
+      refresh: () => { throw Error("unexpected refresh"); },
+      syncCheckout: () => { throw Error("unexpected import"); },
+      portal: () => { throw Error("unexpected portal"); },
+    } };
+    const send = async (kind = type) => (await handleProductionStripeWebhook(await request(event(kind)), { ...deps, checkout })).status;
+    assertEquals(await send(), 502);
+    queued = true;
+    assertEquals(await send(), 200);
+    assertEquals(await send(), 200);
+    assertEquals(await send("checkout.session.expired"), 502);
+    assertEquals(await send("checkout.session.async_payment_failed"), 502);
+    const bound = [OP, HOLDER, SESSION, true, false];
+    assertEquals(calls, [bound, "retry", bound, "retry", bound, "retry", "retry", "retry"]);
+    assertEquals([state.imports, state.creates, state.begins, state.commits, state.signs, state.recoveries], [0,0,0,0,0,0]);
+    assertEquals(state.mutations, []);
   }
 });

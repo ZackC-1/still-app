@@ -224,6 +224,116 @@ begin
  end if;
 end;
 $$;
+do $$
+declare
+ h uuid:=gen_random_uuid(); op uuid:=gen_random_uuid(); k text:=repeat('f301',16);
+ sid text:='sub_RefundAndRenew'; cs text:='cs_live_RefundAndRenew'; token uuid;
+ t bigint:=floor(extract(epoch from clock_timestamp())*1000)::bigint-5000;
+ obs jsonb; response jsonb;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'web-renew@example.invalid',now());
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,term,status,paid_at,creation_started_at)
+ values(op,h,repeat('a',64),cs,'monthly','paid_verified',now(),now());
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_RefundAndRenew','monthly',t,t+300000,true,false,true,false);
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_RefundAndRenew','monthly',t,t+300000,true,false,false,true);
+ if exists(select from private.access_rights where holder=h and active)
+   or public.production_read_web_subscription(h)->>'subscription_id' is distinct from sid
+   or not exists(select from private.pending_subscription_cancellations where subscription_id=sid and immediate) then
+  raise exception 'refunded renewable subscription lost its binding or cancellation';
+ end if;
+ begin
+  insert into private.production_purchase_operations(operation_id,holder,configuration_hash,term)
+    values(gen_random_uuid(),h,repeat('d',64),'yearly');
+  raise exception 'a refund released the checkout before Stripe stopped billing';
+ exception when unique_violation then null;
+ end;
+ if not public.production_confirm_subscription_cancellation(sid,true) then raise exception 'refund cancellation missing'; end if;
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_RefundAndRenew','monthly',t,t+2000,false,false,false,true);
+ if public.production_read_web_subscription(h) is not null then raise exception 'confirmed cancellation still blocks next purchase'; end if;
+
+ op:=gen_random_uuid(); sid:='sub_SwitchAndRetry'; cs:='cs_live_SwitchAndRetry';
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,term,status,paid_at,creation_started_at)
+ values(op,h,repeat('b',64),cs,'monthly','paid_verified',now(),now());
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_SwitchAndRetry','monthly',t,t+300000,true,false,true,false);
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_SwitchAndRetry','yearly',t+1000,t+600000,true,false,true,false);
+ if public.production_read_web_subscription(h)->>'term' is distinct from 'monthly'
+   or not exists(select from private.access_rights where holder=h and provider_product='still_pro_yearly' and active) then
+  raise exception 'plan change lost original checkout or failed to update current term';
+ end if;
+ token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_monthly','401');
+ obs:=jsonb_build_object('product','still_pro_monthly','transaction','401','purchasedAt',t,'expiresAt',t+300000,
+   'signedAt',t+1000,'autoRenew',true,'billingRetry',false,'refunded',false,'renewal',false);
+ response:=public.commit_apple_subscription_observation(k,token,true,h,gen_random_uuid(),0,null,obs);
+ if response->>'status' is distinct from 'stale' or exists(select from private.access_rights where holder=h and provider_source='apple') then
+  raise exception 'Apple linked over an existing web subscription';
+ end if;
+ token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_monthly','401');
+ response:=public.commit_apple_subscription_observation(k,token,true,null,null,null,null,obs);
+ if response->>'status' is distinct from 'verified' then raise exception 'independent Apple device purchase lost'; end if;
+ token:=public.production_begin_web_subscription(sid);
+ perform public.production_commit_web_subscription(token,op,cs,sid,'cus_SwitchAndRetry','monthly',t+2000,t+3000,true,true,false,false);
+ insert into private.access_rights(environment,provider_key,provider_product,provider_source,holder,active,verified_at)
+  values('production',repeat('f401',16),'still_pro_v3','apple',h,true,t);
+ if not exists(select from private.pending_subscription_cancellations where subscription_id=sid and immediate) then
+  raise exception 'lifetime purchase left a failed renewal collecting';
+ end if;
+end;
+$$;
+do $$
+declare
+ h uuid:=gen_random_uuid(); op uuid:=gen_random_uuid(); other uuid:=gen_random_uuid();
+ cs text:='cs_live_LatePayment'; sid text:='sub_LatePayment'; customer text:='cus_LatePayment';
+ cfg text:=repeat('7',64); facts jsonb; rights_before bigint;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'detached@example.invalid',now());
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,term,status,creation_started_at)
+  values(op,h,cfg,cs,'yearly','session_bound',now()),(other,h,cfg,'cs_live_Protected','lifetime','session_bound',now());
+ if public.production_detached_web_checkout(op,cs) is not null
+    or public.production_cancel_detached_web_checkout(op,cs,sid,customer,'yearly',cfg) then
+  raise exception 'attached checkout exposed to detached path';
+ end if;
+ delete from auth.users where id=h;
+ select count(*) into rights_before from private.access_rights;
+ facts:=public.production_detached_web_checkout(op,cs);
+ if facts->>'configuration_hash' is distinct from cfg or facts->>'term' is distinct from 'yearly'
+    or facts->>'creation_started_at' is null or facts ? 'holder'
+    or public.production_detached_web_checkout(other,'cs_live_Protected') is not null
+    or public.production_detached_web_checkout(op,'cs_live_Other') is not null
+    or public.production_cancel_detached_web_checkout(op,cs,sid,customer,'monthly',cfg)
+    or public.production_cancel_detached_web_checkout(op,cs,sid,customer,'yearly',repeat('9',64))
+    or public.production_cancel_detached_web_checkout(op,'cs_live_Other',sid,customer,'yearly',cfg) then
+  raise exception 'detached payment not scoped';
+ end if;
+ for i in 1..2 loop
+  if not public.production_cancel_detached_web_checkout(op,cs,sid,customer,'yearly',cfg) then
+   raise exception 'late checkout was not queued';
+  end if;
+ end loop;
+ if public.production_cancel_detached_web_checkout(op,cs,'sub_Other',customer,'yearly',cfg)
+   or public.production_cancel_detached_web_checkout(op,cs,sid,'cus_Other','yearly',cfg)
+   or (select count(*) from private.access_rights)<>rights_before
+   or not exists(select from private.production_purchase_operations where operation_id=op and holder is null and status='paid_verified')
+   or not public.production_confirm_subscription_cancellation(sid,true)
+   or public.production_confirm_subscription_cancellation(sid,true) then
+  raise exception 'late payment duplicated, granted access or changed binding';
+ end if;
+ h:=gen_random_uuid(); op:=gen_random_uuid();
+ insert into auth.users(id,email,email_confirmed_at) values(h,'unbound@example.invalid',now());
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,term,creation_started_at)
+ values(op,h,cfg,'monthly',now());
+ delete from auth.users where id=h;
+ if public.production_detached_web_checkout(op,'cs_live_Claimed') is null
+    or not public.production_cancel_detached_web_checkout(op,'cs_live_Claimed','sub_Claimed',customer,'monthly',cfg)
+    or public.production_cancel_detached_web_checkout(op,'cs_live_Rebound','sub_Claimed',customer,'monthly',cfg) then
+  raise exception 'unbound payment failed to pin the recovered Session';
+ end if;
+end;
+$$;
 -- Disposable 0031 rehearsal only. Include inside the rollback transaction.
 do $$
 declare

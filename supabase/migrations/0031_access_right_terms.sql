@@ -345,9 +345,11 @@ grant execute on function public.reset_review_account_trial(uuid,text) to servic
 -- closed to new claims but retains all receipts. Never drop the record to permit renewal.
 alter table private.production_purchase_operations
  add column term text not null default 'lifetime' check(term in ('lifetime','monthly','yearly')),
+ add column detached_billing bytea check(detached_billing is null or (holder is null and term<>'lifetime' and octet_length(detached_billing)=32)),
  add column subscription_ended boolean not null default false check(not subscription_ended or term<>'lifetime');
 alter table private.qa_sandbox_purchase_operations
  add column term text not null default 'lifetime' check(term in ('lifetime','monthly','yearly')),
+ add column detached_billing bytea check(detached_billing is null or (holder is null and term<>'lifetime' and octet_length(detached_billing)=32)),
  add column subscription_ended boolean not null default false check(not subscription_ended or term<>'lifetime');
 drop index private.production_one_open_checkout;
 drop index private.qa_sandbox_one_open_checkout;
@@ -430,18 +432,20 @@ declare
  prior private.web_subscriptions%rowtype;
  old_right private.access_rights%rowtype;
  first_read boolean;
+ competing boolean;
+ checkout_term text;
 begin
  if p_term is null or p_term not in ('monthly','yearly') or p_period_start is null or p_expires_at is null
-   or p_period_start<=0 or p_period_start>=p_expires_at or p_expires_at>9007199254740991
+   or p_period_start<=0 or p_period_start>p_expires_at or (p_active and p_period_start=p_expires_at) or p_expires_at>9007199254740991
    or p_auto_renew is null or p_billing_retry is null or p_active is null or p_refunded is null then
   raise exception 'invalid subscription observation' using errcode='PT409';
  end if;
  if p_environment='production' then
-  select holder into h from private.production_purchase_operations where operation_id=p_operation
-   and stripe_session_id=p_session and term=p_term and creation_started_at is not null and status<>'closed_unpaid';
+  select holder,term into h,checkout_term from private.production_purchase_operations where operation_id=p_operation
+   and stripe_session_id=p_session and term<>'lifetime' and creation_started_at is not null and status<>'closed_unpaid';
  else
-  select holder into h from private.qa_sandbox_purchase_operations where operation_id=p_operation
-   and stripe_session_id=p_session and term=p_term and creation_started_at is not null and status<>'closed_unpaid';
+  select holder,term into h,checkout_term from private.qa_sandbox_purchase_operations where operation_id=p_operation
+   and stripe_session_id=p_session and term<>'lifetime' and creation_started_at is not null and status<>'closed_unpaid';
  end if;
  if not found then raise exception 'unbound subscription session' using errcode='PT409'; end if;
  if h is not null then
@@ -455,7 +459,12 @@ begin
  select * into prior from private.web_subscriptions where environment=p_environment and subscription_id=p_subscription for update;
  first_read:=not found;
  v_now:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
- v_active:=h is not null and p_active and not p_refunded and p_expires_at>v_now;
+ if first_read and checkout_term<>p_term then raise exception 'checkout plan mismatch' using errcode='PT409'; end if;
+ -- A paid Session can finish after the holder acquired access on another store.
+ competing:=h is not null and exists(select from private.access_rights r where r.holder=h and r.environment=p_environment
+   and r.active and r.right_id is distinct from prior.right_id and
+    ((r.term='lifetime' and first_read) or (r.term='subscription' and r.expires_at>v_now)));
+ v_active:=h is not null and not competing and p_active and not p_refunded and p_expires_at>v_now;
  v_key:=encode(sha256(convert_to(json_build_array('stripe',p_environment,p_subscription)::text,'UTF8')),'hex');
  if not first_read then
   if prior.operation_id<>p_operation or prior.customer_id is distinct from p_customer then
@@ -466,12 +475,13 @@ begin
   if p_period_start<prior.period_start or (p_period_start=prior.period_start and prior.refunded and not p_refunded) then
    return false;
   end if;
-  if old_right.provider_product<>'still_pro_'||p_term then raise exception 'subscription plan changed' using errcode='PT409'; end if;
   v_right:=prior.right_id;
   update private.web_subscriptions set period_start=p_period_start,refunded=p_refunded
-   where environment=p_environment and subscription_id=p_subscription;
+   where environment=p_environment and subscription_id=p_subscription
+    and (period_start,refunded) is distinct from (p_period_start,p_refunded);
   update private.access_rights set expires_at=p_expires_at,verified_at=v_now,active=v_active,
-   ownership_revision=ownership_revision+case when active<>v_active then 1 else 0 end,
+   provider_product='still_pro_'||p_term,
+   ownership_revision=ownership_revision+case when active<>v_active or provider_product<>'still_pro_'||p_term then 1 else 0 end,
    auto_renew=p_auto_renew,billing_retry=p_billing_retry where right_id=v_right;
   if old_right.active and not v_active and h is not null then
    insert into private.access_revocations(holder,environment,right_id,revision)
@@ -495,13 +505,18 @@ begin
    insert into private.access_lifecycle_events values(p_environment,v_event,clock_timestamp(),'web',p_term,v_kind) on conflict do nothing;
   end if;
  end loop;
- if (p_refunded or (not p_active and not p_billing_retry and p_expires_at<=v_now)) then
+ -- A refunded charge revokes access immediately. The subscription can still renew
+ -- until Stripe confirms the stop, so it must continue to occupy the checkout slot.
+ if not p_auto_renew and not p_billing_retry and (p_refunded or (not p_active and p_expires_at<=v_now)) then
   if p_environment='production' then update private.production_purchase_operations set subscription_ended=true where operation_id=p_operation;
   else update private.qa_sandbox_purchase_operations set subscription_ended=true where operation_id=p_operation; end if;
  end if;
- if (h is null or (p_auto_renew and exists(select from private.access_rights where holder=h and environment=p_environment and active and term='lifetime'))) then
+ if (h is null and (p_active or p_auto_renew or p_billing_retry)) or
+    (competing and (p_active or p_auto_renew or p_billing_retry)) or
+    ((p_auto_renew or p_billing_retry) and (p_refunded or exists(select from private.access_rights
+      where holder=h and environment=p_environment and active and term='lifetime'))) then
   insert into private.pending_subscription_cancellations(environment,subscription_id,immediate)
-   values(p_environment,p_subscription,h is null)
+   values(p_environment,p_subscription,h is null or competing or p_refunded or (p_billing_retry and p_expires_at<=v_now))
    on conflict(environment,subscription_id) do update set immediate=private.pending_subscription_cancellations.immediate or excluded.immediate;
  end if;
  return true;
@@ -530,10 +545,10 @@ begin
   end if;
   if new.term='lifetime' then
    insert into private.pending_subscription_cancellations(environment,subscription_id,immediate)
-    select new.environment,w.subscription_id,false from private.web_subscriptions w
-     join private.access_rights r on r.right_id=w.right_id
-     where r.holder=new.holder and r.environment=new.environment and r.active and r.auto_renew
-    on conflict do nothing;
+    select new.environment,w.subscription_id,r.billing_retry and r.expires_at<=extract(epoch from clock_timestamp())*1000
+     from private.web_subscriptions w join private.access_rights r on r.right_id=w.right_id
+     where r.holder=new.holder and r.environment=new.environment and (r.auto_renew or r.billing_retry)
+    on conflict(environment,subscription_id) do update set immediate=private.pending_subscription_cancellations.immediate or excluded.immediate;
   end if;
  end if;
  return new;
@@ -548,6 +563,7 @@ create trigger record_paid_activation after insert or update on private.access_r
 create function private.checkout_receipt(p_row jsonb) returns jsonb
 language plpgsql security invoker set search_path=pg_catalog,pg_temp as $$
 begin
+ p_row:=p_row-'detached_billing';
  if p_row->>'term'='lifetime' then return p_row-'subscription_ended'-'term'; end if;
  return p_row-'subscription_ended';
 end;
@@ -629,6 +645,104 @@ end;
 $$;
 revoke all on function public.production_confirm_subscription_cancellation(text,boolean) from public,anon,authenticated,service_role,still_entitlement_writer,still_qa_sandbox_writer,still_qa_sandbox_owner;
 grant execute on function public.production_confirm_subscription_cancellation(text,boolean) to still_entitlement_writer;
+-- A signed payment event can arrive after account deletion. Retain the payment
+-- binding and cancellation only. The deleted holder cannot be restored by these routes.
+create function public.production_detached_web_checkout(p_operation uuid,p_session text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+begin
+ perform private.production_checkout_session();
+ return (select jsonb_build_object('term',o.term,'configuration_hash',o.configuration_hash,'creation_started_at',o.creation_started_at)
+  from private.production_purchase_operations o where o.operation_id=p_operation and o.holder is null and o.term in ('monthly','yearly')
+   and o.creation_started_at is not null and o.status not in ('closed_unpaid','refunded')
+   and p_session ~ '^cs_live_[A-Za-z0-9]{1,200}$'
+   and (o.stripe_session_id=p_session or (o.stripe_session_id is null and o.status in ('prepared','recovery_required'))));
+end;
+$$;
+revoke all on function public.production_detached_web_checkout(uuid,text) from public,anon,authenticated,service_role,still_entitlement_writer,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.production_detached_web_checkout(uuid,text) to still_entitlement_writer;
+
+create function public.production_cancel_detached_web_checkout(p_operation uuid,p_session text,p_subscription text,p_customer text,p_term text,p_configuration_hash text) returns boolean
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare
+ fingerprint bytea;
+begin
+ perform private.production_checkout_session();
+ if p_subscription is null or p_subscription !~ '^sub_[A-Za-z0-9]{1,200}$'
+    or p_customer is null or p_customer !~ '^cus_[A-Za-z0-9]{1,200}$' then return false; end if;
+ fingerprint:=sha256(convert_to(p_subscription||':'||p_customer,'UTF8'));
+ if exists(select from private.web_subscriptions w where w.environment='production'
+   and (w.operation_id=p_operation or w.subscription_id=p_subscription)
+   and (w.operation_id,w.subscription_id,w.customer_id) is distinct from (p_operation,p_subscription,p_customer)) then
+  return false;
+ end if;
+ update private.production_purchase_operations o set stripe_session_id=p_session,detached_billing=fingerprint,
+  paid_at=coalesce(o.paid_at,clock_timestamp()),updated_at=clock_timestamp(),
+  status=case when o.status in ('prepared','recovery_required','session_bound') then 'paid_verified' else o.status end
+  where o.operation_id=p_operation and o.holder is null and o.term in ('monthly','yearly')
+   and o.creation_started_at is not null and o.status not in ('closed_unpaid','refunded')
+   and p_session ~ '^cs_live_[A-Za-z0-9]{1,200}$'
+   and (o.stripe_session_id=p_session or (o.stripe_session_id is null and o.status in ('prepared','recovery_required')))
+   and o.term=p_term and o.configuration_hash=p_configuration_hash
+   and (o.detached_billing is null or o.detached_billing=fingerprint);
+ if not found then return false; end if;
+ insert into private.pending_subscription_cancellations(environment,subscription_id,immediate)
+  values('production',p_subscription,true)
+  on conflict(environment,subscription_id) do update set immediate=true;
+ return true;
+end;
+$$;
+revoke all on function public.production_cancel_detached_web_checkout(uuid,text,text,text,text,text) from public,anon,authenticated,service_role,still_entitlement_writer,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.production_cancel_detached_web_checkout(uuid,text,text,text,text,text) to still_entitlement_writer;
+
+create function public.qa_sandbox_detached_web_checkout(p_operation uuid,p_session text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+begin
+ perform private.qa_sandbox_session();
+ return (select jsonb_build_object('term',o.term,'configuration_hash',o.configuration_hash,'creation_started_at',o.creation_started_at)
+  from private.qa_sandbox_purchase_operations o where o.operation_id=p_operation and o.holder is null and o.term in ('monthly','yearly')
+   and o.creation_started_at is not null and o.status not in ('closed_unpaid','refunded')
+   and p_session ~ '^cs_test_[A-Za-z0-9]{1,200}$'
+   and (o.stripe_session_id=p_session or (o.stripe_session_id is null and o.status in ('prepared','recovery_required'))));
+end;
+$$;
+alter function public.qa_sandbox_detached_web_checkout(uuid,text) owner to still_qa_sandbox_owner;
+revoke all on function public.qa_sandbox_detached_web_checkout(uuid,text) from public,anon,authenticated,service_role,still_entitlement_writer,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.qa_sandbox_detached_web_checkout(uuid,text) to still_qa_sandbox_writer,still_qa_sandbox_owner;
+
+create function public.qa_sandbox_cancel_detached_web_checkout(p_operation uuid,p_session text,p_subscription text,p_customer text,p_term text,p_configuration_hash text) returns boolean
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare
+ fingerprint bytea;
+begin
+ perform private.qa_sandbox_session();
+ if p_subscription is null or p_subscription !~ '^sub_[A-Za-z0-9]{1,200}$'
+    or p_customer is null or p_customer !~ '^cus_[A-Za-z0-9]{1,200}$' then return false; end if;
+ fingerprint:=sha256(convert_to(p_subscription||':'||p_customer,'UTF8'));
+ if exists(select from private.web_subscriptions w where w.environment='sandbox'
+   and (w.operation_id=p_operation or w.subscription_id=p_subscription)
+   and (w.operation_id,w.subscription_id,w.customer_id) is distinct from (p_operation,p_subscription,p_customer)) then
+  return false;
+ end if;
+ update private.qa_sandbox_purchase_operations o set stripe_session_id=p_session,detached_billing=fingerprint,
+  paid_at=coalesce(o.paid_at,clock_timestamp()),updated_at=clock_timestamp(),
+  status=case when o.status in ('prepared','recovery_required','session_bound') then 'paid_verified' else o.status end
+  where o.operation_id=p_operation and o.holder is null and o.term in ('monthly','yearly')
+   and o.creation_started_at is not null and o.status not in ('closed_unpaid','refunded')
+   and p_session ~ '^cs_test_[A-Za-z0-9]{1,200}$'
+   and (o.stripe_session_id=p_session or (o.stripe_session_id is null and o.status in ('prepared','recovery_required')))
+   and o.term=p_term and o.configuration_hash=p_configuration_hash
+   and (o.detached_billing is null or o.detached_billing=fingerprint);
+ if not found then return false; end if;
+ insert into private.pending_subscription_cancellations(environment,subscription_id,immediate)
+  values('sandbox',p_subscription,true)
+  on conflict(environment,subscription_id) do update set immediate=true;
+ return true;
+end;
+$$;
+alter function public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text) owner to still_qa_sandbox_owner;
+revoke all on function public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text) from public,anon,authenticated,service_role,still_entitlement_writer,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text) to still_qa_sandbox_writer,still_qa_sandbox_owner;
+
 create function public.qa_sandbox_begin_web_subscription(p_subscription text) returns uuid
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 begin
@@ -847,8 +961,10 @@ begin
  perform private.production_checkout_account(p_holder,true);
  select * into stored from private.production_purchase_operations where operation_id=p_operation and holder=p_holder for update;
  if not found or stored.configuration_hash is distinct from p_configuration_hash then raise exception 'unknown production checkout configuration'; end if;
+ if stored.term<>'lifetime' and stored.paid_at is null then
+  perform private.require_subscription_eligibility(p_holder,'production');
+ end if;
  if stored.creation_started_at is null and stored.stripe_session_id is null and stored.status='prepared' then
-  if stored.term<>'lifetime' then perform private.require_subscription_eligibility(p_holder,'production'); end if;
   update private.production_purchase_operations set creation_started_at=clock_timestamp(),updated_at=clock_timestamp()
    where operation_id=p_operation returning * into stored;
   claimed:=true;
@@ -865,8 +981,10 @@ begin
  perform private.qa_sandbox_subject(p_holder,true);
  select * into stored from private.qa_sandbox_purchase_operations where operation_id=p_operation and holder=p_holder for update;
  if not found or stored.configuration_hash is distinct from p_configuration_hash then raise exception 'unknown QA checkout configuration'; end if;
+ if stored.term<>'lifetime' and stored.paid_at is null then
+  perform private.require_subscription_eligibility(p_holder,'sandbox');
+ end if;
  if stored.creation_started_at is null and stored.stripe_session_id is null and stored.status='prepared' then
-  if stored.term<>'lifetime' then perform private.require_subscription_eligibility(p_holder,'sandbox'); end if;
   update private.qa_sandbox_purchase_operations set creation_started_at=clock_timestamp(),updated_at=clock_timestamp()
    where operation_id=p_operation returning * into stored;
   claimed:=true;
@@ -1193,6 +1311,14 @@ begin
     on conflict do nothing;
   end if;
   return '{"status":"revoked"}';
+ end if;
+ if p_active and p_data is not null and coalesce(p_target,stored.holder) is not null then
+  perform pg_advisory_xact_lock(hashtextextended('still-access:'||p_environment||':'||coalesce(p_target,stored.holder),0));
+  if exists(select from private.access_rights r where r.environment=p_environment
+     and r.holder=coalesce(p_target,stored.holder) and r.right_id<>stored.right_id
+     and r.active and r.term='subscription' and r.expires_at>v_now) then
+   return '{"status":"stale"}';
+  end if;
  end if;
  if p_active and p_target is not null then
   -- Current database account confirmation guards deletion/confirmation races after JWT verification.

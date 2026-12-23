@@ -26,6 +26,7 @@ export function readWebSubscriptionRefresher(sql: ReturnType<typeof postgres>, e
 export interface WebSubscriptions {
   readonly environment: "production" | "sandbox";
   syncCheckout(operation: CheckoutOperation, session: string): Promise<boolean>;
+  cancelDetachedCheckout(operationId: string, holder: string, session: string, acceptsHash: (hash: string) => boolean): Promise<boolean>;
   refresh(subscription: string): Promise<void>;
   portal(holder: string): Promise<string | null>;
   retryCancellations(): Promise<boolean>;
@@ -60,11 +61,11 @@ export function createWebSubscriptions(sql: ReturnType<typeof postgres>, billing
   const live = billing.environment === "production";
   if (!live && billing.environment !== "sandbox") invalid();
   async function observe(b: WebBinding) {
-    const { operation_id: op, stripe_session_id: session, subscription_id: sub, customer_id: customer, term } = b;
+    const { operation_id: op, stripe_session_id: session, subscription_id: sub, customer_id: customer } = b;
     const token = uuid(result(live
       ? await sql`select public.production_begin_web_subscription(${sub}) as result`
       : await sql`select public.qa_sandbox_begin_web_subscription(${sub}) as result`));
-    const { start, expires, renewing, retry, active, refunded } = await billing.subscriptions.read(b);
+    const { term, start, expires, renewing, retry, active, refunded } = await billing.subscriptions.read(b);
     const committed = result(live
       ? await sql`select public.production_commit_web_subscription(${token}::uuid, ${op}::uuid, ${session}, ${sub}, ${customer}, ${term}, ${start}::bigint, ${expires}::bigint, ${renewing}, ${retry}, ${active}, ${refunded}) as result`
       : await sql`select public.qa_sandbox_commit_web_subscription(${token}::uuid, ${op}::uuid, ${session}, ${sub}, ${customer}, ${term}, ${start}::bigint, ${expires}::bigint, ${renewing}, ${retry}, ${active}, ${refunded}) as result`);
@@ -91,6 +92,24 @@ export function createWebSubscriptions(sql: ReturnType<typeof postgres>, billing
       if (!await observe(b)) return true;
       // Stripe's paid period is authoritative even while receipt tracking retries.
       return await billing.trackSubscription(frozen.holderId, b.subscription_id);
+    },
+    async cancelDetachedCheckout(operationId, holder, session, acceptsHash) {
+      uuid(operationId);
+      uuid(holder);
+      const raw = result(live
+        ? await sql`select public.production_detached_web_checkout(${operationId}::uuid, ${session}) as result`
+        : await sql`select public.qa_sandbox_detached_web_checkout(${operationId}::uuid, ${session}) as result`);
+      if (raw === null) return false;
+      const { term, configuration_hash: hash, creation_started_at: started } = record(raw, ["term","configuration_hash","creation_started_at"]);
+      if ((term !== "monthly" && term !== "yearly") || typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash) ||
+        !acceptsHash(hash) || typeof started !== "string" || !Number.isFinite(Date.parse(started))) invalid();
+      // The former holder is compared with the canonical Session and never sent to the queue or RevenueCat.
+      const paid = binding(await billing.paidSubscription({ operationId, holderId: holder, term }, session, Date.parse(started)), live);
+      await billing.subscriptions.verifyBinding(paid);
+      const { subscription_id: sub, customer_id: customer } = paid;
+      return result(live
+        ? await sql`select public.production_cancel_detached_web_checkout(${operationId}::uuid, ${session}, ${sub}, ${customer}, ${term}, ${hash}) as result`
+        : await sql`select public.qa_sandbox_cancel_detached_web_checkout(${operationId}::uuid, ${session}, ${sub}, ${customer}, ${term}, ${hash}) as result`) === true;
     },
     async refresh(subscription) {
       const sub = subscriptionId(subscription);

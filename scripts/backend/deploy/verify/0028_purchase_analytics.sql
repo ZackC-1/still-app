@@ -35,7 +35,7 @@ with expected(signature,body_md5,is_definer,allowed_role) as (values
  union all select 'unexpected_columns' where (select array_agg(attname::text order by attname) from pg_catalog.pg_attribute
   where attrelid=to_regclass('private.purchase_analytics_attribution') and attnum>0 and not attisdropped)
   is distinct from array['app_version','claim_event','claim_token','claim_until','operation_id','refund_id','refund_reported_at','refunded_at','sale_id','sale_reported_at','subject_id','surface']::text[]
- union all select 'original_claim_changed' where (select md5(prosrc) from pg_catalog.pg_proc where oid=to_regprocedure('public.production_claim_checkout_creation(uuid,uuid,text,text,text)')) is distinct from case when exists(select from supabase_migrations.schema_migrations where version='0031') then '68ba380841afde14a706e322a4d4bfde' else '936ddcc137f101c8464b4f9e510d062d' end
+ union all select 'original_claim_changed' where (select md5(prosrc) from pg_catalog.pg_proc where oid=to_regprocedure('public.production_claim_checkout_creation(uuid,uuid,text,text,text)')) is distinct from case when exists(select from supabase_migrations.schema_migrations where version='0031') then 'c6289739eb0a7cc4ed05d82a3ca5bae5' else '936ddcc137f101c8464b4f9e510d062d' end
  union all select 'migration_version' where not exists(select 1 from supabase_migrations.schema_migrations where version='0028')
 )
 select coalesce(json_agg(distinct code order by code),'[]'::json) as issues from issues;

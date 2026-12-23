@@ -48,7 +48,7 @@ with installed as (
   case when i.terms and b.signature='private.commit_access_observation_core(uuid,text,uuid,jsonb)' then 'a10127fde75d73961f5750b2c670c7e9'
        when i.terms and b.signature='private.read_linked_apple_transactions_core(uuid,text)' then '734cdef01992ffd62c1b8f7f741432ed'
        when i.terms and b.signature='public.qa_sandbox_prepare_checkout_operation(uuid,uuid,text)' then '232cf1a958605b020ae223bf71811109'
-       when i.terms and b.signature='public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)' then '772026ffc5e1d7c7895ccdc7a90af879'
+       when i.terms and b.signature='public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)' then '4aefad94683f014fef875935495e8a81'
        when i.terms and b.signature='public.qa_sandbox_bind_checkout_session(uuid,uuid,text,text)' then '0ccf44d1822cf0b76159ba18520492b5'
        when i.terms and b.signature='public.qa_sandbox_read_checkout_operation(uuid,uuid)' then 'fc803345abc8490a3770ab7e457b8fad'
        when i.terms and b.signature='public.qa_sandbox_record_checkout_status(uuid,text,text)' then 'fc6e25760a49fd555e802d3749c7800c'
@@ -68,8 +68,10 @@ with installed as (
  ('public.qa_sandbox_read_account_rights(uuid)','still_qa_sandbox_owner',true,'dbb4a783489a7a1ed22d4f002b7ddcce','still_qa_sandbox_writer'),
  ('private.require_subscription_eligibility(uuid,text)','postgres',false,'18a82e55979b0f2c5390895c597e02b3','still_qa_sandbox_owner'),
  ('private.begin_web_subscription(text,text)','postgres',false,'2e0b83714caaea01fa8fd2f6ad90e73d','still_qa_sandbox_owner'),
- ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'03d4ff2a5582d7bdb63c5b9b7f46d276','still_qa_sandbox_owner'),
- ('private.checkout_receipt(jsonb)','postgres',false,'c8af6c181c07ad21c76aa361d440b5e2','still_qa_sandbox_owner'),
+ ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'862732c908299736ddec58d59da6385c','still_qa_sandbox_owner'),
+ ('private.checkout_receipt(jsonb)','postgres',false,'cea1449f8c590f95826e4998b1c8b892','still_qa_sandbox_owner'),
+ ('public.qa_sandbox_detached_web_checkout(uuid,text)','still_qa_sandbox_owner',true,'de4e71dec5703833c53e0fcbb3fe06b9','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text)','still_qa_sandbox_owner',true,'6585488aad022eb4ff9a80d20aa06c0c','still_qa_sandbox_writer'),
  ('public.qa_sandbox_begin_web_subscription(text)','still_qa_sandbox_owner',true,'3ac3b78262400886ed430f0a7a44f0b0','still_qa_sandbox_writer'),
  ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
@@ -79,7 +81,7 @@ with installed as (
  ('public.qa_sandbox_prepare_term_checkout(uuid,uuid,text,text)','still_qa_sandbox_owner',true,'1c7533d0ef3292cdb17246876e15c61d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_start_apple_backup_trial(uuid,text)','still_qa_sandbox_owner',true,'ca44b240a4cdbce82c3a4d11035b75a5','still_qa_sandbox_writer'),
  ('private.valid_apple_period(jsonb,boolean,bigint)','postgres',false,'7fbbf7488e4df5c3f3c7d1bf913d6dd5','still_qa_sandbox_owner'),
- ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'649f23087e6d6e4c0a1918c3550ef53a','still_qa_sandbox_owner'),
+ ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'19599fc89eaef09604bfcb0bd9d4b09b','still_qa_sandbox_owner'),
  ('public.qa_sandbox_commit_apple_subscription(text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','still_qa_sandbox_owner',true,'05ccd6ab3c8b1c54374742da9d875aae','still_qa_sandbox_writer')
  ) extra where i.terms
 ), routines as (

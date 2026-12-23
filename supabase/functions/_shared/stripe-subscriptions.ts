@@ -24,12 +24,17 @@ function id(value: unknown, pattern: RegExp): string {
   if (typeof value !== "string" || !pattern.test(value)) invalid();
   return value;
 }
+function integer(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) invalid();
+  return value;
+}
 function positive(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) invalid();
   return value;
 }
 export const subscriptionId = (value: unknown) => id(value, /^sub_[a-zA-Z0-9]{1,200}$/);
 export const customerId = (value: unknown) => id(value, /^cus_[a-zA-Z0-9]{1,200}$/);
+const MAX_INVOICE_CHAIN = 4;
 const states = ["active", "past_due", "unpaid", "canceled", "paused", "incomplete", "incomplete_expired"];
 
 /** Fixed Stripe API paths only. The checkout transport pins the account, secret, mode and version. */
@@ -48,28 +53,48 @@ export class StripeSubscriptions {
       typeof current.cancel_at_period_end !== "boolean" ||
       (binding && (binding.subscription_id !== sub || binding.operation_id !== operation || binding.customer_id !== customer))) invalid();
     const item = one(current.items), price = row(item.price), recurring = row(price.recurring);
-    const term = recurring.interval === "month" ? "monthly" : recurring.interval === "year" ? "yearly" : invalid();
+    const term: RecurringTerm = recurring.interval === "month" ? "monthly" : recurring.interval === "year" ? "yearly" : invalid();
     const expected = this.config.recurringPrices?.[term];
-    if (!expected || (binding && binding.term !== term) || item.object !== "subscription_item" || item.quantity !== 1 ||
-      positive(item.current_period_start) >= positive(item.current_period_end) || recurring.interval_count !== 1 ||
+    const start = positive(item.current_period_start), end = positive(item.current_period_end);
+    if (!expected || item.object !== "subscription_item" || item.quantity !== 1 ||
+      start > end || (start === end && current.status !== "canceled") || recurring.interval_count !== 1 ||
       price.object !== "price" || price.type !== "recurring" || price.livemode !== this.live || price.currency !== "usd" ||
       price.id !== expected.priceId || price.unit_amount !== expected.amountMinor || price.product !== this.config.productId) invalid();
-    return { current, expected, customer, operation, end: positive(item.current_period_end) };
+    return { current, term, customer, operation, start, end, itemId: id(item.id, /^si_[A-Za-z0-9]{1,200}$/) };
   }
 
-  /** In dunning, current_period_end may already point into a new, unpaid period. Only a paid
-   * invoice can advance the right. A paid invoice remains paid after a refund, so read the charge. */
-  async read(binding: WebBinding) {
-    const sub = subscriptionId(binding.subscription_id);
-    const { current, expected, customer, end } = this.verify(await this.request("subscriptions/" + sub), sub, binding);
-    const invoice = one(await this.request("invoices?subscription=" + sub + "&status=paid&limit=1&expand%5B%5D=data.payments"), true);
-    const parent = row(invoice.parent), line = one(invoice.lines), details = row(row(line.pricing).price_details);
-    if (invoice.object !== "invoice" || invoice.livemode !== this.live || invoice.status !== "paid" ||
-      invoice.customer !== customer || invoice.currency !== "usd" || positive(invoice.amount_paid) < expected.amountMinor ||
-      parent.type !== "subscription_details" || row(parent.subscription_details).subscription !== sub ||
-      line.object !== "line_item" || line.quantity !== 1 || details.price !== expected.priceId || details.product !== this.config.productId) invalid();
-    const period = row(line.period), start = positive(period.start), paidUntil = positive(period.end);
-    if (paidUntil <= start || paidUntil > end || !Number.isSafeInteger(paidUntil * 1000)) invalid();
+  private invoiceLine(value: unknown, sub: string, item: string) {
+    const line = row(value), parent = row(line.parent), meta = row(parent.subscription_item_details);
+    const price = row(row(line.pricing).price_details), period = row(line.period);
+    const term = (["monthly", "yearly"] as const).find(t => this.config.recurringPrices?.[t].priceId === price.price);
+    const amount = integer(line.amount), start = positive(period.start), end = positive(period.end);
+    if (!term || !this.config.recurringPrices || line.object !== "line_item" || line.quantity !== 1 || line.currency !== "usd" ||
+      price.product !== this.config.productId || parent.type !== "subscription_item_details" || meta.subscription !== sub ||
+      meta.subscription_item !== item || typeof meta.proration !== "boolean" || start >= end || !Number.isSafeInteger(end * 1000)) invalid();
+    const full = this.config.recurringPrices[term].amountMinor;
+    if (meta.proration ? Math.abs(amount) > full : amount !== full) invalid();
+    return { id: id(line.id, /^il_[A-Za-z0-9]{1,200}$/), term, amount, start, end, meta };
+  }
+
+  private async refunded(invoice: Row, customer: string) {
+    const total = integer(invoice.total), paid = integer(invoice.amount_paid), balance = integer(invoice.starting_balance);
+    const ending = integer(invoice.ending_balance);
+    const taxes = invoice.total_taxes === null ? [] : invoice.total_taxes;
+    if (!Array.isArray(taxes)) invalid();
+    let due = integer(invoice.subtotal);
+    for (const entry of taxes) {
+      const tax = row(entry);
+      if (tax.tax_behavior === "exclusive") due += integer(tax.amount);
+      else if (tax.tax_behavior !== "inclusive") invalid();
+    }
+    if (total !== due || paid < 0 || invoice.amount_due !== paid || invoice.amount_remaining !== 0 ||
+      total + balance !== paid + ending || ending > 0) invalid();
+    if (paid === 0) {
+      const payments = row(invoice.payments);
+      if (payments.object !== "list" || payments.has_more !== false || !Array.isArray(payments.data) || payments.data.length ||
+        (total >= 0 && balance >= 0 && integer(invoice.subtotal) > 0)) invalid();
+      return false;
+    }
     const payment = one(invoice.payments), source = row(payment.payment);
     if (payment.object !== "invoice_payment" || payment.status !== "paid" || source.type !== "payment_intent") invalid();
     const pi = id(source.payment_intent, /^pi_[A-Za-z0-9]{1,200}$/);
@@ -83,12 +108,60 @@ export class StripeSubscriptions {
       charge.currency !== "usd" || typeof charge.amount_refunded !== "number" || !Number.isSafeInteger(charge.amount_refunded) ||
       charge.amount_refunded < 0 || charge.amount_refunded > positive(charge.amount) || typeof charge.refunded !== "boolean" ||
       charge.refunded !== (charge.amount_refunded === charge.amount)) invalid();
+    return charge.refunded;
+  }
+
+  private async paidPeriod(invoice: Row, sub: string, customer: string, item: string, seen = new Set<string>()) {
+    const parent = row(invoice.parent), lines = row(invoice.lines);
+    const invoiceId = id(invoice.id, /^in_[A-Za-z0-9]{1,200}$/);
+    if (invoice.object !== "invoice" || invoice.livemode !== this.live ||
+      invoice.status !== "paid" || invoice.customer !== customer || invoice.currency !== "usd" ||
+      parent.type !== "subscription_details" || row(parent.subscription_details).subscription !== sub ||
+      lines.object !== "list" || lines.has_more !== false || !Array.isArray(lines.data) || ![1, 2].includes(lines.data.length)) invalid();
+    seen.add(invoiceId);
+    const entries = lines.data.map(value => this.invoiceLine(value, sub, item));
+    const debit = entries.find(line => line.amount > 0), credit = entries.find(line => line.amount < 0);
+    if (!debit || (entries.length === 2 && !credit) || invoice.subtotal !== debit.amount + (credit?.amount ?? 0)) invalid();
+    if (credit) {
+      // Stripe can credit unused time even when the original invoice was never paid.
+      // https://docs.stripe.com/billing/subscriptions/prorations#prorations-and-unpaid-invoices
+      const source = row(row(credit.meta.proration_details).credited_items);
+      const originalId = id(source.invoice, /^in_[A-Za-z0-9]{1,200}$/);
+      if (!credit.meta.proration || credit.term === debit.term || credit.start !== debit.start || !Array.isArray(source.invoice_line_items) ||
+        source.invoice_line_items.length !== 1 || seen.has(originalId) || seen.size >= MAX_INVOICE_CHAIN) invalid();
+      const original = row(await this.request("invoices/" + originalId + "?expand%5B%5D=payments"));
+      if (original.id !== originalId) invalid();
+      const prior = await this.paidPeriod(original, sub, customer, item, seen);
+      if (prior.refunded || prior.debit.id !== source.invoice_line_items[0] || prior.debit.term !== credit.term ||
+        credit.start < prior.debit.start || credit.end > prior.debit.end || -credit.amount > prior.debit.amount) invalid();
+    }
+    return { debit, refunded: await this.refunded(invoice, customer) };
+  }
+
+  async verifyBinding(binding: WebBinding) {
+    const sub = subscriptionId(binding.subscription_id);
+    return this.verify(await this.request("subscriptions/" + sub), sub, binding);
+  }
+
+  /** Only the paid line supplies access dates. The current item supplies the plan, which
+   * can change without changing the original checkout, customer or subscription. */
+  async read(binding: WebBinding) {
+    const sub = subscriptionId(binding.subscription_id);
+    const { current, term, customer, start: periodStart, end, itemId } = await this.verifyBinding(binding);
+    const invoice = one(await this.request("invoices?subscription=" + sub + "&status=paid&limit=1&expand%5B%5D=data.payments"), true);
+    const { debit, refunded } = await this.paidPeriod(invoice, sub, customer, itemId);
+    const { start, end: paidUntil } = debit;
+    const shortened = current.status === "canceled" || current.cancel_at === end;
+    if (debit.term !== term || (paidUntil > end && !shortened) ||
+      (current.status === "active" && (start < periodStart || paidUntil < end))) invalid();
     const retry = current.status === "past_due" || current.status === "unpaid";
-    const renewing = (current.status === "active" || retry) && !current.cancel_at_period_end && current.cancel_at === null;
-    const ends = Math.min(paidUntil, current.cancel_at == null ? paidUntil : positive(current.cancel_at),
-      current.ended_at == null ? paidUntil : positive(current.ended_at));
-    const active = (current.status === "active" || retry) && !charge.refunded && start * 1000 <= Date.now() && ends * 1000 > Date.now();
-    return { start: start * 1000, expires: ends * 1000, renewing, retry, active, refunded: charge.refunded };
+    const renewing = (current.status === "active" || current.status === "paused" || retry) &&
+      !current.cancel_at_period_end && current.cancel_at === null;
+    const ends = Math.max(start, Math.min(paidUntil, end, current.cancel_at == null ? paidUntil : positive(current.cancel_at),
+      current.ended_at == null ? paidUntil : positive(current.ended_at)));
+    const now = Date.now();
+    const active = (current.status === "active" || retry) && !refunded && start * 1000 <= now && ends * 1000 > now;
+    return { term, start: start * 1000, expires: ends * 1000, renewing, retry, active, refunded };
   }
 
   /** Find a renewal refund's subscription from Stripe, never from webhook metadata. */
@@ -116,8 +189,7 @@ export class StripeSubscriptions {
   }
 
   async portal(binding: WebBinding): Promise<string> {
-    const sub = subscriptionId(binding.subscription_id);
-    const { customer } = this.verify(await this.request("subscriptions/" + sub), sub, binding);
+    const { customer } = await this.verifyBinding(binding);
     const session = row(await this.request("billing_portal/sessions", "POST",
       new URLSearchParams({ customer, return_url: this.config.cancelUrl })));
     if (session.object !== "billing_portal.session" || session.livemode !== this.live || session.customer !== customer) invalid();

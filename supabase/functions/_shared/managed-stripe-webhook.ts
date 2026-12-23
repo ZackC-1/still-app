@@ -194,7 +194,12 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
       return reply(502);
     }
     const checkout = deps.checkout;
-    const operation = await checkout.operations.read(operationId, holder);
+    const operation = await checkout.operations.read(operationId, holder).catch(() => null);
+    if (!operation && subscriptions &&
+      (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded")) {
+      const queued = await subscriptions.cancelDetachedCheckout(operationId, holder, hint.id, hash => acceptsConfiguration(checkout, hash));
+      return reply(queued ? 200 : 502);
+    }
     if (!scoped(operation, operationId, holder, checkout, hint.id,checkout.environment)) return reply(502);
     if (operation.status === "closed_unpaid" && operation.stripe_session_id === null) {
       // Closed because Stripe proved no Session existed for this claim. A Still-owned Session naming it
