@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { checkEnvironmentProtection } from "./chrome-release.mjs";
 import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, KEY_REQUEST, keyPath, main, runArchiveScript } from "./apple-release.mjs";
-import { APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decideVersion, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
+import { ABSENT_ID, APP, AppleRefusal, checkWrite, createAscClient, decideSubmission, decideVersion, makeToken, MAX_TOKEN_SECONDS, redact } from "./apple-store.mjs";
 
 const { privateKey: KEY_OBJECT, publicKey: PUBLIC_KEY } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const PRIVATE_KEY = KEY_OBJECT.export({ format: "pem", type: "pkcs8" }).toString();
@@ -58,6 +58,7 @@ const submitEnv = (extra = {}) => ({
 const uploadEnv = (extra = {}) => ({ ...BASE_ENV, RELEASE_MODE: "build-upload", RELEASE_VERSION: VERSION, RELEASE_BUILD: BUILD, RELEASE_PLATFORMS: "both", ...extra });
 
 const PAID = { apple: VERSION, appleBuild: Number(BUILD), extension: "3.1.2", paidTier: true };
+const abilitiesEnv = (extra = {}) => ({ ...uploadEnv(), RELEASE_MODE: "abilities", ...extra });
 const workDir = () => mkdtempSync(join(tmpdir(), "apple-release-test-"));
 
 // Endpoint templates, for the coverage test (which drives its own runs and passes `hits`).
@@ -70,7 +71,7 @@ const template = (method, path) =>
  * A small, stateful App Store Connect. It answers the documented paths with documented fields and
  * enforces "one open version per platform". `calls` records every request.
  */
-function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false, hits = null } = {}) {
+function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions = [], policyBuilds, salesEnabled = true, failSubmitOnce = false, roleRefused = false, absentAccepted = false, hits = null } = {}) {
   const state = {
     builds: builds ?? [
       { id: "build-ios-18", platform: "IOS", versionString: VERSION, buildNumber: BUILD, processingState: "VALID", expired: false, appStoreVersionId: null },
@@ -84,6 +85,9 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       { id: "iap-pro", productId: APP.iapProductId, name: "Still Pro", type: "NON_CONSUMABLE", state: iapState },
       { id: "iap-sync", productId: APP.historicalIapProductId, name: "Still Sync", type: "NON_CONSUMABLE", state: "DEVELOPER_REMOVED_FROM_SALE" },
     ],
+    subscriptionGroups: [],
+    roleRefused,
+    absentAccepted,
     policyBuilds: policyBuilds ?? [
       { surface: "apple_mobile_host", build: VERSION },
       { surface: "apple_macos_host", build: VERSION },
@@ -146,6 +150,8 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       const data = state.iaps.filter((i) => !ids || ids.includes(i.productId));
       return json(200, { data: data.map((i) => ({ type: "inAppPurchases", id: i.id, attributes: { productId: i.productId, name: i.name, inAppPurchaseType: i.type, state: i.state } })) });
     }
+    if (method === "GET" && path === `/v1/apps/${APP.id}/subscriptionGroups`) return json(200, { data: state.subscriptionGroups.map((g) => ({ type: "subscriptionGroups", id: g.id, attributes: { referenceName: g.referenceName } })) });
+    if (method === "PATCH" && path === `/v1/subscriptionGroups/${ABSENT_ID}`) return state.absentAccepted ? json(200, { data: {} }) : state.roleRefused ? json(403, { errors: [{ code: "FORBIDDEN_ERROR", title: "role" }] }) : json(404, { errors: [{ code: "NOT_FOUND", title: "no such group" }] });
     if (method === "GET" && path === "/v1/reviewSubmissions") {
       assert.equal(q.get("filter[app]"), APP.id);
       const states = list(q, "filter[state]");
@@ -659,6 +665,8 @@ test("a read-only client refuses every write, and no client sends a write outsid
     ["PATCH", "/v1/inAppPurchasesV2/x", { data: {} }],
     ["POST", "/v1/inAppPurchasePriceSchedules", { data: {} }],
     ["DELETE", "/v1/appStoreVersions/x", undefined],
+    ["PATCH", "/v1/subscriptionGroups/12345", { data: { type: "subscriptionGroups", id: "12345" } }],
+    ["POST", "/v1/subscriptionGroups", { data: { type: "subscriptionGroups" } }],
     ["PATCH", "/v1/reviewSubmissions/x", { data: { type: "reviewSubmissions", id: "x", attributes: { canceled: true } } }],
     ["PATCH", "/v1/reviewSubmissions/x", { data: { type: "reviewSubmissions", id: "x", attributes: { submitted: false } } }],
     ["PATCH", "/v1/appStoreVersions/x", { data: { type: "appStoreVersions", id: "x", relationships: { inAppPurchases: { data: [] } } } }],
@@ -826,6 +834,57 @@ test("build-upload stops with a clear message when Apple refuses cloud signing, 
   assert.equal(classifyBuildFailure(["** ARCHIVE FAILED **"]).code, "build-failed");
   const cleanup = await run(["cleanup"], { env: uploadEnv(), world: makeWorld(), home });
   assert.equal(cleanup.code, 0);
+  rmSync(home, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("abilities proves the key can work on subscriptions, and changes nothing", async () => {
+  const world = makeWorld();
+  const dir = workDir();
+  const result = await run(["abilities", "--dir", dir], { env: abilitiesEnv(), world });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(world.writes().map((c) => `${c.method} ${c.path}`), [`PATCH /v1/subscriptionGroups/${ABSENT_ID}`], "the one write names a group that cannot exist");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "abilities.json"), "utf8")), { subscriptionGroups: 0, canWriteSubscriptions: true });
+
+  const refusedDir = workDir();
+  const refused = await run(["abilities", "--dir", refusedDir], { env: abilitiesEnv(), world: makeWorld({ roleRefused: true }) });
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /STOP \(asc-forbidden\)/);
+  const summary = join(refusedDir, "summary.md");
+  assert.equal((await run(["receipt", "--dir", refusedDir], { env: abilitiesEnv({ GITHUB_STEP_SUMMARY: summary }), world: makeWorld() })).code, 0);
+  assert.match(readFileSync(summary, "utf8"), /\| Key may manage subscriptions \| no\. Owner: store .*App Manager role/);
+
+  const accepted = await run(["abilities", "--dir", workDir()], { env: abilitiesEnv(), world: makeWorld({ absentAccepted: true }) });
+  assert.equal(accepted.code, 1);
+  assert.match(accepted.err, /STOP \(abilities-unexpected\)/);
+});
+
+test("abilities signs both apps even when the build is already uploaded, and uploads nothing", async () => {
+  const home = mkdtempSync(join(tmpdir(), "apple-home-"));
+  const dir = workDir();
+  const world = makeWorld();
+  assert.equal((await run(["build-check", "--dir", dir], { env: abilitiesEnv(), world })).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "build-check.json"), "utf8")), { pending: ["IOS", "MAC_OS"], uploaded: [] });
+  writeFileSync(join(dir, "web-bundles.json"), JSON.stringify({ built: true }));
+  const uploads = [];
+  const runArchive = async ({ env, onLine, provideKey }) => {
+    provideKey();
+    uploads.push("UPLOAD" in env);
+    const pkg = join(dir, `Still-${env.STILL_ARCHIVE_PLATFORM}.${env.STILL_ARCHIVE_PLATFORM === "ios" ? "ipa" : "pkg"}`);
+    writeFileSync(pkg, "signed bytes");
+    onLine(`==> Exported: ${pkg}`);
+    return 0;
+  };
+  // A stray UPLOAD in the environment must not turn the check into an upload.
+  const result = await run(["build-upload", "--dir", dir], { env: abilitiesEnv({ UPLOAD: "1" }), world, runArchive, home });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(uploads, [false, false]);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "build-upload.json"), "utf8")).platforms.map((p) => [p.platform, p.uploaded, p.outcome]), [
+    ["IOS", false, "signed"],
+    ["MAC_OS", false, "signed"],
+  ]);
+  assert.equal(world.writes().length, 0);
+  assert.ok(!existsSync(keyPath(KEY_ID, home)));
   rmSync(home, { recursive: true, force: true });
   rmSync(dir, { recursive: true, force: true });
 });

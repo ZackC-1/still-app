@@ -237,6 +237,9 @@ customer bought**.
 
 - Change: `docs/release/agent-operations.md`: one table of every job, how to start it with `gh`, its
   guards, and what to check after; a pointer in `AGENTS.md`.
+- Status (22 Dec 2026): the guide exists and holds the abilities check only
+  (`abilities-check.yml`, and mode `abilities` of `release-apple.yml`), not yet run in GitHub.
+  Remaining: the table of every job and the pointer in `AGENTS.md`.
 
 ### 11. Purchase safety
 

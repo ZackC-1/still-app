@@ -1,4 +1,4 @@
-// Structural guards for .github/workflows/purchase-gate.yml and purchase-watch.yml. They parse the
+// Structural guards for .github/workflows/purchase-gate.yml, purchase-watch.yml and abilities-check.yml. They parse the
 // real YAML; GitHub's runtime (environment branch rules) is not proven here. Each guard also runs
 // against a copy broken the way it guards against, so a guard that can never fail is caught.
 import assert from "node:assert/strict";
@@ -134,6 +134,34 @@ const WATCH = {
   },
 };
 
+const ABILITIES_KEYS = {
+  payments: ["payments-catalog", ["STRIPE_CATALOG_KEY", "STRIPE_LIVE_PRICE_ID", "STRIPE_LIVE_PRODUCT_ID", "REVENUECAT_CATALOG_KEY"], ["REVENUECAT_PROJECT_ID"]],
+  server: ["supabase-production", ["PROD_STRIPE_SECRET_API_KEY", "SUPABASE_PRODUCTION_ACCESS_TOKEN", "SUPABASE_QA_SECRETS_ACCESS_TOKEN", "SUPABASE_PRODUCTION_DB_URL"], ["SUPABASE_PRODUCTION_PROJECT_REF"]],
+  posthog: ["posthog-config", ["POSTHOG_CONFIG_KEY"], []],
+};
+const ABILITIES = {
+  ...common,
+  "starts by hand only, with no input": (_t, w) => {
+    assert.deepEqual(Object.keys(w.on), ["workflow_dispatch"]);
+    assert.equal(w.on.workflow_dispatch, null);
+    assert.deepEqual(Object.keys(w.jobs), Object.keys(ABILITIES_KEYS));
+  },
+  "each part reads only its own environment's keys, in one step, after the environment is confirmed": (_t, w) => {
+    for (const [part, [environment, keys, variables]] of Object.entries(ABILITIES_KEYS)) {
+      const job = w.jobs[part];
+      assert.equal(job.environment, environment);
+      assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
+      assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped");
+      const holders = secretSteps(job);
+      assert.equal(holders.length, 1, part);
+      assert.deepEqual(holders[0].env, Object.fromEntries([...keys.map((k) => [k, `\${{ secrets.${k} }}`]), ...variables.map((k) => [k, `\${{ vars.${k} }}`])]));
+      assert.equal(holders[0].run, `node scripts/release/abilities-check.mjs check --part ${part}`);
+      const protection = steps(job).findIndex((s) => s.run === `node scripts/release/purchase-gate.mjs protection --environment ${environment}`);
+      assert.ok(protection > 0 && protection < steps(job).indexOf(holders[0]), `${part}: protection runs before the key`);
+    }
+  },
+};
+
 const GATE_BREAKS = [
   ["starts by hand or from another workflow, never on push, pull request or schedule", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
   ["the gate job holds no secret and runs every secret-free check with full history", (t) => t.replace("      GATE_SURFACE: ${{ inputs.surface }}", "      GATE_SURFACE: ${{ inputs.surface }}\n      LEAK: ${{ secrets.STRIPE_CATALOG_KEY }}")],
@@ -151,8 +179,14 @@ const WATCH_BREAKS = [
   ["runs every 6 hours and by hand", (t) => t.replace('cron: "17 */6 * * *"', 'cron: "17 */12 * * *"')],
   ["the PostHog key reaches one step; the token may only write issues", (t) => t.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n")],
 ];
+const ABILITIES_BREAKS = [
+  ["starts by hand only, with no input", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  schedule:\n    - cron: \"0 0 * * *\"\n  workflow_dispatch:")],
+  ["each part reads only its own environment's keys, in one step, after the environment is confirmed", (t) => t.replace("          POSTHOG_CONFIG_KEY:", "          POSTHOG_AGENT_KEY: ${{ secrets.POSTHOG_AGENT_KEY }}\n          POSTHOG_CONFIG_KEY:")],
+  ["each part reads only its own environment's keys, in one step, after the environment is confirmed", (t) => t.replace("protection --environment supabase-production", "protection --environment posthog-config")],
+  ["each part reads only its own environment's keys, in one step, after the environment is confirmed", (t) => t.replace("          SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}\n", "")],
+];
 
-for (const [file, checks, breaks] of [["purchase-gate.yml", GATE, GATE_BREAKS], ["purchase-watch.yml", WATCH, WATCH_BREAKS]]) {
+for (const [file, checks, breaks] of [["purchase-gate.yml", GATE, GATE_BREAKS], ["purchase-watch.yml", WATCH, WATCH_BREAKS], ["abilities-check.yml", ABILITIES, ABILITIES_BREAKS]]) {
   for (const [name, check] of Object.entries(checks)) {
     test(`${file}: ${name}`, async () => {
       const text = await readFile(new URL(file, WORKFLOWS), "utf8");

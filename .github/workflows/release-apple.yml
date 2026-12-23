@@ -21,13 +21,17 @@ name: Apple App Store release
 #                 platform. Apple may refuse cloud signing for an App Manager key; the job then
 #                 stops with signing-refused and the owner's Mac remains the way to build.
 #
+#   abilities     whether the key's role may manage subscriptions (changes nothing), and whether both
+#                 apps build and sign on the macOS runner: the build-upload steps without the upload.
+#                 As in any cloud build, xcodebuild may register a signing certificate and profiles.
+#
 # Never: changes an in-app purchase, price or availability, cancels a review, releases an approved
 # version, or retries a write. See docs/release/01-apple-app-store.md.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "status reads; submit sends a version for review; iap-plan checks a purchase plan (no writes); build-upload archives and uploads (experimental)"
+        description: "status reads; submit sends a version for review; iap-plan checks a purchase plan (no writes); build-upload archives and uploads (experimental); abilities proves the key and signing, uploads nothing"
         required: true
         default: status
         type: choice
@@ -36,13 +40,14 @@ on:
           - submit
           - iap-plan
           - build-upload
+          - abilities
       version:
-        description: "Marketing version as the apps send it, e.g. 3.1.3 (submit and build-upload)"
+        description: "Marketing version as the apps send it, e.g. 3.1.3 (submit, build-upload and abilities)"
         required: false
         default: ""
         type: string
       build_number:
-        description: "App Store build number, e.g. 18 (submit and build-upload)"
+        description: "App Store build number, e.g. 18 (submit, build-upload and abilities)"
         required: false
         default: ""
         type: string
@@ -150,6 +155,13 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/apple-release"
+      - name: Check that the key may manage subscriptions (changes nothing)
+        if: inputs.mode == 'abilities'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs abilities --dir "$RUNNER_TEMP/apple-release"
       - name: List in-app purchases and check the plan (read-only)
         if: inputs.mode == 'iap-plan'
         env:
@@ -180,7 +192,7 @@ jobs:
 
   build-upload:
     name: Archive, export and upload (experimental)
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'build-upload'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'build-upload' || inputs.mode == 'abilities')
     runs-on: macos-26
     timeout-minutes: 120
     environment: apple-release
@@ -249,11 +261,13 @@ jobs:
           VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
           VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
           ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}
         run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"
       - name: Show the Xcode in use
         run: xcodebuild -version
       # archive.sh checks the bundles built above without rebuilding them, then asks for the key; the
       # key file exists only from then until that platform's upload ends.
+      # In abilities mode the same step signs and exports, and uploads nothing.
       - name: Archive, export and upload with archive.sh
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -267,6 +281,7 @@ jobs:
           VITE_MODERN_SETTINGS_SYNC_ENABLED: ${{ vars.VITE_MODERN_SETTINGS_SYNC_ENABLED }}
           # Digests (never values) of the server's three public-side access-proof settings.
           ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}
+          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}
         run: node scripts/release/apple-release.mjs build-upload --dir "$RUNNER_TEMP/apple-release"
       - name: Remove the key file (always)
         if: always()
@@ -282,7 +297,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: apple-release-receipt
+          name: apple-build-receipt
           path: ${{ runner.temp }}/apple-release/receipt.json
           if-no-files-found: ignore
           retention-days: 90

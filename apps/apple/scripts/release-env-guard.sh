@@ -21,6 +21,18 @@
 
 _GUARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# release_revenuecat_key_guard <Secrets.local.xcconfig>
+# An app archived without RevenueCat's public Apple key starts with purchases switched off, so every
+# Buy in it fails. Passes when the key is exported or in the local xcconfig; never prints it.
+release_revenuecat_key_guard() {
+  case "${REVENUECAT_PUBLIC_API_KEY:-}" in
+    appl_?*) return 0 ;;
+    "") if grep -Eq '^[[:space:]]*REVENUECAT_PUBLIC_API_KEY[[:space:]]*=[[:space:]]*appl_[A-Za-z0-9]' "$1" 2>/dev/null; then return 0; fi ;;
+  esac
+  echo "release env guard: refusing to archive. REVENUECAT_PUBLIC_API_KEY (RevenueCat's public Apple key, appl_...) is not exported and not in $(basename "$1"), so nobody could buy in this app." >&2
+  return 1
+}
+
 # A raw Xcode Release build copies a PREBUILT app-webview/dist, so the env the web bundle would use
 # now is not what it was built with. When a 4th argument names the build stamp (dist/.env-state,
 # written after `vite build` by the app-webview build script: state tokens only), the web side is

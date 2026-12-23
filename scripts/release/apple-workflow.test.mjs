@@ -53,7 +53,7 @@ const checks = {
     assert.deepEqual(Object.keys(w.on), ["workflow_dispatch"]);
     const inputs = w.on.workflow_dispatch.inputs;
     assert.equal(inputs.mode.default, "status");
-    assert.deepEqual(inputs.mode.options, ["status", "submit", "iap-plan", "build-upload"]);
+    assert.deepEqual(inputs.mode.options, ["status", "submit", "iap-plan", "build-upload", "abilities"]);
     assert.deepEqual(inputs.platforms.options, ["both", "ios", "macos"]);
     assert.deepEqual(inputs.mac_release.options, ["manual", "automatic"]);
     assert.equal(inputs.mac_release.default, "manual");
@@ -71,8 +71,9 @@ const checks = {
       assert.equal(job.environment, "apple-release");
       assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
     }
-    assert.match(w.jobs.connect.if, /inputs\.mode != 'build-upload'/);
-    assert.match(w.jobs["build-upload"].if, /inputs\.mode == 'build-upload'/);
+    assert.match(w.jobs.connect.if, /&& inputs\.mode != 'build-upload'$/);
+    assert.equal(steps(w.jobs.connect)[at(w.jobs.connect, "abilities")].if, "inputs.mode == 'abilities'");
+    assert.match(w.jobs["build-upload"].if, /\(inputs\.mode == 'build-upload' \|\| inputs\.mode == 'abilities'\)$/);
   },
   "every action is pinned to a full commit, and only three actions are used": (_t, w) => {
     const used = new Set();
@@ -89,7 +90,7 @@ const checks = {
     assert.ok(!t.includes("github.event."));
   },
   "the key reaches only the steps that call App Store Connect": (_t, w) => {
-    const keySteps = { connect: ["status", "iap-plan", "purchase-gate-iap", "submit"], "build-upload": ["purchase-gate-iap", "build-check", "build-upload"] };
+    const keySteps = { connect: ["status", "abilities", "iap-plan", "purchase-gate-iap", "submit"], "build-upload": ["purchase-gate-iap", "build-check", "build-upload"] };
     for (const [name, job] of Object.entries(w.jobs)) {
       assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped, not job-wide");
       for (const s of steps(job)) {
@@ -153,9 +154,10 @@ const checks = {
     const build = w.jobs["build-upload"];
     for (const [name, extra] of [["web-bundles", []], ["build-upload", Object.keys(KEY_SECRETS)]]) {
       const step = steps(build)[at(build, name)];
-      const expected = [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON", "VITE_REVIEW_SIGNIN_EMAIL", ...extra];
+      const publicValues = [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON", "REVENUECAT_PUBLIC_API_KEY"];
+      const expected = [...publicValues, "VITE_REVIEW_SIGNIN_EMAIL", ...extra];
       assert.deepEqual(Object.keys(step.env).sort(), [...expected].sort(), name);
-      for (const key of [...PUBLIC_ENV_KEYS, "ACCESS_PROOF_SERVER_DIGESTS_JSON"]) assert.equal(step.env[key], `\${{ vars.${key} }}`);
+      for (const key of publicValues) assert.equal(step.env[key], `\${{ vars.${key} }}`);
       assert.equal(step.env.VITE_REVIEW_SIGNIN_EMAIL, "${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}");
     }
   },
@@ -178,6 +180,10 @@ const checks = {
       assert.equal(co[0].with["persist-credentials"], "false");
       assert.equal(co[0].with.ref, "${{ github.sha }}");
     }
+  },
+  "the two jobs of one abilities run keep separate closing records": (_t, w) => {
+    const names = Object.values(w.jobs).map((job) => steps(job).at(-1).with.name);
+    assert.equal(new Set(names).size, names.length);
   },
   "a closing record is always written": (_t, w) => {
     for (const job of Object.values(w.jobs)) {
@@ -247,13 +253,15 @@ const BREAKS = [
   ["starts only by hand, read-only by default", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
   ["starts only by hand, read-only by default", (t) => t.replace("        default: status\n", "        default: submit\n")],
   ["no default token permissions; serialized runs", (t) => t.replace("permissions: {}", "permissions:\n  contents: write")],
-  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'build-upload'", "if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-upload'")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'build-upload'", "if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'build-upload'")],
   ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("    runs-on: macos-26\n    timeout-minutes: 120\n    environment: apple-release\n", "    runs-on: macos-26\n    timeout-minutes: 120\n")],
   ["every action is pinned to a full commit, and only three actions are used", (t) => t.replace("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", "actions/setup-node@v7")],
   ["inputs reach scripts only through environment variables", (t) => t.replace('run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/apple-release"', 'run: node scripts/release/apple-release.mjs status --dir "$RUNNER_TEMP/${{ inputs.version }}"')],
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("          JOB_STATUS: ${{ job.status }}\n        run: node scripts/release/apple-release.mjs receipt", "          JOB_STATUS: ${{ job.status }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs receipt")],
   ["the key reaches only the steps that call App Store Connect", (t) => t.replace("      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n    steps:", "      RELEASE_IAP_PLAN: ${{ inputs.iap_plan }}\n      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n    steps:")],
   ["the sales check runs before submitting and before building", (t) => t.replace("        if: inputs.mode == 'submit'\n        run: node scripts/release/apple-release.mjs sales", "        if: inputs.mode == 'status'\n        run: node scripts/release/apple-release.mjs sales")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("if: inputs.mode == 'abilities'", "if: inputs.mode == 'status'")],
+  ["every job asserts main and manual start, in the apple-release environment", (t) => t.replace("&& inputs.mode != 'build-upload'", "&& inputs.mode != 'build-upload' && inputs.mode != 'abilities'")],
   ["the sales check runs before submitting and before building", (t) => t.replace("      - name: Refuse a version production cannot sell\n        run: node scripts/release/apple-release.mjs sales\n", "")],
   ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace("      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n", "      - name: Refuse an upload while anything would stop purchases (purchase gate, no secret)\n        if: inputs.mode == 'status'\n")],
   ["the purchase gate runs after the sales check, before submitting and before building", (t) => t.replace('--surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"', '--surface "apple=$RELEASE_VERSION"')],
@@ -264,11 +272,12 @@ const BREAKS = [
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Remove the key file (always)\n        if: always()\n", "      - name: Remove the key file (always)\n")],
   ["the build job installs before the key is on disk, and always removes it", (t) => t.replace("      - name: Install the workspace (before the key exists on disk)\n        run: pnpm install --frozen-lockfile\n", "").replace("      - name: Remove the key file (always)\n", "      - name: Install after the key\n        run: pnpm install --frozen-lockfile\n      - name: Remove the key file (always)\n")],
   ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          VITE_REVIEW_SIGNIN_EMAIL: ${{ secrets.VITE_REVIEW_SIGNIN_EMAIL }}", "          VITE_REVIEW_SIGNIN_EMAIL: ${{ vars.VITE_REVIEW_SIGNIN_EMAIL }}")],
-  ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
-  ["the web bundles are built in their own step, without the key, before the archive", (t) => t.replace("          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          ACCESS_PROOF_SERVER_DIGESTS_JSON: ${{ vars.ACCESS_PROOF_SERVER_DIGESTS_JSON }}\n          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
+  ["the build step gets exactly the public build values, the review address and the digests", (t) => t.replace("          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}\n          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
+  ["the web bundles are built in their own step, without the key, before the archive", (t) => t.replace("          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}\n        run: node scripts/release/apple-release.mjs web-bundles", "          REVENUECAT_PUBLIC_API_KEY: ${{ vars.REVENUECAT_PUBLIC_API_KEY }}\n          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}\n        run: node scripts/release/apple-release.mjs web-bundles")],
   ["the web bundles are built in their own step, without the key, before the archive", (t) => t.replace('        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"\n', '        run: node scripts/release/apple-release.mjs web-bundles --dir "$RUNNER_TEMP/apple-release"\n      - name: Rebuild the web bundle\n        run: pnpm --filter @still/app-webview build\n')],
   ["nothing silences failures or turns on debug output", (t) => t.replace("        if: inputs.mode == 'submit'\n        env:", "        if: inputs.mode == 'submit'\n        continue-on-error: true\n        env:")],
   ["checkouts keep no credentials and use the dispatched main commit", (t) => t.replace("persist-credentials: false", "persist-credentials: true")],
+  ["the two jobs of one abilities run keep separate closing records", (t) => t.replace("name: apple-build-receipt", "name: apple-release-receipt")],
   ["a closing record is always written", (t) => t.replace("      - name: Closing record (always; no secret)\n        if: always()\n", "      - name: Closing record (always; no secret)\n")],
 ];
 
