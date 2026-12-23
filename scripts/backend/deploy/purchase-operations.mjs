@@ -26,7 +26,7 @@
 //      recording or comparing them, never sees or writes a value, and its preservation check
 //      compares secret names only.
 //   5. purchase-retry-schedule            (mode baseline-only or apply)
-//      Checks migration 0031, the deployed retry worker and the transport first. Apply binds
+//      Checks migrations 0031 and 0033, the deployed worker and the private relay first. Apply binds
 //      the verified project to a fixed scheduler command and reads both back. No route upload.
 //
 // Hard gates, all checked read-only before the first write (any failure stops the run and names
@@ -232,16 +232,19 @@ for (const name of WRITABLE_SECRETS) {
 export const SECRETS_TOKEN_ENV = "SUPABASE_QA_SECRETS_ACCESS_TOKEN";
 export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
 const RETRY_ROUTE = "retry-web-cancellations";
-const RETRY_GATE = "scripts/backend/deploy/verify/0031_access_right_terms.sql";
+const RETRY_GATES = Object.freeze([
+  "scripts/backend/deploy/verify/0031_access_right_terms.sql",
+  "scripts/backend/deploy/verify/0033_cancellation_retry_relay.sql",
+]);
 const RETRY_SQL = Object.freeze({
   check: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.check.sql",
-    sha256: "d188609aec37c0397b7db8fe58d0dd3cf601edaccbc624020d41cb1363a26647" }),
+    sha256: "bf50ddc461fb3621486e298b4ba2a313d4503a52c96fe1fee018497723a4d5b0" }),
   activate: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql",
-    sha256: "02d49baa0b668c5c146ecdc74ef29fb289e378752d6d2d6350af866bdf913838" }),
+    sha256: "67c4e19ccb7e94a2ad7080c01966e1f2678fbe75da30a8ff4e6e541487ad7c29" }),
   verify: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.verify.sql",
-    sha256: "c125903ea4d88b7b9f77245392980c7f088acab46abc6640fedbfd46f9a13b23" }),
+    sha256: "8df011f92d56f6658b82d07d94b459f1fddcdef95114f8d68cc3b385bdb4544f" }),
 });
-export const RETRY_TOOLING = Object.freeze([RETRY_GATE, ...Object.values(RETRY_SQL).map((pin) => pin.path)]);
+export const RETRY_TOOLING = Object.freeze([...RETRY_GATES, ...Object.values(RETRY_SQL).map((pin) => pin.path)]);
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
 /** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
 const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
@@ -771,7 +774,7 @@ function assertPlanShape(plan) {
     plan?.kind !== PURCHASE_KIND || !spec ||
     plan.environment !== ENVIRONMENT_NAME ||
     !["apply", "rotate", "baseline-only"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
-    (plan.operation === RETRY_OP && (!plan.files?.some((file) => file.path === RETRY_GATE) ||
+    (plan.operation === RETRY_OP && (RETRY_GATES.some(path => !plan.files?.some(file => file.path === path)) ||
       Object.values(RETRY_SQL).some((pin) => !plan.files.some((file) => file.path === pin.path && file.sha256 === pin.sha256)))) ||
     plan.policyMode !== "none" || !validRef(plan.projectRef) ||
     (spec.set !== null) !== (plan.bundles !== null) ||
@@ -959,11 +962,13 @@ async function scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step
   if (version.code !== 0 || !(Number(/^psql \(PostgreSQL\) (\d+)/.exec(String(version.stdout))?.[1]) >= 16)) {
     refuse("retry-psql-too-old");
   }
-  if (await read(RETRY_GATE, {}) !== "[]") refuse("retry-migration-unverified");
+  for (const gate of RETRY_GATES) {
+    if (await read(gate, {}) !== "[]") refuse("retry-migration-unverified");
+  }
   if (!await matchingRoute()) refuse("retry-route-differs");
   step(RETRY_ROUTE, "verified");
   const state = await read(RETRY_SQL.check.path);
-  if (["pg-cron-missing", "pg-net-missing", "transport-unsafe", "target-mismatch", "schedule-mismatch"].includes(state)) {
+  if (["pg-cron-missing", "legacy-bound", "relay-unsafe", "target-mismatch", "schedule-mismatch"].includes(state)) {
     refuse("retry-" + state);
   }
   if (!["ready", "active"].includes(state)) refuse("retry-check-invalid");
@@ -1099,7 +1104,7 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
 
 const DESCRIPTIONS = {
   [RETRY_OP]:
-    "Check migration 0031, the exact retry handler and protected transport. Apply schedules only pending cancellation retries every 15 minutes. Baseline-only reads the prerequisites without changing them.",
+    "Check migrations 0031 and 0033, the exact handler and private relay. Apply authorizes only pending retries every 15 minutes. No credentials enter the HTTP queue. Baseline-only reads the prerequisites without changing them.",
   [FUNCTIONS_OP]:
     "Deploy exactly these routes, in this order, as sealed single-file bundles from this commit, each read back byte for byte. A route already at this source is left alone.",
   [SYNC_OP]:
@@ -1504,7 +1509,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
 
   if (plan.operation === RETRY_OP) {
     // Never register a real cron job in a plan job, even on a throwaway database. Rehearse the
-    // exact operation with the real 0031 gate and model only the three scheduler SQL responses.
+    // exact operation with the real 0031 and 0033 gates and model only the three scheduler SQL responses.
     let active = false;
     let writes = 0;
     const isolated = (cmd, args, opts) => {

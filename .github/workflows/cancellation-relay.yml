@@ -1,0 +1,41 @@
+name: Web cancellation relay
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: cancellation-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.STILL_CANCELLATION_RELAY_ENABLED == 'true')
+    environment: cancellation-relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify main-only environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment cancellation-relay
+      - name: Test relay boundaries with synthetic data
+        run: python3 -B -m unittest scripts/backend/test_cancellation_relay.py
+      - name: Check login manually or redeem one scheduled authorization
+        env:
+          SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
+          STILL_CANCELLATION_RELAY_DB_URL: ${{ secrets.STILL_CANCELLATION_RELAY_DB_URL }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            python3 -B scripts/backend/cancellation-relay.py apply
+          else
+            python3 -B scripts/backend/cancellation-relay.py check
+          fi
