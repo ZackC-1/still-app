@@ -22,7 +22,9 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.production_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',true,'5f9f2c792ab3328cdeda75d140fd5c8a','still_entitlement_writer'),
  ('public.production_read_web_subscription(uuid)','postgres',true,'80fa9cb4908194d25c909398030fcb72','still_entitlement_writer'),
  ('public.production_find_web_subscription(text)','postgres',true,'511bb490a85f1149799f98fac4f3369f','still_entitlement_writer'),
- ('public.production_pending_subscription_cancellations()','postgres',true,'9aac70315cd917e7255e1e3124098c4b','still_entitlement_writer'),
+ ('public.production_pending_subscription_cancellations()','postgres',true,
+  case when exists(select from supabase_migrations.schema_migrations where version='0034')
+   then 'c04bdf46b939279c6c4ccdac14eab9e4' else '9aac70315cd917e7255e1e3124098c4b' end,'still_entitlement_writer'),
  ('public.production_confirm_subscription_cancellation(text,boolean)','postgres',true,'edff9b5c057fdd192f55309f1521a649','still_entitlement_writer'),
  ('public.qa_sandbox_detached_web_checkout(uuid,text)','still_qa_sandbox_owner',true,'de4e71dec5703833c53e0fcbb3fe06b9','still_qa_sandbox_writer'),
  ('public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text)','still_qa_sandbox_owner',true,'6585488aad022eb4ff9a80d20aa06c0c','still_qa_sandbox_writer'),
@@ -30,7 +32,9 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
  ('public.qa_sandbox_find_web_subscription(text)','still_qa_sandbox_owner',true,'113d7c4f18c1459b12e1777f987f5d06','still_qa_sandbox_writer'),
- ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,'da1dac9c1f5ce1c8e79a58c5cd7dc1f7','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,
+  case when exists(select from supabase_migrations.schema_migrations where version='0034')
+   then 'd5add9d365cc56ef430b958382dc0fde' else 'da1dac9c1f5ce1c8e79a58c5cd7dc1f7' end,'still_qa_sandbox_writer'),
  ('public.qa_sandbox_confirm_subscription_cancellation(text,boolean)','still_qa_sandbox_owner',true,'fd72adbfcf6b2afeeb8b35439399c000','still_qa_sandbox_writer'),
  ('public.production_prepare_checkout_operation(uuid,uuid,text,text,text)','postgres',true,'6b3b7d3e286f65f56281d99cde0889a6','still_entitlement_writer'),
  ('public.production_prepare_checkout_operation_accepting(uuid,uuid,text,text[],text,text)','postgres',true,'75c7c5b064b432dc668adf5de063d791','still_entitlement_writer'),
