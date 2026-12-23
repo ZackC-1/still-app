@@ -1,8 +1,7 @@
-import { readOffer } from "./account-offer.js";
 import type { AccessCacheRecord } from "./access-record.js";
 import { parseLocalProtection } from "./local-protection.js";
 import { PAID_ACCESS_WINDOW_MS, type AccessTerm, type AccountOfferFacts, type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
-import { isAccountAccess, validPaidWindow, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
+import { readOffer, isAccountAccess, validPaidWindow, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
 
 export interface AccessObservation {
   readonly wall: number;
@@ -363,3 +362,6 @@ export function boundedAccessRead<T>(read: () => Promise<T>, signal?: AbortSigna
     Promise.resolve().then(read).then(value => finish(value), error => finish(undefined, error));
   });
 }
+
+// Both snapshot readers already load this policy, including in earlier builds.
+export { PAID_TIER_ENABLED as OFFER_DISPLAY_ENABLED };

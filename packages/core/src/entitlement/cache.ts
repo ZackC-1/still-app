@@ -1,5 +1,5 @@
-import { PAID_TIER_ENABLED, type BenefitAccessSnapshot, type BenefitId, type AccessState } from "@still/shared-types";
-import { initialAccessSnapshot, parseBenefitAccessSnapshot, type TrustedAccessContext } from "./access-policy.js";
+import type { BenefitAccessSnapshot, BenefitId, AccessState } from "@still/shared-types";
+import { OFFER_DISPLAY_ENABLED as PAID_TIER_ENABLED, initialAccessSnapshot, parseBenefitAccessSnapshot, type TrustedAccessContext } from "./access-policy.js";
 
 function withoutOffer(snapshot: BenefitAccessSnapshot) {
   const { term: _term, endsAt: _endsAt, offer: _offer, ...held } = snapshot;

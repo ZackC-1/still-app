@@ -1,4 +1,3 @@
-import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type { EntitlementRecordStore } from "../entitlement/cache.js";
 import type { AccountSyncStatus } from "./account-status.js";
 import { readAccountDeletionResult, type AccountDeletionResult } from "./account-deletion.js";
@@ -18,7 +17,7 @@ import type {
 } from "./ports.js";
 import type { LastSyncedIdentityStore, SyncService } from "./service.js";
 import { createTeardownGeneration } from "./teardown-generation.js";
-import { isAccessUUID } from "../entitlement/access-proof.js";
+import { ACCOUNT_TERMS_ENABLED as PAID_TIER_ENABLED, isAccessUUID } from "../entitlement/access-proof.js";
 
 // The extension-session orchestrator (plan U5) — the Chromium half of the entitlement lane
 // (CONTEXT.md): the background context owns the Supabase session, the authenticated reconcile→

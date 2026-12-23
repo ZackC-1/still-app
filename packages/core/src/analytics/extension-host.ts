@@ -2,6 +2,9 @@ import type { AnalyticsPermission, AnalyticsPrivacyPolicy } from "./consent.js";
 import {
   AnalyticsClient,
   AnalyticsQueue,
+  withPurchaseGuard,
+  type GuardedSurface,
+  type InactiveSurface,
   type AnalyticsConfig,
   type AnalyticsClientDeps,
   type TrackOptions,
@@ -557,8 +560,14 @@ export function createAccountIdentifier(deps: {
   };
 }
 
-export function createExtensionAnalyticsHost(
-  deps: ExtensionAnalyticsHostDeps,
+export function createExtensionAnalyticsHost(deps: ExtensionAnalyticsHostDeps): ExtensionAnalyticsHost {
+  return createLegacyExtensionAnalyticsHost(withPurchaseGuard(deps));
+}
+
+/** The earlier browser host has neither permission nor policy, so it cannot report.
+ * Any host that can report must supply the financial guard on Firefox. */
+export function createLegacyExtensionAnalyticsHost(
+  deps: ExtensionAnalyticsHostDeps & (InactiveSurface | GuardedSurface),
 ): ExtensionAnalyticsHost {
   let stopped = false;
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -597,7 +606,8 @@ export function createExtensionAnalyticsHost(
     },
     // Nobody is attributed until onStart (or a page) confirms the account.
     startsUnconfirmed: true,
-  });
+    // The surface and financial guard above are the same pair checked on entry.
+  } satisfies AnalyticsClientDeps as AnalyticsClientDeps & (InactiveSurface | GuardedSurface));
   const accounts = createAccountIdentifier({
     client,
     local: deps.local,

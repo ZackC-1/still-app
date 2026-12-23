@@ -28,6 +28,7 @@ import { firefoxDataGranted, type FirefoxDataCollectionApi } from "../lib/data-p
 import { gateAccountAnalytics, guardFirefoxDataFetch, guardPaidFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
 import {
   createSessionMessageRouter,
+  createTrialPendingRouter,
 } from "../lib/session-messages.js";
 import { analyticsPlanForAccess, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
 import { createBackgroundAnalytics, storageKeyValue } from "../lib/analytics.js";
@@ -464,6 +465,7 @@ export default defineBackground(() => {
   // keep-alive flag.
   const extensionOrigin = chrome.runtime.getURL("");
   chrome.runtime.onMessage.addListener(createSessionMessageRouter(session, chrome.runtime.id, extensionOrigin));
+  if (PAID_TIER_ENABLED) chrome.runtime.onMessage.addListener(createTrialPendingRouter(session, chrome.runtime.id, extensionOrigin));
 
   // ── TikTok blocked page (D29) ───────────────────────────────────────────────────────────────────
   // Same release gate as the other V3 screens: builds that show the V3 popup/settings send blocked

@@ -1,4 +1,3 @@
-import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type {
   AccountSyncStatus,
   VerifiedAccount,
@@ -169,7 +168,7 @@ function isPendingOtp(
     typeof (value as { email?: unknown }).email === "string" &&
     typeof (value as { requestedAt?: unknown }).requestedAt === "number" &&
     (purpose === undefined || purpose === "sync" || purpose === "purchase" || purpose === "restore" ||
-      (PAID_TIER_ENABLED && purpose === "trial") || purpose === "link");
+      purpose === "link");
 }
 
 function isCheckoutPending(value: unknown): value is CheckoutPendingRecord {
@@ -231,6 +230,27 @@ export function createSessionMessageRouter(
     if (message.action === "claimCheckoutCompletion" && (sender.incognito === true ||
         (typeof sender.tab === "object" && (sender.tab as { incognito?: boolean } | null)?.incognito === true))) return false;
     void dispatchSession(session, message).then(sendResponse).catch(() => {});
+    return true;
+  };
+}
+
+/** Only the paid worker installs the additional OTP purpose. Keep the ordinary session
+ * protocol unchanged, including its handling of unknown purposes and untrusted senders. */
+export function createTrialPendingRouter(
+  session: ExtensionSession | null,
+  runtimeId: string,
+  extensionOrigin: string,
+): SessionMessageListener {
+  return (message, sender, sendResponse) => {
+    if (!isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    const m = message as {
+      kind?: unknown; action?: unknown;
+      pending?: { email?: unknown; requestedAt?: unknown; purpose?: unknown };
+    } | null;
+    if (m?.kind !== SESSION_MESSAGE_KIND || m.action !== "setPendingOtp" || m.pending?.purpose !== "trial" ||
+        typeof m.pending.email !== "string" || typeof m.pending.requestedAt !== "number") return false;
+    const pending = { email: m.pending.email, requestedAt: m.pending.requestedAt, purpose: "trial" as const };
+    void dispatchSession(session, { kind: m.kind, action: m.action, pending }).then(sendResponse).catch(() => {});
     return true;
   };
 }

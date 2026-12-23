@@ -1,4 +1,3 @@
-import { readOffer } from "../entitlement/account-offer.js";
 import { PAID_TIER_ENABLED, type AccountOfferFacts, type BenefitAccessSnapshot } from "@still/shared-types";
 import { boundedAccessRead, parseBenefitAccessSnapshot } from "../entitlement/access-policy.js";
 import type { AccountSyncStatus } from "../sync/account-status.js";
@@ -8,7 +7,7 @@ import { isDeviceClass, isVersion, type AnalyticsDevice } from "../analytics/eve
 import { isAnalyticsId } from "../analytics/identity.js";
 import { readAnalyticsPermission, type AnalyticsPermission } from "../analytics/consent.js";
 import { parseAccessCacheRecord, type AccessCacheRecord } from "../entitlement/access-record.js";
-import { isAccessUUID, isSafeAccessInteger, validPaidWindow } from "../entitlement/access-proof.js";
+import { readOffer, isAccessUUID, isSafeAccessInteger, validPaidWindow } from "../entitlement/access-proof.js";
 
 // The native action client (U19): the web→native calls beyond settings get/set, posted through the
 // same `window.webkit.messageHandlers.still` port the storage adapter uses (WebBridgeRouter.swift

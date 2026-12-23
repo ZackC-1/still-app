@@ -299,8 +299,7 @@ function offerCatalogue() {
   } as const satisfies Record<string, Record<string, Spec>>;
 }
 export const EVENT_SCHEMA = /* @__PURE__ */ offerCatalogue();
-const enabledEvents: Readonly<Record<string, Record<string, Spec>>> =
-  OFFER_ANALYTICS_ENABLED ? EVENT_SCHEMA : BASE_EVENTS;
+type EventCatalogue = Readonly<Record<string, Record<string, Spec>>>;
 
 export type CanonicalAnalyticsEventName = keyof typeof EVENT_SCHEMA;
 /** Input compatibility only; these names never widen the outbound catalogue. */
@@ -369,7 +368,7 @@ export const ANALYTICS_PLANS: readonly AnalyticsPlan[] = OFFER_ANALYTICS_ENABLED
  * borrow app permission or identity. Their actual producers remain separate integration gates. */
 export function isAppClientEvent(name: string): boolean {
   return (
-    Object.hasOwn(enabledEvents, name) &&
+    Object.hasOwn(OFFER_ANALYTICS_ENABLED ? EVENT_SCHEMA : BASE_EVENTS, name) &&
     ![
       "account_created",
       "purchase_recorded",
@@ -381,11 +380,11 @@ export function isAppClientEvent(name: string): boolean {
 }
 
 export function validateEvent(name: unknown, props: unknown): Record<string, boolean | string> | null {
-  if (typeof name !== "string" || !Object.hasOwn(enabledEvents, name)) return null;
+  if (typeof name !== "string" || !Object.hasOwn(OFFER_ANALYTICS_ENABLED ? EVENT_SCHEMA : BASE_EVENTS, name)) return null;
   const given = props ?? {};
   if (typeof given !== "object" || Array.isArray(given) || given === null) return null;
   const spec: Record<string, Spec> = {
-    ...enabledEvents[name],
+    ...((OFFER_ANALYTICS_ENABLED ? EVENT_SCHEMA : BASE_EVENTS) as EventCatalogue)[name],
   };
   const input = given as Record<string, unknown>;
   if ((name === "paywall_viewed" || name === "paywall_dismissed") && input.trigger === "locked_switch") {

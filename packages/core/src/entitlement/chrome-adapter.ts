@@ -4,8 +4,8 @@ import type { EntitlementAdapter, EntitlementRecord, EntitlementRecordStore } fr
 import { recordMatchesSession } from "./cache.js";
 import { mutateAccessRecord, parseAccessCacheRecord, type AccessMutation, type AccessCacheRecord } from "./access-record.js";
 import { isPaidAccountAccess, isAccessUUID, type AccessTrust } from "./access-proof.js";
-import { boundedAccessRead, initialAccessSnapshot, packagedAccessContext, parseBenefitAccessSnapshot, resolveAccessSnapshot, type ScopedAccessEvidence, type TrustedAccessContext } from "./access-policy.js";
-import { PAID_TIER_ENABLED, type BenefitAccessSnapshot } from "@still/shared-types";
+import { OFFER_DISPLAY_ENABLED as PAID_TIER_ENABLED, boundedAccessRead, initialAccessSnapshot, packagedAccessContext, parseBenefitAccessSnapshot, resolveAccessSnapshot, type ScopedAccessEvidence, type TrustedAccessContext } from "./access-policy.js";
+import type { BenefitAccessSnapshot } from "@still/shared-types";
 
 const STORAGE_KEY = "still:entitlement";
 const NO_ACCESS_TRUST: AccessTrust = { environment: "production", keys: [] };

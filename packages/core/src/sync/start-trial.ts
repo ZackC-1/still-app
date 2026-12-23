@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createTrialStarter, type TrialStarterDeps } from "../entitlement/start-trial.js";
-import { isAccessUUID } from "../entitlement/access-proof.js";
+import { isAccessUUID } from "../entitlement/account-access-transport.js";
 
 /** Pin the POST to the very bearer whose subject and session the SDK verified. In particular,
  * a sign-out between getClaims and invoke must never issue the grant to the next account. */

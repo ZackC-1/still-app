@@ -465,7 +465,7 @@ export class AnalyticsQueue {
   private permission: AnalyticsPermission | null = null;
   private scopeAbort = new AbortController();
 
-  constructor(protected readonly deps: AnalyticsClientDeps) {
+  constructor(protected readonly deps: AnalyticsClientDeps & (InactiveSurface | GuardedSurface)) {
     // A malformed version (for example from a bad native reply) would ride along on every event;
     // refuse to run rather than send it.
     this.configured =
@@ -1842,7 +1842,7 @@ export class AnalyticsQueue {
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
     const hasPurchaseOutcome = outbound.some(carriesPurchaseOutcome);
     const hasPlan = outbound.some((event) => event.properties.plan !== undefined);
-    if (requiresPurchaseGrant(this.deps) && (hasPurchaseOutcome || hasPlan)) {
+    if (this.deps.purchaseDataAllowed && (hasPurchaseOutcome || hasPlan)) {
       // One final Firefox read covers both usage and purchase data. An interrupted queue
       // repair must finish before a later grant can send anything it was meant to remove.
       const permitted = !(hasPurchaseOutcome && this.checkoutDataDropOwed) &&
@@ -1906,12 +1906,31 @@ export class AnalyticsQueue {
   }
 }
 
-function requiresPurchaseGrant(deps: AnalyticsClientDeps): boolean {
+function requiresPurchaseGrant(deps: FinancialSurface): boolean {
   return deps.purchaseDataAllowed !== undefined || deps.surface === "firefox" || deps.surface === "firefox-android";
+}
+
+type FinancialSurface = Pick<AnalyticsClientDeps, "surface" | "purchaseDataAllowed">;
+export type GuardedSurface = { readonly surface: Exclude<AnalyticsSurface, "firefox" | "firefox-android"> }
+  | { readonly purchaseDataAllowed: NonNullable<AnalyticsClientDeps["purchaseDataAllowed"]> };
+export type InactiveSurface = { readonly permission?: never; readonly privacyPolicy?: never; readonly plan?: never };
+
+/** Never snapshot the Firefox permission reader. A queued purchase must still lose its
+ * financial fields if the reader disappears or the grant changes before delivery. */
+export function withPurchaseGuard<T extends FinancialSurface>(deps: T): T & GuardedSurface {
+  if (!requiresPurchaseGrant(deps)) return deps as T & GuardedSurface;
+  // Inherit the live surface and device getters. Platform detection can settle after startup.
+  return Object.create(deps, {
+    purchaseDataAllowed: { value: async () => (await deps.purchaseDataAllowed?.()) === true },
+  });
 }
 
 /** Offer methods live only on the client selected by trial-capable hosts. */
 export class AnalyticsClient extends AnalyticsQueue {
+  constructor(deps: AnalyticsClientDeps) {
+    super(withPurchaseGuard(deps));
+  }
+
   /** The trial host supplies its verified start reply and the observation from before the request.
    * A successful reread returns started=false and must never count as a second grant. */
   async trackTrialStarted(reply: unknown, where: AnalyticsWhere, observation: AnalyticsObservation | null): Promise<void> {

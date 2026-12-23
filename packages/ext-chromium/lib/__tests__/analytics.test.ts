@@ -13,9 +13,9 @@ vi.mock("@still/core/analytics", async (importOriginal) => {
   const real = await importOriginal<typeof import("@still/core/analytics")>();
   return {
     ...real,
-    createExtensionAnalyticsHost: (deps: ExtensionAnalyticsHostDeps) =>
+    createLegacyExtensionAnalyticsHost: (deps: Parameters<typeof real.createLegacyExtensionAnalyticsHost>[0]) =>
       !HOST_TEST.inject
-        ? real.createExtensionAnalyticsHost(deps)
+        ? real.createLegacyExtensionAnalyticsHost(deps)
         : real.createExtensionAnalyticsHost({
             // Keep accessors live (surface/device follow the platform answer); a plain spread would
             // freeze them at their pre-answer values.

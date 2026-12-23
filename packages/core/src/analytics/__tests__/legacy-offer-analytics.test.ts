@@ -112,6 +112,27 @@ it("removes a queued paid plan when a downgraded Firefox host lacks the permissi
   expect(batches.flat()[0]?.properties).not.toHaveProperty("plan");
 });
 
+it("fails closed in a Firefox extension host if the financial permission reader disappears", async () => {
+  const { deps, data, batches } = harness("firefox");
+  let reader: (() => Promise<boolean>) | undefined = async () => true;
+  const host = createExtensionAnalyticsHost({
+    ...deps,
+    local: deps.store,
+    noticeApplies: false,
+    isTrustedPage: () => true,
+    get purchaseDataAllowed() { return reader; },
+    plan: () => "pro",
+  });
+  await host.client.confirm(null);
+  await host.client.track("active", {}, { quiet: true });
+  expect(data.get(QUEUE_KEY)).toMatchObject([{ properties: { plan: "pro" } }]);
+  reader = undefined;
+  await host.client.flush();
+  expect(batches.flat().map(row => row.event)).toEqual(["active"]);
+  expect(batches.flat()[0]?.properties).not.toHaveProperty("plan");
+  host.stop();
+});
+
 it("keeps schema-one Apple receipts and rejects term-bearing receipts in a dormant client", () => {
   const receipt = {
     uuid: crypto.randomUUID(), event: "purchase_recorded", timestamp: new Date().toISOString(),

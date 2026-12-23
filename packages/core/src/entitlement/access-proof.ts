@@ -2,7 +2,7 @@ import * as ed from "@noble/ed25519";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
   PAID_TIER_ENABLED, FEATURE_IDS, PAID_ACCESS_WINDOW_MS, STILL_PRO_V3_BENEFITS,
-  type AccessClaims, type AccessClaimsV2, type AccessEnvelope, type AccessEnvironment, type BenefitId,
+  type AccountOfferFacts, type AccessClaims, type AccessClaimsV2, type AccessEnvelope, type AccessEnvironment, type BenefitId,
   type ProtectedBenefitSnapshot,
   canonicalAccessClaims, accessSigningBytes, encodeAccessBase64,
 } from "@still/shared-types";
@@ -126,4 +126,26 @@ export async function verifyAccessProof(text: string, trust: AccessTrust): Promi
     verified.add(proof);
     return { status: "verified", proof };
   } catch { return invalid; }
+}
+
+// Reuse the existing proof dependency in session code so earlier builds do not
+// initialize the shared catalogue an additional time.
+export { PAID_TIER_ENABLED as ACCOUNT_TERMS_ENABLED };
+
+export function readOffer(value: unknown): AccountOfferFacts | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const offer = value as Record<string, unknown>;
+  if (Object.keys(offer).sort().join(",") !== "apple_backup_trial_enabled,subscription,trial" ||
+      typeof offer.apple_backup_trial_enabled !== "boolean" ||
+      (offer.trial !== "never" && offer.trial !== "running" && offer.trial !== "used" && offer.trial !== "unavailable")) return null;
+  let subscription: AccountOfferFacts["subscription"] = null;
+  if (offer.subscription !== null) {
+    if (!offer.subscription || typeof offer.subscription !== "object" || Array.isArray(offer.subscription)) return null;
+    const s = offer.subscription as Record<string, unknown>;
+    if (Object.keys(s).sort().join(",") !== "auto_renew,billing_retry,expires_at,store,term" ||
+        (s.store !== "apple" && s.store !== "web") || (s.term !== "monthly" && s.term !== "yearly") ||
+        !isSafeAccessInteger(s.expires_at) || typeof s.auto_renew !== "boolean" || typeof s.billing_retry !== "boolean") return null;
+    subscription = Object.freeze({ store: s.store, term: s.term, expires_at: s.expires_at, auto_renew: s.auto_renew, billing_retry: s.billing_retry });
+  }
+  return Object.freeze({ trial: offer.trial, apple_backup_trial_enabled: offer.apple_backup_trial_enabled, subscription });
 }

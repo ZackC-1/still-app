@@ -1,6 +1,5 @@
-import { readOffer } from "./account-offer.js";
 import type { AccountOfferFacts } from "@still/shared-types";
-import { isVerifiedAccessProof, isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+import { readOffer, isVerifiedAccessProof, isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 
 export type AccountAccessResult = {
@@ -185,3 +184,7 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
     },
   };
 }
+
+// Trial requests share the reconcile transport's account and route checks. Importing
+// them through this module keeps the paid-only adapter out of earlier workers.
+export { isAccessUUID, backendRoutes, backendRouteEnvironmentMatches };

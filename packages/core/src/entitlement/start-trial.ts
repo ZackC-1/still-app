@@ -1,8 +1,8 @@
 import type { AnalyticsClient, AnalyticsObservation } from "../analytics/client.js";
 import type { AnalyticsEventProps, AnalyticsWhere } from "../analytics/events.js";
-import { backendRouteEnvironmentMatches, backendRoutes, type BackendRouteProfile } from "../sync/backend-route-profile.js";
-import { isAccessUUID, type AccessTrust } from "./access-proof.js";
-import { verifyAccountAccessResponse, type InstallTrial } from "./account-access-transport.js";
+import type { BackendRouteProfile } from "../sync/backend-route-profile.js";
+import type { AccessTrust } from "./access-proof.js";
+import { isAccessUUID, backendRouteEnvironmentMatches, backendRoutes, verifyAccountAccessResponse, type InstallTrial } from "./account-access-transport.js";
 export type { VerifiedTrial } from "./account-access-transport.js";
 
 type TrialFailure = AnalyticsEventProps<"trial_start_failed">["reason"];
