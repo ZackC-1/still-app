@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { BrowserContext, Page } from "@playwright/test";
 import { test, expect } from "./_extension.js";
 
@@ -7,8 +12,13 @@ test.use({ settingsProfile: "modern" });
 
 const email = "trial@still.test";
 
-async function trialBackend(context: BrowserContext) {
-  const user = { id: "00000000-0000-4000-8000-0000000000a1", email, aud: "authenticated", role: "authenticated",
+const vectors = JSON.parse(readFileSync(new URL("../access-proof/vectors.json", import.meta.url), "utf8")) as {
+  account: string; verifiedAt: number; publicKeyHex: string; vectors: { name: string; envelope: string }[];
+};
+const grantPath = "/functions/v1/qa-sandbox-start-trial";
+
+async function trialBackend(context: BrowserContext, grant?: "matching" | "other-account") {
+  const user = { id: grant === "matching" ? vectors.account : "00000000-0000-4000-8000-0000000000a1", email, aud: "authenticated", role: "authenticated",
     app_metadata: {}, user_metadata: {}, created_at: "2026-01-01T00:00:00Z" };
   const now = Math.floor(Date.now() / 1000);
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -29,9 +39,16 @@ async function trialBackend(context: BrowserContext) {
       access_token: token, token_type: "bearer", expires_in: 3600, expires_at: now + 3600, refresh_token: "test-refresh", user,
     } });
     if (url.pathname === "/auth/v1/user") return route.fulfill({ json: user });
+    if (grant && url.pathname === grantPath && request.method() === "POST") {
+      return route.fulfill({ json: { started: true, access: {
+        schema: 2, environment: "sandbox", status: "verified", issuer_time: vectors.verifiedAt, revocations: [],
+        proofs: [vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope],
+        offer: { trial: "running", subscription: null, apple_backup_trial_enabled: false },
+      } } });
+    }
     return route.fulfill({ status: 503, json: { error: "unavailable" } });
   });
-  return { token, requests };
+  return { token, requests, startPath: grant ? grantPath : "/functions/v1/start-trial" };
 }
 
 async function requestTrial(page: Page, backend: Awaited<ReturnType<typeof trialBackend>>) {
@@ -42,9 +59,9 @@ async function requestTrial(page: Page, backend: Awaited<ReturnType<typeof trial
   await dialog.getByRole("button", { name: "Send code" }).click();
   await dialog.getByLabel("6‑digit code").fill("123456");
   expect(backend.requests).toContain("/auth/v1/otp");
-  expect(backend.requests).not.toContain("/functions/v1/start-trial");
+  expect(backend.requests).not.toContain(backend.startPath);
   const start = context.waitForEvent("request", request => request.method() === "POST" &&
-    request.url() === "https://still-audit.invalid/functions/v1/start-trial");
+    request.url() === `https://still-audit.invalid${backend.startPath}`);
   await dialog.getByRole("button", { name: "Verify code" }).click();
   return start;
 }
@@ -169,4 +186,89 @@ test("turning usage sharing off stops trial measurement while sign-in still work
     };
   }));
   expect(queued).toBe(0);
+});
+
+// The ordinary modern build has no trusted test keys. Build a disposable browser fixture
+// with only the signed vector's public sandbox key. The verifier and clock remain real.
+const grantTest = test.extend({
+  // eslint-disable-next-line no-empty-pattern -- Playwright requires fixture destructuring.
+  chromiumCopy: [async ({}, use) => {
+    const dir = mkdtempSync(join(tmpdir(), "still-signed-trial-"));
+    const output = join(dir, "chrome");
+    try {
+      const builder = fileURLToPath(new URL("../../scripts/qa/paid-tier-extension.mjs", import.meta.url));
+      execFileSync(process.execPath, [builder, "--worker", "chrome", output], { cwd: dir, env: {
+        PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "production",
+        VITE_SUPABASE_URL: "https://still-audit.invalid", VITE_SUPABASE_ANON_KEY: "public-audit-placeholder",
+        VITE_MODERN_SETTINGS_SYNC_ENABLED: "true", VITE_BACKEND_ROUTE_PROFILE: "shared-hosted-sandbox",
+        VITE_ACCESS_ENVIRONMENT: "sandbox", VITE_ACCESS_PUBLIC_KEYS: JSON.stringify([{
+          kid: "synthetic-access", publicKeyHex: vectors.publicKeyHex, environment: "sandbox", purpose: "access",
+        }]),
+      } });
+      await use(output);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }, { scope: "worker", timeout: 120_000 }],
+});
+
+grantTest("a signed trial unlocks Pro after sign-in and survives reopening without a second grant", async ({ context, extensionId }) => {
+  const backend = await trialBackend(context, "matching");
+  const welcome = await context.newPage();
+  // This immutable, signed vector has historical dates. Align the pages’ date labels
+  // with its issuer. The service worker still verifies the envelope and paid clock.
+  await welcome.clock.setFixedTime(vectors.verifiedAt + 1000);
+  await welcome.goto(`chrome-extension://${extensionId}/first-run.html`);
+  const request = await requestTrial(welcome, backend);
+  expect(request.headers().authorization).toBe(`Bearer ${backend.token}`);
+  expect(request.postDataJSON()).toMatchObject({ access_schema: 2, surface: "chrome_desktop" });
+  expect((await request.response())?.status()).toBe(200);
+  await expect(welcome.getByText(/12 days left/)).toBeVisible();
+  const observe = (page: Page) => page.evaluate(() => chrome.runtime.sendMessage({ kind: "observeBenefits" }));
+  const active = { ok: true, snapshot: { term: "trial", offer: { trial: "running" },
+    endsAt: vectors.verifiedAt + 12 * 86_400_000, states: { "youtube.comments": "purchased" } } };
+  await expect.poll(() => observe(welcome)).toMatchObject(active);
+  await welcome.close();
+  // Reconciliation is still unavailable. Another grant cannot be used to restore the trial.
+  const reopened = await context.newPage();
+  await reopened.goto(`chrome-extension://${extensionId}/first-run.html`);
+  await expect(reopened.getByText(/12 days left/)).toBeVisible();
+  await expect(reopened.getByRole("button", { name: "Try Still Pro free" })).toHaveCount(0);
+  await reopened.close();
+  const settings = await context.newPage();
+  await settings.goto(`chrome-extension://${extensionId}/options.html`);
+  await expect.poll(() => observe(settings)).toMatchObject(active);
+  const youtube = settings.getByRole("button", { name: /^YouTube Blocker/ });
+  if ((await youtube.getAttribute("aria-expanded")) !== "true") await youtube.click();
+  await expect(settings.getByRole("switch", { name: "Comments", exact: true })).toBeEnabled();
+  await expect(settings.getByRole("button", { name: "Try Still Pro free" })).toHaveCount(0);
+  await expect(settings.getByText(/12 days left/)).toBeVisible();
+  await expect(settings.getByText("Still Pro Purchased")).toHaveCount(0);
+  expect(backend.requests.filter(path => path === grantPath)).toHaveLength(1);
+  expect(backend.requests.some(path => path.includes("checkout"))).toBe(false);
+});
+
+grantTest("a valid signed trial for another account does not unlock Pro", async ({ context, extensionId }) => {
+  const backend = await trialBackend(context, "other-account");
+  const page = await context.newPage();
+  await page.clock.setFixedTime(vectors.verifiedAt + 1000);
+  await page.goto(`chrome-extension://${extensionId}/first-run.html`);
+  // Observe completion of the real worker request before checking the negative result.
+  await page.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = ((message: { action?: string }) => {
+      const result = send(message);
+      if (message.action === "startTrial")
+        void result.then(reply => { document.documentElement.dataset.trialStatus = reply.status; });
+      return result;
+    }) as typeof chrome.runtime.sendMessage;
+  });
+  const request = await requestTrial(page, backend);
+  expect((await request.response())?.status()).toBe(200);
+  await expect(page.locator("html")).toHaveAttribute("data-trial-status", "failed");
+  const result = await page.evaluate(() => chrome.runtime.sendMessage({ kind: "observeBenefits" }));
+  expect(result.ok).toBe(true);
+  expect(result.snapshot.states["youtube.comments"]).not.toBe("purchased");
+  expect(result.snapshot.term).not.toBe("trial");
+  await expect(page.getByText(/12 days left/)).toHaveCount(0);
 });
