@@ -354,8 +354,8 @@ describe("controlled D18 purchase view", () => {
 });
 
 describe("D18 screen layout", () => {
-  // The view keeps its own scoped `.ob*` copy (Svelte-scoped specificity, no global leak), so it
-  // must stay value-for-value identical to the shared D12 layout sheet it was copied from.
+  // The purchase screen scopes its copy of the D12 layout. The service sentence and bold
+  // phrases belong only to onboarding. Every other selector, wrapper and declaration must match.
   const clean = (text: string) => text.trim().replace(/\s+/g, " ");
   /** Last key segment is the selector; earlier segments are enclosing at-rule preludes. */
   const selectorOf = (key: string) => key.split(" { ").at(-1)!;
@@ -414,6 +414,10 @@ describe("D18 screen layout", () => {
       view.slice(view.indexOf("<style>") + 7, view.indexOf("</style>")),
     );
     const shared = sharedLayout(read("./apple-onboarding-layout.css"));
+    const markup = view.slice(0, view.indexOf("<style>"));
+    expect(markup).not.toMatch(/\bob-service\b|<strong\b/);
+    shared.delete(".ob-service");
+    shared.delete(".ob-main strong");
     expect(shared.size).toBeGreaterThan(0);
     expect(scoped).toEqual(shared);
   });
