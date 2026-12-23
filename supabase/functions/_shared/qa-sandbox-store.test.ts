@@ -273,3 +273,20 @@ Deno.test("QA Apple link and account confirmation report a not-admitted account 
   const fault = raised("Apple retry changed", "P0001");
   assertEquals(await assertRejects(() => new QaSandboxAppleAccessStore(mockSql([], fault).sql).commit(TX, TOKEN, link)), fault);
 });
+
+Deno.test("trial and account reads route only to fixed sandbox RPCs, preserving PT409 refusals", async () => {
+  const result = { holder: HOLDER, environment: "sandbox", issuer_time: 2000, trial: "running",
+    rights: [{ ...ACCOUNT, term: "trial", expires_at: 6000, provider_source: "still",
+      provider_product: "still_pro_v3", auto_renew: null, billing_retry: null }] } as const;
+  for (const [method, rpc] of [["readAccountRights", "qa_sandbox_read_account_rights"],
+    ["startAccountTrial", "qa_sandbox_start_account_trial"]] as const) {
+    const db = mockSql([{ result }]);
+    const store = new QaSandboxAccessRightStore(db.sql);
+    assertEquals(await store[method](HOLDER, "sandbox"), result);
+    await assertRejects(() => store[method](HOLDER, "production"));
+    call(db, rpc, [HOLDER]);
+  }
+  const conflict = Object.assign(new Error("already used"), { code: "PT409" });
+  const writer = new QaSandboxAccessRightStore(mockSql([], conflict).sql);
+  assertEquals(await assertRejects(() => writer.startAccountTrial(HOLDER,"sandbox")), conflict);
+});

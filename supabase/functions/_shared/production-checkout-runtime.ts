@@ -154,7 +154,7 @@ export async function readProductionCheckoutRuntime(read: (name: string) => stri
     // Stopped sales blocks new SQL admission, not fulfilment of already-paid purchases.
     // Confirmed Auth, canonical provider evidence and SQL observations still fence every proof.
     canGrant: () => Promise.resolve(true),admissionError: "sales_unavailable",
-    access: { signer: apple.access.signer,rights: new PgAccessRightStore(sql),
+    access: { signer: apple.access.signer,trialEnabled: read("TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("APPLE_BACKUP_TRIAL_ENABLED") === "true",rights: new PgAccessRightStore(sql),
       provider: new HttpRevenueCatAccessClient(config.revenueCatSecret,config.project,config.mappings,"production"),
       apple: new VerifiedAppleAccountRefresher(appleStore,apple.access.verifier) } };
 }

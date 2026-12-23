@@ -97,3 +97,25 @@ Deno.test("Apple local proof and binding carry the same right revision clock and
   }
   await assertRejects(() => signer.sign(RIGHT, "paid_apple_local"), Error, "Invalid access right");
 });
+
+Deno.test("schema 2 domain separates signed terms and caps only non-renewing, retrying or trial rights", async () => {
+  const signer = (await createAccessSigner(CONFIG))!;
+  const key = await crypto.subtle.importKey("raw", hex(PUBLIC), "Ed25519", false, ["verify"]);
+  const decode = (text: string) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+  const end = RIGHT.verified_at + 10000;
+  const base = { ...RIGHT, provider_source: "revenuecat" as const, provider_product: "still_pro_monthly" as const,
+    term: "subscription" as const, expires_at: end, auto_renew: true, billing_retry: false };
+  for (const row of [base, { ...base, auto_renew: false }, { ...base, billing_retry: true },
+    { ...base, provider_source: "still" as const, provider_product: "still_pro_v3" as const, term: "trial" as const, auto_renew: null, billing_retry: null }]) {
+    const envelope = JSON.parse(await signer.signV2!(row));
+    const payload = new TextDecoder().decode(decode(envelope.payload));
+    const claims = JSON.parse(payload);
+    assertEquals([claims.schema, claims.term, claims.kind, claims.verified_at, claims.expires_at],
+      [2, row.term, row.term + "_account", RIGHT.verified_at, row.auto_renew && !row.billing_retry ? RIGHT.verified_at + PAID_ACCESS_WINDOW_MS : end]);
+    for (const version of [1, 2]) {
+      assertEquals(await crypto.subtle.verify("Ed25519", key, decode(envelope.signature),
+        new TextEncoder().encode(`still-access-proof-v${version}\n${payload}`)), version === 2);
+    }
+    await assertRejects(() => signer.sign(row));
+  }
+});

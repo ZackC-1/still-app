@@ -27,6 +27,7 @@ export interface ManagedCheckoutProcessingDeps {
   readonly operations: PurchaseOperationStore;
   readonly billing: ManagedCheckoutBilling;
   readonly access?: ScopedReconcileAccess;
+  readonly accessSchema?: 1 | 2;
 }
 
 /** The provider binding of an operation, with the Price recorded on it (null when none was recorded). */
@@ -135,7 +136,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
     // Begin before the current provider lookup. Keep canonical negative processing reachable
     // after membership disablement; positive commits and confirmation remain SQL fenced.
     const token = await deps.access?.rights.begin(current.holder,deps.environment) ?? null;
-    const response = await reconcileScopedAccess(current.holder,deps.access,token,{},accessFence);
+    const response = await reconcileScopedAccess(current.holder,deps.access,token,{},accessFence,deps.accessSchema,"lifetime");
     const result = await response.json();
     // This is ACCOUNT access observed after this import ACK, not an invented correlation
     // from a Stripe Session to a particular RevenueCat purchase/right identity.

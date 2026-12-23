@@ -290,7 +290,7 @@ Deno.test("unsupported schemas and client-selected access fields are rejected be
     { access_schema: 1, holder: B },
     { access_schema: 1, environment: "production" },
     { access_schema: 1, product: "still_pro_v3" },
-    { access_schema: 2 },
+    { access_schema: 2, holder: B },
     { access_schema: 3 },
   ]) {
     const res = await handleReconcile(req(jwt, body), { jwtSecret: SECRET, expected: EXPECTED, store, rc: mockRc({ [A]: activeSub }), limiter: allowAll, access });
@@ -509,4 +509,81 @@ Deno.test("production scoped route: RevenueCat customer-missing 404 is verified-
     // The final account fence still gates the absence answer.
     assertEquals((await run(missing, { none: true, finalFence: false })).data.access.status, "unavailable");
   } finally { globalThis.fetch = realFetch; }
+});
+
+const trialRight = {
+  right: "55555555-5555-4555-8555-555555555555", holder: A, verified_at: 1000, revision: 0,
+  term: "trial" as const, provider_source: "still" as const, provider_product: "still_pro_v3" as const,
+  expires_at: 11000, billing_retry: null, auto_renew: null,
+};
+
+Deno.test("schema 2 signs the current union when both providers are down without clearing legacy access", async () => {
+  const { access } = scopedAccess({ none: true, providerUnavailable: true });
+  const { store, writes } = mockStore();
+  const snapshot = { holder: A, environment: "sandbox" as const, issuer_time: 2000, trial: "running" as const, rights: [trialRight] };
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const res = await handleReconcile(req(jwt, { access_schema: 2 }), {
+    jwtSecret: SECRET, expected: EXPECTED, store, rc: { getSubscriber: () => Promise.reject(new Error("offline")) },
+    limiter: allowAll, access: { ...access, trialEnabled: true, apple: { refresh: () => Promise.reject(new Error("offline")) },
+      rights: { ...access.rights, readAccountRights: () => Promise.resolve(snapshot) },
+      signer: { ...access.signer, signV2: (r) => Promise.resolve(r.term + ":" + r.verified_at) } },
+  });
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.access.offer.apple_backup_trial_enabled, false);
+  assertEquals([body.access.status, body.access.proofs, body.access.offer.trial], ["verified", ["trial:1000"], "running"]);
+  assertEquals(writes, []);
+});
+
+Deno.test("schema 2 returns used or unavailable after a trial, and releases no proof across a changed final read", async () => {
+  const { access } = scopedAccess({ none: true });
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const [enabled, changes] of [[true,false], [false,false], [true,true]] as const) {
+    let reads = 0;
+    const res = await handleReconcile(req(jwt, { access_schema: 2 }), { jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store,
+      rc: mockRc({}), limiter: allowAll, access: { ...access, trialEnabled: enabled, appleBackupTrialEnabled: true, rights: { ...access.rights,
+        readAccountRights: () => {
+          const running = changes && ++reads === 1;
+          return Promise.resolve({ holder: A, environment: "sandbox", issuer_time: 2000, trial: running ? "running" : "used", rights: running ? [trialRight] : [] });
+        } }, signer: { ...access.signer, signV2: () => Promise.resolve("trial") } } });
+    const { access: result } = await res.json();
+    if (!changes) assertEquals(result.offer.apple_backup_trial_enabled, enabled);
+    if (changes) assertEquals(result, { status: "unavailable" });
+    else assertEquals([result.status, result.proofs, result.offer.trial], ["none", [], enabled ? "used" : "unavailable"]);
+  }
+});
+
+Deno.test("schema 1 never sees a trial, schema 2 omits expired subscriptions and preserves the lifetime clock", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const lifetime = { ...trialRight, term: "lifetime" as const, provider_source: "apple" as const, expires_at: null };
+  const expired = { ...trialRight, right: B, term: "subscription" as const, expires_at: 1500,
+    provider_source: "revenuecat" as const, provider_product: "still_pro_yearly" as const, auto_renew: false, billing_retry: false };
+  for (const schema of [1,2]) {
+    const { access } = scopedAccess({ none: true });
+    const res = await handleReconcile(req(jwt, { access_schema: schema }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, trialEnabled: true, signer: { ...access.signer, signV2: r => Promise.resolve(r.term + ":" + r.verified_at) },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: 2000, trial: schema === 1 ? "running" : "used", rights: schema === 1 ? [trialRight] : [lifetime, expired] }) } },
+    });
+    const result = (await res.json()).access;
+    if (schema === 1) assertEquals([result.status, result.proofs, result.offer], ["none", [], undefined]);
+    else assertEquals([result.status, result.proofs, result.offer.subscription], ["verified", ["lifetime:1000"], null]);
+  }
+});
+
+Deno.test("an outage never extends a subscription verification window or establishes eligibility", async () => {
+  const { access } = scopedAccess({ none: true, providerUnavailable: true });
+  const expiredWindow = { ...trialRight, term: "subscription" as const, expires_at: 4_000_000_000,
+    provider_source: "revenuecat" as const, provider_product: "still_pro_yearly" as const, auto_renew: true, billing_retry: false };
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const rows of [[expiredWindow], []]) {
+    const res = await handleReconcile(req(jwt, { access_schema: 2 }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, trialEnabled: true, signer: { ...access.signer, signV2: () => Promise.resolve("must-not-issue") },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: 3_000_000_000, trial: rows.length ? "used" : "never", rights: rows }) } },
+    });
+    assertEquals((await res.json()).access, { status: "unavailable" });
+  }
 });

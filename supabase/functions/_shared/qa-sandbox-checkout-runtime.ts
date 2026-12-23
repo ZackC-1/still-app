@@ -76,7 +76,7 @@ export async function readQaSandboxCheckoutRuntime(read: (name: string) => strin
   if (!config) return null;
   const sql = createSql(config.apple.writerDbUrl);
   const provider = new HttpRevenueCatAccessClient(config.revenueCatSecret, config.project, config.mappings);
-  const runtime = await createQaSandboxRuntime(config.apple, { sql, provider });
+  const runtime = await createQaSandboxRuntime(config.apple, { sql, provider, trialEnabled: read("STILL_QA_SANDBOX_TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED") === "true" });
   return { ...runtime.reconcile, configurationHash: config.configurationHash,
     operations: new PgQaPurchaseOperationStore(sql), billing: new QaSandboxManagedCheckout(config.billing) };
 }

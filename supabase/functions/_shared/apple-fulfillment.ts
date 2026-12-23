@@ -59,7 +59,7 @@ async function limited(req: Request, deps: AppleFulfillmentDeps, holder?: string
   }
   return null;
 }
-async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link: AppleAccessLink | undefined, fence: AccountFence, review = false): Promise<Response> {
+async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link: AppleAccessLink | undefined, fence: AccountFence, review = false, schema: 1 | 2 = 1): Promise<Response> {
   const access = review ? deps.reviewAccess : deps.access;
   if (!access || !access.signer.signAppleBinding) return unavailable();
   if (review && (link || access.signer.environment !== "production")) return unavailable();
@@ -87,19 +87,26 @@ async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link
   if (right.holder !== (link?.holder ?? right.right) || result.issuer_time !== right.verified_at ||
     (link && result.status === "verified") || (!link && result.status !== "verified")) return unavailable();
   const local = { ...right, holder: right.right };
-  const localProof = await access.signer.sign(local, "paid_apple_local");
+  // This path verifies lifetime only. A subscription requires a separate canonical period.
+  if (current.productId !== "still_pro_v3" || ("term" in right && right.term !== "lifetime")) return unavailable();
+  const lifetime = { term: "lifetime", provider_source: "apple", provider_product: current.productId,
+    expires_at: null, auto_renew: null, billing_retry: null } as const;
+  const localProof = schema === 2 ? await access.signer.signV2?.({ ...local, ...lifetime }, "apple_local")
+    : await access.signer.sign(local, "paid_apple_local");
+  if (!localProof) return unavailable();
   const nativeBinding = await access.signer.signAppleBinding({
     ...(review ? { schema: 2 as const, transactionEnvironment: "sandbox" as const } : { schema: 1 as const }),
     environment: access.signer.environment,
     appBundleId: tx.bundleId, productId: tx.productId, originalTransactionId: tx.originalTransactionId,
     right: right.right, ownershipRevision: right.revision, verifiedAt: right.verified_at,
     expiresAt: right.verified_at + PAID_ACCESS_WINDOW_MS });
-  const accountProof = link ? await access.signer.sign(right) : null;
+  const accountProof = link ? schema === 2 ? await access.signer.signV2?.({ ...right, ...lifetime }) : await access.signer.sign(right) : null;
+  if (link && !accountProof) return unavailable();
   // Signing is async: live account authority may disappear before the final SQL fence.
   if (!await fence.confirm() || !await access.store.confirm(current, token, right) || !fence.current()) return jsonResponse(200, { status: "stale" });
-  if (link) return jsonResponse(200, { status: result.status, ownershipRevision: right.revision,
+  if (link) return jsonResponse(200, { ...(schema === 2 ? { schema } : {}), status: result.status, ownershipRevision: right.revision,
     issuerTime: result.issuer_time, localProof, accountProof, nativeBinding });
-  return jsonResponse(200, { schema: 1, status: "verified", proofs: [localProof],
+  return jsonResponse(200, { schema, status: "verified", proofs: [localProof],
     issuerTime: result.issuer_time, localRight: right.right, nativeBinding });
 }
 
@@ -109,7 +116,8 @@ export async function handleVerifyAppleAccess(req: Request, deps: AppleFulfillme
   try {
     const limit = await limited(req, deps); if (limit) return limit;
     const body = await readBody(req);
-    if (!object(body) || Object.keys(body).sort().join(",") !== "schema,transaction" ||
+    if (!object(body) || Object.keys(body).filter(k => k !== "access_schema").sort().join(",") !== "schema,transaction" ||
+      (body.access_schema !== undefined && body.access_schema !== 1 && body.access_schema !== 2) ||
       body.schema !== 1 || !isAppleEvidence(body.transaction)) return invalid();
     // Untrusted hint selects one verifier, never grants authority. That verifier must authenticate
     // Apple's signature, bundle/product, environment and canonical current transaction in full.
@@ -120,7 +128,7 @@ export async function handleVerifyAppleAccess(req: Request, deps: AppleFulfillme
       sandboxHint = JSON.parse(atob(payload.replaceAll("-", "+").replaceAll("_", "/"))).environment === "Sandbox";
     } catch { /* The normal verifier returns unavailable for malformed evidence. */ }
     const review = deps.access?.signer.environment === "production" && sandboxHint;
-    return await fulfill(body.transaction, deps, undefined, refusingFence, review);
+    return await fulfill(body.transaction, deps, undefined, refusingFence, review, body.access_schema);
   } catch { return unavailable(); }
 }
 
@@ -144,10 +152,11 @@ export function handleLinkAppleAccess(req: Request, deps: AppleFulfillmentDeps):
 async function linkAppleAccess(req: Request, deps: AppleFulfillmentDeps, holder: string): Promise<Response> {
   const limit = await limited(req, deps, holder); if (limit) return limit;
   const body = await readBody(req);
-  const keys = object(body) ? Object.keys(body).sort().join(",") : "";
+  const keys = object(body) ? Object.keys(body).filter(k => k !== "access_schema").sort().join(",") : "";
   const first = "evidence,expectedOwnershipRevision,intendedAccountId,operationId";
   const transfer = "evidence,expectedOwnershipRevision,intendedAccountId,operationId,sourceAccountId,sourceAuthority";
-  if (!object(body) || (keys !== first && keys !== transfer) || body.intendedAccountId !== holder ||
+  if (!object(body) || (body.access_schema !== undefined && body.access_schema !== 1 && body.access_schema !== 2) ||
+    (keys !== first && keys !== transfer) || body.intendedAccountId !== holder ||
     (typeof body.operationId !== "string" || !isUuid(body.operationId)) || !safe(body.expectedOwnershipRevision) || body.expectedOwnershipRevision >= Number.MAX_SAFE_INTEGER ||
     !isAppleEvidence(body.evidence)) return invalid();
   const bearer = req.headers.get("Authorization")!.slice(7);
@@ -162,9 +171,9 @@ async function linkAppleAccess(req: Request, deps: AppleFulfillmentDeps, holder:
     const source = body.sourceAccountId, sourceToken = body.sourceAuthority;
     const sourceFence = accountFence(deps, { token: sourceToken, holder: source });
     if (!await sourceFence.confirm()) return jsonResponse(403, { error: "source_authority_required" });
-    return await fulfill(body.evidence, deps, { ...link, sourceHolder: source }, pairedFence(holderFence, sourceFence));
+    return await fulfill(body.evidence, deps, { ...link, sourceHolder: source }, pairedFence(holderFence, sourceFence), false, body.access_schema);
   }
-  return await fulfill(body.evidence, deps, link, holderFence);
+  return await fulfill(body.evidence, deps, link, holderFence, false, body.access_schema);
 }
 
 /** Live project Auth read: bans/deletion/anonymous or unconfirmed accounts cannot link rights. */

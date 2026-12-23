@@ -1,3 +1,4 @@
+import { accountRightsSnapshot, proofDeadline, signedAccountRights } from "../_shared/account-rights.ts";
 import { type AccountFence, type AuthDeps, tokenOnlyFence, withAuthenticatedUser } from "../_shared/auth.ts";
 import { enforceRateLimit, type RateLimiter, type RateLimitPolicy } from "../_shared/rate-limit.ts";
 import { type RevenueCatClient, stillProActive } from "../_shared/revenuecat.ts";
@@ -29,24 +30,29 @@ export function handleReconcile(req: Request, deps: ReconcileDeps): Promise<Resp
     const request = await accessRequest(req);
     if (request === "invalid") return jsonResponse(400, { error: "invalid_access_request" });
     // Begin before canonical lookup, so a later request/refund/transfer wins delayed completions.
-    const access = request === "scoped" ? deps.access : undefined;
+    const access = request === "legacy" ? undefined : deps.access;
     let token: string | null = null;
     if (access) {
       try { token = await access.rights.begin(userId, access.signer.environment); }
       catch { /* Free sync and legacy reconciliation do not depend on scoped storage readiness. */ }
     }
     // The subject is the verified token's sub. Any user_id in the request body is ignored.
-    const subscriber = await deps.rc.getSubscriber(userId);
+    const subscriber = await deps.rc.getSubscriber(userId).catch(error => {
+      if (request !== 2) throw error;
+      return undefined;
+    });
+    // A provider outage cannot erase the legacy projection or suppress a server-owned trial.
+    if (subscriber === undefined) return reconcileScopedAccess(userId, access, token, {}, tokenOnlyFence, 2);
     const active = stillProActive(subscriber);
     await deps.store.setEntitlement(userId, active, "reconcile", subscriber?.original_app_user_id ?? null);
 
     if (request === "legacy") return jsonResponse(200, { still_sync: active });
-    return reconcileScopedAccess(userId, access, token, { still_sync: active }, tokenOnlyFence);
+    return reconcileScopedAccess(userId, access, token, { still_sync: active }, tokenOnlyFence, request);
   });
 }
 
 /** Completed legacy bodies remain ignored. Incomplete/errored input never falls through. */
-export async function accessRequest(req: Request): Promise<"legacy" | "scoped" | "invalid"> {
+export async function accessRequest(req: Request): Promise<"legacy" | 1 | 2 | "invalid"> {
   const reader = req.body?.getReader();
   if (!reader) return "legacy";
   const chunks: Uint8Array[] = [];
@@ -70,7 +76,8 @@ export async function accessRequest(req: Request): Promise<"legacy" | "scoped" |
     let body: unknown;
     try { body = JSON.parse(text); } catch { return "legacy"; }
     if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(body, "access_schema")) return "legacy";
-    return (body as { access_schema: unknown }).access_schema === 1 && Object.keys(body).length === 1 ? "scoped" : "invalid";
+    const schema = (body as { access_schema: unknown }).access_schema;
+    return (schema === 1 || schema === 2) && Object.keys(body).length === 1 ? schema : "invalid";
   } catch { return "invalid"; }
   finally { clearTimeout(bodyTimer); reader.releaseLock(); }
 }
@@ -80,11 +87,14 @@ export interface ScopedReconcileAccess {
   readonly rights: AccessRightStore;
   readonly provider: RevenueCatAccessClient;
   readonly apple?: AppleAccountAccessRefresher;
+  readonly trialEnabled?: boolean;
+  readonly appleBackupTrialEnabled?: boolean;
 }
 
 /** Shared current-right engine. QA callers supply no legacy store/subscriber and add live gates. */
 export async function reconcileScopedAccess(userId: string, access: ScopedReconcileAccess | undefined,
-  token: string | null, response: { readonly still_sync?: boolean }, fence: AccountFence): Promise<Response> {
+  token: string | null, response: { readonly still_sync?: boolean }, fence: AccountFence, schema: 1 | 2 = 1,
+  checkoutTerm?: "lifetime" | "subscription"): Promise<Response> {
   const authorized = async () => { try { return await fence.confirm() && fence.current(); } catch { return false; } };
   const unavailable = async () => {
     if (!await authorized()) return jsonResponse(200, { ...response, access: { status: "unavailable" } });
@@ -112,7 +122,7 @@ export async function reconcileScopedAccess(userId: string, access: ScopedReconc
     // An RC refresh cannot renew Apple rows. Only the canonical Apple API can advance that clock.
     const appleReady = typeof apple === "boolean" ? apple : apple.ready;
     const freshApple = typeof apple === "boolean" ? [] : apple.rights;
-    if (!appleReady && !freshApple.length && provider.status !== "verified") return unavailable();
+    if (schema === 1 && !appleReady && !freshApple.length && provider.status !== "verified") return unavailable();
     let granting = true;
     try { granting = await fence.grant(); } catch { granting = false; }
     const observations = provider.status === "verified" ? provider.rights.filter(right => granting || right.state === "revoked") : [];
@@ -123,8 +133,28 @@ export async function reconcileScopedAccess(userId: string, access: ScopedReconc
     // Sign only independently current rows. RC failure/404 must not block an explicit Apple
     // association or reissue unrelated historical RC rows with their old/expired deadline.
     if (!granting) return unavailable();
+    if (schema === 2) {
+      const environment = access.signer.environment;
+      const read = access.rights.readAccountRights?.bind(access.rights);
+      if (!read) return unavailable();
+      const snapshot = accountRightsSnapshot(await read(userId, environment), userId, environment);
+      const { proofs, offer } = await signedAccountRights(snapshot, access.signer, access.trialEnabled === true, checkoutTerm, access.appleBackupTrialEnabled === true);
+      // A provider outage cannot establish absence. An expired offline window cannot renew itself.
+      if (!proofs.length && (snapshot.rights.some(r => !checkoutTerm || r.term === checkoutTerm) || result.rights.length || !appleReady ||
+          provider.status !== "verified" || provider.complete === false)) return unavailable();
+      if (!await authorized() || !await access.rights.confirm(userId, environment, token)) return unavailable();
+      // The schema-1 observation fence only covers lifetime rows. Re-read dated rows after signing
+      // to reject account deletion, expiry, transfer and superseding renewal/refund observations.
+      const final = accountRightsSnapshot(await read(userId, environment), userId, environment);
+      if (final.issuer_time < snapshot.issuer_time || final.trial !== snapshot.trial ||
+          JSON.stringify(final.rights) !== JSON.stringify(snapshot.rights) ||
+          snapshot.rights.some(r => proofDeadline(r) > snapshot.issuer_time && proofDeadline(r) <= final.issuer_time) ||
+          !fence.current()) return unavailable();
+      return jsonResponse(200, { ...response, access: { schema, status: result.status === "conflict" ? "conflict" :
+        proofs.length ? "verified" : "none", environment, proofs, revocations: result.revocations, issuer_time: final.issuer_time, offer } });
+    }
     const current = [...(provider.status === "verified" ? result.observed_rights ?? [] : []), ...freshApple].filter(right =>
-      right.holder === userId && result.rights.some(stored => stored.right === right.right && stored.holder === userId &&
+      (!("term" in right) || right.term === "lifetime") && right.holder === userId && result.rights.some(stored => stored.right === right.right && stored.holder === userId &&
         stored.revision === right.revision && stored.verified_at === right.verified_at));
     const rightIds = new Set<string>();
     const signable = current.filter(right => { if (rightIds.has(right.right)) return false; rightIds.add(right.right); return true; });

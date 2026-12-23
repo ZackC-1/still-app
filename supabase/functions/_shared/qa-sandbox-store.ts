@@ -1,3 +1,4 @@
+import { accountRightsSnapshot } from "./account-rights.ts";
 import type postgres from "postgres";
 import type { AccessEnvironment } from "@still/shared-types";
 import {
@@ -112,6 +113,18 @@ export class QaSandboxAppleAccessStore implements AppleAccountAccessStore {
 /** Membership is enforced atomically in SQL; disabled subjects may still commit known negatives. */
 export class QaSandboxAccessRightStore implements AccessRightStore {
   constructor(private readonly sql: Sql) {}
+  async readAccountRights(holder: string, environment: AccessEnvironment) {
+    scope(environment, holder);
+    const rows = await this.sql<{ result: unknown }[]>`select public.qa_sandbox_read_account_rights(${holder}::uuid) as result`;
+    if (rows.length !== 1) throw new Error("Account rights unavailable");
+    return accountRightsSnapshot(rows[0]?.result, holder, environment);
+  }
+  async startAccountTrial(holder: string, environment: AccessEnvironment) {
+    scope(environment, holder);
+    const rows = await this.sql<{ result: unknown }[]>`select public.qa_sandbox_start_account_trial(${holder}::uuid) as result`;
+    if (rows.length !== 1) throw new Error("Account rights unavailable");
+    return accountRightsSnapshot(rows[0]?.result, holder, environment);
+  }
   async begin(holder: string, environment: AccessEnvironment): Promise<string> {
     scope(environment, holder);
     const rows = await this.sql<{ token: unknown }[]>`select public.qa_sandbox_begin_access_observation(${holder}::uuid) as token`;

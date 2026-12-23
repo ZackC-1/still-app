@@ -42,7 +42,7 @@ const appleVerifier = createAppleAccessVerifier({ environment: signer?.environme
 const apple = signer ? new VerifiedAppleAccountRefresher(new PgAppleAccessStore(sql, signer.environment),
   appleVerifier ?? { authenticate: () => Promise.resolve(null), refresh: () => Promise.resolve(null) }) : undefined;
 const access = signer && products && project && accessSecret ? {
-  signer, apple, rights: new PgAccessRightStore(sql), provider: new HttpRevenueCatAccessClient(accessSecret, project, products,"production"),
+  signer, apple, trialEnabled: Deno.env.get("TRIAL_ENABLED") === "true", appleBackupTrialEnabled: Deno.env.get("APPLE_BACKUP_TRIAL_ENABLED") === "true", rights: new PgAccessRightStore(sql), provider: new HttpRevenueCatAccessClient(accessSecret, project, products,"production"),
 } : undefined;
 
 Deno.serve((req) => handleReconcile(req, { jwtSecret, jwksUrl, expected, store, rc, limiter, access }));

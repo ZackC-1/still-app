@@ -18,7 +18,7 @@ export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedChecko
 const CHECKOUT_RATE = { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 };
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
-async function body(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
+async function body(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ schema: 1 | 2; operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
   const reader = req.body?.getReader();
   if (!reader) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -39,7 +39,7 @@ async function body(req: Request, complete: boolean, environment: CheckoutEnviro
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.byteLength; }
     const value: unknown = JSON.parse(new TextDecoder("utf-8",{ fatal: true }).decode(bytes));
-    if (!object(value) || value.access_schema !== 1 || Object.keys(value).some(key => !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
+    if (!object(value) || (value.access_schema !== 1 && value.access_schema !== 2) || Object.keys(value).some(key => !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
       (complete && !Object.hasOwn(value,"operation_id")) ||
       (Object.hasOwn(value,"operation_id") && (typeof value.operation_id !== "string" || !isUuid(value.operation_id)))) return null;
     let admission: CheckoutAdmission | undefined;
@@ -55,7 +55,7 @@ async function body(req: Request, complete: boolean, environment: CheckoutEnviro
       typeof a.originProof === "string" && /^[0-9a-f]{64}$/.test(a.originProof) &&
       typeof a.projectKeySha256 === "string" && /^[0-9a-f]{64}$/.test(a.projectKeySha256)
       ? { originProof: a.originProof, projectKeySha256: a.projectKeySha256 } : undefined;
-    return { ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
+    return { schema: value.access_schema, ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
   } catch { return null; }
   finally { clearTimeout(timer); reader.releaseLock(); }
 }
@@ -111,7 +111,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     if (limited) return limited;
     const input = await body(req,complete,runtime.environment);
     if (!input) return jsonResponse(400,{ error: "invalid_checkout_request" });
-    const deps = { ...runtime,operations: runtime.operationStore(input.admission,input.analytics) };
+    const deps = { ...runtime,accessSchema: input.schema,operations: runtime.operationStore(input.admission,input.analytics) };
     const bearer = req.headers.get("Authorization")!.slice(7);
     // A failed live confirmation makes every later reused check fail. A later live confirmation
     // asks again, and the latest result wins.
@@ -154,7 +154,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
           // Start only reads of our merchant identity and active Price alongside the access lookup.
           // createCheckout still enforces its own existing merchant check and TTL.
           const [existing, merchant, priced] = await step("access.check", () => Promise.all([
-            reconcileScopedAccess(holder,access,observation,{}, fence).then(response => response.json()),
+            reconcileScopedAccess(holder,access,observation,{}, fence,input.schema,"lifetime").then(response => response.json()),
             deps.billing.verifyMerchant?.().catch(() => false) ?? true,
             priceMatches(),
           ]));

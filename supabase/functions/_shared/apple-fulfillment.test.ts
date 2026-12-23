@@ -267,3 +267,15 @@ Deno.test("link and both transfer authorities remain current through final Auth 
     });
   }
 });
+
+Deno.test("Apple schema 2 opt-in versions proofs independently of the existing native binding", async () => {
+  const s = setup();
+  const access = s.deps.access!;
+  const deps: AppleFulfillmentDeps = { ...s.deps, access: { ...access, signer: { ...access.signer,
+    signV2: (right, scope = "account") => Promise.resolve(scope + ":" + right.term) } } };
+  const local = await (await handleVerifyAppleAccess(request({ schema: 1, access_schema: 2, transaction: evidence }), deps)).json();
+  assertEquals([local.schema,local.proofs,JSON.parse(local.nativeBinding).schema], [2,["apple_local:lifetime"],1]);
+  const linked = await (await handleLinkAppleAccess(request({ ...body(), access_schema: 2 }, await token()), deps)).json();
+  assertEquals([linked.accountProof,linked.localProof], ["account:lifetime","apple_local:lifetime"]);
+  assertEquals((await handleVerifyAppleAccess(request({ schema: 1, access_schema: 3, transaction: evidence }), deps)).status,400);
+});

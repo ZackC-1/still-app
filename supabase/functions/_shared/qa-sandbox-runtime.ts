@@ -28,6 +28,8 @@ export interface QaSandboxRuntimePorts {
   readonly accounts?: ConfirmedAccountPort;
   readonly appleVerifier?: AppleAccessVerifier;
   readonly provider?: RevenueCatAccessClient;
+  readonly trialEnabled?: boolean;
+  readonly appleBackupTrialEnabled?: boolean;
 }
 
 /** Preserve existing Apple fulfillment and fixed QA RPCs; local verification requires no account. */
@@ -43,7 +45,7 @@ export async function createQaSandboxRuntime(config: QaSandboxAppleConfig, ports
   return { apple: { ...apple, access }, reconcile: {
     jwtSecret: config.auth.jwtSecret, jwksUrl: `${config.auth.supabaseUrl}/auth/v1/.well-known/jwks.json`,
     expected: authenticatedClaims(config.auth.supabaseUrl), limiter, accounts, membership: new PgQaSandboxMembership(ports.sql),
-    access: signer && verifier ? { signer, provider: ports.provider ?? { getRights: () => Promise.resolve({ status: "unavailable" as const }) },
+    access: signer && verifier ? { signer, trialEnabled: ports.trialEnabled === true, appleBackupTrialEnabled: ports.appleBackupTrialEnabled === true, provider: ports.provider ?? { getRights: () => Promise.resolve({ status: "unavailable" as const }) },
       rights: new QaSandboxAccessRightStore(ports.sql), apple: new VerifiedAppleAccountRefresher(store, verifier) } : undefined,
   } };
 }
@@ -59,7 +61,7 @@ export async function readQaSandboxRuntime(read: (name: string) => string | unde
   const secret = read("STILL_QA_SANDBOX_REVENUECAT_ACCESS_SECRET_API_KEY") ?? "";
   const provider = products && /^[A-Za-z0-9_-]{1,96}$/.test(project) && secret
     ? new HttpRevenueCatAccessClient(secret, project, products) : undefined;
-  return await createQaSandboxRuntime(config, { sql: createSql(config.writerDbUrl), provider });
+  return await createQaSandboxRuntime(config, { sql: createSql(config.writerDbUrl), provider, trialEnabled: read("STILL_QA_SANDBOX_TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED") === "true" });
 }
 
 /** Live Auth remains separate from membership: disabled subjects can process known refunds. */
@@ -74,13 +76,14 @@ export function handleQaSandboxReconcile(req: Request, deps: QaSandboxReconcileD
       throw error;
     }
     if (limited) return limited;
-    if (await accessRequest(req) !== "scoped") return jsonResponse(400, { error: "invalid_access_request" });
+    const schema = await accessRequest(req);
+    if (schema !== 1 && schema !== 2) return jsonResponse(400, { error: "invalid_access_request" });
     const bearer = req.headers.get("Authorization")!.slice(7);
     const fence = accountFence(deps, { token: bearer, holder }, () => deps.membership.enabled(holder));
     if (!await fence.confirm()) return jsonResponse(403, { error: "confirmed_account_required" });
     let token: string | null = null;
     try { token = await deps.access?.rights.begin(holder, "sandbox") ?? null; } catch { /* No new authority. */ }
-    return reconcileScopedAccess(holder, deps.access, token, {}, fence);
+    return reconcileScopedAccess(holder, deps.access, token, {}, fence, schema);
   });
 }
 
