@@ -37,6 +37,75 @@ Chrome’s single purpose, permission justifications, data declarations and test
 notes to reviewer) stay complete and technical: they may name the sandbox, the payment provider or
 anything else a reviewer needs.
 
+## Still Pro trial build privacy declarations
+
+**Draft for owner review before publication.** Use these rows for the trial build on iOS,
+macOS, Chrome and desktop Firefox. The older release copy below describes earlier builds.
+Compare the final packages with the [privacy policy](../privacy.html) and the live portal
+answers at review. Record approved portal edits separately. Update the policy date on publication.
+
+Still checks signed-in trial eligibility and keeps trial dates until account deletion. It keeps
+payment references for restoration and disputes. The daily reporting job sends counts without
+account or device identifiers, including trials on devices with sharing off. Optional usage
+reports cover offer views and actions, trial sign-in and results, plan choices, checkouts,
+verified purchases and refunds, restore, subscription management and the version of an offer
+shown in a test. Turning sharing off stops these individual reports and assignment requests.
+
+### App Store Connect for iOS and macOS
+
+Declare all six types as linked to the user. Set tracking to **No** for each type.
+
+| Data type | Purposes for the trial build |
+|---|---|
+| Email Address | App Functionality, Analytics |
+| User ID | App Functionality, Analytics, Product Personalization |
+| Device ID | Analytics, Product Personalization |
+| Product Interaction | Analytics |
+| Purchase History | App Functionality, Analytics |
+| Other Data Types | App Functionality |
+
+**Proposed change for owner review.** Add Product Personalization for User ID and Device ID
+because the app uses its signed-in analytics subject or anonymous installation identifier to
+choose a setup or plans screen version. This is our interpretation of
+[Apple’s data use definitions](https://developer.apple.com/app-store/app-privacy-details/).
+The assignment uses neither email nor purchase history. Product Interaction covers offer tests,
+taps and trial outcomes. Purchase History covers access, the confirmed plan and verified
+transactions. Safari hands off to the app and makes no assignment request. Its extension
+manifest keeps Product Interaction, Device ID and Purchase History for Analytics, User ID for
+App Functionality and Analytics and Other Data Types for App Functionality.
+
+### Chrome Web Store privacy tab for the trial build
+
+Use the [Privacy practices tab](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy)
+and keep the privacy policy URL at https://stillapp.fit/privacy/.
+
+| Select | What Still sends |
+|---|---|
+| Personally identifiable information | Email for sign-in and, with usage sharing enabled, account-linked analytics. Random identifiers distinguish devices and signed-in analytics subjects. |
+| Authentication information | Email code and signed-in session for sync, trial and access checks. |
+| User activity | Still controls and setup, offer placement and taps, trial and checkout outcomes, plan choices and experiment versions while sharing is allowed. |
+| Financial and payment information | Checkout and purchase records, plan and subscription status, refunds and subscription management. Card details stay with the checkout provider. |
+
+Leave Health, Personal communications, Location, Web history and Website content unselected.
+Still uses the data to operate and improve Still. No sale, advertising or credit decisions.
+
+### Firefox Add-ons data collection for the trial build
+
+Match the [built-in consent declarations](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/)
+to the packaged manifest. There are no new permission types.
+
+| Data type | Setting | Scope |
+|---|---|---|
+| `authenticationInfo` | Required | Session sent to Still’s backend, including the authenticated free trial request. |
+| `personallyIdentifyingInfo` | Optional | Sending the email for a code, including trial sign-in, and attaching email to usage data. |
+| `technicalAndInteraction` | Optional | Usage events, including trial and offer interactions, experiment assignment and exposure. |
+| `financialAndPaymentInfo` | Optional | Purchase and checkout data. Reporting the current plan, paid outcomes or subscription management also requires usage permission. |
+
+A signed-in trial start sends the session, schema version, platform and build to Still.
+It needs no optional payment or usage grant. Confirm that revoking payment permission drops
+queued subscription management events and that turning off sharing stops offer tests and
+individual events. Neither choice may block the trial itself.
+
 ## 3.1.0 Chrome Web Store and Firefox Add-ons
 
 **Packaged title and short description**
