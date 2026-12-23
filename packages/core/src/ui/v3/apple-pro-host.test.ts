@@ -2863,7 +2863,7 @@ describe("Apple trial and plan controls", () => {
     expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
     h.host.stop();
   });
-  it.each(["sharing", "off", "withdrawn", "replay"] as const)(
+  it.each(["sharing", "off", "withdrawn", "replay", "already_used", "not_eligible", "outage"] as const)(
     "delivers Apple Settings trial events through the actual consent boundary (%s)", async mode => {
       // Keep the WebView package outside core's rootDir, as in the Settings host tests.
       const path = resolve(import.meta.dirname, "../../../../app-webview/src/apple-plan-actions.ts");
@@ -2898,6 +2898,10 @@ describe("Apple trial and plan controls", () => {
       const signature = encodeAccessBase64(await ed.signAsync(accessSigningBytes(payload, 2), key));
       const proof = JSON.stringify({ ...envelope, signature, payload: encodeAccessBase64(new TextEncoder().encode(payload)) });
       const invoke = vi.fn(async () => {
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          const context = Response.json({ error: mode }, { status: mode === "outage" ? 503 : 409 });
+          return { data: null, error: { context } };
+        }
         if (mode === "withdrawn") analytics.adoptCommittedConsent(false);
         return { error: null, data: { started: mode !== "replay", access: {
           schema: 2, environment: "production", status: "verified", issuer_time: vectors.verifiedAt,
@@ -2926,14 +2930,29 @@ describe("Apple trial and plan controls", () => {
         await h.host.refresh();
         h.host.settingsShown();
         h.host.settingsShown();
+        const events = () => (store.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[] ?? []);
         const tap = h.host.settings().pro?.plans?.onTrial;
         tap?.();
         tap?.();
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          await vi.waitFor(() => expect(h.host.props([]).plans?.trial).toBe(mode === "outage" ? "failed" : "idle"));
+          await vi.waitFor(() => expect(events().filter(row => row.event === "trial_start_failed")).toMatchObject([
+            { properties: { reason: mode === "outage" ? "not_available" : mode } },
+          ]));
+          expect(events().some(row => row.event === "trial_started")).toBe(false);
+          expect(h.host.settings().pro?.ownership).toBe("none");
+          const expected = mode === "outage" ? "trial_available" : mode === "already_used" ? "plans_only" : "unknown";
+          expect(h.host.settings().pro?.plans?.offer.state).toBe(expected);
+          expect(h.host.props([]).plans?.offer.state).toBe(expected);
+          if (mode === "not_eligible") expect(h.host.settings().pro?.channel).toBe("unavailable");
+          expect(invoke).toHaveBeenCalledOnce();
+          expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+          return;
+        }
         await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
         expect(invoke.mock.calls).toEqual([["start-trial", expect.objectContaining({
           body: { access_schema: 2, surface: "apple_macos_host", build: "3.2.0" },
         })]]);
-        const events = () => (store.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[] ?? []);
         if (mode === "off" || mode === "withdrawn") {
           const priorRequests = fetch.mock.calls.length;
           await plans.assign();
@@ -2953,6 +2972,63 @@ describe("Apple trial and plan controls", () => {
       } finally { h.host.stop(); }
     },
   );
+  it.each(["already_used", "not_eligible", "not_available"] as const)(
+    "keeps the welcome trial result scoped to the account after %s", async reason => {
+      const h = await setup();
+      const request = vi.fn(async () => ({ status: "failed", reason } as const));
+      vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(request);
+      h.setAccount(user);
+      await h.host.refresh();
+      const savedTap = h.host.settings().pro?.plans?.onTrial;
+      h.host.setupTrial();
+      await h.settle();
+      expect(request).toHaveBeenCalledOnce();
+      expect(h.host.settings().pro?.ownership).toBe("none");
+      const result = h.host.props([]).plans!;
+      if (reason === "not_available") {
+        expect(result.trial).toBe("failed");
+        expect(result.offer.state).toBe("trial_available");
+        savedTap?.();
+        await h.settle();
+        expect(request).toHaveBeenCalledTimes(2);
+      } else {
+        expect(result.offer).toEqual(reason === "already_used" ? { state: "plans_only", reason: "used" } : { state: "unknown" });
+        expect(result.onTrial).toBeUndefined();
+        savedTap?.();
+        h.host.setupTrial();
+        h.host.trialVerified(user.id, true);
+        await h.settle();
+        expect(request).toHaveBeenCalledOnce();
+        h.setAccess(lifetime);
+        await h.host.refresh();
+        expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+      }
+      h.setAccess(available);
+      h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+      await h.host.refresh();
+      expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+      expect(h.host.props([]).plans?.trial).toBe("idle");
+      h.host.stop();
+    },
+  );
+  it("ignores a late trial refusal after changing accounts without an intervening sign-out", async () => {
+    const h = await setup();
+    let finish!: () => void;
+    const pending = new Promise<{ status: "failed"; reason: "already_used" }>(resolve => {
+      finish = () => resolve({ status: "failed", reason: "already_used" });
+    });
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(() => pending);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.setupTrial();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    finish();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
   it("drops the pending trial on dismissal and starts explicitly on a later signed-in tap", async () => {
     const h = await setup();
     h.host.setupTrial();

@@ -168,7 +168,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let trial: "busy" | "failed" | "idle" = "idle";
   let trialRequest: ReturnType<ApplePlanActions["prepare"]> | undefined;
   let trialAttempt = 0;
-  let trialUsed = false;
+  let trialRefusal: "already_used" | "not_eligible" | undefined;
   let assignmentEpoch = 0;
   let emphasisRequested = false;
   let emphasisExposed = false;
@@ -282,8 +282,16 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       return { ...state, renewalReminder: true, subscription: deviceSubscription };
     if (state.state === "subscribed" && deviceSubscription && !state.subscription)
       return { ...state, endsAt: deviceSubscription.expires_at, subscription: deviceSubscription };
-    if (trialUsed && trialAvailable(state)) return { state: "plans_only", reason: "used" };
+    // A stale eligibility read cannot reopen a refused trial or establish paid ownership.
+    if (trialRefusal && trialAvailable(state))
+      return trialRefusal === "already_used" ? { state: "plans_only", reason: "used" } : { state: "unknown" };
     return state;
+  }
+
+  function offerChannel() {
+    // Do not fall back to a lifetime purchase while the account's ownership is unresolved.
+    if (trialRefusal === "not_eligible" && currentOffer().state === "unknown") return "unavailable";
+    return offer && deps.bridge.available ? "ready" : "unavailable";
   }
 
   function permitsPurchase(term: PlanTerm) {
@@ -358,8 +366,8 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     trial = "idle";
     if (result.status === "active") dismissOffer = undefined;
     if (result.status === "failed") {
-      if (result.reason === "already_used") trialUsed = true;
-      else if (result.reason !== "not_eligible") trial = "failed";
+      if (result.reason === "already_used" || result.reason === "not_eligible") trialRefusal = result.reason;
+      else trial = "failed";
     }
     await refresh();
     changed();
@@ -402,7 +410,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     return {
       offer: state, trial, variant, twoRenewals: dual, managementFailed,
       ...(catalog ? { prices: { monthly: catalog.monthly.price, yearly: catalog.yearly.price, lifetime: catalog.lifetime.price } } : {}),
-      onTrial: () => tryFree(),
+      onTrial: trialAvailable(state) ? () => tryFree() : undefined,
       onPlans: () => {
         track("offer_tapped", { placement, action: "see_plans", where: "app" });
         measurePlans(placement === "settings" ? "upgrade_button" : placement);
@@ -1309,6 +1317,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     refresh,
     observeAccess,
     trialVerified(holder: string, resumed = false) {
+      if (trialRefusal) return;
       if (resumed && !trialRequest && !stopped && trial !== "busy")
         trialRequest = deps.plans?.prepare("resumed");
       void startTrial(holder);
@@ -1343,16 +1352,18 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     accountChanged() {
       // The same account re-confirming (the controller's foreground re-read) changes nothing
       // about what is in flight; only a replaced account cancels it (ISS-0138, ISS-0139).
-      const replaced = accountKey(deps.account()) !== seenAccount;
+      const previousAccount = seenAccount;
       seenAccount = accountKey(deps.account());
+      const replaced = seenAccount !== previousAccount;
       if (replaced) {
         freshFacts = undefined;
-        trialUsed = false;
+        trialRefusal = undefined;
         settingsImpressions.clear();
         assignmentEpoch++;
         emphasisRequested = emphasisExposed = false;
         variant = "control";
-        if (signedOut()) {
+        // Preserve a signed-out tap through its first sign-in, never across account changes.
+        if (signedOut() || previousAccount !== null) {
           ++trialAttempt;
           trial = "idle";
           trialRequest = undefined;
@@ -1457,7 +1468,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         plans: presentation(),
         onPlansVisibility: deps.plans ? reportPlans : undefined,
         access: { state: ownership, verified: access !== null },
-        channel: offer && deps.bridge.available ? "ready" : "unavailable",
+        channel: offerChannel(),
         ...(offer ? { offer: { price: offer.price, verified: true } } : {}),
         purchase: {
           ...purchase,
@@ -1489,7 +1500,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         pro: {
           ownership: owner(),
           plans: presentation(),
-          channel: offer && deps.bridge.available ? "ready" : "unavailable",
+          channel: offerChannel(),
           ...(offer
             ? {
                 offer: {
