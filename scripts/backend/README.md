@@ -586,14 +586,14 @@ and actual store/device QA remain distinct gates.
 
 Each protected QA operation runs in one transaction. A refusal leaves the database unchanged.
 
-- `qa-sandbox-admit-builds` takes `policy_mode=none` and `policy_expected_revision=20`. Run
+- `qa-sandbox-admit-builds` takes `policy_mode=none` and `policy_expected_revision=21`. Run
   `plan-only` on the reviewed main commit, inspect the previous policy digest and the exact revision
-  21 body, then run `apply` with the same inputs through the protected workflow. Leave the migration,
-  function and subject inputs empty. It adds five entries only when the existing, enabled sandbox
-  policy and both paid cutoffs match the reviewed state. Production policies, prior revisions,
-  the cutoffs and all sales switches stay unchanged. Repeating the exact admission verifies the
-  result without publishing again. Any other starting state requires a new review. To stop QA
-  purchases use `pause-qa-sandbox`.
+  22 body, then run `apply` with the same inputs through the protected workflow. Leave the migration,
+  function and subject inputs empty. It retains all 22 entries and adds only the three browser
+  entries for 3.1.2.1528 when the enabled sandbox policy and both paid cutoffs match the reviewed
+  state. Production policies, prior revisions, the cutoffs and all sales switches stay unchanged.
+  Repeating the exact admission verifies the result without publishing again. Any other starting
+  state requires a new review. To stop QA purchases use `pause-qa-sandbox`.
 
 - `qa-sandbox-sales-policy` (`off` / `on`, plus `policy_expected_revision`): publishes the pinned
   sandbox sales body as the next sandbox revision, compare-and-set on the approved expected revision
