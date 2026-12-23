@@ -6,9 +6,9 @@ begin;
 select pg_catalog.set_config('still_operation.expected_revision', :'still_operation_expected_revision', true) is not null and pg_catalog.set_config('still_operation.policy_body', :'still_operation_policy_body', true) is not null as configured;
 do $$
 declare
-  v_additions constant jsonb := '[{"surface":"chrome_desktop","build":"3.1.2.1524"},{"surface":"firefox_desktop","build":"3.1.2.1524"},{"surface":"firefox_android","build":"3.1.2.1524"},{"surface":"apple_mobile_host","build":"3.1.0"},{"surface":"apple_macos_host","build":"3.1.0"}]';
+  v_additions constant jsonb := '[{"surface":"chrome_desktop","build":"3.1.2.1529"},{"surface":"firefox_desktop","build":"3.1.2.1529"},{"surface":"firefox_android","build":"3.1.2.1529"}]';
   v_operator constant uuid := '00000000-0000-0000-0000-000000000000';
-  v_expected constant bigint := 20;
+  v_expected constant bigint := 22;
   v_operation uuid := pg_catalog.gen_random_uuid();
   v_now timestamptz := pg_catalog.clock_timestamp();
   v_current bigint;
@@ -32,7 +32,7 @@ begin
      or pg_catalog.current_setting('still_operation.expected_revision') <> v_expected::text then
     raise exception 'QP001 stale sandbox sales revision' using errcode = 'QP001';
   end if;
-  if pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_prior,'UTF8')),'hex') <> '2b610b38a1d8052301edcc3d105b6e6abcb2d73e6d362f967ca26bfd2be39658'
+  if pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_prior,'UTF8')),'hex') <> '9fa64b6c24bd6bfeb2aa5f556d88654e7f4739da9cd054e62c8a14d0877e7a40'
      or not private.product_policy_sales_activates(v_prior) then
     raise exception 'QP006 unreviewed sandbox policy' using errcode = 'QP006';
   end if;
@@ -44,7 +44,7 @@ begin
   v_body := private.product_policy_render('sales', v_prior::jsonb || pg_catalog.jsonb_build_object(
     'revision', v_expected + 1, 'builds', (v_prior::jsonb -> 'builds') || v_additions));
   if private.product_policy_body_valid('sales', 'sandbox', v_expected + 1, v_body) is not true
-     or pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_body,'UTF8')),'hex') <> '8082aa1a996a142c687e40ea111f76704f380fbc9e31bafa786e8d010cf3d94e' then
+     or pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_body,'UTF8')),'hex') <> 'b11454934d860b28db5ca0afb0d1086b3d1e21c2d004af598c127ff2623eda20' then
     raise exception 'QP002 invalid sandbox build append' using errcode = 'QP002';
   end if;
   if v_body is distinct from pg_catalog.current_setting('still_operation.policy_body') then

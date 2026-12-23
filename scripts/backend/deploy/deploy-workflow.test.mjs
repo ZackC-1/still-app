@@ -667,6 +667,11 @@ test("the pull-request operation rehearsal has no environment or secret and cove
   // Every registry row (every operation and mode) is rehearsed exactly once, and the secrets
   // operation in each of its writing modes.
   const rows = job.strategy.matrix.include;
+  assert.deepEqual(rows.find((row) => row.operation === "qa-sandbox-admit-builds"), {
+    operation: "qa-sandbox-admit-builds",
+    policy_mode: "none",
+    expected_revision: "22",
+  });
   const analytics = (row) => Object.hasOwn(ANALYTICS_OPERATIONS, row.operation);
   const purchase = (row) => Object.hasOwn(PURCHASE_OPERATIONS, row.operation);
   assert.deepEqual(

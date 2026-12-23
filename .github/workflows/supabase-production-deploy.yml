@@ -83,7 +83,7 @@ on:
           - enable
           - disable
       policy_expected_revision:
-        description: "Use 20 for qa-sandbox-admit-builds. For sales switches enter the current revision or 0 for the first entry."
+        description: "Use 22 for qa-sandbox-admit-builds. For sales switches enter the current revision or 0 for the first entry."
         required: false
         default: ""
         type: string
