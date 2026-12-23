@@ -35,6 +35,8 @@ import MobilePopup from "./MobilePopup.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
 import AppleSettings from "./AppleSettings.svelte";
 import FeatureRow from "./FeatureRow.svelte";
+import FirstRun from "./FirstRun.svelte";
+import AccountLinkCard from "./AccountLinkCard.svelte";
 import { fixture as desktopFixture } from "./DesktopPopup.fixtures.js";
 import { fixture as optionsFixture } from "./ExtensionSettings.test-fixtures.js";
 import type { MobilePopupProps } from "./mobile-presentation.js";
@@ -110,6 +112,22 @@ async function tapEveryLock(expected: readonly FeatureId[]) {
   return tapped;
 }
 
+it("preserves the earlier setup and account-link labels when offers are disabled", () => {
+  const setup = render(FirstRun, { props: {
+    browser: "chrome",
+    permission: { state: "granted", verified: true },
+    blocking: { state: "on", verified: true },
+    sync: {},
+    settings: { verified: false },
+    privacy: { verified: false },
+  } });
+  expect(screen.getByText("Optional")).toBeVisible();
+  setup.unmount();
+  const link = render(AccountLinkCard, { props: { state: "confirm", email: "person@example.com" } });
+  expect(screen.getByText("You’ll use this account to restore Still Pro in other browsers.")).toBeVisible();
+  link.unmount();
+});
+
 describe("decision 24: dormant Still Pro rows", () => {
   it("the shipped paid flag is off and the packaged snapshot is the dormant one", () => {
     expect(PAID_TIER_ENABLED).toBe(false);
@@ -164,6 +182,7 @@ describe("decision 24: dormant Still Pro rows", () => {
       name: /^.+\. Included in Still Pro\./,
     });
     expect(lock).toHaveAccessibleDescription("Comments");
+    expect(lock.style.color).toBe("");
     expect(lock).toHaveAttribute("aria-disabled", "true");
     await fireEvent.click(lock);
     expect(onLock).not.toHaveBeenCalled();

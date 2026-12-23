@@ -51,6 +51,7 @@ describe("controlled extension first-run", () => {
     async (state) => {
       const props = fixture();
       const view = render(FirstRun, { props });
+      expect(screen.queryByText("Optional")).toBeNull();
       await fireEvent.click(screen.getByRole("button", { name: "Allow" }));
       expect(props.permission.onRequest).toHaveBeenCalledOnce();
       expect(screen.queryByText("Still is on")).toBeNull();

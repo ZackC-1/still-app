@@ -83,9 +83,12 @@ describe("canvas: the locked Still Pro row", () => {
       "border-radius: 999px;",
       "font-size: calc(13px * var(--text-scale, 1));",
       "font-weight: 600;",
-      "color: var(--link);",
+      "color: var(--ink);",
     ])
       expect(chip).toContain(declaration);
+    const view = render(FeatureRow, { props: lockedRow() });
+    expect(screen.getByRole("button").style.color).toBe("var(--link)");
+    view.unmount();
     // The visible pill is 32px; the hit area stays a full tap target without growing the row.
     expect(chip).not.toContain("min-block-size: var(--tap-target)");
     // Scrolled into view, a pill is never left a fraction of a pixel under the page's edge.

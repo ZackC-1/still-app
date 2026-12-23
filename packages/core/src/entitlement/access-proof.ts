@@ -40,7 +40,7 @@ export function isVerifiedAccessProof(value: VerifiedAccessProof): boolean { ret
 export function isSafeAccessInteger(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
 export function isAccessUUID(value: unknown): value is string { return typeof value === "string" && UUID.test(value); }
 export function isPaidAccountAccess({ kind }: VerifiedClaims): boolean {
-  return kind === "paid_account" || kind === "trial_account" || kind === "subscription_account";
+  return kind === "paid_account" || (PAID_TIER_ENABLED && (kind === "trial_account" || kind === "subscription_account"));
 }
 export function isPaidAppleLocalAccess({ kind }: VerifiedClaims): boolean {
   return kind === "paid_apple_local" || kind === "subscription_apple_local";

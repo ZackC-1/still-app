@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types/entitlement";
 import type { FEATURE_REGISTRY, FeatureId } from "@still/shared-types";
 
 /** Presentation navigation only. No account, purchase, settings or browsing data is stored. */
@@ -94,8 +95,8 @@ export async function openBrowserPro(trigger?: ProNavigationTrigger, feature?: F
     await chrome.storage.session.set({
       [PRO_NAVIGATION_KEY]: {
         target: "pro",
-        ...(trigger ? { trigger } : {}),
-        ...(trigger === "locked_switch" && feature ? { feature } : {}),
+        ...(PAID_TIER_ENABLED && trigger ? { trigger } : {}),
+        ...(PAID_TIER_ENABLED && trigger === "locked_switch" && feature ? { feature } : {}),
         token: crypto.randomUUID(),
         expiresAt: Date.now() + REQUEST_LIFETIME_MS,
       } satisfies Request,

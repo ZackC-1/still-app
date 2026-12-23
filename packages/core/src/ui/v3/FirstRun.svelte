@@ -181,7 +181,8 @@
                 : 2}{/if}</span
           >
           <span class="t"
-            >Settings sync{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
+            >Settings sync{#if !PAID_TIER_ENABLED}<span class="access-tag boxed">Optional</span
+              >{/if}{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
           >
           <span class="b"
             >{signedIn
