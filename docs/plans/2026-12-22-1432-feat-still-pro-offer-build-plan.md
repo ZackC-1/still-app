@@ -6,9 +6,18 @@ origin: docs/plans/2026-12-21-002-feat-still-pro-trial-and-plans-plan.md
 artifact_contract: ce-unified-plan/v1
 product_contract_source: legacy-requirements
 execution: code
+status: in_progress
 ---
 
 # Still Pro trial and plans: full build - Plan
+
+## Build verification
+
+The first production checkout repair passed the [post-deploy access check](https://github.com/ZackC-1/still-app/actions/runs/51221073654). The [database rehearsal](https://github.com/ZackC-1/still-app/actions/runs/51224269249) ran migrations 0031 and 0032 on a disposable database. It covered the one-trial rule, existing lifetime grants, concurrent purchases, account deletion, and the restricted reporting views. Both migrations still need a protected production run.
+
+Local server checks on 22 December covered 779 passing Deno tests with one skipped, 453 release tests, lint and type checking. A slow Stripe cancellation reproduced the delay before the fix. The regression test now confirms one retry after the purchase commits, independent of the webhook response. The client analytics suite passed 512 tests on the separate client branch. The reporting and cancellation watch jobs ship with PR2 after the reporting role is available. The daily totals include every eligible production trial. Event-level funnels require sharing consent and exclude test accounts.
+
+Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
 

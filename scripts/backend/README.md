@@ -613,16 +613,20 @@ revisions are only appended, the policy reader serves exactly the approved body,
 every row; `supabase/tests/qa_sandbox_subjects_operation_test.ts` races disable against in-flight QA
 grants on the real wrappers.
 
-### QA sandbox secrets (owner-approved operation)
+### QA sandbox secrets (protected operation)
 
 `qa-sandbox-secrets` runs the secrets module (`deploy/qa-secrets.mjs`) through the same protected
 workflow (`deploy/qa-secrets-operation.mjs` binds the commit on main, the tooling, the plan digest
 and freshness). The workflow `mode` is the module's mode: `plan-only` (no secret is read), `apply`,
-`rotate` or `disable`; `rotate` and `disable` are refused for every other operation. Only the apply
-step of this operation receives `SUPABASE_QA_SECRETS_ACCESS_TOKEN` and the 19 `QA_STAGE_*` values.
+`rotate` or `disable`. Only the apply step receives the Secrets-only token and full staged bundle.
+The bundle contains 20 required `QA_STAGE_*` inputs. Two trial switches and a group of four
+recurring price settings are optional. Omission keeps installed values. Missing switches default
+off. Before apply or rotation the purchase gate checks the nine Stripe identifiers, amounts and API
+version fields separately, without credentials. Disable requires no staged values. See the
+[QA runbook](../../docs/release/shared-hosted-sandbox-qa.md#optional-offer-settings).
 The plan job rehearses the module unchanged on its throwaway database: its psql calls are pointed at
 that database with the exact role names, so the generated SCRAM passwords really sign in (and a
 wrong one is refused), and its Management API and GitHub reads are answered in memory. The
-rehearsal proves the negative controls write nothing, apply writes exactly the required names with
+rehearsal proves the negative controls write nothing, apply writes exactly the required and staged optional names with
 matching digests and repeats as a no-change, an emergency pause wins over apply, rotate replaces
 every password, and disable removes only the QA-prefixed names.

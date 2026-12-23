@@ -10,6 +10,7 @@
 //   node scripts/release/apple-release.mjs status       --dir <work>   read-only
 //   node scripts/release/apple-release.mjs abilities    --dir <work>   changes nothing; can the key do a release?
 //   node scripts/release/apple-release.mjs iap-plan     --dir <work>   read-only
+//   node scripts/release/apple-release.mjs iap          --dir <work>   apply the verified creation plan
 //   node scripts/release/apple-release.mjs submit       --dir <work>
 //   node scripts/release/apple-release.mjs build-check  --dir <work>   read-only (before build-upload)
 //   node scripts/release/apple-release.mjs web-bundles  --dir <work>   builds the web bundles, no key
@@ -22,7 +23,7 @@
 //   RELEASE_MAC_RELEASE, RELEASE_CONFIRM_SUBMIT, RELEASE_IAP_PLAN
 //   ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY (App Manager key), GH_TOKEN, GitHub's GITHUB_* values
 //
-// It never changes an in-app purchase, a price or availability, never cancels a submission, never
+// It never changes an existing in-app purchase, a price or availability, never cancels a submission, never
 // releases an approved version, and never retries a write. Public logs carry identifiers and states only.
 
 import { spawn } from "node:child_process";
@@ -34,6 +35,10 @@ import { fileURLToPath } from "node:url";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { checkEnvironmentProtection } from "./chrome-release.mjs";
 import { checkPlan, loadRegistry, resolveRegistry } from "./customer-protection.mjs";
+import {
+  APPLE_BACKUP_ID, APPLE_SUBSCRIPTION_IDS, applyAppleCatalog, attachFirstReview, firstReviewItems,
+  planAppleCatalog, readAppleCatalog, readAppleSubmission, readReviewItems, remainingReviewItems,
+} from "./apple-catalog.mjs";
 import { adviceFor, describeMissing, liveSalesProblems } from "./sales-admission.mjs";
 import { readVersions, ROOT } from "./version.mjs";
 import {
@@ -56,7 +61,6 @@ import {
   SENT_STATES,
   SENT_SUBMISSION_STATES,
   summarizeBuild,
-  summarizeIap,
   summarizeSubmission,
   summarizeVersion,
   WHATS_NEW_MAX,
@@ -70,7 +74,7 @@ export const EXPECTED = Object.freeze({
   workflowPath: ".github/workflows/release-apple.yml",
   ref: "refs/heads/main",
 });
-export const MODES = Object.freeze(["status", "submit", "iap-plan", "build-upload", "abilities"]);
+export const MODES = Object.freeze(["status", "submit", "iap-plan", "iap", "build-upload", "abilities"]);
 export const PLATFORM_CHOICES = Object.freeze(["both", "ios", "macos"]);
 export const MAC_RELEASE_CHOICES = Object.freeze(["manual", "automatic"]);
 // Apple marketing versions as the apps send them to the sales policy: 3.1 or 3.1.3.
@@ -102,6 +106,10 @@ export function checkInputs(env) {
   if (mode === "submit" && confirm !== `submit ${version}`) throw new AppleRefusal("input-invalid", `To submit for review, type exactly: submit ${version}`);
   if (mode !== "submit" && confirm !== "") throw new AppleRefusal("input-invalid", "confirm_submit is only used with submit; leave it empty");
   const planText = env.RELEASE_IAP_PLAN ?? "";
+  if (mode === "iap") {
+    if (!/^[a-f0-9]{64}$/.test(planText)) throw new AppleRefusal("input-invalid", "iap requires the SHA-256 digest from iap-plan");
+    return { mode, version, build, platformChoice, platforms, macRelease, notes, confirm, digest: planText };
+  }
   if (mode !== "iap-plan" && planText !== "") throw new AppleRefusal("input-invalid", "iap_plan is only used with iap-plan; leave it empty");
   let plan = null;
   if (planText !== "") {
@@ -206,13 +214,16 @@ export async function runStatus({ client, dir, log }) {
     for (const v of recent) log(`${platform} version ${v.versionString}: ${v.state}, release ${v.releaseType}, build ${v.buildNumber ?? "none"}`);
     for (const b of builds) log(`${platform} build ${b.versionString} (${b.buildNumber}): ${b.processingState}${b.expired ? ", expired" : ""}, uploaded ${b.uploadedDate ?? "unknown"}`);
   }
-  const { data: iaps } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": [APP.iapProductId, APP.historicalIapProductId], limit: 200 });
-  result.iaps = iaps.map(summarizeIap);
-  for (const iap of result.iaps) log(`In-app purchase ${iap.productId}: ${iap.state}`);
-  if (!result.iaps.some((i) => i.productId === APP.iapProductId)) log(`Warning: ${APP.iapProductId} was not found`);
+  Object.assign(result, await readAppleCatalog(client));
+  for (const iap of result.iaps) log(`In-app purchase ${iap.productId}: ${iap.state}, Family Sharing ${iap.familySharable ?? "unknown"}`);
+  describeCatalog(result, log);
   result.openSubmissions = await readOpenSubmissions(client, platforms);
   if (!result.openSubmissions.length) log("Open review submissions: none");
   for (const s of result.openSubmissions) log(`Open review submission ${s.id} (${s.platform}): ${s.state}${s.submittedDate ? `, submitted ${s.submittedDate}` : ", not submitted"}`);
+  for (const s of result.openSubmissions.filter(s => s.platform === "IOS" && s.state === "WAITING_FOR_REVIEW")) {
+    s.review = await readAppleSubmission(client, result, s.id);
+    if (s.review.missing.length) log(`Missing subscriptions from ${s.id}: ${s.review.missing.join(", ")}`);
+  }
   writeJson(dir, "status.json", result);
   return result;
 }
@@ -237,36 +248,59 @@ export async function runAbilities({ client, dir, log }) {
   log("The key's role is not refused for subscriptions; nothing was changed");
 }
 
-/** Read-only: list the in-app purchases and check an optional plan against the customer-protection registry. */
+function describeCatalog(catalog, log) {
+  for (const group of catalog.groups) log(`Subscription group ${group.id}: ${group.referenceName}`);
+  for (const sub of catalog.subscriptions) log(`Subscription ${sub.productId} in ${sub.groupId}: ${sub.state}, ${sub.period}, Family Sharing ${sub.familySharable ?? "unknown"}`);
+  for (const id of [APP.iapProductId, ...APPLE_SUBSCRIPTION_IDS, APPLE_BACKUP_ID])
+    if (![...catalog.iaps, ...catalog.subscriptions].some(item => item.productId === id)) log(`Missing product ${id}`);
+}
+
+/** An arbitrary protection check is read-only and never issues an apply digest. */
 export async function runIapPlan({ client, inputs, dir, env, log, registry = loadRegistry() }) {
   await readApp(client);
-  const { data } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { limit: 200 });
-  const iaps = data.map(summarizeIap);
-  for (const iap of iaps) log(`In-app purchase ${iap.productId} (${iap.type}): ${iap.state}`);
-  let check = null;
-  if (inputs.plan !== null) {
-    check = checkPlan(inputs.plan, resolveRegistry(registry, env));
-    log(`Customer-protection check: ${check.ok ? "allowed" : "refused"}`);
-    for (const r of check.refusals) log(`  ${r.code} at action ${r.action_index}: ${r.reason}`);
-  } else log("No plan given; nothing to check. This mode never writes.");
-  writeJson(dir, "iap-plan.json", { iaps, check });
-  if (check && !check.ok) throw new AppleRefusal("customer-protection", "The plan would take away something a customer bought (see the refusals above). Nothing was changed.");
-  return { iaps, check };
+  const catalog = await readAppleCatalog(client);
+  for (const iap of catalog.iaps) log(`In-app purchase ${iap.productId} (${iap.type}): ${iap.state}`);
+  describeCatalog(catalog, log);
+  const resolved = resolveRegistry(registry, env);
+  const plan = inputs.plan !== null ? { check: checkPlan(inputs.plan, resolved) } : planAppleCatalog(catalog, resolved, env.GITHUB_SHA);
+  const { check } = plan;
+  log(`Customer-protection check: ${check.ok ? "allowed" : "refused"}`);
+  for (const r of check.refusals) log(`  ${r.code} at action ${r.action_index}: ${r.reason}`);
+  if (plan.digest) log(`Create: ${plan.creates.join(", ") || "nothing"}. Plan SHA-256: ${plan.digest}`);
+  writeJson(dir, "iap-plan.json", { ...catalog, ...plan });
+  if (!check.ok) throw new AppleRefusal("customer-protection", "The plan failed customer protection. Nothing was changed.");
+  return { ...catalog, ...plan };
+}
+
+async function verifyFirstReview(client, catalog, id, versionId) {
+  const review = await readAppleSubmission(client, catalog, id);
+  if (review.versionIds.length !== 1 || review.versionIds[0] !== versionId || review.missing.length)
+    throw new AppleRefusal("readback-mismatch", `Check submission ${id} for app version ${versionId}. Missing subscription review: ${review.missing.join(", ") || "wrong app version"}`);
+  return review;
 }
 
 /** Every check that needs no write, for every platform, before the first write. */
 export async function planSubmit({ client, inputs }) {
   await readApp(client);
-  const { data: iapData } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": APP.iapProductId, limit: 200 });
-  const iap = pickIap(iapData, APP.iapProductId);
-  // The 3.0 launch went live while this purchase was still waiting for review. Adding a purchase to
-  // a submission is not automated here, so anything but APPROVED stops the run before any write.
+  const catalog = await readAppleCatalog(client);
+  const lifetime = catalog.iaps.filter(i => i.productId === APP.iapProductId);
+  if (lifetime.length !== 1) throw new AppleRefusal("iap-ambiguous", "Expected one Still Pro lifetime purchase");
+  const [iap] = lifetime;
+  // Existing lifetime access must still be approved before any write.
   if (iap.state !== "APPROVED")
     throw new AppleRefusal("iap-not-approved", `${APP.iapProductId} is ${iap.state}, not APPROVED. Submitting the app now could ship it without a purchasable Still Pro. Resolve the purchase in App Store Connect (it must be reviewed together with an app version the first time), then run again. Nothing was changed.`);
+  const first = await firstReviewItems(client, catalog, inputs.platforms);
   const versions = await readVersionsFor(client, inputs.platforms);
   const submissions = await readOpenSubmissions(client, inputs.platforms);
+  if (first === null) {
+    const ios = versions.find(v => v.platform === "IOS" && v.versionString === inputs.version && v.buildNumber === inputs.build);
+    const sent = submissions.find(s => s.platform === "IOS" && s.state === "WAITING_FOR_REVIEW" && s.versionForReviewId === ios?.id);
+    if (!ios || !sent) throw new AppleRefusal("readback-mismatch", "No matching iOS version submission for the pending subscriptions");
+    await verifyFirstReview(client, catalog, sent.id, ios.id);
+  }
   const plans = [];
   for (const platform of inputs.platforms) {
+    const reviewItems = platform === "IOS" ? first ?? [] : [];
     const body = await client.list("/v1/builds", {
       "filter[app]": APP.id,
       "filter[version]": inputs.build,
@@ -279,16 +313,18 @@ export async function planSubmit({ client, inputs }) {
     const decision = decideVersion({ versions: versions.filter((v) => v.platform === platform), versionString: inputs.version, buildId: build.id, platform });
     if (build.appStoreVersionId && build.appStoreVersionId !== decision.version?.id)
       throw new AppleRefusal("build-attached-elsewhere", `${platform} build ${inputs.build} is already attached to another version`);
+    if (reviewItems.length && decision.action === "done") throw new AppleRefusal("readback-mismatch", "iOS was already sent without the first subscriptions");
     let submission = { action: "skip" };
     if (decision.action !== "done") {
       const draft = submissions.find((s) => s.platform === platform && s.state === "READY_FOR_REVIEW" && !s.submittedDate);
       const itemsBySubmission = {};
       // include=appStoreVersion is the documented way to see which version an item holds; an item
       // without that linkage holds something else, and the draft is then refused.
-      if (draft) itemsBySubmission[draft.id] = (await client.list(`/v1/reviewSubmissions/${draft.id}/items`, { include: "appStoreVersion", limit: 50 })).data;
+      if (draft && reviewItems.length) itemsBySubmission[draft.id] = remainingReviewItems(await readReviewItems(client, draft.id), reviewItems);
+      else if (draft) itemsBySubmission[draft.id] = (await client.list(`/v1/reviewSubmissions/${draft.id}/items`, { include: "appStoreVersion", limit: 50 })).data;
       submission = decideSubmission({ submissions, itemsBySubmission, versionId: decision.version?.id ?? null, platform, mustHoldVersion: decision.action === "send" });
     }
-    plans.push({ platform, build, decision, submission, release: releasePlan(platform, inputs.macRelease) });
+    plans.push({ platform, build, decision, submission, reviewItems, release: releasePlan(platform, inputs.macRelease) });
   }
   return { iap, plans };
 }
@@ -378,6 +414,10 @@ async function applyPlatform({ client, inputs, plan, record }) {
     await client.post("/v1/reviewSubmissionItems", { data: { type: "reviewSubmissionItems", relationships: { reviewSubmission: ref("reviewSubmissions", submissionId), appStoreVersion: ref("appStoreVersions", versionId) } } });
     record.steps.push("version added to the submission");
   }
+  if (plan.reviewItems.length) {
+    await attachFirstReview(client, submissionId, versionId, plan.reviewItems);
+    record.steps.push("group and both subscription versions verified in the iOS draft");
+  }
   await client.patch(`/v1/reviewSubmissions/${submissionId}`, { data: { type: "reviewSubmissions", id: submissionId, attributes: { submitted: true } } });
   record.steps.push("submitted for review");
 }
@@ -416,6 +456,10 @@ export async function runSubmit({ client, inputs, dir, log }) {
     entry.readBack = await readBack({ client, inputs, platform: plan.platform, versionId: entry.versionId, submissionId: entry.submissionId, buildId: plan.build.id });
     save();
     log(`${plan.platform} ${inputs.version} (${entry.readBack.buildNumber}): ${entry.readBack.versionState}; submission ${entry.readBack.submissionState ?? "none"}; ${entry.steps.join(", ")}`);
+    if (plan.reviewItems.length) {
+      entry.readBack.review = await verifyFirstReview(client, await readAppleCatalog(client), entry.submissionId, entry.versionId);
+      save();
+    }
     if (!entry.readBack.ok) throw new AppleRefusal("readback-mismatch", `${plan.platform} does not read back as submitted with build ${plan.build.buildNumber}; check App Store Connect`);
   }
   const { data } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": APP.iapProductId, limit: 200 });
@@ -666,10 +710,16 @@ export function buildReceipt({ inputs, dir, outcome }) {
     macRelease: inputs?.mode === "submit" ? inputs.macRelease : null,
     status: status && {
       platforms: Object.fromEntries(Object.entries(status.platforms ?? {}).map(([p, v]) => [p, { versions: v.versions?.map((x) => ({ versionString: x.versionString, state: x.state, buildNumber: x.buildNumber })), latestBuild: v.builds?.[0] ? { versionString: v.builds[0].versionString, buildNumber: v.builds[0].buildNumber, processingState: v.builds[0].processingState } : null }])),
-      iaps: status.iaps?.map((i) => ({ productId: i.productId, state: i.state })),
-      openSubmissions: status.openSubmissions?.map((s) => ({ id: s.id, platform: s.platform, state: s.state })),
+      iaps: status.iaps?.map((i) => ({ productId: i.productId, state: i.state, familySharable: i.familySharable })),
+      groupIds: status.groups?.map(g => g.id),
+      subscriptions: status.subscriptions,
+      openSubmissions: status.openSubmissions?.map((s) => ({ id: s.id, platform: s.platform, state: s.state, review: s.review })),
     },
-    iapPlan: iapPlan && { iaps: iapPlan.iaps?.map((i) => ({ productId: i.productId, state: i.state })), allowed: iapPlan.check ? iapPlan.check.ok : null },
+    iapPlan: iapPlan && {
+      digest: iapPlan.digest, creates: iapPlan.creates, groupIds: iapPlan.groups?.map(g => g.id),
+      subscriptions: iapPlan.subscriptions, iaps: iapPlan.iaps?.map(i => ({ productId: i.productId, state: i.state })),
+      allowed: iapPlan.check ? iapPlan.check.ok : null,
+    },
     submit: submit && {
       iapState: submit.iapState,
       iapStateAfter: submit.iapStateAfter ?? null,
@@ -694,6 +744,7 @@ function summaryMarkdown(receipt) {
   for (const p of receipt.buildUpload?.platforms ?? []) rows.push([`${p.platform} build`, `${p.outcome}${p.sha256 ? `, ${p.artifact} ${p.sha256}` : ""}`]);
   if (receipt.abilities) rows.push(["Key may manage subscriptions", receipt.abilities.canWriteSubscriptions ? "yes" : "no. Owner: store an App Store Connect key with the App Manager role in the apple-release environment (ASC_KEY_ID, ASC_PRIVATE_KEY)"]);
   if (receipt.iapPlan) rows.push(["Plan check", receipt.iapPlan.allowed === null ? "no plan given" : receipt.iapPlan.allowed ? "allowed" : "refused"]);
+  if (receipt.iapPlan?.digest) rows.push([receipt.mode === "iap" ? "Created" : "Create", receipt.iapPlan.creates.join(", ") || "nothing"], ["Plan SHA-256", receipt.iapPlan.digest]);
   rows.push(["Job outcome", receipt.outcome]);
   return `## Apple App Store release\n\n| | |\n|---|---|\n${rows.map(([k, v]) => `| ${k} | ${String(v ?? "").replace(/\|/g, "/").replace(/\n/g, " ")} |`).join("\n")}\n`;
 }
@@ -710,6 +761,7 @@ const COMMANDS = Object.freeze({
   status: { dir: true, modes: ["status"] },
   abilities: { dir: true, modes: ["abilities"] },
   "iap-plan": { dir: true, modes: ["iap-plan"] },
+  iap: { dir: true, modes: ["iap"] },
   submit: { dir: true, modes: ["submit"] },
   "build-check": { dir: true, modes: ["build-upload", "abilities"] },
   "web-bundles": { dir: true, modes: ["build-upload", "abilities"] },
@@ -798,6 +850,14 @@ export async function main(argv, deps = {}) {
     }
     if (command === "iap-plan") {
       await runIapPlan({ client: createAscClient({ fetchImpl, tokenFor, readOnly: true }), inputs, dir, env, log: say, ...(deps.registry ? { registry: deps.registry } : {}) });
+      return 0;
+    }
+    if (command === "iap") {
+      const client = createAscClient({ fetchImpl, tokenFor, readOnly: false, catalogOnly: true });
+      await readApp(client);
+      const registry = resolveRegistry(deps.registry ?? loadRegistry(), env);
+      const after = await applyAppleCatalog(client, await readAppleCatalog(client), registry, env.GITHUB_SHA, inputs.digest, say);
+      writeJson(dir, "iap-plan.json", after);
       return 0;
     }
     if (command === "build-check") {

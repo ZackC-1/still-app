@@ -116,7 +116,9 @@ export function handleStartTrial(req: Request, deps: TrialDeps): Promise<Respons
       if (observed.trial !== "running" || observed.rights.length !== 1 || observed.rights[0]?.term !== "trial") {
         return jsonResponse(409, { error: observed.trial === "used" && !observed.rights.length ? "already_used" : "not_eligible" });
       }
-      const signed = await signedAccountRights(observed, signer, true, undefined, access.appleBackupTrialEnabled === true);
+      const signed = await signedAccountRights(observed, signer, {
+        trialEnabled: true, appleBackupTrialEnabled: access.appleBackupTrialEnabled === true,
+      });
       if (signed.proofs.length !== 1 || !await fence.grant()) return unavailable();
       const final = accountRightsSnapshot(await rights.readAccountRights(holder, environment), holder, environment);
       if (final.issuer_time < observed.issuer_time || JSON.stringify(final.rights) !== JSON.stringify(observed.rights) ||

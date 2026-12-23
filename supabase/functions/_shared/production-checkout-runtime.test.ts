@@ -1042,6 +1042,7 @@ Deno.test("schema 2 subscription admission refuses lifetime and both stores, and
     const claims: unknown[] = [];
     const runtime: ManagedCheckoutRequestDeps = { ...deps,
       subscriptions: { environment: "production", retryCancellations: () => Promise.resolve(true),
+        cancelDetachedCheckout: () => { throw Error("unexpected detached checkout"); },
         syncCheckout: () => Promise.resolve(true), refresh: () => Promise.resolve(), portal: () => Promise.resolve(null) },
       operationStore: () => ({ ...existing, prepare: async (...args) => {
         const operation = await existing.prepare(...args);

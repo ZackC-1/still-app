@@ -1,4 +1,4 @@
-import { retryPendingSubscriptionCancellations, type WebSubscriptions } from "./web-subscriptions.ts";
+import type { WebSubscriptions } from "./web-subscriptions.ts";
 import { jsonResponse } from "./store.ts";
 import { type AccountFence, narrowFence } from "./auth.ts";
 import type { CheckoutOperation, CheckoutPrice, CheckoutRecovery, CheckoutTerm } from "./managed-checkout.ts";
@@ -58,7 +58,7 @@ export async function confirmedStatus(fence: AccountFence, operation: PurchaseOp
  * handlers may reuse this only AFTER signature and exact existing holder/Session binding checks.
  * Receipt ACK and operation states never create access; only scoped reconciliation can do so. */
 export async function processManagedCheckout(operation: PurchaseOperation, recovery: CheckoutRecovery | { readonly status: "unavailable" },
-  deps: ManagedCheckoutProcessingDeps, fence: AccountFence): Promise<Response> {
+  deps: ManagedCheckoutProcessingDeps, fence: AccountFence, onLifetimeGrant?: (subscriptions: WebSubscriptions) => void): Promise<Response> {
   if (!scoped(operation,operation.holder,deps) || (deps.access && deps.access.signer.environment !== deps.environment)) return unavailable();
   const term = operation.term ?? "lifetime";
   const recurring = term !== "lifetime";
@@ -148,7 +148,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
     const response = await reconcileScopedAccess(current.holder,deps.access,token,{},accessFence,deps.accessSchema,recurring ? "subscription" : "lifetime");
     const result = await response.json();
     if (!recurring && result.access?.status === "verified" && deps.subscriptions?.environment === deps.environment) {
-      await retryPendingSubscriptionCancellations(deps.subscriptions);
+      onLifetimeGrant?.(deps.subscriptions);
     }
     // This is ACCOUNT access observed after this import ACK, not an invented correlation
     // from a Stripe Session to a particular RevenueCat purchase/right identity.

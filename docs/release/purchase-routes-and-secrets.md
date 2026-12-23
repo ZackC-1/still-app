@@ -15,13 +15,18 @@ The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route l
 
 | Operation | What it does | Modes |
 |---|---|---|
-| `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Read-only routes first; the routes that read checkout operations (completion and the webhooks) before `create-web-checkout`, the one route that writes new ones, so a run that stops part-way never leaves a new-form operation with an old reader. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
+| `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `retry-web-cancellations` (false), `delete-user` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `start-trial` (true), `manage-web-subscription` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Completion and the webhooks deploy before `create-web-checkout` so a partial run leaves the new checkout writer off until its readers are ready. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
 | `purchase-functions-sync-settings` | Deploys `sync-settings` (verify_jwt true) alone. It serves the released 2.x apps' free sync, so it is a separate run with its own approval. | `plan-only`, `apply` |
 | `purchase-secrets` | Copies each GitHub environment secret `PROD_<NAME>` to the function secret `<NAME>`, and sets `ACCESS_PROOF_ENVIRONMENT` to `production` itself. `apply` installs absent names and refuses if a name already holds a different value. `rotate` replaces only names that already hold a value. | `plan-only`, `apply`, `rotate` |
+| `purchase-retry-schedule` | Verifies the deployed retry worker and migration 0031, then activates the fixed schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
 | `review-signin-function` | Deploys `review-signin` (verify_jwt false) alone, the same way as `sync-settings`: a sealed single-file bundle built from the planned commit and read back byte for byte, left alone if already at that source. It serves the App Review sign-in, so it is a separate run with its own approval. It never sets, rotates or changes a secret. | `plan-only`, `apply` |
 
 `policy_mode` is always `none`; `migrations`, `functions`, `policy_expected_revision`,
 `subjects_sha256` and `baseline_sha256` stay empty.
+
+The purchase and review deployments require migration `0031`. The cancellation retry route accepts
+only authenticated database jobs with one-use nonces. It retries both queues. The analytics
+deployment also includes `delete-user`, so both sets of bundles must use the same reviewed handler.
 
 Each function step refuses before any write unless:
 
@@ -47,6 +52,32 @@ before enabling sales. Runtime handlers refuse incomplete or invalid configurati
 functions, a `PROD_*` name is unknown, a value has stray whitespace, a key group is incomplete, the
 access-proof private key does not match its public key, or a product list is not a non-empty JSON
 array. No value, and no digest of a value, appears in a plan, a log or a closing record.
+
+## Activate cancellation retries
+
+Use the protected **Supabase production deploy** workflow on `main` with the same reviewed
+commit as `purchase-functions`. Select `purchase-retry-schedule`, leave `policy_mode` at
+`none` and leave all optional inputs empty, including the QA baseline digest.
+
+1. Run `plan-only` to inspect the worker digest and the proposed 15-minute schedule.
+2. Run `baseline-only`. This checks migration history and the 0031 catalog gate, required secret
+   names, the deployed worker bytes and JWT setting, and the database transport. No write occurs.
+   A `ready` result permits activation. An `active` result means the exact binding already exists.
+3. Run `apply` only for the approved activation. It repeats the checks and binds the verified
+   deployment project to `still-retry-web-cancellations`. The closing record must show the
+   schedule verified or unchanged. A failed readback after activation is an unknown outcome.
+   Stop and run `baseline-only` again before any further change.
+
+The runner requires psql 16 or newer, named pg_cron jobs and pg_net. It never installs an
+extension or changes grants. A transport refusal needs a review of the extension and queue
+permissions, including inherited grants. [Supabase documents](https://supabase.com/docs/guides/database/extensions/pg_net)
+that the outgoing queue temporarily holds the request headers. A project or schedule mismatch
+stops the run. The runner never replaces an existing project binding or a different job.
+
+Only pending work triggers the fixed Edge Function. The database stores one short-lived token
+digest and spends it once. The worker takes no customer or environment input and processes the
+production and sandbox queues through their respective server runtimes. Successful schedule
+verification confirms the binding. Provider-side cancellation still requires confirmation.
 
 ## Secret names the owner creates
 
@@ -79,10 +110,31 @@ come from the providers and never enter Git, a chat or a document.
 | `PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY` | `REVENUECAT_STRIPE_PUBLIC_API_KEY` | Required |
 | `PROD_WEB_RETURN_ORIGIN` | `WEB_RETURN_ORIGIN` | Required |
 | `PROD_WEB_RETURN_PATHS_JSON` | `WEB_RETURN_PATHS_JSON` | Required |
+| `PROD_TRIAL_ENABLED` | `TRIAL_ENABLED` | Optional, exact `true` or `false`, off by default |
+| `PROD_APPLE_BACKUP_TRIAL_ENABLED` | `APPLE_BACKUP_TRIAL_ENABLED` | Optional, exact `true` or `false`, off by default |
+| `PROD_STRIPE_MONTHLY_PRICE_ID` | `STRIPE_MONTHLY_PRICE_ID` | Optional recurring group, live monthly price |
+| `PROD_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR` | `STRIPE_MONTHLY_PRICE_AMOUNT_MINOR` | Optional recurring group, `99` USD cents |
+| `PROD_STRIPE_YEARLY_PRICE_ID` | `STRIPE_YEARLY_PRICE_ID` | Optional recurring group, live yearly price |
+| `PROD_STRIPE_YEARLY_PRICE_AMOUNT_MINOR` | `STRIPE_YEARLY_PRICE_AMOUNT_MINOR` | Optional recurring group, `599` USD cents |
 
 "Required" means the name must hold a value after an `apply`: either staged now or already present.
 A group's names are staged together or not at all. `ACCESS_PROOF_ENVIRONMENT` is not staged; the
 operation writes `production`.
+
+### Trial and subscription settings
+
+A lifetime-only deployment can omit all six offer settings. Omission keeps any installed value,
+including during rotation. Use an explicit `false` to switch off an installed flag. Keep both
+trial flags off until the corresponding launch is authorized. The Apple backup also requires
+the trial switch and the reviewed Apple product. Use `apply` for a first installation and
+`rotate` for a different value on an installed flag.
+
+Verify the live catalog first. Stage the four recurring fields together with the existing product,
+lifetime price, retired list if present and provider mappings. The monthly and yearly prices must
+differ from each other and from every active or retired lifetime price. The proposed-mapping gate
+runs the server parsers before writing. It has no provider credentials. The catalog check verifies
+the actual Stripe amounts and intervals. Keep recurring prices out of the lifetime mappings and
+retired list. Keep previously sold prices available to the server when turning off new sales.
 
 **`ACCESS_PROVIDER_PRODUCTS_JSON` keeps the legacy products.** The server recognises a RevenueCat
 purchase only when its product has an entry in this list (`supabase/functions/_shared/revenuecat-access.ts`
@@ -93,7 +145,7 @@ products, entitlement `still_sync`) and `still_sync_web` (RevenueCat Web Billing
 the list is built (runbook V30) and at the production read-back after `purchase-secrets` (runbook
 V14), by product identifier only; never copy the setting's value into a document.
 
-## Changing the live web price
+## Changing the live lifetime web price
 
 The server accepts the active price (`STRIPE_PRICE_ID` at `STRIPE_PRICE_AMOUNT_MINOR`) and every retired
 price (`STRIPE_RETIRED_PRICE_IDS`). Each production checkout records the price it was created with

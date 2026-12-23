@@ -1,0 +1,73 @@
+name: Payments catalog
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Catalog to reconcile
+        type: choice
+        options: [stripe, revenuecat]
+        required: true
+      mode:
+        description: Read the plan or apply its exact digest
+        type: choice
+        options: [plan, apply]
+        default: plan
+        required: true
+      plan_sha256:
+        description: Digest from a plan at the same main commit (required for apply)
+        type: string
+        default: ""
+        required: false
+
+permissions: {}
+concurrency:
+  group: payments-catalog
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: payments-catalog
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Check the sales list, shipped clients and coverage without keys
+        run: |
+          node --test scripts/release/customer-protection.test.mjs scripts/release/payments-catalog.test.mjs
+          node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe
+      - name: Require current main and a main-only environment with no admin bypass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          node scripts/release/purchase-gate.mjs protection --environment payments-catalog
+      - name: Verify existing purchases, reconcile the catalog and read it back
+        env:
+          CATALOG_OPERATION: ${{ inputs.operation }}
+          CATALOG_MODE: ${{ inputs.mode }}
+          CATALOG_PLAN_SHA256: ${{ inputs.plan_sha256 }}
+          STRIPE_CATALOG_KEY: ${{ secrets.STRIPE_CATALOG_KEY }}
+          STRIPE_LIVE_PRODUCT_ID: ${{ secrets.STRIPE_LIVE_PRODUCT_ID }}
+          STRIPE_LIVE_PRICE_ID: ${{ secrets.STRIPE_LIVE_PRICE_ID }}
+          STRIPE_RETIRED_PRICE_IDS: ${{ secrets.STRIPE_RETIRED_PRICE_IDS }}
+          STRIPE_LIVE_PRICE_AMOUNT_MINOR: ${{ secrets.STRIPE_LIVE_PRICE_AMOUNT_MINOR }}
+          REVENUECAT_CATALOG_KEY: ${{ secrets.REVENUECAT_CATALOG_KEY }}
+          REVENUECAT_PROJECT_ID: ${{ vars.REVENUECAT_PROJECT_ID }}
+        run: |
+          node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --catalog-bootstrap --fail-skipped
+          node scripts/release/payments-catalog.mjs
+          if [ "$CATALOG_OPERATION" = revenuecat ] && [ "$CATALOG_MODE" = apply ]; then
+            node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --fail-skipped
+          fi

@@ -10,7 +10,7 @@
 // read (never printed) only by the pinned Postgres driver while it builds an idle client for the
 // dummy writer URL; no connection is attempted.
 //
-// The bundle is one JSON object holding exactly the 19 provider/authority values staged as
+// The bundle is one JSON object holding 20 required and up to six optional values staged as
 // STILL_QA_SANDBOX_* secrets. Database URLs are generated inside the protected run and must not be
 // in the bundle; this check substitutes dummy URLs with the exact role usernames. The public trust
 // file is the paid-sandbox public-inputs record (`inputs.STILL_QA_ACCESS_PUBLIC_KEYS`,
@@ -19,6 +19,7 @@
 import { importPKCS8 } from "jose";
 import { createAccessSigner } from "../../supabase/functions/_shared/access-issuer.ts";
 import { createAppleAccessVerifier, parseAppleProducts } from "../../supabase/functions/_shared/apple-access.ts";
+import { RECURRING_PRICE_INPUTS } from "../../supabase/functions/_shared/managed-checkout-config.ts";
 import { readQaSandboxAppleConfig } from "../../supabase/functions/_shared/qa-sandbox-config.ts";
 import { readQaSandboxCheckoutConfig } from "../../supabase/functions/_shared/qa-sandbox-checkout-runtime.ts";
 import { QA_STRIPE_API_VERSION } from "../../supabase/functions/_shared/qa-sandbox-managed-checkout.ts";
@@ -53,6 +54,8 @@ export const BUNDLE_NAMES = Object.freeze([
   "WEB_RETURN_ORIGIN",
   "WEB_RETURN_PATHS_JSON",
 ].map((suffix) => PREFIX + suffix));
+const FLAGS = ["TRIAL_ENABLED", "APPLE_BACKUP_TRIAL_ENABLED"];
+const OPTIONAL_NAMES = [...FLAGS, ...RECURRING_PRICE_INPUTS].map((name) => PREFIX + name);
 /** The approved website return pages (docs/qa/success.html and docs/qa/cancel.html). */
 export const RETURN_ORIGIN = "https://stillapp.fit";
 export const RETURN_PATHS = Object.freeze({ success: "/qa/success", cancel: "/qa/cancel" });
@@ -129,13 +132,14 @@ export async function checkQaSecretBundle(bundle: unknown, trust: unknown): Prom
       if (typeof value === "string") values[name] = value;
     }
   }
+  const names = [...BUNDLE_NAMES, ...OPTIONAL_NAMES.filter((name) => object(bundle) && Object.hasOwn(bundle, name))];
   await add("bundle-names-exact", () =>
-    object(bundle) && Object.keys(bundle).length === BUNDLE_NAMES.length &&
+    object(bundle) && Object.keys(bundle).length === names.length &&
     BUNDLE_NAMES.every((name) => Object.hasOwn(bundle, name)));
   await add("bundle-values-present", () =>
-    BUNDLE_NAMES.every((name) => typeof values[name] === "string" && values[name].trim() !== ""));
+    names.every((name) => typeof values[name] === "string" && values[name].trim() !== ""));
   await add("bundle-values-trimmed", () =>
-    BUNDLE_NAMES.every((name) =>
+    names.every((name) =>
       name === PREFIX + "APP_STORE_SERVER_PRIVATE_KEY" || values[name] === values[name]?.trim()
     ));
 
@@ -144,7 +148,7 @@ export async function checkQaSecretBundle(bundle: unknown, trust: unknown): Prom
   const dbUrl = (role: string) =>
     `postgresql://${role}:${password}@db.${project.ref}.supabase.co:5432/postgres?sslmode=require`;
   const env: Values = {
-    ...Object.fromEntries(BUNDLE_NAMES.map((name) => [name, values[name] ?? ""])),
+    ...Object.fromEntries(names.map((name) => [name, values[name] ?? ""])),
     SUPABASE_URL: project.url,
     SUPABASE_ANON_KEY: project.anonKey,
     PRODUCT_POLICY_READER_DB_URL: dbUrl("still_policy_reader"),
@@ -153,6 +157,11 @@ export async function checkQaSecretBundle(bundle: unknown, trust: unknown): Prom
   };
   const read = (name: string): string | undefined => env[name];
   const get = (suffix: string) => env[PREFIX + suffix];
+
+  await add("offer-settings", () =>
+    FLAGS.every((name) => [undefined, "true", "false"].includes(get(name))) &&
+    (!RECURRING_PRICE_INPUTS.some((name) => get(name) !== undefined) ||
+      (get("STRIPE_MONTHLY_PRICE_AMOUNT_MINOR") === "99" && get("STRIPE_YEARLY_PRICE_AMOUNT_MINOR") === "599")));
 
   const keys = trustedKeys(trust);
   await add("trust-file-keys", () => keys !== null);

@@ -357,7 +357,7 @@ test(
 );
 
 test(
-  "actual eight-route bundles are portable, closed, and start without authority",
+  "actual ten-route bundles are portable, closed, and start without authority",
   {
     skip: process.env.STILL_QA_BUNDLE_INTEGRATION !== "1",
   },
@@ -371,7 +371,7 @@ test(
     t.after(() => rm(root, { recursive: true, force: true }));
     const artifactDir = join(root, "first-uploads");
     const manifest = await buildQaFunctionBundles({ sourceDir, artifactDir });
-    assert.equal(manifest.functions.length, 8);
+    assert.equal(manifest.functions.length, 10);
     assert.equal(JSON.stringify(manifest).includes(sourceDir), false);
     const copiedSource = join(root, "copied-source");
     for (const { path } of manifest.sources) {
@@ -459,7 +459,7 @@ test(
       sdk.Environment.SANDBOX, 'co.still.qa', 1);
     await assert.rejects(verifier.verifyAndDecodeTransaction('eyJhbGciOiJFUzI1NiJ9.e30.AA'));
     assert.equal(networkCalls, 0);
-    console.log('eight isolated handlers passed');
+    console.log('ten isolated handlers passed');
   `,
     );
     const result = await defaultExec("deno", [
@@ -474,7 +474,7 @@ test(
       probe,
     ], { cwd: root });
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /eight isolated handlers passed/);
+    assert.match(result.stdout, /ten isolated handlers passed/);
 
     // The copied tree is owned by this test. Remove an actual graph dependency,
     // then verify the original sealed manifest; do not substitute a graph fixture.
@@ -509,15 +509,39 @@ async function configSection(name) {
   };
 }
 
+test("the QA routes keep production out and deploy the subscription readers before the checkout writer", async () => {
+  assert.deepEqual(QA_FUNCTIONS.map(({ name, verifyJwt }) => [name, verifyJwt]), [
+    ["qa-sandbox-product-policy", false],
+    ["qa-sandbox-sync-settings", true],
+    ["qa-sandbox-reconcile-entitlement", true],
+    ["qa-sandbox-verify-apple-access", false],
+    ["qa-sandbox-link-apple-access", true],
+    ["qa-sandbox-start-trial", true],
+    ["qa-sandbox-manage-web-subscription", true],
+    ["qa-sandbox-complete-web-checkout", true],
+    ["qa-sandbox-stripe-webhook", false],
+    ["qa-sandbox-create-web-checkout", true],
+  ]);
+  for (const { name, verifyJwt } of QA_FUNCTIONS) {
+    assert.deepEqual(await configSection(name), {
+      verifyJwt: [String(verifyJwt)], importMap: [`./functions/${name}/deno.json`],
+    }, name);
+  }
+});
+
 test("the purchase routes are a closed, ordered set: read-only routes first, the checkout writer last", () => {
   assert.deepEqual(
     PURCHASE_FUNCTIONS.map(({ name, verifyJwt }) => [name, verifyJwt]),
     [
       ["product-policy", false],
       ["export-user-data", true],
+      ["retry-web-cancellations", false],
+      ["delete-user", true],
       ["verify-apple-access", false],
       ["link-apple-access", true],
       ["reconcile-entitlement", true],
+      ["start-trial", true],
+      ["manage-web-subscription", true],
       ["complete-web-checkout", true],
       ["revenuecat-webhook", false],
       ["stripe-webhook", false],
@@ -550,7 +574,9 @@ test("the purchase routes are a closed, ordered set: read-only routes first, the
   for (const name of all) {
     assert.doesNotMatch(name, /^qa-sandbox-/, name);
     assert.ok(!QA_FUNCTIONS.some((route) => route.name === name), name);
-    assert.ok(!ANALYTICS_FUNCTIONS.some((route) => route.name === name), name);
+    // Both operations refresh the same account deletion handler and require the same JWT gate.
+    const analytics = ANALYTICS_FUNCTIONS.filter((route) => route.name === name);
+    assert.deepEqual(analytics, name === "delete-user" ? [{ name, verifyJwt: true }] : [], name);
   }
   // The owner page remains outside this deployment.
   for (const name of ["product-policy-admin"]) {
@@ -640,7 +666,7 @@ test("the purchase set builds and verifies like the QA set, and refuses JWT or i
     manifest.functions.map(({ name, verifyJwt, file }) => ({ name, verifyJwt, file })),
     PURCHASE_FUNCTIONS.map((route) => ({ ...route, file: `${route.name}.js` })),
   );
-  assert.ok(manifest.sources.every(({ path }) => !path.includes("qa-sandbox-")));
+  assert.ok(manifest.sources.every(({ path }) => !path.startsWith("supabase/functions/qa-sandbox-")));
   assert.equal(
     await verifyFunctionBundles(PURCHASE_BUNDLE_SET, { ...options, manifest }),
     true,
@@ -693,6 +719,14 @@ test(
       const artifactDir = join(root, `uploads-${index}`);
       const manifest = await buildFunctionBundles(set, { sourceDir, artifactDir });
       assert.equal(manifest.functions.length, set.routes.length);
+      if (set === PURCHASE_BUNDLE_SET || set === ANALYTICS_BUNDLE_SET) {
+        // delete-user must drain both server queues. A shared SQL adapter is never a QA route.
+        const sources = new Set(manifest.sources.map(({ path }) => path));
+        for (const name of ["production-checkout-runtime", "qa-sandbox-checkout-runtime", "web-subscriptions"]) {
+          assert.ok(sources.has(`supabase/functions/_shared/${name}.ts`), `${set.kind}: ${name}`);
+        }
+        assert.ok(![...sources].some(path => path.startsWith("supabase/functions/qa-sandbox-")));
+      }
       assert.equal(JSON.stringify(manifest).includes(sourceDir), false);
       const copiedSource = join(root, `copied-source-${index}`);
       for (const { path } of manifest.sources) {
@@ -760,14 +794,17 @@ test(
       } else if (route.name === 'stripe-webhook') {
         assert.equal(response.status, 503, route.name);
         assert.deepEqual(JSON.parse(body), {error:'webhook_unavailable'});
+      } else if (route.name === 'retry-web-cancellations') {
+        assert.equal(response.status, 401, route.name);
+        assert.equal(body, '', route.name);
       } else {
-        // Every JWT route, and the RevenueCat webhook without its token.
+        // Every JWT route and the RevenueCat webhook without its token.
         assert.equal(response.status, 401, route.name);
         assert.deepEqual(JSON.parse(body), {error:'unauthorized'});
       }
     }
     assert.equal(networkCalls, 0);
-    console.log(${JSON.stringify(`${PURCHASE_FUNCTIONS.length + 4} isolated handlers passed`)});
+    console.log(${JSON.stringify(`${uploads.length} isolated handlers passed`)});
   `,
     );
     const result = await defaultExec("deno", [
@@ -782,6 +819,6 @@ test(
       probe,
     ], { cwd: root });
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /13 isolated handlers passed/);
+    assert.match(result.stdout, /17 isolated handlers passed/);
   },
 );

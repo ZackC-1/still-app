@@ -170,15 +170,28 @@ function readableLines(value: unknown): boolean {
 }
 const accepted = (config: Readonly<ManagedCheckoutConfig>, priceId: unknown) =>
   typeof priceId === "string" && (priceId === config.priceId || config.retiredPriceIds.includes(priceId));
-/** Exactly one line of Still's product at a Price this server accepts. With a recorded Price the line
- * must carry exactly that Price and amount; without one (an operation from before prices were recorded)
- * the active or a retired Price at its own unit amount. The subtotal always equals that unit amount. */
 function priceType(price: JsonObject, term: CheckoutTerm): boolean {
   if (term === "lifetime") return price.type === "one_time" && price.recurring === null;
   const recurring = object(price.recurring);
   return price.type === "recurring" && recurring?.interval_count === 1 &&
     recurring.interval === (term === "yearly" ? "year" : "month");
 }
+
+function priceMismatch(price: JsonObject | null, expected: CheckoutPrice, term: CheckoutTerm, live: boolean, productId: string) {
+  if (!price || price.object !== "price" || price.id !== expected.priceId) return "unreadable";
+  if (price.active !== true) return "inactive";
+  if (price.livemode !== live) return "livemode";
+  if (!priceType(price, term)) return term === "lifetime" ? "not_one_time" : "interval";
+  if (price.currency !== "usd") return "currency";
+  const product = typeof price.product === "string" ? price.product : object(price.product)?.id;
+  if (product !== productId) return "product";
+  if (price.unit_amount !== expected.amountMinor) return "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR";
+  return null;
+}
+
+/** Exactly one line of Still's product at a Price this server accepts. With a recorded Price the line
+ * must carry exactly that Price and amount; without one (an operation from before prices were recorded)
+ * the active or a retired Price at its own unit amount. The subtotal always equals that unit amount. */
 function lineItems(value: unknown, config: Readonly<ManagedCheckoutConfig>, row: JsonObject, expected: CheckoutPrice | null | undefined, term: CheckoutTerm = "lifetime"): JsonObject | null {
   const list = object(value);
   if (list?.object !== "list" || list.has_more !== false || !Array.isArray(list.data) || list.data.length !== 1) return null;
@@ -376,11 +389,7 @@ export class ManagedCheckout {
     if (!expected) return false;
     if (this.clock() < (this.priceConfirmedUntil.get(term) ?? -Infinity)) return true;
     const price = object(await this.request(`https://api.stripe.com/v1/prices/${expected.priceId}`, { headers: this.stripeHeaders() }, false, deadline));
-    const product = typeof price?.product === "string" ? price.product : object(price?.product)?.id;
-    const failed = !price || price.object !== "price" || price.id !== expected.priceId ? "unreadable" :
-      price.active !== true ? "inactive" : price.livemode !== this.mode.live ? "livemode" :
-      !priceType(price, term) ? (term === "lifetime" ? "not_one_time" : "interval") : price.currency !== "usd" ? "currency" :
-      product !== this.config.productId ? "product" : price.unit_amount !== expected.amountMinor ? "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR" : null;
+    const failed = priceMismatch(price, expected, term, this.mode.live, this.config.productId);
     if (failed === null) { this.priceConfirmedUntil.set(term, this.clock() + ACCOUNT_CHECK_REUSE_MS); return true; }
     // A fixed reason only: no Price ID, amount, status or provider body. "unreadable" covers a missing
     // Price (404), a refused key and a Stripe outage alike: the reply is not read for a reason.
@@ -560,13 +569,16 @@ export class ManagedCheckout {
     return { status: "unknown", sessionId: reply.id as string };
   }
 
-  async paidSubscription(operation: CheckoutOperation, sessionId: string): Promise<WebBinding> {
+  async paidSubscription(operation: CheckoutOperation, sessionId: string, creationStartedAtMs?: number): Promise<WebBinding> {
     if (!binding(operation) || !this.mode.sessionId.test(sessionId) || !operation.term || operation.term === "lifetime") {
       throw new Error("Invalid subscription checkout");
     }
     const frozen = freeze(operation), term = operation.term;
     const row = (await this.readSession(frozen, sessionId, false, performance.now() + this.timeoutMs))?.row;
     if (!row || row.status !== "complete" || row.payment_status !== "paid") throw new Error("Subscription payment unavailable");
+    if (creationStartedAtMs !== undefined && (!Number.isSafeInteger(creationStartedAtMs) || creationStartedAtMs <= 0 ||
+      creationStartedAtMs > Date.now() || typeof row.created !== "number" || !Number.isSafeInteger(row.created) || row.created <= 0 ||
+      Math.abs(row.created - Math.floor(creationStartedAtMs / 1000)) > 300)) throw new Error("Subscription creation window mismatch");
     return { operation_id: frozen.operationId, stripe_session_id: sessionId, term,
       subscription_id: subscriptionId(row.subscription), customer_id: customerId(row.customer) };
   }

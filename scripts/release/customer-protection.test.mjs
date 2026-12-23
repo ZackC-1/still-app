@@ -23,7 +23,11 @@ const registry = loadRegistry();
 // Synthetic IDs only: real Stripe IDs are never committed.
 const LIVE_PRICE = "price_SyntheticLive0001";
 const LIVE_PRODUCT = "prod_SyntheticLive0001";
-const live = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT });
+const catalogIds = {
+  PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT,
+  PROD_STRIPE_MONTHLY_PRICE_ID: "price_MonthlyFixture", PROD_STRIPE_YEARLY_PRICE_ID: "price_YearlyFixture",
+};
+const live = resolveRegistry(registry, catalogIds);
 const codes = (result) => result.refusals.map((r) => r.code);
 const one = (action, reg = live) => checkPlan({ actions: [action] }, reg);
 
@@ -54,7 +58,7 @@ test("schema 1 is lifetime only and cannot be used to disguise a term change", (
   const legacy = {
     schema_version: 1,
     benefits: registry.benefits.map((b) => ({ ...b, term: "lifetime" })),
-    items: lifetime.map(({ term, ...item }) => item),
+    items: lifetime.map(({ term: _term, ...item }) => item),
   };
   assert.deepEqual(validateRegistry(legacy), []);
   legacy.items[0].term = "trial";
@@ -275,7 +279,7 @@ test("switching the live Stripe price is checked against the updated secrets: th
   // The first switch, with no earlier retired price.
   assert.deepEqual(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: LIVE_PRICE })), { ok: true, refusals: [] });
   // The state before the update (LIVE_PRICE still live, not retired) is refused.
-  const pre = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
+  const pre = resolveRegistry(registry, { ...catalogIds, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
   assert.match(one(action, pre).refusals[0].reason, /not the live price in PROD_STRIPE_PRICE_ID; update the secrets/);
   assert.deepEqual(codes(one(action)), [CODE]);
   // The new price is live but the outgoing one was not appended to the retired list.
@@ -294,7 +298,7 @@ test("switching the live Stripe price is checked against the updated secrets: th
 
 test("retired live price IDs from the secret are protected like the live one", () => {
   const OLDER = "price_OlderSynthetic0002";
-  const retired = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
+  const retired = resolveRegistry(registry, { ...catalogIds, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
   for (const provider of ["stripe", "access_mapping"]) {
     assert.deepEqual(codes(one({ action: "archive", provider, kind: "price", identifier: OLDER }, retired)), [CODE]);
   }

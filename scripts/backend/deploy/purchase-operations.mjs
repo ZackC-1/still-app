@@ -1,15 +1,14 @@
-// Four operations that put Still's production purchase routes, their function secrets, and the App
+// The protected operations for production purchase routes, secrets, cancellation retries and App
 // Review sign-in route on the hosted project through the protected `Supabase production deploy`
 // workflow. Nothing here is done with the Supabase CLI or by hand, and every write runs only from
 // main, inside the protected environment, after a plan-only run (no owner approval since 21 Dec 2026).
 //
 //   1. purchase-functions                (mode apply)
 //      Deploys exactly the routes in PURCHASE_FUNCTIONS (qa-function-bundles.mjs), in that order:
-//      product-policy, export-user-data, verify-apple-access, link-apple-access,
-//      reconcile-entitlement, create-web-checkout, complete-web-checkout, revenuecat-webhook,
-//      then stripe-webhook. Each is a sealed
-//      single-file bundle built from the planned commit and read back byte for byte; a route
-//      already at that source is left alone.
+//      policy and export, the cancellation worker and account deletion, Apple verification,
+//      account access, trial and subscription management, then completion and both webhooks
+//      before the checkout writer. Each sealed bundle comes from the planned commit and is
+//      read back byte for byte. A route already at that source is left alone.
 //   2. purchase-functions-sync-settings  (mode apply)
 //      The same, for sync-settings alone. It serves the released 2.x apps' free sync, so it is a
 //      separate run with its own plan. Its gate also requires migration 0024 (the
@@ -26,6 +25,9 @@
 //      every secret to the runner (over TLS); this operation drops those digests in memory without
 //      recording or comparing them, never sees or writes a value, and its preservation check
 //      compares secret names only.
+//   5. purchase-retry-schedule            (mode baseline-only or apply)
+//      Checks migration 0031, the deployed retry worker and the transport first. Apply binds
+//      the verified project to a fixed scheduler command and reads both back. No route upload.
 //
 // Hard gates, all checked read-only before the first write (any failure stops the run and names
 // fixed codes only):
@@ -58,6 +60,7 @@ import {
   migrationsAt,
   parseDbUrl,
   parseHistory,
+  pgEnv,
   readProtection,
   Refusal,
   requireProductionContext,
@@ -81,13 +84,14 @@ import {
   readback,
   secretInventory,
 } from "./qa-functions.mjs";
-import { cleanEdges, managementApi } from "./qa-secrets.mjs";
+import { cleanEdges, managementApi, OFFER_INPUTS, offerValueIssues, RECURRING_PRICE_INPUTS } from "./qa-secrets.mjs";
 
 export const PURCHASE_KIND = "supabase-purchase-operations";
 export const FUNCTIONS_OP = "purchase-functions";
 export const SYNC_OP = "purchase-functions-sync-settings";
 export const SECRETS_OP = "purchase-secrets";
 export const REVIEW_OP = "review-signin-function";
+export const RETRY_OP = "purchase-retry-schedule";
 
 /**
  * The closed operations; apply purchase secrets before deploying purchase functions.
@@ -112,6 +116,12 @@ export const PURCHASE_OPERATIONS = Object.freeze({
     set: REVIEW_SIGNIN_BUNDLE_SET,
     secretNamesOnly: true,
   }),
+  [RETRY_OP]: Object.freeze({
+    modes: Object.freeze(["plan-only", "baseline-only", "apply"]),
+    // Compile the identical upload as purchase-functions. This operation can only read it back.
+    set: PURCHASE_BUNDLE_SET,
+    secretNamesOnly: true,
+  }),
 });
 export const isPurchaseOperation = (name) =>
   Object.hasOwn(PURCHASE_OPERATIONS, String(name ?? ""));
@@ -119,12 +129,18 @@ export const isPurchaseOperation = (name) =>
 /** The released-app settings guard every route operation needs in the hosted history first. */
 export const SYNC_GUARD_MIGRATION = "0024";
 
+function hasRouteMigrations(operation, versions) {
+  return Array.isArray(versions) && versions.includes(SYNC_GUARD_MIGRATION) &&
+    (operation === SYNC_OP || versions.includes("0031"));
+}
+
 /**
  * Required secrets must exist before any route is deployed. Checked by name only; the runtime
  * validates values. Shared database sign-ins are provisioned by their own protected operations.
  */
 export const ROUTE_SECRETS = Object.freeze({
   [FUNCTIONS_OP]: PURCHASE_ROUTE_SECRETS,
+  [RETRY_OP]: PURCHASE_ROUTE_SECRETS,
   [SYNC_OP]: Object.freeze(["SETTINGS_WRITER_DB_URL"]),
   [REVIEW_OP]: Object.freeze(["ENTITLEMENT_WRITER_DB_URL", "REVIEW_SIGNIN_CODE", "REVIEW_SIGNIN_EMAIL"]),
 });
@@ -171,6 +187,7 @@ export const STAGED_SECRETS = Object.freeze([
   staged("REVENUECAT_STRIPE_PUBLIC_API_KEY", true),
   staged("WEB_RETURN_ORIGIN", true),
   staged("WEB_RETURN_PATHS_JSON", true),
+  ...OFFER_INPUTS.map((name) => staged(name, false)),
 ]);
 /** Written by the operation itself with a fixed, nonsecret value; never staged. */
 export const FIXED_SECRETS = Object.freeze([
@@ -195,6 +212,7 @@ export const SECRET_GROUPS = Object.freeze([
     "ACCESS_PROOF_PUBLIC_KEY_HEX",
   ]),
   Object.freeze(["APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_PRIVATE_KEY"]),
+  RECURRING_PRICE_INPUTS,
 ]);
 const JSON_LISTS = ["ACCESS_APPLE_PRODUCTS_JSON", "ACCESS_PROVIDER_PRODUCTS_JSON"];
 /** The only function secrets purchase-secrets ever writes. */
@@ -213,6 +231,17 @@ for (const name of WRITABLE_SECRETS) {
 /** The Secrets-only token (read and write project secrets; no database or function access). */
 export const SECRETS_TOKEN_ENV = "SUPABASE_QA_SECRETS_ACCESS_TOKEN";
 export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
+const RETRY_ROUTE = "retry-web-cancellations";
+const RETRY_GATE = "scripts/backend/deploy/verify/0031_access_right_terms.sql";
+const RETRY_SQL = Object.freeze({
+  check: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.check.sql",
+    sha256: "d188609aec37c0397b7db8fe58d0dd3cf601edaccbc624020d41cb1363a26647" }),
+  activate: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql",
+    sha256: "02d49baa0b668c5c146ecdc74ef29fb289e378752d6d2d6350af866bdf913838" }),
+  verify: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.verify.sql",
+    sha256: "c125903ea4d88b7b9f77245392980c7f088acab46abc6640fedbfd46f9a13b23" }),
+});
+export const RETRY_TOOLING = Object.freeze([RETRY_GATE, ...Object.values(RETRY_SQL).map((pin) => pin.path)]);
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
 /** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
 const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
@@ -328,7 +357,7 @@ export async function createPurchasePlan({
     refuse("purchase-commit-not-on-main");
   }
   const versions = (await migrationsAt(git, revision)).map((item) => item.version);
-  if (spec.set && !versions.includes(SYNC_GUARD_MIGRATION)) {
+  if (spec.set && !hasRouteMigrations(operation, versions)) {
     refuse("purchase-prerequisite-history-missing");
   }
   if (!sourceDir || (spec.set && !artifactDir)) {
@@ -341,6 +370,7 @@ export async function createPurchasePlan({
   const paths = [
     ...new Set([
       ...PURCHASE_TOOLING,
+      ...(operation === RETRY_OP ? RETRY_TOOLING : []),
       ...(bundles ? bundles.sources.map((item) => item.path) : []),
     ]),
   ].sort();
@@ -353,6 +383,8 @@ export async function createPurchasePlan({
     }
     files.push({ path, sha256: sha256(source) });
   }
+  if (operation === RETRY_OP && Object.values(RETRY_SQL).some((pin) =>
+    files.find((file) => file.path === pin.path)?.sha256 !== pin.sha256)) refuse("retry-sql-unpinned");
   const manifest = {
     protocol: 1,
     kind: PURCHASE_KIND,
@@ -448,7 +480,7 @@ export function validateStaged(values) {
     }
   }
   if (incomplete.length) refuse("purchase-stage-group-incomplete", incomplete);
-  const invalid = [];
+  const invalid = offerValueIssues((name) => values.get(name)).map(from);
   const publicHex = values.get("ACCESS_PROOF_PUBLIC_KEY_HEX");
   const publicOk = publicHex === undefined || /^[0-9a-f]{64}$/.test(publicHex);
   if (!publicOk) invalid.push(from("ACCESS_PROOF_PUBLIC_KEY_HEX"));
@@ -552,6 +584,21 @@ export function priceSwitchIssues(digest, values) {
     digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
   const retiredText = values.get("STRIPE_RETIRED_PRICE_IDS");
   const retired = retiredText === undefined ? null : retiredPriceIds(retiredText, values.get("STRIPE_PRICE_ID"));
+  // Prices omitted from this run still participate in the collision check. A digest of a CSV
+  // cannot prove non-membership, so require the retired list when installing a new recurring ID.
+  for (const name of ["STRIPE_MONTHLY_PRICE_ID", "STRIPE_YEARLY_PRICE_ID"]) {
+    const id = values.get(name);
+    const recurring = id === undefined ? digest.get(name) : sha256(id);
+    if (!recurring) continue;
+    if (recurring === digest.get("STRIPE_PRICE_ID") ||
+        (values.has("STRIPE_PRICE_ID") && recurring === sha256(values.get("STRIPE_PRICE_ID"))) ||
+        retired?.some((price) => recurring === sha256(price))) {
+      issues.push("price-switch-recurring-lifetime-overlap");
+    }
+    if (id !== undefined && recurring !== digest.get(name) && digest.has("STRIPE_RETIRED_PRICE_IDS") && !retiredText) {
+      issues.push("price-switch-needs:PROD_STRIPE_RETIRED_PRICE_IDS");
+    }
+  }
   if (priceChanges) {
     for (const name of ["STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRICE_AMOUNT_MINOR", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
       if (!values.has(name)) issues.push(`price-switch-needs:${STAGE_PREFIX}${name}`);
@@ -703,6 +750,9 @@ function recoveryFor(receipt) {
   if (!receipt.writeAttempted) {
     return "Nothing was written. Correct the named problem, then create a new plan and approve it again.";
   }
+  if (receipt.operation === RETRY_OP) {
+    return "Stop and run the protected baseline-only check. Verify the schedule and project binding before any further change.";
+  }
   if (receipt.operation === SECRETS_OP) {
     return "Stop; do not re-run apply. Names marked outcome-unknown may or may not have changed. Check them privately (names and dashboard only), then recover with a separately approved purchase-secrets rotate; a leaked value is rotated at its provider first.";
   }
@@ -720,13 +770,15 @@ function assertPlanShape(plan) {
   if (
     plan?.kind !== PURCHASE_KIND || !spec ||
     plan.environment !== ENVIRONMENT_NAME ||
-    !["apply", "rotate"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    !["apply", "rotate", "baseline-only"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    (plan.operation === RETRY_OP && (!plan.files?.some((file) => file.path === RETRY_GATE) ||
+      Object.values(RETRY_SQL).some((pin) => !plan.files.some((file) => file.path === pin.path && file.sha256 === pin.sha256)))) ||
     plan.policyMode !== "none" || !validRef(plan.projectRef) ||
     (spec.set !== null) !== (plan.bundles !== null) ||
     (spec.set
       ? plan.secrets !== null ||
         !same(plan.requiredSecrets, ROUTE_SECRETS[plan.operation]) ||
-        !Array.isArray(plan.migrations) || !plan.migrations.includes(SYNC_GUARD_MIGRATION) ||
+        !hasRouteMigrations(plan.operation, plan.migrations) ||
         plan.bundles.kind !== spec.set.kind ||
         // Exactly the operation's closed routes and verify_jwt: no added, dropped or moved route.
         !same(
@@ -873,6 +925,13 @@ async function deployFunctions({
   codes.push(...purchaseRouteIssues(history, plan.migrations, await listSecrets(), plan.requiredSecrets));
   if (codes.length) refuse("purchase-gate-failed", codes);
 
+  if (plan.operation === RETRY_OP) {
+    const upload = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    const matchingRoute = async () => deployedMatches(api, upload, await bundleBytes(upload),
+      (await listFunctions()).find((item) => item.slug === RETRY_ROUTE));
+    return scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute });
+  }
+
   for (const upload of plan.bundles.functions) step(upload.name, "pending");
   await progress();
   for (const upload of plan.bundles.functions) {
@@ -888,6 +947,44 @@ async function deployFunctions({
       listSecrets, current });
   }
   if (receipt.steps.every((item) => item.outcome === "unchanged")) receipt.status = "no-change";
+}
+
+/** Readiness and activation never upload a function, install an extension or change an ACL. */
+async function scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute }) {
+  const vars = { STILL_OPERATION_RETRY_PROJECT_REF: plan.projectRef };
+  const read = (path, inputs = vars) => runReadOnlySql({
+    exec, conn, target: "production", cwd, file: join(sourceDir, path), vars: inputs,
+  });
+  const version = await exec("psql", ["--version"], { cwd });
+  if (version.code !== 0 || !(Number(/^psql \(PostgreSQL\) (\d+)/.exec(String(version.stdout))?.[1]) >= 16)) {
+    refuse("retry-psql-too-old");
+  }
+  if (await read(RETRY_GATE, {}) !== "[]") refuse("retry-migration-unverified");
+  if (!await matchingRoute()) refuse("retry-route-differs");
+  step(RETRY_ROUTE, "verified");
+  const state = await read(RETRY_SQL.check.path);
+  if (["pg-cron-missing", "pg-net-missing", "transport-unsafe", "target-mismatch", "schedule-mismatch"].includes(state)) {
+    refuse("retry-" + state);
+  }
+  if (!["ready", "active"].includes(state)) refuse("retry-check-invalid");
+  step("retry-prerequisites", state);
+  if (plan.mode === "baseline-only") return;
+  if (state === "active") {
+    receipt.status = "no-change";
+    return;
+  }
+  step("retry-schedule", OUTCOME_UNKNOWN);
+  receipt.writeAttempted = true;
+  receipt.status = "activating";
+  await progress();
+  const written = await exec("psql", [
+    "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate",
+    "--single-transaction", "-c", "set local statement_timeout = '60s'", "-c", "set local lock_timeout = '10s'",
+    "-f", join(sourceDir, RETRY_SQL.activate.path),
+  ], { cwd, env: { ...pgEnv(conn, "production"), ...vars } });
+  if (written.code !== 0 || String(written.stdout).trim() !== "t") refuse("retry-activation-failed");
+  if (await read(RETRY_SQL.verify.path) !== "t" || !await matchingRoute()) refuse("retry-readback-failed");
+  step("retry-schedule", "verified");
 }
 
 /**
@@ -1001,6 +1098,8 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
 // ── Public records (names, outcomes, counts and fixed codes only) ─────────────────────────────
 
 const DESCRIPTIONS = {
+  [RETRY_OP]:
+    "Check migration 0031, the exact retry handler and protected transport. Apply schedules only pending cancellation retries every 15 minutes. Baseline-only reads the prerequisites without changing them.",
   [FUNCTIONS_OP]:
     "Deploy exactly these routes, in this order, as sealed single-file bundles from this commit, each read back byte for byte. A route already at this source is left alone.",
   [SYNC_OP]:
@@ -1025,7 +1124,10 @@ export function renderPurchasePlan(plan) {
     `- Digest: \`${plan.digest}\`; commit \`${plan.revision}\` on main (workflow from \`${plan.workflowRevision}\`)${plan.onFirstParent ? "" : " ⚠️ reached main through a merged branch; allowed only because every bound file is identical"}; project ref bound.`,
     `- What it does: ${what}`,
   ];
-  if (plan.bundles) {
+  if (plan.operation === RETRY_OP) {
+    const worker = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    lines.push(`- Verify \`${worker.name}\` against \`${worker.sha256}\` with gateway JWT disabled. No function, secret, extension or grant changes.`);
+  } else if (plan.bundles) {
     lines.push(
       `- Routes, in order: ${plan.bundles.functions.map((f) => `\`${f.name}\` (verify_jwt ${f.verifyJwt}) \`${f.sha256.slice(0, 12)}…\``).join(", ")} (${plan.bundles.sources.length} bound source files).`,
       `- Refuses before any write unless the hosted migration history holds all ${plan.migrations.length} migrations at this commit (last \`${plan.migrations.at(-1)}\`${plan.operation === SYNC_OP ? `; sync-settings needs \`${SYNC_GUARD_MIGRATION}\`` : ""}) and these secrets exist: ${plan.requiredSecrets.map((name) => `\`${name}\``).join(", ")}.`,
@@ -1093,7 +1195,7 @@ export function rehearsalApi(projectRef) {
   for (const [slug, version, verifyJwt] of [
     ["reconcile-entitlement", 5, true], ["create-web-checkout", 2, true],
     ["export-user-data", 4, true], ["revenuecat-webhook", 3, false], ["sync-settings", 7, true],
-    ["review-signin", 9, false],
+    ["review-signin", 9, false], ["delete-user", 18, true],
   ]) {
     functions.set(slug, {
       id: `rehearsal-${nextId++}`, slug, name: slug, status: "ACTIVE", version, verify_jwt: verifyJwt,
@@ -1223,7 +1325,7 @@ export function syntheticStaged() {
 }
 
 /**
- * Plan-job rehearsal of all three operations through the exact module code path, against the
+ * Plan-job rehearsal of the purchase operations through the exact module code path, against the
  * runner's throwaway database (every migration at the commit applied) with the Management API and
  * GitHub stubbed in memory. Synthetic bundles stand in for the real ones (the plan job has already
  * compiled the real ones through the bundle compiler, which has its own tests).
@@ -1266,7 +1368,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     siblingPlan(plan, {
       operation,
       mode,
-      bundles: bundles[operation] ?? null,
+      bundles: bundles[operation === RETRY_OP ? FUNCTIONS_OP : operation] ?? null,
       migrations: operation === SECRETS_OP ? [] : history,
       requiredSecrets: operation === SECRETS_OP ? [] : [...ROUTE_SECRETS[operation]],
       secrets: operation === SECRETS_OP ? secretsManifest() : null,
@@ -1294,10 +1396,10 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     ...extra,
   });
   const receipts = [];
-  const operate = async (p, extra, fetchImpl = api.fetchImpl) => {
+  const operate = async (p, extra, fetchImpl = api.fetchImpl, execution = run) => {
     const receipt = await runPurchaseOperation({
       plan: p, env: envFor(p, extra), platform: "linux", cwd, sourceDir: dir, artifactDir,
-      exec: run, fetchImpl, verifyBundles: async () => true,
+      exec: execution, fetchImpl, verifyBundles: async () => true,
     });
     receipts.push(receipt);
     return receipt;
@@ -1394,10 +1496,38 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     deployed.status === "verified" && deployed.steps.map((s) => s.name).join(",") === order.join(",") &&
       api.calls.deploys === order.length && version("sync-settings") === 7 &&
       version("reconcile-entitlement") === 6 && version("product-policy") === 1 &&
+      version("delete-user") === 19 && version("retry-web-cancellations") === 1 &&
       PURCHASE_BUNDLE_SET.routes.every((route) => api.functions.get(route.name)?.verify_jwt === route.verifyJwt) &&
       (await operate(functionsPlan)).status === "no-change",
     issues(deployed),
   );
+
+  if (plan.operation === RETRY_OP) {
+    // Never register a real cron job in a plan job, even on a throwaway database. Rehearse the
+    // exact operation with the real 0031 gate and model only the three scheduler SQL responses.
+    let active = false;
+    let writes = 0;
+    const isolated = (cmd, args, opts) => {
+      const file = cmd === "psql" && args.includes("-f") ? args[args.indexOf("-f") + 1] : null;
+      const reply = (stdout) => ({ code: 0, stdout, stderr: "" });
+      if (file === join(dir, RETRY_SQL.check.path)) return reply(active ? "active" : "ready");
+      if (file === join(dir, RETRY_SQL.verify.path)) return reply(active ? "t" : "f");
+      if (file === join(dir, RETRY_SQL.activate.path)) {
+        writes++;
+        active = true;
+        return reply("t");
+      }
+      return run(cmd, args, opts);
+    };
+    const check = await operate(planFor(RETRY_OP, "baseline-only"), {}, api.fetchImpl, isolated);
+    const job = planFor(RETRY_OP, "apply");
+    const activation = await operate(job, {}, api.fetchImpl, isolated);
+    const repeat = await operate(job, {}, api.fetchImpl, isolated);
+    prove("purchase-retry-schedule: read-only preflight, one simulated activation, verified repeat",
+      check.status === "verified" && !check.writeAttempted && activation.status === "verified" &&
+      activation.writeAttempted && repeat.status === "no-change" && !repeat.writeAttempted && writes === 1 &&
+      api.calls.deploys === order.length, [check, activation, repeat].map(issues).join(" / "));
+  }
 
   const syncPlan = planFor(SYNC_OP, "apply");
   const synced = await operate(syncPlan);

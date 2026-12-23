@@ -1,5 +1,5 @@
 import { accountFence, withAuthenticatedUser } from "../_shared/auth.ts";
-import { checkoutJson, type ManagedCheckoutRequestDeps } from "../_shared/managed-checkout-handler.ts";
+import { CHECKOUT_RATE, checkoutJson, type ManagedCheckoutRequestDeps } from "../_shared/managed-checkout-handler.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { jsonResponse } from "../_shared/store.ts";
 import type { WebSubscriptions } from "../_shared/web-subscriptions.ts";
@@ -10,7 +10,7 @@ type Deps = Pick<ManagedCheckoutRequestDeps, "jwtSecret" | "jwksUrl" | "expected
 
 export function handleManageSubscription(req: Request, deps: Deps): Promise<Response> {
   return withAuthenticatedUser(req, deps, async holder => {
-    const limited = await enforceRateLimit(deps.limiter, "checkout", holder, req, { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 });
+    const limited = await enforceRateLimit(deps.limiter, "checkout", holder, req, CHECKOUT_RATE);
     if (limited) return limited;
     const input = req.body ? await checkoutJson(req) : {};
     if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 0) {

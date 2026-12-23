@@ -17,6 +17,12 @@ export const APP = Object.freeze({
   // Bought by 1.x and 2.x customers. Nothing here ever writes to it; status only reads it.
   historicalIapProductId: "still_sync",
 });
+export const APPLE_GROUP = "Still Pro";
+export const APPLE_BACKUP_ID = "still_pro_trial_30d";
+export const APPLE_PLANS = Object.freeze({
+  still_pro_monthly: Object.freeze({ name: "Still Pro Monthly", subscriptionPeriod: "ONE_MONTH" }),
+  still_pro_yearly: Object.freeze({ name: "Still Pro Yearly", subscriptionPeriod: "ONE_YEAR" }),
+});
 export const PLATFORMS = Object.freeze({ ios: "IOS", macos: "MAC_OS" });
 export const SALES_SURFACE = Object.freeze({ IOS: "apple_mobile_host", MAC_OS: "apple_macos_host" });
 
@@ -106,7 +112,8 @@ export function makeToken({ issuerId, keyId, privateKey, now = Date.now(), lifet
   return `${header}.${payload}.${signature.toString("base64url")}`;
 }
 
-// The only writes any job may send, as METHOD and path pattern. Nothing touches in-app purchases,
+// The only general release writes, as METHOD and path pattern. Catalog creation uses a separate,
+// fixed request builder. These routes cannot change in-app purchases,
 // prices, availability or a submission's cancellation. The subscription group entry can only name a
 // group that does not exist: the `abilities` mode uses it to see whether the key's role is refused.
 const ID = "[A-Za-z0-9_-]+";
@@ -169,15 +176,16 @@ async function errorSummary(response) {
  * readOnly refuses every write. GETs follow `links.next` (same origin only, at most 20 pages).
  * Nothing is retried: a failed write stops the job and a rerun reads the state again first.
  */
-export function createAscClient({ fetchImpl, tokenFor, readOnly = true, origin = API_ORIGIN, timeoutMs = 30_000 }) {
+export function createAscClient({ fetchImpl, tokenFor, readOnly = true, catalogOnly = false, origin = API_ORIGIN, timeoutMs = 30_000 }) {
   if (typeof fetchImpl !== "function") throw new AppleRefusal("internal", "no fetch implementation");
-  const request = async (method, pathOrUrl, body) => {
+  const request = async (method, pathOrUrl, body, catalogCreate = false) => {
     const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${origin}${pathOrUrl}`;
     const parsed = new URL(url);
     if (parsed.origin !== origin) throw new AppleRefusal("asc-origin", "App Store Connect pointed to another address; refusing to follow it");
     if (method !== "GET") {
       if (readOnly) throw new AppleRefusal("read-only", `${method} ${parsed.pathname} refused: this mode only reads`);
-      checkWrite(method, parsed.pathname, body);
+      if (catalogCreate !== catalogOnly) throw new AppleRefusal("write-not-allowed", "Catalog creation and version submission must run separately");
+      if (!catalogCreate) checkWrite(method, parsed.pathname, body);
     }
     let response;
     try {
@@ -213,11 +221,27 @@ export function createAscClient({ fetchImpl, tokenFor, readOnly = true, origin =
       for (let page = 0; next; page += 1) {
         if (page >= 20) throw new AppleRefusal("asc-paging", `${path} has more pages than this job reads`);
         const body = await request("GET", next);
-        data.push(...(body?.data ?? []));
+        if (!Array.isArray(body?.data)) throw new AppleRefusal("asc-unexpected", `${path} returned no collection`);
+        data.push(...body.data);
         included.push(...(body?.included ?? []));
         next = body?.links?.next ?? null;
       }
       return { data, included };
+    },
+    // No dispatch input can choose the path, fields, app or product identifiers.
+    createCatalogItem(identifier, groupId) {
+      const app = { data: { type: "apps", id: APP.id } };
+      if (identifier === APPLE_GROUP)
+        return request("POST", "/v1/subscriptionGroups", { data: { type: "subscriptionGroups", attributes: { referenceName: APPLE_GROUP }, relationships: { app } } }, true);
+      if (identifier === APPLE_BACKUP_ID)
+        return request("POST", "/v2/inAppPurchases", { data: { type: "inAppPurchases",
+          attributes: { name: "Still Pro 30-day Trial", productId: identifier, inAppPurchaseType: "NON_CONSUMABLE", familySharable: false },
+          relationships: { app } } }, true);
+      if (!Object.hasOwn(APPLE_PLANS, identifier) || !/^[1-9]\d*$/.test(groupId))
+        throw new AppleRefusal("write-not-allowed", "Unknown subscription or group");
+      return request("POST", "/v1/subscriptions", { data: { type: "subscriptions",
+        attributes: { ...APPLE_PLANS[identifier], productId: identifier, groupLevel: 1, familySharable: false },
+        relationships: { group: { data: { type: "subscriptionGroups", id: groupId } } } } }, true);
     },
     post: (path, body) => request("POST", path, body),
     patch: (path, body) => request("PATCH", path, body),

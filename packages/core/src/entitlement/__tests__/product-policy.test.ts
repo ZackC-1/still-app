@@ -245,11 +245,12 @@ describe("dormancy", () => {
       .filter(path => !/^supabase\/.*_test\.ts$/.test(path))
       .filter(path => !SERVER_IMPORTERS.test(path))
       .filter(path => !OWNER_ADMIN_IMPORTERS.test(path));
-    // A fixed route name is data, not an importer. The evaluator/runtime remain the only
-    // non-publisher grammar consumers; browser use is constrained separately below.
+    // The authenticated trial endpoint checks the signed sales policy before issuing a grant.
+    // Keep the two browser consumers fixed so free blocking and sync never depend on it.
     expect(importers).toEqual([
       "packages/core/src/entitlement/product-policy.ts",
       "packages/ext-chromium/lib/product-policy-runtime.ts",
+      "supabase/functions/start-trial/handler.ts",
     ]);
   });
 
