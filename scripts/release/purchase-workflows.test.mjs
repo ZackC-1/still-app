@@ -47,8 +47,17 @@ const GATE = {
   ...common,
   "starts by hand or from another workflow, never on push, pull request or schedule": (_t, w) => {
     assert.deepEqual(Object.keys(w.on), ["workflow_dispatch", "workflow_call"]);
-    assert.deepEqual(Object.keys(w.on.workflow_dispatch.inputs), ["surface", "dispatch_rehearsals"]);
+    assert.deepEqual(Object.keys(w.on.workflow_dispatch.inputs), ["surface", "dispatch_rehearsals", "before_catalog"]);
     assert.deepEqual(Object.keys(w.jobs), ["gate", "providers", "apple", "rehearsals", "receipt"]);
+  },
+  "the pre-provisioning check is manual and cannot certify a release": (_t, w) => {
+    assert.equal(w.on.workflow_dispatch.inputs.before_catalog.default, "false");
+    assert.ok(!Object.hasOwn(w.on.workflow_call.inputs, "before_catalog"));
+    assert.match(w.jobs.providers.env.BEFORE_CATALOG, /inputs\.before_catalog && github\.event_name == 'workflow_dispatch'/);
+    assert.equal(w.jobs.providers.env.REQUESTED_SURFACE, "${{ inputs.surface }}");
+    const run = runText(w.jobs.providers);
+    assert.match(run, /if \[ "\$BEFORE_CATALOG" = true \]; then\s+test "\$REQUESTED_SURFACE" = server\s+node scripts\/release\/purchase-gate\.mjs check --only stripe,revenuecat --catalog-bootstrap --fail-skipped\s+else\s+node scripts\/release\/purchase-gate\.mjs check --only stripe,revenuecat --fail-skipped --receipt/);
+    assert.match(w.jobs.receipt.if, /&& !inputs\.before_catalog$/);
   },
   "the gate job holds no secret and runs every secret-free check with full history": (_t, w) => {
     const gate = w.jobs.gate;
@@ -163,6 +172,8 @@ const ABILITIES = {
 };
 
 const GATE_BREAKS = [
+  ["the pre-provisioning check is manual and cannot certify a release", (t) => t.replace(" && !inputs.before_catalog", "")],
+  ["the pre-provisioning check is manual and cannot certify a release", (t) => t.replace('test "$REQUESTED_SURFACE" = server', "true")],
   ["starts by hand or from another workflow, never on push, pull request or schedule", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
   ["the gate job holds no secret and runs every secret-free check with full history", (t) => t.replace("      GATE_SURFACE: ${{ inputs.surface }}", "      GATE_SURFACE: ${{ inputs.surface }}\n      LEAK: ${{ secrets.STRIPE_CATALOG_KEY }}")],
   ["provider keys reach one read-only step in payments-catalog", (t) => t.replace("    environment: payments-catalog\n", "")],

@@ -1,6 +1,3 @@
--- A protected runner can reuse its migration connection inside BEGIN READ ONLY,
--- SET LOCAL ROLE still_lifecycle_reader, then read daily or trial_cohorts.
--- The reporting role cannot sign in, assume another role or read source rows.
 begin;
 set local lock_timeout='5s';
 set local search_path=pg_catalog,pg_temp;
