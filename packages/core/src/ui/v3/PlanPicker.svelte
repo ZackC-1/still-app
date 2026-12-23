@@ -55,14 +55,15 @@
 <style>
   fieldset { display: grid; gap: 8px; border: 0; margin: 0; padding: 0; min-inline-size: 0; }
   legend { padding: 0; margin-block-end: 10px; font-weight: 600; text-align: start; }
-  label { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center;
+  label { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
     text-align: start; padding: 12px; min-height: var(--tap-target); border-radius: var(--radius-control);
     border: 1px solid var(--border-strong); cursor: pointer; overflow-wrap: anywhere; }
   label.selected { border-color: var(--link); box-shadow: inset 0 0 0 1px var(--link); }
   label:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-  input { margin: 0; accent-color: var(--still-blue); inline-size: 18px; block-size: 18px; }
+  input { flex: none; margin: 0; accent-color: var(--still-blue); inline-size: 18px; block-size: 18px; }
+  label > span:not(.price) { flex: 1; min-inline-size: min-content; overflow-wrap: normal; }
   small { margin-inline-start: 6px; color: var(--link); display: inline-block; font-weight: 600; }
-  .price { font-variant-numeric: tabular-nums; font-weight: 600; text-align: end; }
+  .price { flex: none; max-inline-size: 100%; margin-inline-start: auto; font-variant-numeric: tabular-nums; font-weight: 600; text-align: end; }
   .block { inline-size: 100%; justify-content: center; }
   .caption { text-align: start; }
 </style>

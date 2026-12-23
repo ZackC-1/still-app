@@ -12,6 +12,7 @@
 //    look clickable (F-3).
 import { describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { render, screen } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -73,7 +74,7 @@ describe("canvas: the locked Still Pro row", () => {
     expect(dormant.container.querySelector(".option-row")).toHaveAttribute("data-inactive", "true");
   });
 
-  it("styles the chip as the canvas pill: 32px, bordered, 13px semibold blue", () => {
+  it("keeps the bordered 32px pill in normal ink unless the paid tier is enabled", () => {
     const chip = rule(".option-row .lock-pro");
     for (const declaration of [
       "gap: 6px;",
@@ -87,7 +88,9 @@ describe("canvas: the locked Still Pro row", () => {
     ])
       expect(chip).toContain(declaration);
     const view = render(FeatureRow, { props: lockedRow() });
-    expect(screen.getByRole("button").style.color).toBe("var(--link)");
+    const button = screen.getByRole("button");
+    expect(button.style.color).toBe(PAID_TIER_ENABLED ? "var(--link)" : "");
+    expect(button.textContent?.trim()).toBe(PAID_TIER_ENABLED ? "Pro" : "Still Pro");
     view.unmount();
     // The visible pill is 32px; the hit area stays a full tap target without growing the row.
     expect(chip).not.toContain("min-block-size: var(--tap-target)");

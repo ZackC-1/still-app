@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { PAID_TIER_ENABLED } from "@still/shared-types";
+import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import FirstRun from "./FirstRun.svelte";
 import type {
   FirstRunConsent,
@@ -51,7 +52,12 @@ describe("controlled extension first-run", () => {
     async (state) => {
       const props = fixture();
       const view = render(FirstRun, { props });
-      expect(screen.queryByText("Optional")).toBeNull();
+      if (PAID_TIER_ENABLED) {
+        expect(screen.queryByText("Optional")).toBeNull();
+      } else {
+        const sync = within(screen.getByText("Settings sync"));
+        expect(sync.getByText("Optional")).toBeVisible();
+      }
       await fireEvent.click(screen.getByRole("button", { name: "Allow" }));
       expect(props.permission.onRequest).toHaveBeenCalledOnce();
       expect(screen.queryByText("Still is on")).toBeNull();
