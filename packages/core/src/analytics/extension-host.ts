@@ -1,11 +1,16 @@
 import type { AnalyticsPermission, AnalyticsPrivacyPolicy } from "./consent.js";
 import {
   AnalyticsClient,
+  AnalyticsQueue,
+  withPurchaseGuard,
+  type GuardedSurface,
+  type InactiveSurface,
   type AnalyticsConfig,
   type AnalyticsClientDeps,
   type TrackOptions,
 } from "./client.js";
 import {
+  OFFER_ANALYTICS_ENABLED,
   canonicalEvent,
   isAppClientEvent,
   serverIdentifyFor,
@@ -118,7 +123,7 @@ export interface ExtensionAnalyticsHostDeps {
 }
 
 export interface ExtensionAnalyticsHost {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   /** runtime.onInstalled: `installed` for a new install, `updated` for an update. */
   onInstalled(
     details: { reason: string; previousVersion?: string },
@@ -162,7 +167,9 @@ type PageRequest =
       readonly name: string;
       readonly props?: unknown;
       readonly expectedPermissionOrigin?: string;
+      readonly pairDismissal?: boolean;
     }
+  | { readonly action: "dismissPaywall"; readonly ticket: string }
   | { readonly action: "identify"; readonly userId: string }
   | { readonly action: "reset"; readonly forgetAccount: boolean; readonly account?: string }
   | { readonly action: "sharing" }
@@ -251,7 +258,7 @@ function subjectReply(value: unknown, account: string): SubjectReply | null {
 
 /** Shared by the extension host and the Apple app. */
 export function createAccountIdentifier(deps: {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   readonly local: AnalyticsKeyValue;
   readonly consent: () => Promise<boolean>;
   readonly identifyOnServer?: (signal?: AbortSignal) => Promise<void>;
@@ -553,14 +560,20 @@ export function createAccountIdentifier(deps: {
   };
 }
 
-export function createExtensionAnalyticsHost(
-  deps: ExtensionAnalyticsHostDeps,
+export function createExtensionAnalyticsHost(deps: ExtensionAnalyticsHostDeps): ExtensionAnalyticsHost {
+  return createLegacyExtensionAnalyticsHost(withPurchaseGuard(deps));
+}
+
+/** The earlier browser host has neither permission nor policy, so it cannot report.
+ * Any host that can report must supply the financial guard on Firefox. */
+export function createLegacyExtensionAnalyticsHost(
+  deps: ExtensionAnalyticsHostDeps & (InactiveSurface | GuardedSurface),
 ): ExtensionAnalyticsHost {
   let stopped = false;
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const uuid = deps.uuid ?? (() => crypto.randomUUID());
   const now = deps.now ?? Date.now;
-  const client = new AnalyticsClient({
+  const client = new (OFFER_ANALYTICS_ENABLED ? AnalyticsClient : AnalyticsQueue)({
     config: deps.config,
     get surface() {
       return deps.surface;
@@ -593,7 +606,8 @@ export function createExtensionAnalyticsHost(
     },
     // Nobody is attributed until onStart (or a page) confirms the account.
     startsUnconfirmed: true,
-  });
+    // The surface and financial guard above are the same pair checked on entry.
+  } satisfies AnalyticsClientDeps as AnalyticsClientDeps & (InactiveSurface | GuardedSurface));
   const accounts = createAccountIdentifier({
     client,
     local: deps.local,
@@ -666,11 +680,21 @@ export function createExtensionAnalyticsHost(
   const clearStoppedElsewhere = (): Promise<void> =>
     deps.local.set(STOPPED_ELSEWHERE_KEY, null).catch(() => undefined);
 
+  // The page never receives a consent record or identity. A worker restart safely drops
+  // outstanding dismissals. Bound abandoned visits when a tab closes without using Back.
+  const visits = OFFER_ANALYTICS_ENABLED ? new Map<string, { props: unknown; observation: NonNullable<Awaited<Observation>> }>() : undefined;
   const handle = async (
     request: PageRequest,
     observation: ReturnType<AnalyticsClient["captureObservation"]>,
   ): Promise<unknown> => {
     if (stopped) return false;
+    if (visits && request.action === "dismissPaywall") {
+      const visit = visits.get(request.ticket);
+      visits.delete(request.ticket);
+      if (!visit || !(await client.observationCurrent(visit.observation))) return false;
+      await client.trackUnchecked("paywall_dismissed", visit.props, { observation: visit.observation });
+      return true;
+    }
     switch (request.action) {
       case "track": {
         await waitForStart();
@@ -695,6 +719,13 @@ export function createExtensionAnalyticsHost(
         if (await client.observationCurrent(captured)) deps.reportPurchases?.();
         // Also the moment to send or follow up a device erasure (never a background start).
         void deps.erasure?.kick();
+        if (visits && request.pairDismissal) {
+          if (stopped || !(await client.observationCurrent(captured))) return false;
+          const ticket = uuid();
+          if (visits.size >= 32) visits.delete(visits.keys().next().value!);
+          visits.set(ticket, { props: request.props, observation: captured });
+          return ticket;
+        }
         return true;
       }
       case "identify":
@@ -702,6 +733,7 @@ export function createExtensionAnalyticsHost(
         await identify(request.userId);
         return true;
       case "reset": {
+        visits?.clear();
         // Who this device reports as, read before the reset lets the account go.
         const reportingAs = request.forgetAccount ? client.signedInAs() : null;
         await client.reset({ forgetAccount: request.forgetAccount });
@@ -938,6 +970,7 @@ export function createExtensionAnalyticsHost(
       startSettled();
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
+      visits?.clear();
       void client.clearQueue(false).catch(() => {});
     },
     listener(message, sender, sendResponse, observation) {
@@ -959,6 +992,7 @@ export function createExtensionAnalyticsHost(
         (request.action === "setSharing" && !request.enabled) ||
         (request.action === "accountErasure" && request.op === "start" && accountWide)
       ) {
+        visits?.clear();
         client.permissionChanged();
         void client.clearQueue();
       }
@@ -973,10 +1007,19 @@ export function createExtensionAnalyticsHost(
 }
 
 function parsePageRequest(m: Record<string, unknown>): PageRequest | null {
+  if (OFFER_ANALYTICS_ENABLED && m.action === "dismissPaywall") {
+    return isAnalyticsId(m.ticket) ? { action: "dismissPaywall", ticket: m.ticket } : null;
+  }
   switch (m.action) {
     case "track": {
       const event = canonicalEvent(m.name, m.props);
-      if (!event || !isAppClientEvent(event.name)) return null;
+      // Only a one-shot ticket can close a page visit, never an independently supplied event.
+      if (!event || (OFFER_ANALYTICS_ENABLED && event.name === "paywall_dismissed") || !isAppClientEvent(event.name)) return null;
+      if (OFFER_ANALYTICS_ENABLED && m.pairDismissal !== undefined) {
+        if (m.pairDismissal !== true || event.name !== "paywall_viewed" || event.props.trigger === "settings_card" ||
+            m.expectedPermissionOrigin !== undefined) return null;
+        return { action: "track", name: event.name, props: event.props, pairDismissal: true };
+      }
       if (m.expectedPermissionOrigin !== undefined) {
         if (event.name !== "checkout_returned" || event.props.outcome !== "unknown" ||
             !isAnalyticsId(m.expectedPermissionOrigin)) return null;
@@ -1046,6 +1089,16 @@ export function createPageAnalytics(
     void send(message).catch(() => {});
   };
   const page: UiAnalytics = {
+    ...(OFFER_ANALYTICS_ENABLED ? {
+      paywallViewed(props) {
+        const ticket = send({ action: "track", name: "paywall_viewed", props, pairDismissal: true }).catch(() => null);
+        return () => {
+          void ticket.then(value => {
+            if (isAnalyticsId(value)) fire({ action: "dismissPaywall", ticket: value });
+          }).catch(() => {});
+        };
+      },
+    } : {}),
     track: (name, props) => fire({ action: "track", name, props }),
     identify: (userId) => fire({ action: "identify", userId }),
     // Resolves once the background has let go of the account (deletion waits for it).

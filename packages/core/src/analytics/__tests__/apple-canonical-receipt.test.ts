@@ -329,3 +329,106 @@ describe("Apple canonical result transport", () => {
     expect(body.batch[0].uuid).toBe(refund.uuid);
   });
 });
+
+describe("Apple term-aware descriptors", () => {
+  const completion = {
+    outcome: "purchased", receipt: "entitled", productId: "still_pro_v3",
+    newPurchaseEvidence: { productId: "still_pro_v3", bundleId: "com.test.still", signedTransaction: "a.b.c" },
+  } as const;
+  const prepared = { schema: 1, status: "prepared", capability: "a".repeat(64) };
+  const recorded = (term: string) => ({ ...receipt, properties: { ...receipt.properties, term } });
+  const refund = { ...receipt, event: "purchase_refunded", uuid: "44444444-4444-4444-8444-444444444444" };
+
+  it("opts only commit and observe into schema 2, deduplicating retries across schema versions", async () => {
+    const h = harness();
+    const request = vi.fn(async (body: Record<string, unknown>) => {
+      if (body.action === "prepare") return prepared;
+      return body.action === "commit"
+        ? { schema: 2, status: "canonical", events: [recorded("lifetime")] }
+        : { schema: 1, status: "canonical", events: [receipt, refund] };
+    });
+    const a = createApplePurchaseAnalytics({ context: h.context, store: h.store, projectKey: "phc_test", request });
+    const complete = (await a.begin())!;
+    complete(completion);
+    await vi.waitFor(() => expect(h.fetch).toHaveBeenCalledOnce());
+    await a.observe();
+    await a.observe();
+    const [prepare, commit, observe] = request.mock.calls.map(call => call[0]);
+    expect(prepare).not.toHaveProperty("access_schema");
+    expect(commit).toMatchObject({ action: "commit", access_schema: 2, transaction: completion.newPurchaseEvidence });
+    expect(observe).toMatchObject({ action: "observe", access_schema: 2 });
+    const sent = h.fetch.mock.calls.map(call =>
+      JSON.parse((call as unknown as [string, RequestInit])[1].body as string).batch[0]);
+    expect(sent).toMatchObject([recorded("lifetime"), refund]);
+    expect(sent[1].properties).not.toHaveProperty("term");
+    for (const field of ["a.b.c", "capability", "access_schema", "originProof", "productId", "bundleId"]) {
+      expect(JSON.stringify(sent)).not.toContain(field);
+    }
+  });
+
+  it.each(["monthly", "yearly"])("preserves the server's %s term, timestamp and UUID on a consented foreground read", async term => {
+    const h = harness();
+    const c = (await h.context())!;
+    await h.client.trackUnchecked("purchase_recorded", recorded(term).properties);
+    expect(h.data[QUEUE_KEY] ?? []).toEqual([]);
+    expect(await h.client.deliverAppleCanonicalReceipt(recorded(term), c.observation, c.scope)).toBe(true);
+    const sent = JSON.parse((h.fetch.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    expect(sent.batch).toMatchObject([recorded(term)]);
+    h.off();
+    expect(await h.client.deliverAppleCanonicalReceipt(recorded(term), c.observation, c.scope)).toBe(false);
+    expect(h.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("refuses mixed schemas, trial terms, malformed refunds and unsupported versions as a whole", async () => {
+    const h = harness();
+    const invalid = [
+      { schema: 2, events: [receipt] },
+      { schema: 1, events: [recorded("monthly")] },
+      { schema: 2, events: [recorded("trial")] },
+      { schema: 2, events: [recorded("yearly"), { ...refund, properties: recorded("yearly").properties }] },
+      { schema: 2, events: [recorded("monthly"), { ...refund, uuid: receipt.uuid }] },
+      { schema: 3, events: [recorded("lifetime")] },
+    ];
+    const request = vi.fn(async (body: Record<string, unknown>) =>
+      body.action === "prepare" ? prepared : { ...invalid.shift(), status: "canonical" });
+    const a = createApplePurchaseAnalytics({ context: h.context, store: h.store, projectKey: "phc_test", request });
+    (await a.begin())!(completion);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    for (let i = 0; i < 5; i++) await a.observe();
+    expect(invalid).toEqual([]);
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
+  it("commits a prepared purchase only once when native repeats the completion", async () => {
+    const h = harness();
+    const request = vi.fn(async (body: Record<string, unknown>) =>
+      body.action === "prepare" ? prepared : { schema: 2, status: "canonical", events: [recorded("lifetime")] });
+    const a = createApplePurchaseAnalytics({ context: h.context, store: h.store, projectKey: "phc_test", request });
+    const complete = (await a.begin())!;
+    complete(completion);
+    complete(completion);
+    await vi.waitFor(() => expect(h.fetch).toHaveBeenCalledOnce());
+    complete(completion);
+    await a.observe();
+    expect(request.mock.calls.filter(([body]) => body.action === "commit")).toHaveLength(1);
+    expect(h.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not race a foreground observation against delivery of the same purchase", async () => {
+    const h = harness();
+    let release!: (value: unknown) => void;
+    const pending = new Promise(resolve => { release = resolve; });
+    const response = { schema: 2, status: "canonical", events: [recorded("lifetime")] };
+    const request = vi.fn(async (body: Record<string, unknown>) =>
+      body.action === "prepare" ? prepared : body.action === "commit" ? pending : response);
+    const a = createApplePurchaseAnalytics({ context: h.context, store: h.store, projectKey: "phc_test", request });
+    (await a.begin())!(completion);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    await a.observe();
+    expect(request).toHaveBeenCalledTimes(2);
+    release(response);
+    await vi.waitFor(() => expect(h.fetch).toHaveBeenCalledOnce());
+    await a.observe();
+    expect(h.fetch).toHaveBeenCalledOnce();
+  });
+});

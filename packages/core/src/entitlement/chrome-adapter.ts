@@ -3,9 +3,14 @@ import { mutateLocalProtection, type LocalProtectionMutation } from "./local-pro
 import type { EntitlementAdapter, EntitlementRecord, EntitlementRecordStore } from "./cache.js";
 import { recordMatchesSession } from "./cache.js";
 import { mutateAccessRecord, parseAccessCacheRecord, type AccessMutation, type AccessCacheRecord } from "./access-record.js";
-import { isAccessUUID, type AccessTrust } from "./access-proof.js";
-import { boundedAccessRead, initialAccessSnapshot, packagedAccessContext, parseBenefitAccessSnapshot, resolveAccessSnapshot, type ScopedAccessEvidence, type TrustedAccessContext } from "./access-policy.js";
+import { isPaidAccountAccess, isAccessUUID, type AccessTrust } from "./access-proof.js";
+import { OFFER_DISPLAY_ENABLED as PAID_TIER_ENABLED, boundedAccessRead, initialAccessSnapshot, packagedAccessContext, parseBenefitAccessSnapshot, resolveAccessSnapshot, type ScopedAccessEvidence, type TrustedAccessContext } from "./access-policy.js";
 import type { BenefitAccessSnapshot } from "@still/shared-types";
+
+// WXT folds this flag in each consumer before shared imports are assigned to chunks.
+const modernAccountKinds = (import.meta as ImportMeta & {
+  env?: { STILL_PAID_ACCOUNT_SCOPE?: boolean };
+}).env?.STILL_PAID_ACCOUNT_SCOPE !== false;
 
 const STORAGE_KEY = "still:entitlement";
 const NO_ACCESS_TRUST: AccessTrust = { environment: "production", keys: [] };
@@ -169,7 +174,7 @@ export class ChromeEntitlementAdapter implements EntitlementAdapter, Entitlement
         record = (await mutateAccessRecord(record, { kind: "revoke", ...revocation, generation: record.generation }, trust)).record;
       }
       for (const proof of result.proofs) {
-        if (proof.claims.kind !== "paid_account" || proof.claims.holder !== session.userId) throw new Error("Invalid account proof scope");
+        if ((modernAccountKinds && PAID_TIER_ENABLED ? !isPaidAccountAccess(proof.claims) : proof.claims.kind !== "paid_account") || proof.claims.holder !== session.userId) throw new Error("Invalid account proof scope");
         record = (await mutateAccessRecord(record, { kind: "install", proof, generation: record.generation,
           issuerNow: result.issuerTime, wall: this.now(), localRights: new Set() }, trust)).record;
       }

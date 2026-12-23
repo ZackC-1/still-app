@@ -9,6 +9,7 @@
 //  product, so it cannot start a purchase either. MonetizationConfigTests keeps it that way.
 //
 
+import Foundation
 import StoreKit
 import StillKit
 
@@ -18,9 +19,11 @@ struct AppStoreRestoreCheck: FreePeriodRestoreStore {
     for await result in Transaction.currentEntitlements {
       switch result {
       case .verified(let transaction):
-        // Apple already leaves revoked transactions out of this list; the check stays explicit.
-        if productIDs.contains(transaction.productID), transaction.revocationDate == nil {
-          return .verified
+        guard productIDs.contains(transaction.productID) else { continue }
+        switch await transaction.stillState() {
+        case .current: return .verified
+        case .unknown: sawUnverified = true
+        case .inactive, .revoked: continue
         }
       case .unverified(let transaction, _):
         if productIDs.contains(transaction.productID) { sawUnverified = true }
@@ -31,5 +34,29 @@ struct AppStoreRestoreCheck: FreePeriodRestoreStore {
 
   func syncWithAppStore() async throws {
     try await AppStore.sync()
+  }
+}
+
+extension StoreKit.Transaction {
+  /// Only call with StoreKit-verified transactions. A grace extension must name
+  /// this exact renewal and come from signed renewal information for this chain.
+  func stillState() async -> AppleTransactionState {
+    var grace: Date?
+    if ApplePurchaseCatalog.isSubscription(productID), !isUpgraded, revocationDate == nil {
+      guard productType == .autoRenewable, subscriptionGroupID != nil else { return .unknown }
+      if let status = await subscriptionStatus {
+        guard case .verified(let latest) = status.transaction else { return .unknown }
+        guard latest.id == id, latest.originalID == originalID, latest.productID == productID,
+              !latest.isUpgraded, latest.revocationDate == nil else { return .inactive }
+        if status.state == .inGracePeriod {
+          guard case .verified(let renewal) = status.renewalInfo,
+                renewal.originalTransactionID == originalID else { return .unknown }
+          grace = renewal.gracePeriodExpirationDate
+        } else if status.state != .subscribed && status.state != .inBillingRetryPeriod { return .inactive }
+      }
+    }
+    return AppleTransactionState.classify(productID: productID, purchased: ownershipType == .purchased,
+      upgraded: isUpgraded, revoked: revocationDate != nil, expires: expirationDate,
+      verifiedGraceEnd: grace, now: Date())
   }
 }

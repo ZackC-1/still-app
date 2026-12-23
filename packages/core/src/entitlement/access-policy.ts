@@ -1,7 +1,7 @@
 import type { AccessCacheRecord } from "./access-record.js";
 import { parseLocalProtection } from "./local-protection.js";
-import { PAID_ACCESS_WINDOW_MS, type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
-import { isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
+import { PAID_ACCESS_WINDOW_MS, type AccessTerm, type AccountOfferFacts, type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
+import { readOffer, isAccountAccess, validPaidWindow, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
 
 export interface AccessObservation {
   readonly wall: number;
@@ -12,7 +12,7 @@ export interface AccessObservation {
 
 export function validPaidClock(clock: PaidAccessClock, proof: VerifiedAccessProof): boolean {
   return clock.proofIdentity === proof.identity && clock.verifiedAt === proof.claims.verified_at &&
-    clock.expiresAt === proof.claims.expires_at && clock.expiresAt - clock.verifiedAt === PAID_ACCESS_WINDOW_MS &&
+    clock.expiresAt === proof.claims.expires_at && (PAID_TIER_ENABLED ? validPaidWindow(proof.claims.schema, clock.verifiedAt, clock.expiresAt) : clock.expiresAt - clock.verifiedAt === PAID_ACCESS_WINDOW_MS) &&
     [clock.verifiedAt, clock.expiresAt, clock.issuerTimeAtReceipt, clock.wallAtReceipt, clock.highWater, clock.lastWall].every(isSafeAccessInteger) &&
     clock.issuerTimeAtReceipt >= clock.verifiedAt && clock.highWater >= clock.issuerTimeAtReceipt &&
     clock.lastWall >= clock.wallAtReceipt && typeof clock.expired === "boolean" && typeof clock.revoked === "boolean" && typeof clock.paused === "boolean";
@@ -61,7 +61,7 @@ export interface AccessResolutionContext {
 export function accessProofMatchesHolder(proof: VerifiedAccessProof, context: Pick<AccessResolutionContext, "accountId" | "localRights">): boolean {
   if (!isVerifiedAccessProof(proof)) return false;
   const c = proof.claims;
-  return c.kind === "paid_account" || c.kind === "protected_account"
+  return (PAID_TIER_ENABLED ? isAccountAccess(c) : c.kind === "paid_account" || c.kind === "protected_account")
     ? context.accountId !== null && c.holder === context.accountId
     : c.holder === c.right && context.localRights.has(c.right);
 }
@@ -90,6 +90,7 @@ export function resolveBenefitAccess(benefit: BenefitId, evidence: readonly Scop
 /** Host-only context. Runtime request bodies cannot choose any of these fields. Undefined
  * session means verification unavailable; null means authoritative local teardown/sign-out. */
 export interface TrustedAccessContext {
+  readonly offer?: AccountOfferFacts;
   readonly paidMode: boolean;
   readonly supported: ReadonlySet<BenefitId>;
   readonly session?: { readonly userId: string; readonly sessionId: string } | null;
@@ -242,7 +243,17 @@ export function parseBenefitAccessSnapshot(value: unknown): BenefitAccessSnapsho
   // only the Boolean (an earlier QA build), seven with the Boolean and the account it is about.
   // Only the seven-key form can say "the account's": a true without its account, or one whose
   // account is malformed or disagrees with the Boolean, is unreadable or reads as false.
-  const keys = Object.keys(snapshot).length;
+  const dated = PAID_TIER_ENABLED && (Object.hasOwn(snapshot, "term") || Object.hasOwn(snapshot, "endsAt"));
+  const term = PAID_TIER_ENABLED ? snapshot.term : undefined;
+  const endsAt = PAID_TIER_ENABLED ? snapshot.endsAt : undefined;
+  if (dated && (!Object.hasOwn(snapshot, "term") || !Object.hasOwn(snapshot, "endsAt") ||
+      !(((term === "lifetime" || term === null) && endsAt === null) ||
+        ((term === "trial" || term === "subscription") && isSafeAccessInteger(endsAt) && endsAt > 0 && endsAt <= 8_640_000_000_000_000)))) {
+    throw new Error("Unreadable benefit deadline");
+  }
+  const offer = PAID_TIER_ENABLED ? readOffer(snapshot.offer) : undefined;
+  if (PAID_TIER_ENABLED && Object.hasOwn(snapshot, "offer") && !offer) throw new Error("Unreadable account offer");
+  const keys = PAID_TIER_ENABLED ? Object.keys(snapshot).length - (dated ? 2 : 0) - (offer ? 1 : 0) : Object.keys(snapshot).length;
   const held = snapshot.accountHoldsPro, holder = snapshot.accountHoldsProFor;
   if (keys < 5 || keys > 7 ||
       (keys >= 6 && (!Object.hasOwn(snapshot, "accountHoldsPro") || typeof held !== "boolean")) ||
@@ -257,8 +268,33 @@ export function parseBenefitAccessSnapshot(value: unknown): BenefitAccessSnapsho
       new Set(snapshot.independentProtection).size !== snapshot.independentProtection.length ||
       !snapshot.independentProtection.every(benefit => ACCESS_BENEFITS.includes(benefit) && ["purchased", "protected"].includes(states[benefit] as string))) throw new Error("Unreadable independent protection");
   return Object.freeze({ schema: 1, generation: snapshot.generation,
+    ...(dated ? { term: term as AccessTerm | null, endsAt: endsAt as number | null } : {}), ...(offer ? { offer } : {}),
     states: Object.freeze({ ...states }) as Readonly<Record<BenefitId, AccessState>>, refreshAfterMs: snapshot.refreshAfterMs as number | null, independentProtection: Object.freeze([...snapshot.independentProtection]),
     accountHoldsPro: keys === 7 && held === true, accountHoldsProFor: keys === 7 && held === true ? holder as string : null });
+}
+
+/** Only a consumed, verified clock can distinguish an expired trial from a failed lookup. */
+function displayTerm(record: AccessCacheRecord, evidence: readonly ScopedAccessEvidence[], accountId: string | null,
+  localRights: ReadonlySet<string>) {
+  let term: AccessTerm | null = null;
+  let endsAt: number | null = null;
+  let rank = 0;
+  for (const item of evidence) {
+    const { proof } = item;
+    if (item.revoked || !accessProofMatchesHolder(proof, { accountId, localRights }) || !isPaidAccess(proof.claims)) continue;
+    const clock = record.rights.find(r => r.clock?.proofIdentity === proof.identity)?.clock;
+    if (!clock || !validPaidClock(clock, proof) || clock.paused || clock.revoked) continue;
+    const candidate = proof.claims.schema === 2 ? proof.claims.term : "lifetime";
+    const valid = item.paidState === "valid" && !clock.expired && clock.highWater < clock.expiresAt;
+    if (!valid && (candidate === "lifetime" || !clock.expired || clock.highWater < clock.expiresAt)) continue;
+    const score = !valid ? 1 : candidate === "lifetime" ? 4 : candidate === "subscription" ? 3 : 2;
+    if (score > rank || (score === rank && clock.expiresAt > (endsAt ?? 0))) {
+      rank = score;
+      term = candidate;
+      endsAt = candidate === "lifetime" ? null : clock.expiresAt;
+    }
+  }
+  return { term, endsAt };
 }
 
 /** Resolve exactly once per committed host observation. Never interpret a raw envelope as
@@ -272,11 +308,21 @@ export function resolveAccessSnapshot(record: AccessCacheRecord, evidence: reado
     accountId: matchingSession ? context.session!.userId : null, localRights: context.localRights,
     localProtection: record.localProtection, evidenceStatus,
   })])) as Record<BenefitId, AccessState>;
+  const display = PAID_TIER_ENABLED && context.paidMode
+    ? displayTerm(record, evidence, matchingSession ? context.session!.userId : null, context.localRights)
+    : { term: null, endsAt: null };
   let refreshAfterMs: number | null = context.paidMode ? 60_000 : null;
   for (const right of record.rights) {
     const clock = right.clock;
     if (context.paidMode && clock && !clock.expired && !clock.paused && !clock.revoked && isSafeAccessInteger(clock.highWater) && isSafeAccessInteger(clock.expiresAt)) {
-      refreshAfterMs = Math.min(refreshAfterMs ?? 60_000, Math.max(1, clock.expiresAt - clock.highWater));
+      if (!PAID_TIER_ENABLED) {
+        refreshAfterMs = Math.min(refreshAfterMs ?? 60_000, Math.max(1, clock.expiresAt - clock.highWater));
+        continue;
+      }
+      const remaining = Math.max(1, clock.expiresAt - clock.highWater);
+      const nextChange = display.term === "trial" && clock.expiresAt === display.endsAt
+        ? 1 + ((remaining - 1) % 86_400_000) : remaining;
+      refreshAfterMs = Math.min(refreshAfterMs ?? 60_000, nextChange);
     }
   }
   const independentProtection = ACCESS_BENEFITS.filter(benefit => ["purchased", "protected"].includes(states[benefit]) &&
@@ -285,6 +331,7 @@ export function resolveAccessSnapshot(record: AccessCacheRecord, evidence: reado
       localRights: context.localRights, localProtection: record.localProtection, evidenceStatus: "unknown",
     }) === "protected");
   return Object.freeze({ schema: 1, generation: record.generation, states: Object.freeze(states), refreshAfterMs,
+    ...(PAID_TIER_ENABLED ? display : {}), ...(PAID_TIER_ENABLED && matchingSession && context.offer && context.paidMode ? { offer: context.offer } : {}),
     independentProtection: Object.freeze(independentProtection) });
 }
 
@@ -315,3 +362,6 @@ export function boundedAccessRead<T>(read: () => Promise<T>, signal?: AbortSigna
     Promise.resolve().then(read).then(value => finish(value), error => finish(undefined, error));
   });
 }
+
+// Both snapshot readers already load this policy, including in earlier builds.
+export { PAID_TIER_ENABLED as OFFER_DISPLAY_ENABLED };

@@ -1,3 +1,4 @@
+import { isWebAmount, isWebPlanTerm } from "./checkout-plan.js";
 import { createExtensionSession, type ExtensionSession, type ExtensionSessionDeps } from "@still/core/sync";
 import {
   SESSION_MESSAGE_KIND,
@@ -40,9 +41,21 @@ export function createCheckoutAvailabilityRouter(
   check: () => Promise<boolean>,
   runtimeId: string,
   extensionOrigin: string,
+  checkout?: ExtensionSession["createCheckout"],
 ): SessionMessageListener {
   return (message, sender, sendResponse) => {
-    if (!isCheckoutAvailableRequest(message) || !isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (!isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (checkout && message && typeof message === "object") {
+      const m = message as Record<string, unknown>;
+      if (m.kind === SESSION_MESSAGE_KIND && m.action === "createPlanCheckout") {
+        if (sender.incognito || (sender.tab as { incognito?: boolean } | undefined)?.incognito ||
+            Object.keys(m).length !== 4 || !isWebPlanTerm(m.term) || !isWebAmount(m.amountMinor)) return false;
+        void checkout({ term: m.term, amountMinor: m.amountMinor })
+          .catch(() => ({ kind: "unavailable" })).then(sendResponse).catch(() => {});
+        return true;
+      }
+    }
+    if (!isCheckoutAvailableRequest(message)) return false;
     void check()
       .then((allowed) => allowed === true, () => false)
       .then(sendResponse)
@@ -131,6 +144,7 @@ export function createSessionWithCheckoutAvailability(
       },
       host.runtime.id,
       host.runtime.getURL(""),
+      (selection) => session.createCheckout(selection),
     ));
   }
   return session;

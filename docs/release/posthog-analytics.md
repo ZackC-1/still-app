@@ -477,3 +477,99 @@ python3 scripts/analytics/store-regions.py "$chrome_region_csv" > "$regions_sql"
 Omit `--previous` on the first run. Each publisher is independently optional. For the separate Chrome geography snapshot export **Installs by region**, choosing the full period you want available in that report. Google can attribute fewer installs to a region than appear in its total installs report.
 
 In the production project's SQL editor, compare the generated queries' store totals and date ranges with the source files. Update the existing `still_publisher_downloads` and `still_chrome_store_regions` views in place. Reopen the saved charts and change the dashboard date range to confirm the date filter binds to the report timestamp. The publisher reports are snapshots. New days appear after another import. The product activity and conversion reports update from incoming events.
+
+## Still Pro offers and trials
+
+The **PostHog configuration** workflow manages one private dashboard, **Still Pro · Offer and trial
+health**, and two experiment drafts in project 624923. Existing acquisition, adoption and upgrade
+dashboards stay in place. The workflow uses the main-only `posthog-config` environment and its
+`POSTHOG_CONFIG_KEY`. Scope that personal key to this project. It needs read and write access to
+dashboards, insights, feature flags and experiments, plus query read access for experiment results.
+
+### Review and apply a configuration change
+
+1. Dispatch `posthog-config.yml` on `main` in `plan` mode. Choose `dashboards`, `E1`, `E2` or `all`.
+   A plan reads the project and prints the proposed operations and a digest. It creates nothing.
+2. Check the operation list against the committed definitions in `scripts/analytics/posthog-config.mjs`.
+   Dispatch `apply` on the same main revision with the same target and digest. The job checks main,
+   recomputes the plan, applies matching changes and reads back the result. A stale digest fails.
+3. Open the private dashboard and check that each table loads. Confirm the draft flags are inactive.
+   A missing reference, duplicate name, foreign description, publicly shared destination or chart
+   attached to another dashboard stops configuration. Inspect the private project and replan after a
+   failure. Never paste an API response, key or business figures into a public log or issue.
+
+The job creates a linked flag when it creates a draft. It cannot launch, end or replace a running
+experiment. A separate weekly job controls launch and shipment. Configuration can update the owned
+dashboard and its charts. It never deletes existing charts. The weekly report edits only the text
+card headed **Still Pro weekly experiment summary** and checks that dashboard sharing is off before
+and after the edit. Keep dashboard access within the private project.
+
+### Reading the tables
+
+- Offer views and taps use consenting devices by surface and placement. Each device's first view in
+  the last 31 days opens a 24-hour window. The denominator includes only completed windows. A tap on
+  **Not now** appears in the action table and does not count as proceeding.
+- The trial funnel follows the same device and surface from its first trial offer for 24 hours.
+  Sign-in is optional for an already signed-in person. Trial taps, sign-in opens for `trial`, fresh
+  starts and refusals are separate outcomes after the offer. One device can retry after a refusal.
+- The trial-to-paid table follows consenting people who started a trial in the last 90 days and had
+  30 full days to buy. It counts an observed `purchase_recorded` at or after the start and before
+  expiry, including purchases on another surface. It uses the trial's starting surface. The verified
+  purchase has no device ID. A missing consented purchase can reflect a permission change or identity
+  change. Use the production cohorts for business totals.
+- Checkout health counts devices by event, surface and channel over 31 days. Plan mix counts unique
+  event UUIDs for `plan_selected` and verified `purchase_recorded` separately. Only historical verified
+  purchases with a missing term count as lifetime. The purchase watch uses a recent selection on the
+  same device, build and surface as an estimate for attempts. Selections older than 30 minutes fall
+  into the unknown group.
+- The two production tables use only holder-free counts. They cover every recorded production
+  channel, including devices with usage sharing turned off. They never join to consenting people.
+  Daily totals use the UTC day of the event. Cohorts use the UTC day of the trial start. A trial
+  ends after 720 hours. The rate becomes visible only after the whole start day has matured and
+  there was at least one start. A late buyer is still counted among those who ended without
+  converting. Late purchases appear separately and never increase the in-trial conversion rate.
+
+### Lifecycle delivery
+
+Migration 0032 creates `still_lifecycle_reporter` with login disabled. The provisioning and
+revocation commands are in the header of `scripts/analytics/lifecycle-totals.py`. Put the dedicated
+production session-pooler URL in `STILL_LIFECYCLE_READONLY_DB_URL` in `posthog-config` and make
+`SUPABASE_PRODUCTION_PROJECT_REF` and `VITE_POSTHOG_KEY` available as variables. The existing
+`POSTHOG_AGENT_KEY` needs Query Read for project 624923. The importer opens a read-only transaction
+and assumes `still_lifecycle_reader`. Keep QA and migration credentials out of this environment.
+
+Run **Lifecycle totals** manually with `apply` off after the first covered UTC day closes. A missing
+day fails validation. After the preview passes and the totals match the ledger, set the repository
+variable `STILL_LIFECYCLE_REPORTING_ENABLED` to `true`. Leave it unset or set it to `false` to pause
+scheduled imports. Manual runs still require an explicit `apply` to publish.
+The 02:37 UTC schedule publishes yesterday's data and reconciles earlier
+covered days for gaps or corrections. It sends `still_lifecycle_daily` by day and channel and
+`still_trial_cohort` by start day, using one fixed aggregate identity with person processing off.
+A changed total replaces the full event with the same UUID, name, identity and UTC date.
+[PostHog merges duplicates asynchronously](https://posthog.com/docs/data/events#event-deduplication).
+Each chart takes the latest version of each UUID by `created_at` before it uses the totals.
+The six-hour purchase watch reads a separate production cancellation count. Only an alarm or clear
+decision reaches the issue writer. An unconfirmed cancellation older than 24 hours raises an alarm.
+
+### Experiment definitions
+
+Only devices that permit usage sharing request an assignment. Firefox also needs
+`technicalAndInteraction`. Verified purchase reporting keeps its separate payment permission.
+When assignment is unavailable, show the default and send no exposure. The transport adds
+`$feature/still-pro-setup-offer` or `$feature/still-pro-paywall-emphasis` to the matching validated
+`experiment_exposed` event so PostHog can read its variant. No other flag belongs on that event.
+
+| Experiment | Assignment | Primary outcome | Guardrail |
+| --- | --- | --- | --- |
+| E1, `still-pro-setup-offer` | 80% control shows the final setup card, 20% holdout omits it | New installs starting a trial within 7 days | Extension still active on day 7 |
+| E2, `still-pro-paywall-emphasis` | 50% control leads with the trial, 50% `lifetime_first` leads with lifetime | Trial or checkout started during the paywall visit | Lifetime share of verified purchases |
+
+E1's native PostHog metric starts at setup exposure. The decision report must also check the
+first-install window and day-7 extension activity. E2 treats a visit as ending after 30 minutes,
+an operating assumption for the analysis. The first trial or checkout start within that window
+counts once. The purchase mix guardrail uses verified purchases as its denominator. A missing
+denominator supplies no evidence of safety. Neither experiment changes price, plan order or
+lifetime preselection. Keep the default until the planned sample, significant result and
+guardrail checks pass. After eight weeks without a qualifying winner, keep control.
+
+See the [experiment report](still-pro-experiment-report.md) for the sample and decision rules and the [weekly manager](still-pro-experiment-manager.md) for activation and recovery.

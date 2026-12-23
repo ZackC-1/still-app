@@ -1,5 +1,5 @@
 import { STILL_PRO_V3_BENEFITS, type BenefitAccessSnapshot } from "@still/shared-types";
-import { isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "../entitlement/access-proof.js";
+import { isPaidAccountAccess, isPaidAppleLocalAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "../entitlement/access-proof.js";
 import type { ApplePurchaseLinkAuthority, ApplePurchaseLinkCommit } from "../sync/apple-session.js";
 import type { NativeAppleAccessCommit, NativeApplePurchaseEvidence, NativeBridge } from "./bridge.js";
 
@@ -8,7 +8,7 @@ export interface ApplePurchaseAuthorityDeps {
   readonly bridge: Pick<NativeBridge, "appleLocalPurchaseEvidence" | "installAppleAccess" | "observeAppleAccess" | "observeAppleLinkAccess" | "observeBenefits"> & Partial<Pick<NativeBridge, "reconcileAccountAccess" | "observeAccess">>;
   readonly readVerifiedAccount: ApplePurchaseLinkAuthority["readVerifiedAccount"];
   readonly readAccessToken: () => Promise<{ readonly accountId: string; readonly accessToken: string; readonly sessionId?: string } | null>;
-  readonly verifyLocal: (body: { readonly schema: 1; readonly transaction: NativeApplePurchaseEvidence }) => Promise<unknown>;
+  readonly verifyLocal: (body: { readonly schema: 1; readonly access_schema: 2; readonly transaction: NativeApplePurchaseEvidence }) => Promise<unknown>;
   readonly fulfillLink: ApplePurchaseLinkAuthority["fulfill"];
   readonly now?: () => number;
   /** The SDK's current bearer, read without verifying it. "none" means the SDK holds no session
@@ -37,7 +37,7 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
 
   function acknowledge(ack: NativeAppleAccessCommit, local: VerifiedAccessProof, account?: VerifiedAccessProof): void {
     const claims = local.claims;
-    if (ack.schema !== 1 || ack.status !== "committed" || !isSafeAccessInteger(ack.generation) ||
+    if (ack.schema !== claims.schema || ack.status !== "committed" || !isSafeAccessInteger(ack.generation) ||
       ack.localRight !== claims.right || ack.ownershipRevision !== claims.ownership_revision ||
       ack.verifiedAt !== claims.verified_at || ack.expiresAt !== claims.expires_at ||
       ack.localProofIdentity !== local.identity || ack.accountProofIdentity !== (account?.identity ?? null)) throw unavailable();
@@ -86,7 +86,7 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
 
   /** ISS-0105, display only (it authorizes nothing): positive provenance that the signed-in account
    * itself holds Still Pro. True only for a proof in native's committed access record that verifies
-   * under this build's trust as `paid_account` for exactly this holder, scoped to that account's
+   * under this build's trust as an account-scoped Pro right for exactly this holder, scoped to that account's
    * current session generation, carrying a Still Pro benefit, and not revoked, expired or paused.
    * This covers an Apple purchase linked to the account and one bought on the web. A device-only
    * (`paid_apple_local`) proof, a missing record or any failure is false: absence of device
@@ -105,7 +105,7 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
         const verified = await verifyAccessProof(cached.envelope, deps.trust);
         if (verified.status !== "verified") continue;
         const c = verified.proof.claims;
-        if (c.kind !== "paid_account" || c.holder !== accountId) continue;
+        if (!isPaidAccountAccess(c) || c.holder !== accountId) continue;
         if (!c.benefits.some(benefit => STILL_PRO_V3_BENEFITS.includes(benefit))) continue;
         if (c.expires_at === undefined || now() >= c.expires_at) continue;
         if (record.revocations.some(r => r.right === c.right && r.revision >= c.ownership_revision)) continue;
@@ -121,16 +121,18 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
   async function verifyLocalPurchase(): Promise<BenefitAccessSnapshot> {
     const evidence = await deps.bridge.appleLocalPurchaseEvidence();
     if (!evidence) throw unavailable();
-    const response = await deps.verifyLocal({ schema: 1, transaction: evidence });
+    const response = await deps.verifyLocal({ schema: 1, access_schema: 2, transaction: evidence });
     if (!object(response) || Object.keys(response).sort().join(",") !== "issuerTime,localRight,nativeBinding,proofs,schema,status" ||
-      response.schema !== 1 || response.status !== "verified" || typeof response.nativeBinding !== "string" ||
+      (response.schema !== 1 && response.schema !== 2) || response.status !== "verified" || typeof response.nativeBinding !== "string" ||
       !Array.isArray(response.proofs) || response.proofs.length !== 1 || typeof response.proofs[0] !== "string" ||
       !isSafeAccessInteger(response.issuerTime)) throw unavailable();
     const verified = await verifyAccessProof(response.proofs[0], deps.trust);
     if (verified.status !== "verified") throw unavailable();
     const proof = verified.proof, claims = proof.claims;
     const wall = now();
-    if (claims.kind !== "paid_apple_local" || claims.holder !== claims.right || response.localRight !== claims.right ||
+    if (claims.schema !== response.schema || !isPaidAppleLocalAccess(claims) ||
+      (claims.kind === "subscription_apple_local") !== (evidence.productId === "still_pro_monthly" || evidence.productId === "still_pro_yearly") ||
+      claims.holder !== claims.right || response.localRight !== claims.right ||
       response.issuerTime !== claims.verified_at || !isSafeAccessInteger(wall) ||
       claims.expires_at === undefined || wall >= claims.expires_at) throw unavailable();
     const ack = await deps.bridge.installAppleAccess({
@@ -186,7 +188,7 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
     // Restore can still independently verify a local Apple purchase.
     if (!current() || ack.accountStatus === "unavailable" ||
       (ack.accountStatus === "conflict" && ack.proofIdentities.length === 0)) throw unavailable();
-    return snapshot;
+    return ack.offer && ack.accountStatus !== "conflict" ? { ...snapshot, offer: ack.offer } : snapshot;
   }
 
   const purchaseLink: ApplePurchaseLinkAuthority = {

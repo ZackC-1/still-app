@@ -16,6 +16,7 @@
 //
 
 import Foundation
+import StoreKit
 import StillKit
 import SafariServices
 
@@ -60,8 +61,8 @@ enum SafariExtensionBridge {
     #else
     if #available(iOS 26.2, *) {
       // A failed read (no such extension, a refused query) is not knowable state, never "off".
-      // The read is bounded: the rating prompt and the analytics context await this status, and a
-      // reply that never comes (observed on the iOS 26.2 simulator) must not hold them forever.
+      // The read is bounded: the analytics context awaits this status, and a
+      // reply that never comes (observed on the iOS 26.2 simulator) must not hold it forever.
       return await withTaskGroup(of: SafariExtensionStatus.self) { group in
         group.addTask {
           do {
@@ -165,6 +166,9 @@ enum SafariExtensionBridge {
   @MainActor static func open(_ destination: NativeOpenDestination) async -> Bool {
     #if os(macOS)
     switch destination {
+    case .manageSubscriptions:
+      guard let page = URL(string: "https://apps.apple.com/account/subscriptions") else { return false }
+      return NSWorkspace.shared.open(page)
     case .safariExtensionSettings:
       return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
         SFSafariApplication.showPreferencesForExtension(withIdentifier: extensionBundleID) {
@@ -188,6 +192,12 @@ enum SafariExtensionBridge {
     }
     #elseif os(iOS)
     switch destination {
+    case .manageSubscriptions:
+      guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: {
+        $0.activationState == .foregroundActive && $0.windows.contains(where: { $0.isKeyWindow })
+      }) else { return false }
+      do { try await AppStore.showManageSubscriptions(in: scene); return true }
+      catch { return false }
     case .settingsAppStillPage:
       return await openAppSettingsPage()
     case .settingsAppSafariExtensionPage:

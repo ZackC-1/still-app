@@ -260,12 +260,9 @@ describe("dormancy", () => {
       .filter(path => pattern.test(readFileSync(path, "utf8")))
       .map(path => relative(root, path));
 
-  it("the browser client has only background-owned rating and paid-build sales consumers", () => {
-    // U13-P3: the rating card's allowance asks `freshCheck("rating")` for an opening the ledger
-    // would offer it; background.ts loads it on first use behind the inline V3 build gate.
+  it("the browser client has only a background-owned paid-build sales consumer", () => {
     expect(nonTestImporters(/product-policy-runtime(\.js|\.ts)?["']/)).toEqual([
       "packages/ext-chromium/entrypoints/background.ts",
-      "packages/ext-chromium/lib/rating-invitation.ts",
     ]);
     const background = readFileSync(join(root, "packages/ext-chromium/entrypoints/background.ts"), "utf8");
     expect(background).toContain('canCreateCheckout: PAID_TIER_ENABLED ? async () =>');

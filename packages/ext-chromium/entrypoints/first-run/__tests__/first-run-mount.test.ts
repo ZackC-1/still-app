@@ -16,6 +16,10 @@ vi.mock("wxt/browser", () => ({
     return globalThis.chrome;
   },
 }));
+import { fixture as popupFixture } from "../../../../core/src/ui/v3/DesktopPopup.fixtures.js";
+import { createDesktopPopupBinding } from "../../../../core/src/ui/v3/desktop-popup-binding.js";
+import { EntitlementCache } from "../../../../core/src/entitlement/cache.js";
+import { ACCESS_BENEFITS } from "../../../../core/src/entitlement/access-policy.js";
 import FirstRunApp from "../FirstRunApp.svelte";
 import { stillManifest } from "../../../wxt.config.js";
 
@@ -88,6 +92,8 @@ function pageAnalytics(enabled: boolean, noticeNeeded: boolean) {
 
 function session(signedIn: boolean) {
   return createExtensionPurchaseDeps((async (message: { action: string }) => {
+    if (message.action === "requestCode") return { kind: "sent" };
+    if (message.action === "verifyCode") return { kind: "verified", userId: ACCOUNT };
     if (message.action === "getState")
       return { userId: signedIn ? ACCOUNT : null, entitled: false, checkoutPending: null, pendingOtp: null };
     if (message.action === "getSyncStatus")
@@ -115,6 +121,68 @@ function permissionsApi(granted: boolean) {
 const ORIGINS = ["*://*.youtube.com/*", "*://*.instagram.com/*", "*://*.facebook.com/*", "*://*.tiktok.com/*"];
 
 describe("first-run host mount", () => {
+  it.each(["control", "holdout"] as const)("applies E1 %s and starts only the explicitly requested trial after verification", async variant => {
+    installBrowser();
+    const page = pageAnalytics(true, false);
+    const controller = createExtensionUiController(session(false), { analytics: firstRunAnalytics(page) });
+    const f = await popupFixture("locked");
+    const cache = new EntitlementCache({
+      get: async () => false,
+      set: async () => {},
+      subscribe: () => () => {},
+      observeBenefits: async () => f.props.access,
+    }, { access: { paidMode: true, supported: new Set(ACCESS_BENEFITS) } });
+    await cache.refreshAccess();
+    const binding = createDesktopPopupBinding(f.cache, cache);
+    const send = vi.fn(async (message: { action: string }) => {
+      if (message.action === "assign") return { variant, ticket: "assigned" };
+      if (message.action === "startTrial") return { status: "active" };
+      return true;
+    });
+    Object.assign(chrome.runtime, { sendMessage: send });
+    let show: (() => void) | undefined;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private observer: (entries: unknown[]) => void) {}
+      observe(element: Element) { show = () => this.observer([{ target: element, isIntersecting: true }]); }
+      disconnect() {}
+    });
+    render(FirstRunApp, { props: {
+      controller, analytics: page, browser: "chrome", binding, permissions: permissionsApi(true), origins: ORIGINS,
+    } });
+    const actions = () => send.mock.calls.map(([message]) => message.action);
+    await waitFor(() => expect(actions()).toContain("assign"));
+    expect(screen.queryByText("Optional")).toBeNull();
+    const button = () => screen.queryByRole("button", { name: "Try Still Pro free" });
+    if (variant === "holdout") {
+      await waitFor(() => expect(actions()).toContain("expose"));
+      expect(button()).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+      expect(page.track).not.toHaveBeenCalled();
+      await fireEvent.click(screen.getByRole("switch", { name: "Share usage data" }));
+      await waitFor(() => expect(button()).toBeTruthy());
+      expect(actions().filter(action => action === "expose")).toHaveLength(1);
+      return;
+    }
+    await waitFor(() => expect(button()).toBeTruthy());
+    expect(screen.getByText("No payment required")).toBeTruthy();
+    expect(actions()).not.toContain("expose");
+    show?.();
+    show?.();
+    expect(actions().filter(action => action === "expose")).toHaveLength(1);
+    expect(page.track).toHaveBeenCalledWith("offer_shown", { where: "options", placement: "setup", offer: "trial" });
+    await fireEvent.click(button()!);
+    expect(actions()).toContain("prepareTrial");
+    expect(page.track).toHaveBeenCalledWith("offer_tapped", { where: "options", placement: "setup", action: "start_trial" });
+    expect(controller.signInPurpose).toBe("trial");
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    await controller.signIn("person@fixture.test");
+    expect(actions()).not.toContain("startTrial");
+    await controller.verifyCode("111111");
+    await waitFor(() => expect(send).toHaveBeenCalledWith({ kind: "still:pro-offer", action: "startTrial", accountId: ACCOUNT }));
+    expect(actions().filter(action => action === "startTrial")).toHaveLength(1);
+    expect(page.track.mock.calls.some(([name]) => name === "trial_started")).toBe(false);
+  });
+
   it("Chrome: working once saved choices and site access are read, with the existing usage switch in place of combined consent", async () => {
     installBrowser();
     const page = pageAnalytics(true, true);

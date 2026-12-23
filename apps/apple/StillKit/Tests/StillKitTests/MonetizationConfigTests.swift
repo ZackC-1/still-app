@@ -57,7 +57,11 @@ final class MonetizationConfigTests: XCTestCase {
   func testPurchaseAndRestoreBridgeActionsBothUseTheAppleSwitch() throws {
     let source = try routerSource()
     let storeKitCallPerAction = [
-      (action: "purchase", call: "self.purchases.purchaseStillPro {"),
+      (action: "purchase", call: "self.purchases.purchaseStillPro(onVerifiedRevocation:"),
+      (action: "purchasePro", call: "self.purchases.purchasePro(offer:"),
+      (action: "proOffering", call: "self.purchases.planOfferings()"),
+      (action: "restorePro", call: "self.proRestore.run()"),
+      (action: "purchaseTrial", call: "self.purchases.purchaseTrial {"),
       (action: "restore", call: "self.purchases.restore {"),
     ]
     for (action, storeKitCall) in storeKitCallPerAction {
@@ -616,8 +620,10 @@ final class MonetizationConfigTests: XCTestCase {
     let end = try XCTUnwrap(text.range(of: "\n  }\n", range: start.upperBound..<text.endIndex))
     let outside = String(text[..<start.lowerBound]) + String(text[end.upperBound...])
     XCTAssertFalse(outside.split(separator: "\n").contains { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") && $0.contains("AppTransaction") })
-    XCTAssertEqual(outside.components(separatedBy: "verifiedInstallEnvironment()").count - 1, 1)
-    XCTAssertTrue(outside.contains("installEnvironment: { await Self.verifiedInstallEnvironment() }"))
+    // One sandbox attestation at each of the paid plan and zero-price trial boundaries.
+    XCTAssertEqual(outside.components(separatedBy: "verifiedInstallEnvironment()").count - 1, 2)
+    XCTAssertEqual(outside.components(separatedBy: "installEnvironment: { await Self.verifiedInstallEnvironment() }").count - 1, 2)
+    XCTAssertEqual(outside.components(separatedBy: "NativeSalesPurchaseBoundary.perform(").count - 1, 2)
   }
 
   /// The helper both source-text tests above depend on has to fail when it cannot find the capture,

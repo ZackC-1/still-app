@@ -3,6 +3,7 @@ import type { ExtensionSession } from "@still/core/sync";
 import {
   SESSION_MESSAGE_KIND,
   createSessionMessageRouter,
+  createTrialPendingRouter,
   isExtensionPageSender,
   isSessionRequest,
   unavailableResponse,
@@ -125,6 +126,26 @@ describe("session protocol registry", () => {
     for (const request of requests) {
       await expect(sendThrough(router, request)).resolves.toEqual(unavailableResponse(request.action));
     }
+  });
+
+  it("keeps trial sign-in off the legacy channel and permits trusted extension pages only", async () => {
+    const session = sessionStub();
+    const legacy = createSessionMessageRouter(session, "still", "chrome-extension://still/");
+    const router = createTrialPendingRouter(session, "still", "chrome-extension://still/");
+    const pending = { email: "a@example.com", requestedAt: 2, purpose: "trial" } as const;
+    const request = { kind: SESSION_MESSAGE_KIND, action: "setPendingOtp", pending } as const;
+    expect(isSessionRequest(request)).toBe(false);
+    await expect(sendThrough(legacy, request)).resolves.toBeUndefined();
+    const page = { id: "still", url: "chrome-extension://still/options.html" };
+    for (const invalid of [
+      { ...request, kind: "other" }, { ...request, action: "verifyCode" },
+      { ...request, pending: null }, { ...request, pending: { ...pending, purpose: "link" } },
+      { ...request, pending: { ...pending, email: 1 } }, { ...request, pending: { ...pending, requestedAt: "now" } },
+    ]) expect(router(invalid, page, vi.fn())).toBe(false);
+    await expect(sendThrough(router, request, { id: "still", url: "https://www.youtube.com/" })).resolves.toBeUndefined();
+    expect(session.setPendingOtp).not.toHaveBeenCalled();
+    await expect(sendThrough(router, request)).resolves.toBe("ok");
+    expect(session.setPendingOtp).toHaveBeenCalledExactlyOnceWith(pending);
   });
 
   it("rejects unknown and malformed actions before privileged dispatch", () => {

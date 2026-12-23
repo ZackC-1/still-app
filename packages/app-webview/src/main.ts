@@ -25,6 +25,7 @@ import {
 import { SettingsCache, WKWebViewStorageAdapter } from "@still/core/storage";
 import {
   NativeBridge,
+  NativeBridgeBase,
   openNativeDestination,
   presentNativeSafariSetup,
   createApplePurchaseAuthority,
@@ -41,6 +42,9 @@ import {
   type AppleSession,
   type LastSyncedIdentityStore,
 } from "@still/core/sync";
+import { createAppleAccountRefresh } from "./apple-account-refresh.js";
+import { createApplePlanActions } from "./apple-plan-actions.js";
+import { createTrialDismissal } from "@still/core/ui/v3/trial-dismissal";
 
 // D04 settings (committed atomic authority) needs an explicit build opt-in, and the tested core rule
 // then also requires the native port:
@@ -61,7 +65,7 @@ const appleSettingsMode: AppleSettingsMode =
         modernSyncFlag: import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED,
         supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
         supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-        nativePort: new NativeBridge().available,
+        nativePort: new (PAID_TIER_ENABLED ? NativeBridge : NativeBridgeBase)().available,
       })
     : "legacy";
 
@@ -78,7 +82,7 @@ cache.watch();
 if (appleSettingsAdapter) void cache.hydrate().catch(() => {});
 else void cache.hydrate();
 
-const bridge = new NativeBridge();
+const bridge = PAID_TIER_ENABLED ? new NativeBridge() : new NativeBridgeBase();
 
 // Supabase is configured at build time (gitignored packages/app-webview/.env). Absent in CI/dev
 // builds → the screen stays local-only (the U17 behavior), so the build never needs secrets.
@@ -142,7 +146,11 @@ let applePurchaseAuthority: {
   ownershipRevision: AppleProHostDeps["ownershipRevision"];
   purchaseLink: ApplePurchaseLinkAuthority;
 } | undefined;
+let restoredTrialCode = false;
+let setupAction: "trial" | "plans" | undefined;
+let planActions: AppleProHostDeps["plans"];
 let appleProServices: Pick<AppleProHostDeps,
+  "plans" |
   "analytics" | "bridge" | "refreshAccountAccess" | "verifyLocalPurchase" | "readLinkEligibility" | "readAccountHeldPro" | "ownershipRevision" | "linkPurchase"
   | "heldElsewhereMemory" | "purchaseAnalytics" | "readHistoricalPurchase"> | undefined;
 /** ISS-0104: the Apple Pro host's "linked to another account" memory (account id to revision). */
@@ -176,7 +184,7 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
     undefined,
     reviewEmail ? { email: reviewEmail } : undefined,
   );
-  if (appleSettingsMode !== "legacy" && PAID_TIER_ENABLED && bridge.available) {
+  if (appleSettingsMode !== "legacy" && PAID_TIER_ENABLED && bridge instanceof NativeBridge && bridge.available) {
     if (backendRouteProfile === "production" && import.meta.env.VITE_ACCESS_ENVIRONMENT === "production") {
       appleAnalyticsRequest = async (body, account, signal, current) => {
         const session = await supabase.auth.getSession();
@@ -227,10 +235,24 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
       // `session` is assigned below, before any account refresh can run.
       endSession: () => session.signOutEverywhere(),
     });
-    applePurchaseAuthority = authority;
+    let trialEpoch = 0;
+    const refresh = createAppleAccountRefresh(authority.refreshAccountAccess, () => trialEpoch);
+    applePurchaseAuthority = { ...authority, refreshAccountAccess: refresh };
+    const local = safeStorage();
+    planActions = {
+      ...createApplePlanActions({
+        client: supabase, bridge, analytics, refresh,
+        trust: packagedAccessTrust({ environment: import.meta.env.VITE_ACCESS_ENVIRONMENT, publicKeys: import.meta.env.VITE_ACCESS_PUBLIC_KEYS }),
+        routeProfile: backendRouteProfile, epoch: () => trialEpoch,
+      }),
+      dismissal: createTrialDismissal({
+        read: () => { const value = local.getItem("still:trial-warning-end"); return typeof value === "string" ? value : null; },
+        write: value => void local.setItem("still:trial-warning-end", value),
+      }),
+    };
     // This callback does no SDK work: Supabase holds its auth lock while notifying listeners.
     supabase.auth.onAuthStateChange(event => {
-      if (event !== "INITIAL_SESSION") authority.invalidateAccount();
+      if (event !== "INITIAL_SESSION") { trialEpoch++; authority.invalidateAccount(); }
     });
     void authority.refreshOwnership().catch(() => {});
     // This refresh issues device-local proofs only; it never links an account on launch. The
@@ -346,6 +368,7 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
     // relaunch states the fact instead of offering Link again. Same backing as the session.
     const heldElsewhereStore = safeStorage();
     appleProServices = {
+      plans: planActions,
       bridge,
       analytics: analytics.ui,
       purchaseAnalytics: analytics.purchases,
@@ -382,7 +405,12 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
         raw,
         appleSettingsMode === "legacy" && (await sessionStorage.getItem(PURCHASE_INTENT_KEY)) === "1",
       );
-      if (pending) controller.rehydrateCodeEntry(pending);
+      if (pending) {
+        controller.rehydrateCodeEntry(pending);
+        if (PAID_TIER_ENABLED && appleProServices?.plans) {
+          restoredTrialCode = pending.purpose === "trial" && controller.signInOpen && controller.signInPurpose === "trial";
+        }
+      }
     } catch {
       /* unreadable record — the user simply starts from the email field */
     }
@@ -462,7 +490,25 @@ async function mountAppleScreens(adapter: WKWebViewStorageAdapter): Promise<void
   };
   try {
     const { showAppleOnboardingFirst } = await import("./apple-onboarding.js");
+    let assignment: Awaited<ReturnType<NonNullable<typeof analytics.assignedVariant>>> | undefined;
     await showAppleOnboardingFirst({
+      ...(PAID_TIER_ENABLED && appleProServices?.plans ? { offer: {
+        onEnterSetup() {
+          void analytics.assignedVariant?.("E1").then(value => { assignment = value; }).catch(() => {});
+        },
+        get variant() { return assignment?.variant === "holdout" ? "holdout" as const : "control" as const; },
+        usageAllowed: () => controller.usageSharing === true,
+        onExposed(variant: "holdout" | "control") {
+          if (variant === assignment?.variant) void assignment.exposed().catch(() => {});
+          if (variant === "control") analytics.ui.track("offer_shown", { placement: "setup", offer: "trial", where: "app" });
+        },
+        completeBeforeAction: true,
+        onTryFree() { setupAction = "trial"; },
+        onSeePlans() {
+          analytics.ui.track("offer_tapped", { placement: "setup", action: "see_plans", where: "app" });
+          setupAction = "plans";
+        },
+      } } : {}),
       bridge,
       target: document.getElementById("app")!,
       showSettings,
@@ -496,6 +542,14 @@ async function mountAppleSettings(adapter: WKWebViewStorageAdapter): Promise<voi
         ),
         restoreBridge: appleRestoreBridge(bridge),
         proServices: appleProServices,
+        ...(PAID_TIER_ENABLED ? {
+          setupAction,
+          consumeRestoredTrial() {
+            const resume = restoredTrialCode;
+            restoredTrialCode = false;
+            return resume;
+          },
+        } : {}),
         appRoutes: bridge,
         accountSettled: () => accountResume,
         // "Open Safari Settings" on the setup card: one fixed destination, from the tap.

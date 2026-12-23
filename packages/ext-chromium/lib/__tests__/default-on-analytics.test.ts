@@ -163,6 +163,38 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
     expect(t.fetch).not.toHaveBeenCalled();
   });
 
+  it("consumes a dismissal once under the original worker observation and never sends its ticket", async () => {
+    const t = setup(createDefaultOnBackgroundAnalytics);
+    await install(t);
+    const props = { trigger: "popup_card", where: "options" };
+    expect(await t.send({ action: "track", name: "paywall_dismissed", props })).toBeUndefined();
+    const ticket = await t.send({ action: "track", name: "paywall_viewed", props, pairDismissal: true });
+    expect(typeof ticket).toBe("string");
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(true);
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(false);
+    await t.bg.flushWhenReady();
+    expect(t.sent().filter(name => name.startsWith("paywall_"))).toEqual(["paywall_viewed", "paywall_dismissed"]);
+    expect(t.bodies()).not.toContain(String(ticket));
+    expect(t.bodies()).not.toContain("pairDismissal");
+  });
+
+  it.each(["permission", "identity"])("drops a paywall dismissal after %s changes", async change => {
+    const t = setup(createDefaultOnBackgroundAnalytics);
+    await install(t);
+    const props = { trigger: "setup_card", where: "options" };
+    const ticket = await t.send({ action: "track", name: "paywall_viewed", props, pairDismissal: true });
+    expect(typeof ticket).toBe("string");
+    if (change === "identity") {
+      await t.send({ action: "identify", userId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    } else {
+      await t.send({ action: "setSharing", enabled: false });
+      await t.send({ action: "setSharing", enabled: true });
+    }
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(false);
+    await t.bg.flushWhenReady();
+    expect(t.sent()).not.toContain("paywall_dismissed");
+  });
+
   it("delivers offer and purchase actions through the actual V3 wrapper, then stops after withdrawal", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics);
     await install(t);

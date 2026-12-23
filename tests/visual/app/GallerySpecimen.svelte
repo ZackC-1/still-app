@@ -143,7 +143,7 @@
       inactive: true,
     },
   ];
-  function invitation(kind: "sync" | "rating"): PopupInvitationPresentation {
+  function invitation(kind: "sync" | "link"): PopupInvitationPresentation {
     const identity = {
       installation: "specimen-installation",
       opening: `specimen-${kind}`,
@@ -162,22 +162,6 @@
       fresh: true,
       status: "ready",
       ordinaryOpening: true,
-      rating: {
-        allowance: { verified: true, fresh: true, global: true, surface: true },
-        eligibility: {
-          verified: true,
-          ageDays: 7,
-          distinctUseDays: 3,
-          laterOpening: true,
-        },
-        display: {
-          verified: true,
-          fresh: true,
-          status: "admitted",
-          receiptId: "specimen-admission",
-          identity: { ...identity },
-        },
-      },
       accept: port,
       dismiss: { ...port, identity: { ...identity } },
     };
@@ -262,7 +246,7 @@
   {:else if kind === "invitations"}
     <div style="padding:12px;display:grid;gap:12px">
       <PopupInvitation presentation={invitation("sync")} />
-      <PopupInvitation presentation={invitation("rating")} />
+      <PopupInvitation presentation={invitation("link")} />
     </div>
   {:else if kind === "focus"}
     <div class="gallery-focus" style="padding:16px;display:grid;gap:16px">

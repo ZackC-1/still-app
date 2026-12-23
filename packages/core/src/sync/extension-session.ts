@@ -12,11 +12,12 @@ import type {
   RequestCodeOutcome,
   VerifyCodeOutcome,
   WebCheckoutOutcome,
+  WebCheckoutSelection,
   WebCheckoutPort,
 } from "./ports.js";
 import type { LastSyncedIdentityStore, SyncService } from "./service.js";
 import { createTeardownGeneration } from "./teardown-generation.js";
-import { isAccessUUID } from "../entitlement/access-proof.js";
+import { ACCOUNT_TERMS_ENABLED as PAID_TIER_ENABLED, isAccessUUID } from "../entitlement/access-proof.js";
 
 // The extension-session orchestrator (plan U5) — the Chromium half of the entitlement lane
 // (CONTEXT.md): the background context owns the Supabase session, the authenticated reconcile→
@@ -97,14 +98,14 @@ export interface PendingOtpRecord {
   readonly email: string;
   readonly requestedAt?: number;
   readonly purchaseIntent?: boolean;
-  /** Present only when Get Still Pro or Restore purchase opened the sign-in (ISS-0123): a restored
+  /** Present for an explicit Still Pro action: a restored
    * code entry keeps that sheet's words. Separate from purchaseIntent, which reopens the legacy
    * paywall. */
-  readonly purpose?: "purchase" | "restore" | "link";
+  readonly purpose?: "purchase" | "restore" | "link" | "trial";
 }
 
 /** What the page says opened the sign-in; absent on the background's own requestCode write. */
-export type PendingOtpPurpose = "sync" | "purchase" | "restore" | "link";
+export type PendingOtpPurpose = "sync" | "purchase" | "restore" | "link" | "trial";
 
 /** The persisted checkout-pending record (U4/R3), written by the popup controller BEFORE it opens
  * the checkout tab. `startedAt` is optional only on the read side: a garbage timestamp is dropped
@@ -270,7 +271,7 @@ export interface ExtensionSession {
   /** Reconcile-only alias backing the paywall's Restore button on web hosts (R5): a web
    * "restore" IS a fresh authenticated reconcile — Web Billing has no store-side restore. */
   restore(): Promise<SessionReconcileOutcome>;
-  createCheckout(): Promise<WebCheckoutOutcome>;
+  createCheckout(selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   claimCheckoutCompletion?(operationId: string, startedAt: number, returned: boolean, permissionOrigin: string): Promise<boolean>;
   signOut(): Promise<SignOutSessionOutcome>;
   deleteAccount(): Promise<DeleteAccountSessionOutcome>;
@@ -376,7 +377,7 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
         email,
         requestedAt,
         ...(intent ? { purchaseIntent: true } : {}),
-        ...(kept === "purchase" || kept === "restore" || kept === "link" ? { purpose: kept } : {}),
+        ...(kept === "purchase" || kept === "restore" || kept === "link" || (PAID_TIER_ENABLED && kept === "trial") ? { purpose: kept } : {}),
       }),
     );
   };
@@ -693,6 +694,10 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
     },
 
     async createCheckout(): Promise<WebCheckoutOutcome> {
+      // No new formal parameters in the shipped paid-off session (KTD17).
+      // eslint-disable-next-line prefer-rest-params -- a rest parameter changes paid-off bundles.
+      const selection: WebCheckoutSelection | undefined = PAID_TIER_ENABLED ? arguments[0] : undefined;
+      if (PAID_TIER_ENABLED && selection && !backend.managedCheckout) return { kind: "unavailable" };
       if (backend.managedCheckout) {
         if (checkoutInFlight || accountStatusTeardowns > 0 || !stores.checkoutOperation || !auth.currentSettingsSession) return { kind: "unavailable" };
         const operationStore = stores.checkoutOperation;
@@ -711,7 +716,9 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
             const previous = parseCheckoutOperation(await operationStore.get());
             if (!await current()) return { kind: "unavailable" };
             if (!deps.canCreateCheckout || !await deps.canCreateCheckout() || !await current()) return { kind: "unavailable" };
-            const outcome = await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined);
+            const outcome = PAID_TIER_ENABLED && selection
+              ? await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined, selection)
+              : await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined);
             if (!await current()) return { kind: "unavailable" };
             if ("operationId" in outcome && isAccessUUID(outcome.operationId)) {
               // A failed write prevents opening a payment tab. A subsequent create resumes the
@@ -860,7 +867,7 @@ function parsePendingOtp(value: unknown): PendingOtpRecord | null {
     // the resend-cooldown restoration is lost.
     ...(isFiniteNumber(v.requestedAt) ? { requestedAt: v.requestedAt } : {}),
     ...(v.purchaseIntent === true ? { purchaseIntent: true } : {}),
-    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link"
+    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link" || (PAID_TIER_ENABLED && v.purpose === "trial")
       ? { purpose: v.purpose }
       : {}),
   };

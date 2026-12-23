@@ -6,28 +6,16 @@ import type { FrameSpec, ScreenCases, VisualCase } from "../types.js";
 
 const screen = "d12-apple-onboarding";
 
-// Review-only sample wording from review.babel REVIEW_PURPOSES / AppleOnboarding.babel SAFARI_STEPS.
-const PURPOSES = [
-  {
-    name: "Email",
-    text: "[Approved purpose text: how your email is used with your usage data]",
-  },
-  {
-    name: "Usage analytics",
-    text: "[Provider]: which settings are used, so they can be improved.",
-  },
-  { name: "AI processing", text: "[Provider]: [approved purpose text]" },
-];
 const SAFARI_STEPS = {
   ios: [
     "Open the Settings app.",
     "Go to Apps, then Safari, then Extensions.",
-    "Turn on Still and allow it on every website.",
+    "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
   ],
   mac: [
     "Open Safari, then Settings, then Extensions.",
     "Turn on Still.",
-    "Allow it on every website.",
+    "Allow it on YouTube, Instagram, Facebook and TikTok.",
   ],
 };
 
@@ -35,6 +23,7 @@ function onboarding(
   step: AppleOnboardingProps["step"],
   platform: AppleOnboardingProps["platform"] = "ios",
   detect?: "waiting" | "on",
+  holdout = false,
 ): () => { component: typeof AppleOnboarding; props: Record<string, unknown> } {
   return () => ({
     component: AppleOnboarding,
@@ -52,13 +41,7 @@ function onboarding(
       detection: detect ? { state: detect, verified: true } : undefined,
       onAssertEnabled: noop,
       onDoLater: noop,
-      consent: {
-        status: "unasked",
-        purposes: PURPOSES,
-        purposesVerified: true,
-        onShare: noop,
-        onDecline: noop,
-      },
+      offer: holdout ? undefined : { onTryFree: noop, onSeePlans: noop, disabled: false },
       onOpenSafari: noop,
       onGoToSettings: noop,
     } satisfies AppleOnboardingProps,
@@ -84,11 +67,11 @@ const cases: VisualCase[] = [
     ...base,
     id: `d12-0${step}`,
     reference: `0${step}-iphone-15-step-${step}-393-852.png`,
-    caption: `iPhone 15 · step ${step}`,
+    caption: step === 4 ? "iPhone 15 · step 3 (holdout)" : `iPhone 15 · step ${step}`,
     theme: "light",
     width: 393,
     frame: phone(),
-    render: onboarding(step),
+    render: step === 4 ? onboarding(3, "ios", undefined, true) : onboarding(step),
   })),
   {
     ...base,
@@ -168,11 +151,7 @@ const cases: VisualCase[] = [
   },
 ];
 
-// Every D12 frame receives its wording from the caller: the Safari setup steps (owner decision 3),
-// the setup button labels, and the consent purposes, which are the reference's bracketed
-// placeholders (the owner-approved purposes of decision 8 are not what these references show).
-const CALLER_COPY =
-  "proves layout with the supplied copy (setup steps and button labels; placeholder consent purposes from the reference), not production caller wiring";
+const CALLER_COPY = "Uses the setup steps and platform button labels supplied by the host.";
 
 export const D12: ScreenCases = {
   screen,

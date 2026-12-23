@@ -1,11 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { askProOfferReady, lastProOfferReady, rememberProOfferReady, PRO_OFFER_READY_KEY } from "../pro-navigation.js";
+import { openBrowserPro, PRO_NAVIGATION_KEY, askProOfferReady, lastProOfferReady, rememberProOfferReady, PRO_OFFER_READY_KEY } from "../pro-navigation.js";
 import { CHECKOUT_AVAILABLE_ACTION } from "../checkout-availability.js";
 import { SESSION_MESSAGE_KIND } from "../session-messages.js";
 
 // The popup's "would Settings offer Get Still Pro?" question (ISS-0032) is the Settings card's
 // question, asked with the same message, and anything but a literal true is "no".
 afterEach(() => vi.unstubAllGlobals());
+
+vi.mock("@still/shared-types/entitlement", () => ({ PAID_TIER_ENABLED: false }));
+
+it("keeps disabled navigation free of paid trigger and feature metadata", async () => {
+  const set = vi.fn().mockResolvedValue(undefined);
+  const openOptionsPage = vi.fn();
+  vi.stubGlobal("chrome", { storage: { session: { set } }, runtime: { openOptionsPage } });
+  await openBrowserPro("locked_switch", "youtube.comments");
+  expect(set).toHaveBeenCalledExactlyOnceWith({
+    [PRO_NAVIGATION_KEY]: { target: "pro", token: expect.any(String), expiresAt: expect.any(Number) },
+  });
+  expect(openOptionsPage).toHaveBeenCalledOnce();
+});
 
 describe("askProOfferReady", () => {
   it.each([[true, true], [false, false], [undefined, undefined], ["true", false], [{ allowed: true }, false]] as const)(

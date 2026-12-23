@@ -55,6 +55,13 @@ public enum ProductPolicy {
   ]
   /// Reviewed offers a channel may reference. A remote value outside this list is invalid.
   public static let salesOffers = ["still-pro-v3"]
+  public static var appSurface: String {
+    #if os(macOS)
+    return "apple_macos_host"
+    #else
+    return "apple_mobile_host"
+    #endif
+  }
 
   public enum Namespace: String, Sendable { case sales, rating }
 

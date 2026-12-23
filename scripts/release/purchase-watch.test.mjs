@@ -64,8 +64,14 @@ test("every query counts devices, stays inside its window and asks only for purc
   assert.match(QUERIES.failedByReason, /event = 'purchase_failed'/);
   assert.match(QUERIES.baselineRates, /INTERVAL 408 HOUR/);
   // Every query splits the apple and web channels, from purchase_origin.
-  for (const [name, q] of Object.entries(QUERIES)) assert.match(q, /AS channel[\s\S]*GROUP BY [^\n]*channel/, name);
-  assert.match(QUERIES.noOutcome, /anyIf\(multiIf\(properties\.purchase_origin IN \('app_store', 'mac_app_store'\), 'apple'/);
+  for (const [name, q] of Object.entries(QUERIES)) if (name !== "trialFailures") assert.match(q, /AS channel[\s\S]*GROUP BY [^\n]*channel/, name);
+  assert.match(QUERIES.noOutcome, /argMaxIf\(origin, timestamp, event = 'purchase_started'/);
+  for (const name of ["failedByReason", "recentRates", "baselineRates", "noOutcome"]) {
+    assert.match(QUERIES[name], /event = 'plan_selected'/);
+    assert.match(QUERIES[name], /PARTITION BY properties\.\$device_id, properties\.surface, properties\.app_version/);
+    assert.match(QUERIES[name], /INTERVAL 30 MINUTE/);
+    assert.match(QUERIES[name], /UNBOUNDED PRECEDING AND CURRENT ROW/);
+  }
 });
 
 test("every selling analytics surface maps onto a sales surface", () => {
@@ -122,8 +128,8 @@ test("no-outcome alarms when at least three devices and half of the starters got
 test("evaluate sends HogQL to project 624923 with the key and reports per check", async () => {
   const fetcher = posthog({ ...quiet, failedByReason: [["chrome", "3.1.2", "web", "not_allowed", 2]] });
   const decision = await evaluate({ key: KEY, fetcher });
-  assert.deepEqual(decision, { checks: { "not-allowed": ["chrome 3.1.2 (web channel)"], "failure-rate": [], "no-outcome": [] }, unlisted: [], alarm: true });
-  assert.equal(fetcher.calls.length, 4);
+  assert.deepEqual(decision, { checks: { "not-allowed": ["chrome 3.1.2 (web channel)"], "failure-rate": [], "no-outcome": [], "trial-failure": [] }, unlisted: [], alarm: true });
+  assert.equal(fetcher.calls.length, 5);
   for (const call of fetcher.calls) {
     assert.equal(call.url, `https://us.posthog.com/api/projects/${PROJECT_ID}/query/`);
     assert.equal(call.init.method, "POST");
@@ -216,4 +222,61 @@ test("main: a PostHog failure leaves the issue alone, an alarm fails the run", a
   assert.match(out5.text, /dry run; no issue changed/);
 
   assert.equal(await main(["watch"], { env, out: sink() }), 2);
+});
+
+test("term-specific failures cannot be hidden by another term or leak unrecognised labels", async () => {
+  const result = await evaluate({ key: KEY, fetcher: posthog({ ...quiet,
+    recentRates: [["chrome","3.1.2","web",10,6,"yearly"], ["chrome","3.1.2","web",100,0,"lifetime"]],
+    baselineRates: [["chrome","web",10,0,"yearly"], ["chrome","web",100,100,"lifetime"]],
+    noOutcome: [["chrome","3.1.2","web",4,5,"secret-term"]],
+    failedByReason: [["chrome","3.1.2","web","not_allowed",3,"yearly"]],
+    trialFailures: [["app-ios","3.1.0",6,4],["firefox","3.1.2",3,3]],
+  }) });
+  assert.deepEqual(result.checks["not-allowed"], ["chrome 3.1.2 (web channel) yearly"]);
+  assert.deepEqual(result.checks["failure-rate"], ["chrome 3.1.2 (web channel) yearly"]);
+  assert.deepEqual(result.checks["trial-failure"], ["app-ios 3.1.0"]);
+  assert.doesNotMatch(JSON.stringify(result), /secret-term/);
+  for (const query of [QUERIES.failedByReason, QUERIES.recentRates, QUERIES.baselineRates]) {
+    assert.match(query, /selected AS term/);
+    assert.match(query, /GROUP BY [^\n]+, term/);
+  }
+  assert.match(QUERIES.noOutcome, /argMaxIf\(selected, timestamp, event = 'purchase_started'\) AS term/);
+  assert.match(QUERIES.noOutcome, /GROUP BY surface, app_version, channel, term/);
+  assert.match(QUERIES.noOutcome, /purchase_recorded/);
+  assert.match(QUERIES.noOutcome, /GROUP BY device, surface, app_version\n/);
+  assert.match(QUERIES.noOutcome, /maxIf\(timestamp, event != 'purchase_started'\) >= maxIf\(timestamp, event = 'purchase_started'\)/);
+  assert.match(QUERIES.trialFailures, /trial_start_failed/);
+});
+
+test("a production web cancellation alarm survives PostHog outage and never includes a payment or count", async () => {
+  for (const status of [200, 503]) {
+    const gh = fakeGh(), out = sink();
+    const result = await main(["run"], { env: { POSTHOG_AGENT_KEY: KEY, CANCELLATION_WATCH: "alarm" },
+      out, fetch: posthog(quiet, status), gh });
+    assert.equal(result, 1);
+    assert.equal(gh.calls.at(-1)[1], "create");
+    assert.match(gh.calls.at(-1).at(-1), /web-cancellation/);
+    assert.doesNotMatch(out.text, /sub_|overdue=[0-9]/);
+  }
+  const gh = fakeGh([bot({ number: 1, title: ISSUE_TITLE })]), out = sink();
+  assert.equal(await main(["run"], { env: { POSTHOG_AGENT_KEY: KEY, CANCELLATION_WATCH: "sub_Private" },
+    out, fetch: posthog(quiet), gh }), 1);
+  assert.equal(gh.calls.length, 0);
+  assert.doesNotMatch(out.text, /Private/);
+});
+
+test("when the database is unavailable the PostHog watch still alarms, and never closes an open issue", async () => {
+  const env = { POSTHOG_AGENT_KEY: KEY, GITHUB_EVENT_NAME: "schedule" };
+  const gh = fakeGh([bot({ number: 3, title: ISSUE_TITLE, body: "old" })]);
+  const fetch = posthog(quiet);
+  assert.equal(await main(["run"], { env, gh, out: sink(), fetch }), 1);
+  assert.ok(fetch.calls.length);
+  assert.equal(gh.calls.length, 0);
+  const red = posthog({ ...quiet, trialFailures: [["app-ios","3.1.0",5,4]] });
+  assert.equal(await main(["run"], { env, gh, out: sink(), fetch: red }), 1);
+  assert.ok(gh.calls.some((args) => args[1] === "edit" && args.at(-1).includes("trial-failure")));
+  const untouched = fakeGh();
+  assert.equal(await main(["run", "--dry-run"], { env: { ...env, CANCELLATION_WATCH: "alarm" },
+    gh: untouched, out: sink(), fetch }), 0);
+  assert.equal(untouched.calls.length, 0);
 });

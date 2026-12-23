@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { cleanup, render, screen } from "@testing-library/svelte";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,7 @@ afterEach(cleanup);
 
 /** An admitted invitation, as PopupInvitation.test.ts builds it. */
 function admitted(
-  kind: "rating" | "sync" | "link" = "rating",
+  kind: "sync" | "link" = "link",
 ): PopupInvitationPresentation {
   const identity = {
     installation: "specimen-install",
@@ -38,22 +38,6 @@ function admitted(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "specimen-display",
-        identity: { ...identity },
-      },
-    },
     accept: {
       verified: true,
       status: "ready",
@@ -205,7 +189,7 @@ describe("the sign-in sheet says what opened it (ISS-0123, owner ruling P2-19)",
     // sits on the email step. Restore keeps its step and these words.
     expect("purchaseOptInTitle" in STRINGS.emailConsent).toBe(false);
     expect(STRINGS.emailConsent.purchaseNotice).toBe(
-      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+      "By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync.",
     );
     expect(STRINGS.emailConsent.purchaseAgree).toBe(
       "I agree to share my email for sign-in, Still Pro and settings sync.",
@@ -236,7 +220,7 @@ describe("house rule: no serial comma", () => {
     );
     expect(SITE_ACCESS_COPY.allowed).toBe("Allowed on Instagram, Facebook, YouTube and TikTok.");
     expect(POPUP_PRO_VALUE).toBe(
-      "Even fewer distractions on Instagram, Facebook and YouTube. One-time purchase.",
+      "Block more on Instagram, Facebook and YouTube. Free for 30 days, no payment required.",
     );
   });
 
@@ -299,12 +283,6 @@ describe("owner rulings, 22 Oct 2026", () => {
         "utf8",
       ),
     ).toContain('unsupportedText="Not available in Safari. Your choice is saved."');
-  });
-
-  it("the rating invitation asks, and its button rates", () => {
-    render(PopupInvitation, { props: { presentation: admitted("rating") } });
-    const card = screen.getByRole("region", { name: "Enjoying Still?" });
-    expect(within(card).getByRole("button", { name: "Rate Still" })).toBeInTheDocument();
   });
 
   it("the sync invitation reads as the Settings sync card (no “every browser”)", () => {

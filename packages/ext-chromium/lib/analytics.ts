@@ -1,7 +1,7 @@
 import {
   ANALYTICS_MESSAGE_KIND,
   CONSENT_KEY,
-  createExtensionAnalyticsHost,
+  createLegacyExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   createStoredConsent,
   readAnalyticsPermission,
@@ -120,7 +120,7 @@ export function createBackgroundAnalytics(
     });
   const firefoxConsent = granted;
   const storedConsent = () => stored.get();
-  return createExtensionAnalyticsHost({
+  return createLegacyExtensionAnalyticsHost({
     get surface() {
       return surface;
     },

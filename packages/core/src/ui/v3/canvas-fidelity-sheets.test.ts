@@ -160,13 +160,13 @@ describe("sign-in sheet (Sheet-ApplePurchase, -AppleCode, -AppleSync, -AppleSync
     expect(notice).toContain("text-align: center;");
     render(SignInSheet, { controller: controller("purchase-email"), onDismiss: vi.fn() });
     const field = screen.getByLabelText("Email address");
-    const line = screen.getByText(/^By sending the code you agree/);
+    const line = screen.getByText(/^By sending the code, you agree/);
     const send = screen.getByRole("button", { name: "Send code" });
     expect(field.nextElementSibling).toBe(line);
     expect(line.nextElementSibling).toBe(send);
     cleanup();
     render(SignInSheet, { controller: controller("email"), onDismiss: vi.fn(), host: "apple" });
-    expect(screen.queryByText(/^By sending the code you agree/)).toBeNull();
+    expect(screen.queryByText(/^By sending the code, you agree/)).toBeNull();
   });
 
   // #613 D (owner comments 14, 15 and 22): the price step in the same panel.

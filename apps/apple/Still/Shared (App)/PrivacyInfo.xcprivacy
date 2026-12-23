@@ -47,7 +47,8 @@
 		</dict>
 		<dict>
 			<!-- Account user ID supports optional settings sync and purchase identity. V3 analytics
-			     uses a server-issued per-device subject, not the raw Supabase account UUID. -->
+			     uses a server-issued per-device subject. While sharing is enabled, the subject
+			     selects the signed-in setup or plan presentation. -->
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeUserID</string>
 			<key>NSPrivacyCollectedDataTypeLinked</key>
@@ -58,12 +59,13 @@
 			<array>
 				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
 				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+				<string>NSPrivacyCollectedDataTypePurposeProductPersonalization</string>
 			</array>
 		</dict>
 		<dict>
 			<!-- V3 uses per-device pseudonymous analytics identifiers under the current permission.
-			     Signed-in events can be associated with the issued account subject; anonymous
-			     history is not merged at sign-in. Not the advertising identifier. -->
+			     The anonymous identifier selects the signed-out setup or plan presentation.
+			     Anonymous history stays separate at sign-in. -->
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeDeviceID</string>
 			<key>NSPrivacyCollectedDataTypeLinked</key>
@@ -73,10 +75,11 @@
 			<key>NSPrivacyCollectedDataTypePurposes</key>
 			<array>
 				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+				<string>NSPrivacyCollectedDataTypePurposeProductPersonalization</string>
 			</array>
 		</dict>
 		<dict>
-			<!-- Usage analytics: installs, opens, toggles, setup and sign-in steps. -->
+			<!-- Product interactions include setup, offer tests, trial outcomes and plan selections. -->
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeProductInteraction</string>
 			<key>NSPrivacyCollectedDataTypeLinked</key>
@@ -89,8 +92,8 @@
 			</array>
 		</dict>
 		<dict>
-			<!-- StoreKit/RevenueCat purchase rights serve App Functionality. Canonically verified
-			     purchase/refund events also serve Analytics while Share usage data permits it. -->
+			<!-- Trial and purchase rights provide access. While sharing is enabled, analytics
+			     includes the confirmed plan, subscription management, verified purchases and refunds. -->
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypePurchaseHistory</string>
 			<key>NSPrivacyCollectedDataTypeLinked</key>

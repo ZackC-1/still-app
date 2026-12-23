@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { accessCapabilities, initialAccessSnapshot } from "@still/core/entitlement";
 import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 import { INITIAL_BROWSER_PRO_STATE, type BrowserProState } from "../browser-pro.js";
 import {
   NO_BROWSER_OFFER_ACTIONS,
+  browserOfferState,
   browserOfferVerdict,
   type BrowserOfferActions,
   type BrowserOfferInput,
@@ -189,4 +191,13 @@ describe("purity", () => {
     expect(Object.isFrozen(NO_BROWSER_OFFER_ACTIONS)).toBe(true);
     for (const action of Object.values(NO_BROWSER_OFFER_ACTIONS)) expect(action()).toBeUndefined();
   });
+});
+
+it("holds the offer across sign-in until the page has observed the same account", () => {
+  const snapshot = initialAccessSnapshot({ paidMode:true, supported:accessCapabilities({ paidMode:true }) });
+  const access = { ...snapshot, states:{ ...snapshot.states, "youtube.comments":"purchased" as const },
+    term:"trial" as const, endsAt:1_800_000_000_000 };
+  expect(browserOfferState(access, "new", "old", access.endsAt - 200).state).toBe("unknown");
+  expect(browserOfferState(access, "new", "new", access.endsAt - 200).state).toBe("trial_ending");
+  expect(browserOfferState(access, "new", "new", access.endsAt).state).toBe("trial_ended");
 });

@@ -5,6 +5,7 @@ import type { PopupInvitationPort } from "@still/core/ui/v3/popup-invitation-flo
 
 export interface PopupInvitationHost {
   readonly controller: { readonly userId: string | null; openSignIn(): void };
+  readonly trial?: ReturnType<typeof import("./browser-trial-offer.svelte.js").browserTrialOffer>;
   readonly port: PopupInvitationPort;
   /** Unique id for this popup opening. Opaque, local only. */
   readonly opening: string;

@@ -2,6 +2,7 @@
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { expectFreshInstallStorage, paidTierEnabled } from "../qa/shared/first-run.js";
 import { FirefoxEvidence } from "./_qa-evidence.js";
 import {
   FIRST_RUN_URL,
@@ -64,10 +65,7 @@ test("J1.FD a new install opens the first-run page once and saves the defaults",
   });
   expect(record.atomic?.ownership).toBe("never-linked");
   const dump = await ev.storage("after-install");
-  expect(Object.keys(dump).sort()).toEqual([
-    "still:originalInstall",
-    "still:settings",
-  ]);
+  expectFreshInstallStorage(dump);
 
   await new Promise((done) => setTimeout(done, 1500));
   expect(
@@ -91,7 +89,10 @@ test("J1.FD there is no account wall: the pin step, an optional sync step, and a
   );
   expect(pinnedDone !== pinGuidance, "step 2 is either done or instructs, never both").toBe(true);
   expect(body).toContain("Settings sync");
-  expect(body).toContain("Optional");
+  expect(body).toContain("Sync settings across devices and browsers. Free.");
+  expect(body).toContain("Sign in");
+  if (paidTierEnabled) expect(body).not.toContain("Optional");
+  else expect(body).toContain("Optional");
   expect(await page.count("[role=dialog], dialog[open]")).toBe(0);
   expect(await page.count("input:not([type=hidden])")).toBe(0);
   expect(body).not.toContain("Share your email and usage data with Still?");

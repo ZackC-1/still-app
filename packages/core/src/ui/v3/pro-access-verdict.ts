@@ -1,3 +1,5 @@
+import { offerState, type OfferAccess, type OfferState } from "./offer-state.js";
+export { offerState, type OfferAccess, type OfferState } from "./offer-state.js";
 import {
   FEATURE_REGISTRY,
   type AccessState,
@@ -74,6 +76,29 @@ export function proAccessVerdict(access: Pick<BenefitAccessSnapshot, "states">):
   if (protectedRow) return hold ? `protected_${hold}` : "protected";
   if (hold) return hold;
   return locked ? "known_missing" : "unavailable";
+}
+
+/** Fold display metadata only after checking the resolved rows. A deadline on a held
+ * snapshot can explain a known expiry. It can never turn a hold into purchased access. */
+export function proOfferState(
+  access: Pick<BenefitAccessSnapshot, "states" | "term" | "endsAt" | "accountHoldsProFor" | "offer">,
+  userId: string | null | undefined,
+  now: number,
+  offerFacts = access.offer,
+): OfferState {
+  const verdict = proAccessVerdict(access);
+  const owned = verdict.startsWith("purchased");
+  const dated = access.term === "trial" || access.term === "subscription";
+  const end = access.endsAt;
+  if (access.accountHoldsProFor && access.accountHoldsProFor !== userId) return { state: "unknown" };
+  if (userId === null && access.term === "trial") return { state: "unknown" };
+  let right: OfferAccess | null = null;
+  if (dated && end != null && (owned || end <= now)) right = { term: access.term, endsAt: end };
+  else if (owned && (access.term === "lifetime" || access.term === undefined)) right = { term: "lifetime", endsAt: null };
+  else if (verdict !== "known_missing") return { state: "unknown" };
+  if (userId === null) return offerState("signed_out", right, undefined, now);
+  if (userId === undefined) return { state: "unknown" };
+  return offerState(right, null, offerFacts, now);
 }
 
 /** The browser Settings Still Pro card's reading (Chrome and Firefox). */

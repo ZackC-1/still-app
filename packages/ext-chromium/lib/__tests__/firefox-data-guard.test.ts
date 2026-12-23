@@ -5,6 +5,7 @@ import {
   dataKindForRequest,
   gateAccountAnalytics,
   guardFirefoxDataFetch,
+  guardPaidFirefoxDataFetch,
   requireEmailGrant,
   watchFirefoxAccountEmail,
   withAccountEmailWatch,
@@ -50,11 +51,28 @@ describe("which requests carry what", () => {
     "/rest/v1/profiles",
     "/rest/v1/rpc/write_settings",
     // Receiving the account's Still Pro status sends no purchase data: never held back.
+    "/functions/v1/start-trial",
+    "/functions/v1/qa-sandbox-start-trial",
     "/functions/v1/reconcile-entitlement",
     "/functions/v1/qa-sandbox-reconcile-entitlement",
     "/rest/v1/entitlements?select=still_sync",
   ])("%s sends neither (settings sync, the session, Still Pro status reads)", (path) => {
     expect(dataKindForRequest(`${SUPABASE}${path}`, SUPABASE)).toBeNull();
+  });
+
+  it.each(["", "qa-sandbox-"])("the paid Firefox worker guards %sportal requests but leaves authenticated trials alone", async prefix => {
+    const base = vi.fn().mockResolvedValue(new Response("{}"));
+    const granted = vi.fn().mockResolvedValue(false);
+    const guarded = guardPaidFirefoxDataFetch(base, { supabaseUrl: SUPABASE, granted });
+    await guarded(SUPABASE + "/functions/v1/" + prefix + "start-trial");
+    expect(granted).not.toHaveBeenCalled();
+    const portal = SUPABASE + "/functions/v1/" + prefix + "manage-web-subscription";
+    await expect(guarded(new Request(portal))).rejects.toThrow(TypeError);
+    expect(granted).toHaveBeenCalledExactlyOnceWith("purchase");
+    expect(base).toHaveBeenCalledTimes(1);
+    granted.mockResolvedValueOnce(true);
+    await guarded(portal);
+    expect(base).toHaveBeenCalledTimes(2);
   });
 
   it("other origins are not Still's backend", () => {
@@ -94,14 +112,14 @@ describe("guardFirefoxDataFetch", () => {
 
   it("without the purchase permission, a stored checkout is not completed (its operation id stays on the device)", async () => {
     const h = setup({ email: true });
-    const body = JSON.stringify({ access_schema: 1, surface: "firefox_desktop", build: "3.0.0", operation_id: "11111111-1111-4111-8111-111111111111" });
+    const body = JSON.stringify({ access_schema: 2, surface: "firefox_desktop", build: "3.0.0", operation_id: "11111111-1111-4111-8111-111111111111" });
     await expect(h.guarded(`${SUPABASE}/functions/v1/complete-web-checkout`, { method: "POST", body })).rejects.toBeInstanceOf(TypeError);
     expect(h.base).not.toHaveBeenCalled();
   });
 
   it("without the purchase permission, Still Pro status is still received (it never locks for want of a grant)", async () => {
     const h = setup({});
-    await h.guarded(`${SUPABASE}/functions/v1/reconcile-entitlement`, { method: "POST", body: '{"access_schema":1}' });
+    await h.guarded(`${SUPABASE}/functions/v1/reconcile-entitlement`, { method: "POST", body: '{"access_schema":2}' });
     await h.guarded(`${SUPABASE}/rest/v1/entitlements?select=still_sync`);
     expect(h.base).toHaveBeenCalledTimes(2);
     expect(h.granted).not.toHaveBeenCalled();

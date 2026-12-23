@@ -77,3 +77,7 @@ export {
   type SettingsOrderedField,
   type SettingsOrderedFields,
 } from "./field-order.js";
+
+export { createSupabaseTrialStarter } from "./start-trial.js";
+// Trial requests carry optional analytics. Keep them out of the content-facing entitlement exports.
+export type { TrialOutcome, TrialStarterDeps } from "../entitlement/start-trial.js";

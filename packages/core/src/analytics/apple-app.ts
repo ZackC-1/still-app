@@ -1,6 +1,7 @@
 import { createApplePurchaseAnalytics, type ApplePurchaseAnalytics, type ApplePurchaseAnalyticsRequest } from "./apple-purchase-analytics.js";
 import {
   AnalyticsClient,
+  AnalyticsQueue,
   type AnalyticsConfig,
   type AnalyticsClientDeps,
   type AnalyticsObservation,
@@ -12,9 +13,9 @@ import {
   type AnalyticsPermission,
   type AnalyticsPrivacyPolicy,
 } from "./consent.js";
-import { createAccountIdentifier, type SubjectDeps } from "./extension-host.js";
+import { createAccountIdentifier, SERVER_ATTACH_LIMIT_MS, type SubjectDeps } from "./extension-host.js";
 import type { AnalyticsKeyValue } from "./identity.js";
-import { serverIdentifyFor } from "./events.js";
+import { OFFER_ANALYTICS_ENABLED, serverIdentifyFor } from "./events.js";
 import type { AnalyticsContextReply } from "../native/bridge.js";
 import type { UiAnalytics } from "../ui/controller.svelte.js";
 
@@ -53,7 +54,11 @@ export interface AppAnalyticsDeps {
   readonly uuid?: () => string;
 }
 
+type TrialObservation = { client: Pick<AnalyticsClient, "track" | "trackTrialStarted">; observation: AnalyticsObservation };
 export interface AppAnalytics {
+  /** Keep measurement on the same consent and identity boundaries as other Apple events. */
+  observeTrial?(signedOut: boolean): Promise<((holder: string) => Promise<TrialObservation | null>) | null>;
+  assignedVariant?: AnalyticsClient["assignedVariant"];
   readonly purchases?: ApplePurchaseAnalytics;
   /** The controller's seam. */
   readonly ui: UiAnalytics;
@@ -77,7 +82,7 @@ export interface AppAnalytics {
 }
 
 interface Ready {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   readonly context: AnalyticsContextReply;
   /** Confirm and identify the account (fast, local), then run the server attach on its own. */
   readonly identify: (userId: string) => Promise<void>;
@@ -110,6 +115,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   /** The latest account answer from the host: an account, nobody, or not known yet. A client made
    * when sharing is turned back on is told it before it records anything (ISS-0113). */
   let account: string | null | undefined;
+  let accountRevision = 0;
+  let identifying: Promise<void> | undefined;
   /** Settles once the client has been given its first account answer (or there is no client to
    * give it to). The launch events wait for it: a first confirmation fences every observation made
    * before it, so a launch observed just before the session check answered was dropped whole
@@ -146,7 +153,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       }
       consent = context.consent && !declinedHere;
       noticeSeen = context.noticeSeen;
-      const client = new AnalyticsClient({
+      const client = new (OFFER_ANALYTICS_ENABLED ? AnalyticsClient : AnalyticsQueue)({
         config: deps.config,
         surface: context.platform === "macos" ? "app-macos" : "app-ios",
         device: context.device ?? (context.platform === "macos" ? "desktop" : undefined),
@@ -183,7 +190,12 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
         context,
         // Confirms the account (client.ts rule 3) under this device's issued subject once the server
         // has issued it. Without per-device subjects nothing is confirmed: never the account id.
-        identify: (userId: string) => accounts.identify(userId),
+        identify: (userId: string) => {
+          const result = accounts.identify(userId);
+          if (!OFFER_ANALYTICS_ENABLED) return result;
+          identifying = result;
+          return result.finally(() => { if (identifying === result) identifying = undefined; });
+        },
         attach: (observation) => accounts.attach(observation),
         forgetSubjects: (reportingAs: string | null, account?: string) => accounts.forgetSubjects(reportingAs, account),
       };
@@ -208,7 +220,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       permission.version !== deps.privacyPolicy?.permissionVersion
     )
       return; // no client reports under it, so there is nothing to end
-    const client = new AnalyticsClient({
+    const client = new AnalyticsQueue({
       config: deps.config,
       surface: "app-ios", // not stored with the stop; any valid surface
       appVersion: "0.0.0",
@@ -286,6 +298,23 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   }) : undefined;
 
   const ui: UiAnalytics = {
+    ...(OFFER_ANALYTICS_ENABLED ? {
+      paywallViewed(props) {
+        const revision = accountRevision, consent = epoch;
+        const current = () => revision === accountRevision && consent === epoch;
+        const impression = observed().then(async state => {
+          if (!state || !current()) return null;
+          await state.client.track("paywall_viewed", props, { observation: state.observation });
+          return state;
+        }).catch(() => null);
+        return () => {
+          void impression.then(async state => {
+            if (state && current() && await state.client.observationCurrent(state.observation) && current())
+              await state.client.track("paywall_dismissed", props, { observation: state.observation });
+          }).catch(() => {});
+        };
+      },
+    } : {}),
     track: (name, props) =>
       withReady(async (r) => {
         // Purchase UI is shared by iPhone and Mac. Resolve its unspecified origin from the same
@@ -304,6 +333,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       }),
     identify: (userId) => {
       if (account !== undefined && account !== userId) purchases?.clear();
+      if (OFFER_ANALYTICS_ENABLED && account !== userId) accountRevision++;
       account = userId;
       withReady(async (r) => {
         await r.identify(userId); // a completed sign-in confirms the account
@@ -316,6 +346,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     // device's cached per-device subject for the account.
     reset: (options) => {
       purchases?.clear();
+      if (OFFER_ANALYTICS_ENABLED && account !== null) accountRevision++;
       account = null;
       return ready()
         .then(async (r) => {
@@ -395,6 +426,52 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   return {
     ui,
     purchases,
+    ...(OFFER_ANALYTICS_ENABLED ? {
+      async observeTrial(signedOut) {
+        // A deliberate trial sign-in is the only identity change this observation can cross.
+        // Never move an earlier event or its anonymous attribution to the new account.
+        const revision = accountRevision;
+        const consentEpoch = epoch;
+        const owner = account;
+        if (signedOut ? owner !== null : !owner) return null;
+        const tap = await observed();
+        if (!tap) return null;
+        return async holder => {
+          const allowed = () => epoch === consentEpoch && account === holder &&
+            accountRevision === revision + (signedOut ? 1 : 0);
+          if (!allowed() || await tap.client.accountInForce() !== holder || !allowed()) return null;
+          const current = signedOut ? await observed() : tap;
+          if (!current || !allowed() || current.client !== tap.client ||
+              !samePermission(tap.observation.permission, current.observation.permission) ||
+              !await current.client.observationCurrent(current.observation) || !allowed()) return null;
+          const { client, observation } = current;
+          if (!(client instanceof AnalyticsClient)) return null;
+          const pending = identifying;
+          if (client.accountConfirmed || !pending) return { client, observation };
+          // The grant can beat the identity already being issued for this account.
+          // Only its optional report waits. Never request a new identity or reuse a later sign-in.
+          return { observation, client: {
+            track: client.track.bind(client),
+            async trackTrialStarted(reply, where) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const confirmed = await Promise.race([
+                  pending.then(() => true),
+                  new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), SERVER_ATTACH_LIMIT_MS); }),
+                ]);
+                if (confirmed && allowed() && client.accountConfirmed && client.isCurrent(observation.stamp)) {
+                  await client.trackTrialStarted(reply, where, observation);
+                }
+              } finally { clearTimeout(timer); }
+            },
+          } };
+        };
+      },
+      async assignedVariant(experiment) {
+        const state = await observed();
+        return state?.client instanceof AnalyticsClient ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
+      },
+    } : {}),
     async start() {
       if (!(await ready())) return; // no client reports: nothing to wait for
       // The launch's account answer first (bounded): observed before it, the launch would be fenced
@@ -459,6 +536,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async identifyAccount(userId) {
       if (account !== undefined && account !== userId) purchases?.clear();
+      if (OFFER_ANALYTICS_ENABLED && account !== userId) accountRevision++;
       account = userId;
       const r = await (async () => {
         try {
@@ -476,6 +554,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async accountAbsent() {
       if (account !== undefined && account !== null) purchases?.clear();
+      if (OFFER_ANALYTICS_ENABLED && account !== null) accountRevision++;
       account = null;
       try {
         const r = await ready();

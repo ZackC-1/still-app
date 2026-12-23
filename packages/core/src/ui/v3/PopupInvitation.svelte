@@ -30,7 +30,6 @@
     {
       kind: PopupInvitationPresentation["kind"];
       identity: PopupInvitationPresentation["identity"];
-      admission: string | undefined;
       which: "accept" | "dismiss";
       request: () => void;
     }[]
@@ -41,10 +40,6 @@
         (claim) =>
           claim.kind === observation.kind &&
           sameInvitationIdentity(claim.identity, observation.identity) &&
-          claim.admission ===
-            (observation.kind === "rating"
-              ? observation.rating?.display.receiptId
-              : undefined) &&
           (!invitationPortReady(observation, observation[claim.which]) ||
             claim.request === observation[claim.which]?.request),
       ),
@@ -55,11 +50,6 @@
     mounted = false;
   });
   const copy = {
-    rating: [
-      "Enjoying Still?",
-      "A rating helps other people find Still.",
-      "Rate Still",
-    ],
     // The sync invitation reads as the popups' Settings sync card (owner, 21 Oct 2026).
     sync: [
       "Settings sync",
@@ -103,10 +93,6 @@
         {
           kind,
           identity,
-          admission:
-            kind === "rating"
-              ? observation.rating?.display.receiptId
-              : undefined,
           which,
           request: port.request,
         },
@@ -148,7 +134,7 @@
 {/if}
 
 <style>
-  /* The owner's canvas (Chrome-Popup-Invite and Chrome-Popup-Rating, 21 Oct 2026): 10px between
+  /* The owner's canvas (Chrome-Popup-Invite, 21 Oct 2026): 10px between
      the text and the buttons, the detail at 1.4 line height, the main button 14px from its label
      on each side, 16px between the two buttons and "Not now" at 14px. */
   section.card-stack {

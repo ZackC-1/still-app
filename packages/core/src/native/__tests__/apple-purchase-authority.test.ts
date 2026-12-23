@@ -59,10 +59,26 @@ describe("actual Apple signed purchase authority composition", () => {
   it("uses current native evidence, verifies the issuer proof, commits and then observes existing native access", async () => {
     const h = await setup();
     expect(await h.authority.verifyLocalPurchase()).toBe(h.snapshot);
-    expect(h.deps.verifyLocal).toHaveBeenCalledWith({schema: 1, transaction: await h.bridge.appleLocalPurchaseEvidence()});
+    expect(h.deps.verifyLocal).toHaveBeenCalledWith({schema: 1, access_schema: 2, transaction: await h.bridge.appleLocalPurchaseEvidence()});
     expect(h.bridge.installAppleAccess).toHaveBeenCalledWith({nativeBinding: h.response.nativeBinding, localProof: localText, issuerTime: claims.verified_at});
     expect(h.bridge.observeBenefits).toHaveBeenCalledOnce();
     expect(h.deps.readAccessToken).not.toHaveBeenCalled();
+  });
+  it("matches the signed local subscription to the native product and schema before publishing", async () => {
+    const h = await setup();
+    const text = vectors.vectors.find((v: { name: string }) => v.name === "subscription-apple-local").envelope;
+    const verified = await verifyAccessProof(text, trust);
+    if (verified.status !== "verified") throw new Error("Invalid test subscription");
+    const proof = verified.proof;
+    h.deps.verifyLocal.mockResolvedValue({ ...h.response, schema: 2, proofs: [text] });
+    await expect(h.authority.verifyLocalPurchase()).rejects.toThrow("requires verification");
+    expect(h.bridge.installAppleAccess).not.toHaveBeenCalled();
+    const install = vi.fn(async () => ({ ...h.ack, schema: 2 as const, localProofIdentity: proof.identity, expiresAt: proof.claims.expires_at! }));
+    const authority = createApplePurchaseAuthority({ ...h.deps, bridge: { ...h.bridge, installAppleAccess: install,
+      appleLocalPurchaseEvidence: async () => ({ ...await h.bridge.appleLocalPurchaseEvidence(), productId: "still_pro_monthly" }),
+    } });
+    expect(await authority.verifyLocalPurchase()).toBe(h.snapshot);
+    expect(install).toHaveBeenCalledOnce();
   });
   it("local family validation uses its dedicated port without account-link evidence or credentials", async () => {
     const h = await setup();
@@ -257,6 +273,15 @@ describe("Apple account-only authority composition", () => {
     expect(h.deps.verifyLocal).not.toHaveBeenCalled();
     expect(h.deps.fulfillLink).not.toHaveBeenCalled();
     expect(h.bridge.installAppleAccess).not.toHaveBeenCalled();
+  });
+  it("carries offer facts only with a conclusive refresh of the same account", async () => {
+    const h = await setup();
+    const offer = { trial: "never" as const, subscription: null, apple_backup_trial_enabled: false };
+    const commit = { ...await h.bridge.reconcileAccountAccess(), offer };
+    h.bridge.reconcileAccountAccess.mockResolvedValue(commit);
+    expect(await h.authority.refreshAccountAccess()).toEqual({ ...h.snapshot, offer });
+    h.bridge.reconcileAccountAccess.mockResolvedValue({ ...commit, accountStatus: "conflict" });
+    expect(await h.authority.refreshAccountAccess()).toBe(h.snapshot);
   });
   it("an empty committed account result observes independent accepted local benefits", async () => {
     const h = await setup();

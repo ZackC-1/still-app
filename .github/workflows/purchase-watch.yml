@@ -24,9 +24,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  cancellations:
+    name: Check for overdue web cancellations
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: posthog-config
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      decision: ${{ steps.check.outputs.decision }}
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Confirm main-only environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment posthog-config
+      - name: Return only the cancellation decision
+        id: check
+        env:
+          STILL_LIFECYCLE_READONLY_DB_URL: ${{ secrets.STILL_LIFECYCLE_READONLY_DB_URL }}
+          SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
+        run: |
+          decision=$(python3 -B scripts/analytics/lifecycle-totals.py watch)
+          case "$decision" in
+            alarm|clear) printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
   watch:
     name: Read purchase outcomes and update the alert issue
-    if: github.ref == 'refs/heads/main'
+    needs: cancellations
+    if: always() && !cancelled() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: posthog-config
@@ -34,6 +71,7 @@ jobs:
       contents: read
       issues: write
     env:
+      CANCELLATION_WATCH: ${{ needs.cancellations.outputs.decision }}
       WATCH_DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - name: Refuse anything but main

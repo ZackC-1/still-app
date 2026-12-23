@@ -22,6 +22,7 @@ import { bindTextScale } from "@still/core/ui/v3/text-scale";
 import { modernSettingsRuntime } from "../../lib/modern-settings-runtime.js";
 import { observeDirectControls } from "@still/core/ui/v3/direct-control-observer";
 import { invitationPort, reportDirectControl } from "../../lib/invitation-client.js";
+import { browserTrialOffer } from "../../lib/browser-trial-offer.svelte.js";
 import { configurePopupInvitationHost } from "../../lib/invitation-popup-host.js";
 import { runtimePlatformFor } from "../../lib/runtime-platform.js";
 
@@ -84,6 +85,7 @@ function init(): void {
   )
     configurePopupInvitationHost({
       controller,
+      trial: PAID_TIER_ENABLED && controller.canSignIn ? browserTrialOffer(controller, analytics, "popup") : undefined,
       port: invitationPort,
       opening: crypto.randomUUID(),
       surface: import.meta.env.FIREFOX ? "firefox" : "chrome",

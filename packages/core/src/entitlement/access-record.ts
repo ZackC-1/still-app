@@ -1,6 +1,11 @@
-import { type LocalProtectionRecord, type PaidAccessClock } from "@still/shared-types";
+import { PAID_TIER_ENABLED, type LocalProtectionRecord, type PaidAccessClock } from "@still/shared-types";
 import { accessProofMatchesHolder, observePaidClock, installPaidClock, type AccessObservation, type ScopedAccessEvidence } from "./access-policy.js";
-import { isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+import { isAccountAccess, isPaidAccountAccess, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+
+// WXT folds this flag in each consumer before shared imports are assigned to chunks.
+const modernAccountKinds = (import.meta as ImportMeta & {
+  env?: { STILL_PAID_ACCOUNT_SCOPE?: boolean };
+}).env?.STILL_PAID_ACCOUNT_SCOPE !== false;
 
 export interface CachedAccessRight {
   readonly envelope: string;
@@ -66,7 +71,7 @@ export async function mutateAccessRecord(current: AccessCacheRecord, mutation: A
     if (!(accountId === null || isAccessUUID(accountId)) || current.generation >= Number.MAX_SAFE_INTEGER) throw new Error("Invalid access scope");
     // Even A -> A is a new session lifecycle; account IDs alone cannot fence delayed work.
     record = { ...current, accountId, sessionId, generation: current.generation + 1,
-      rights: [...unresolved, ...decoded.filter(r => r.proof.claims.kind === "paid_apple_local" || r.proof.claims.kind === "protected_local").map(r => r.cached)] };
+      rights: [...unresolved, ...decoded.filter(r => modernAccountKinds && PAID_TIER_ENABLED ? !isAccountAccess(r.proof.claims) : r.proof.claims.kind === "paid_apple_local" || r.proof.claims.kind === "protected_local").map(r => r.cached)] };
   } else if (mutation.kind === "install") {
     const p = mutation.proof;
     if (!isVerifiedAccessProof(p) || mutation.generation !== current.generation || !accessProofMatchesHolder(p, { accountId: current.accountId, localRights: mutation.localRights })) throw new Error("Stale access scope");
@@ -80,7 +85,7 @@ export async function mutateAccessRecord(current: AccessCacheRecord, mutation: A
     // Re-read, retry, import, or cached SDK fetch never restamps the same proof's baseline.
     if (!prior || prior.proof.identity !== p.identity) {
       if (prior && prior.proof.claims.verified_at >= p.claims.verified_at) throw new Error("Validation did not advance");
-      const account = p.claims.kind === "paid_account" || p.claims.kind === "protected_account";
+      const account = modernAccountKinds && PAID_TIER_ENABLED ? isAccountAccess(p.claims) : p.claims.kind === "paid_account" || p.claims.kind === "protected_account";
       const replacement = { envelope: JSON.stringify(p.envelope), clock: isPaidAccess(p.claims) ? installPaidClock(p, mutation.issuerNow, mutation.wall) : null, accountGeneration: account ? current.generation : null };
       const rights = [...unresolved, ...decoded.filter(r => r.proof.claims.right !== p.claims.right || r.proof.claims.kind !== p.claims.kind).map(r => r.cached)];
       if (rights.length >= 32) throw new Error("Access record full");
@@ -100,7 +105,7 @@ export async function mutateAccessRecord(current: AccessCacheRecord, mutation: A
     const result = retained ? { status: "verified" as const, proof: retained } : await verifyAccessProof(cached.envelope, trust);
     if (result.status !== "verified") { rights.push(cached); continue; }
     const p = result.proof;
-    const account = p.claims.kind === "paid_account" || p.claims.kind === "protected_account";
+    const account = modernAccountKinds && PAID_TIER_ENABLED ? isAccountAccess(p.claims) : p.claims.kind === "paid_account" || p.claims.kind === "protected_account";
     const revoked = accountRevoked(p, record) || (account && cached.accountGeneration !== record.generation) || record.revocations.some(r => r.right === p.claims.right && r.revision >= p.claims.ownership_revision);
     const observation = mutation.kind === "observe" && isPaidAccess(p.claims) ? observePaidClock(p, cached.clock, mutation.observation) : null;
     const clock = observation?.clock ?? cached.clock;
@@ -111,6 +116,6 @@ export async function mutateAccessRecord(current: AccessCacheRecord, mutation: A
 }
 
 function accountRevoked(proof: VerifiedAccessProof, record: AccessCacheRecord): boolean {
-  return proof.claims.kind === "paid_account" && (record.accountRevocations ?? []).some(r =>
+  return (modernAccountKinds && PAID_TIER_ENABLED ? isPaidAccountAccess(proof.claims) : proof.claims.kind === "paid_account") && (record.accountRevocations ?? []).some(r =>
     r.holder === proof.claims.holder && r.right === proof.claims.right && r.revision >= proof.claims.ownership_revision);
 }

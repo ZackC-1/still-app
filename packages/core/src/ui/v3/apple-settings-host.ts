@@ -12,6 +12,7 @@ import { safeParse } from "../../storage/settings-validation.js";
 import { STRINGS } from "../strings.js";
 import { PRIVACY_POLICY_URL, SETUP_GUIDE_URL } from "../config.js";
 import { createDesktopPopupBinding } from "./desktop-popup-binding.js";
+import { setupSteps, setupActionLabel } from "./apple-onboarding-host.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { OperationStatus, RestoreStatusCardProps } from "./extension-settings-presentation.js";
 import { committedToggleReporter } from "../committed-toggle-analytics.js";
@@ -200,29 +201,6 @@ const SETUP_TITLE = "Turn on Still in Safari";
 const SETUP_DETAIL = "Turn on the Still extension in Safari.";
 
 /**
- * The iPhone onboarding's owner-approved steps for Still's Safari extension page (iOS 26.2+):
- * StillKit `OnboardingCopy.enableSteps(for: .settingsAppSafariExtensionPage)`. A test pins them to
- * Onboarding.swift, so the card and onboarding cannot drift apart.
- */
-export const IOS_EXTENSION_PAGE_ENABLE_STEPS: readonly string[] = [
-  "Tap “Open Settings” below.",
-  "Turn on Allow Extension, then allow Instagram, Facebook, YouTube and TikTok.",
-  "Close Safari, then reopen it.",
-];
-
-/**
- * The Mac onboarding's owner-approved steps: StillKit `OnboardingCopy.macOSEnableSteps` (owner,
- * 22 Oct 2026; Safari 27 wording, ISS-0126, 23 Oct). A test pins them to Onboarding.swift, as it
- * does the iPhone steps.
- */
-export const MAC_ENABLE_STEPS: readonly string[] = [
-  "Click “Open Safari Settings” below.",
-  "In Extensions, make sure the box next to Still is checked.",
-  "In the Permissions section, allow Still on Instagram, Facebook, YouTube and TikTok.",
-  "Quit Safari (⌘Q) and reopen it.",
-];
-
-/**
  * The setup card appears only when native observes the extension turned off: on the Mac, and on
  * an iPhone with iOS 26.2 or later (earlier iPhones cannot read it and stay "unknown"). An unknown,
  * missing or late observation never nags. Its button opens the platform's fixed enable location
@@ -233,21 +211,14 @@ export function appleSettingsSetup(
   open?: AppleSetupOpener,
 ): AppleSettingsProps["setup"] {
   if (observation?.extensionStatus !== "disabled") return undefined;
-  if (observation.platform === "ios")
-    return {
-      title: SETUP_TITLE,
-      detail: SETUP_DETAIL,
-      steps: IOS_EXTENSION_PAGE_ENABLE_STEPS,
-      actionLabel: "Open Settings",
-      onAction: open ? () => open("settingsAppSafariExtensionPage") : undefined,
-    };
+  const platform = observation.platform === "ios" ? "ios" : "mac";
+  const destination = platform === "ios" ? "settingsAppSafariExtensionPage" : "safariExtensionSettings";
   return {
     title: SETUP_TITLE,
     detail: SETUP_DETAIL,
-    // The Mac onboarding's steps (owner, 22 Oct 2026); title and label from the D04 reference.
-    steps: MAC_ENABLE_STEPS,
-    actionLabel: "Open Safari Settings",
-    onAction: open ? () => open("safariExtensionSettings") : undefined,
+    steps: setupSteps(platform),
+    actionLabel: setupActionLabel(platform),
+    onAction: open ? () => open(destination) : undefined,
   };
 }
 

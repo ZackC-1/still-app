@@ -1,15 +1,16 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import type { UiController } from "@still/core/ui";
-  import type {
-    CommittedPopupBinding,
-    LegacyPopupAuthority,
+  import {
+    SignInSheet,
+    type UiController,
+    type UiAnalytics,
+    type CommittedPopupBinding,
+    type LegacyPopupAuthority,
   } from "@still/core/ui";
-  import { DEFAULT_SETTINGS } from "@still/shared-types";
+  import { DEFAULT_SETTINGS, PAID_TIER_ENABLED, type BenefitAccessSnapshot } from "@still/shared-types";
   import FirstRun from "@still/core/ui/v3/FirstRun.svelte";
   import Toggle from "@still/core/ui/v3/Toggle.svelte";
   import { USAGE_SWITCH_COPY } from "@still/core/ui/v3/usage-copy";
-  import SignInSheet from "@still/core/ui/components/SignInSheet.svelte";
   import {
     firstRunHostProps,
     type FirstRunBrowser,
@@ -26,6 +27,7 @@
   // whether or not this tab is ever looked at, and nothing here is a precondition for anything.
   let {
     controller: c,
+    analytics,
     browser,
     binding,
     legacy,
@@ -37,6 +39,7 @@
     onOpenPrivacy,
   }: {
     controller: UiController;
+    analytics?: UiAnalytics;
     browser: FirstRunBrowser;
     /** The committed settings view (modern atomic builds); otherwise the legacy read is used. */
     binding?: CommittedPopupBinding;
@@ -70,6 +73,9 @@
     );
     const stopChoices = binding
       ? binding.subscribe((state) => {
+          /* @still-paid:start */
+          if (PAID_TIER_ENABLED) accessSnapshot = state.access;
+          /* @still-paid:end */
           choices = state.settings
             ? {
                 globalOn: state.settings.globalOn,
@@ -100,9 +106,24 @@
       ? { globalOn: saved.globalOn, services: { ...saved.services } }
       : null;
   }
+  /* @still-paid:start */
+  let accessSnapshot = $state.raw<BenefitAccessSnapshot>();
+  /* @still-paid:end */
   onDestroy(observe());
 
-  let props = $derived(
+  /* @still-paid:start */
+  function loadSetupOffer() {
+    return PAID_TIER_ENABLED &&
+      (!(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY) ||
+        import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true") &&
+      binding && toolbar && analytics && c.canSignIn
+        ? import("./SetupOffer.svelte").then(module => module.default).catch(() => undefined)
+        : undefined;
+  }
+  const offerModule = loadSetupOffer();
+  /* @still-paid:end */
+
+  let firstRunProps = $derived(
     firstRunHostProps({
       browser,
       siteAccess,
@@ -146,7 +167,19 @@
   {/if}
 {/snippet}
 
-<FirstRun {...props} privacyActions={usageActions} />
+<!-- @still-paid -->
+{#snippet setupOffer()}
+  {#if offerModule && analytics}
+    {#await offerModule then Offer}
+      {#if Offer}<Offer controller={c} {analytics} {accessSnapshot} />{/if}
+    {/await}
+  {/if}
+{/snippet}
+<!-- @still-fallback -->
+
+<FirstRun {...firstRunProps} privacyActions={usageActions}
+  offer={/* @still-paid */ offerModule ? setupOffer : undefined}
+/>
 
 {#if c.signInOpen && (c.popupState === "signed-out" || c.popupState === "pro-no-account")}
   <SignInSheet controller={c} onDismiss={() => c.dismissSignIn()} />

@@ -34,8 +34,8 @@ final class HistoricalPurchaseDeviceProofTests: XCTestCase {
       revokedAt: f.now)
   }
 
-  func testDeviceProofIsTheSellableProductOnly() {
-    XCTAssertEqual(ApplePurchaseCatalog.deviceProofProducts, [ApplePurchaseCatalog.stillProV3])
+  func testDeviceProofIncludesOnlyTheThreePaidProducts() {
+    XCTAssertEqual(ApplePurchaseCatalog.deviceProofProducts, [ApplePurchaseCatalog.stillProV3, ApplePurchaseCatalog.yearly, ApplePurchaseCatalog.monthly])
     XCTAssertFalse(ApplePurchaseCatalog.deviceProofProducts.contains(ApplePurchaseCatalog.historicalStillSync))
     XCTAssertTrue(ApplePurchaseCatalog.deviceProofProducts.allSatisfy(\.isSellable))
     // Linking, attach and revocation reads keep the historical product.
@@ -47,7 +47,7 @@ final class HistoricalPurchaseDeviceProofTests: XCTestCase {
     guard case .noPurchases = result else { return XCTFail("historical history counted as Still Pro: \(result)") }
     XCTAssertEqual(result.evidenceStatus, "none")
     XCTAssertTrue(published.isEmpty)
-    XCTAssertEqual(asked, [sellable, historical], "the historical product is read for refunds only")
+    XCTAssertEqual(asked, [sellable, ApplePurchaseCatalog.yearly.productID, ApplePurchaseCatalog.monthly.productID, historical], "the historical product is read for refunds only")
   }
 
   func testAnUnverifiedHistoricalAnswerDoesNotMakeTheReadUncertain() async {

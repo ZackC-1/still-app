@@ -890,26 +890,35 @@ describe("ExtensionSession — requestCode + purchase-intent continuation", () =
     });
   });
 
-  it("a purchase sign-in's purpose rides the record, apart from the purchase intent (ISS-0123)", async () => {
+  includedAccessIt("a 2.x sign-in never persists or resumes a trial purpose", async () => {
+    const h = harness({ sessionUser: null });
+    await h.session.requestCode("a@still.app");
+    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose: "trial" });
+    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0 });
+    await h.session.requestCode("a@still.app");
+    expect((await h.session.getState()).pendingOtp).toEqual({ email: "a@still.app", requestedAt: T0 });
+  });
+
+  it.each(PAID_TIER_ENABLED ? ["purchase", "trial"] as const : ["purchase"] as const)("a %s sign-in survives a resend independently of the purchase intent", async (purpose) => {
     const h = harness({ sessionUser: null });
     // The background's own write after sending the code, then the page's mirror with its purpose.
     await h.session.requestCode("a@still.app");
-    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose: "purchase" });
-    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0, purpose: "purchase" });
+    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose });
+    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0, purpose });
     // A resend's background write keeps it; the intent flag coming and going leaves it alone.
     await h.session.requestCode("a@still.app");
     await h.session.setPurchaseIntent(true);
     await h.session.setPurchaseIntent(false);
-    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0, purpose: "purchase" });
+    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0, purpose });
     expect((await h.session.getState()).pendingOtp).toEqual({
       email: "a@still.app",
       requestedAt: T0,
-      purpose: "purchase",
+      purpose,
     });
     // The page saying sync, or another address, drops it.
     await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose: "sync" });
     expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0 });
-    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose: "purchase" });
+    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose });
     await h.session.requestCode("b@still.app");
     expect(h.pendingOtp.value).toEqual({ email: "b@still.app", requestedAt: T0 });
     // A restore sign-in rides the record the same way (owner ruling C).

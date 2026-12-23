@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SALES_OFFERS } from "@still/shared-types/product-policy";
 import {
+  fetchWebPlanPrices,
   STILL_PRO_WEB_OFFER_PRICES,
   formatOneTimePrice,
   formatPriceAmount,
@@ -118,5 +119,51 @@ describe("the web price build setting (lib/still-pro-web-price.json)", () => {
     const prices = readWebOfferPrices({ "still-pro-v3": { currency: "USD", amountMinor: 1500 } });
     expect(stillProPriceLine("still-pro-v3", prices)).toBe("$15.00 · one-time");
     expect(stillProPriceAmount("still-pro-v3", prices)).toBe("$15.00");
+  });
+});
+
+describe("server price display", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  const amounts = { monthly: 199, yearly: 1499, lifetime: 2999 };
+  const reply = { schema: 1, currency: "usd", environment: "production", prices: amounts };
+  function configure(body: unknown, profile = "production", environment = "production") {
+    vi.stubEnv("VITE_ACCESS_ENVIRONMENT", environment);
+    vi.stubEnv("VITE_BACKEND_ROUTE_PROFILE", profile);
+    vi.stubEnv("VITE_SUPABASE_URL", "https://still.example");
+    const send = vi.fn(async () => new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", send);
+    return send;
+  }
+  it.each([["production", "production", "product-policy"], ["shared-hosted-sandbox", "sandbox", "qa-sandbox-product-policy"]])(
+    "uses only the %s public policy route and formats each verified USD amount locally", async (profile, environment, route) => {
+      const send = configure({ ...reply, environment }, profile, environment);
+      const format = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format;
+      expect(await fetchWebPlanPrices()).toEqual({ monthly: format(1.99), yearly: format(14.99), lifetime: format(29.99) });
+      expect(send).toHaveBeenCalledWith("https://still.example/functions/v1/" + route, {
+        method: "POST", credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
+        headers: { "content-type": "application/json" }, signal: expect.any(AbortSignal),
+        body: JSON.stringify({ namespace: "web-plan-prices", environment }),
+      });
+    });
+  it("does not contact any route on profile, environment or origin mismatch", async () => {
+    for (const profile of ["shared-hosted-sandbox", "invalid"]) {
+      const send = configure(reply, profile);
+      expect(await fetchWebPlanPrices()).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    }
+    for (const origin of ["http://example.org", "https://user@example.org", "https://example.org/fake", ""]) {
+      const send = configure(reply);
+      vi.stubEnv("VITE_SUPABASE_URL", origin);
+      expect(await fetchWebPlanPrices()).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+  it("rejects malformed, incomplete, oversized, cross-profile, or unexpected data as one failure", async () => {
+    for (const body of [null, { ...reply, schema: 2 }, { ...reply, environment: "sandbox" }, { ...reply, currency: "eur" },
+      { ...reply, id: "synthetic" }, "x".repeat(513), ...[{ monthly: 199 }, { ...amounts, free: 1 },
+        ...[0, -1, "199", 1.2, 100000001].map(monthly => ({ ...amounts, monthly }))].map(prices => ({ ...reply, prices }))]) {
+      configure(body);
+      expect(await fetchWebPlanPrices()).toBeNull();
+    }
   });
 });

@@ -1,18 +1,9 @@
 import Foundation
 
-/// The Apple app's client for the remote product policy (U6). Its only consumer is the rating path
-/// (U13-P3): the app's `RatingPromptPresenter` constructs it and asks `freshCheck(.rating)` once per
-/// locally eligible app opening. Ordinary builds retain no rating project URL; a complete compiled
-/// shared-hosted-sandbox profile selects only the fixed QA policy function.
-/// Nothing asks it about sales.
+/// Native purchases check the current sales policy before each charge. Free
+/// blocking, settings sync and Restore remain independent of sales availability.
+/// The Safari extension delegates purchase actions to its host app.
 ///
-/// Before a purchase may start or a review prompt may be requested, the app asks the public
-/// `product-policy` function one fresh question and evaluates the answer with the shared fail-safe
-/// evaluator (`ProductPolicy`). Free blocking, free sync and Restore never consult any of this
-/// (owner decision 17: Restore is shown and works whatever the policy says).
-///
-/// The Safari extension does not fetch policy: Safari maps to its Apple host surface, and purchases,
-/// Restore and the rating sheet all run in the app. This runtime is the one Apple copy.
 ///
 /// Rules, each pinned by `ProductPolicyRuntimeTests`:
 /// - One plain request: POST {"namespace","environment"} to the configured project's origin, no

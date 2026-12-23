@@ -13,9 +13,6 @@ import type {
   SafariSetupObservation,
 } from "../../native/bridge.js";
 import type { AppleOnboardingProps } from "./apple-onboarding-presentation.js";
-import { createAppleConsentCommitter } from "../../analytics/apple-consent.js";
-import { fakeAppleConsentHost } from "../../analytics/__tests__/apple-consent-native-fake.js";
-
 const iosState: OnboardingStateReply = {
   ok: true,
   shouldShow: true,
@@ -41,8 +38,6 @@ const ios: SafariSetupObservation = {
   extensionStatus: "unknown",
   enableLocation: "settingsAppStillPage",
 };
-const purposes = [{ name: "Caller purpose", text: "Caller-approved text" }];
-
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -55,27 +50,13 @@ function deferred<T>() {
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-/** The shared committer over a real `NativeBridge` and a router-shaped native consent store whose
- * unset default reads on. */
-function nativeConsent() {
-  const host = fakeAppleConsentHost();
-  const adopt = vi.fn();
-  const committer = createAppleConsentCommitter({ bridge: host.bridge, adopt });
-  const commit = vi.fn((enabled: boolean) => committer.commit(enabled));
-  const warm = vi.fn(() => committer.warm());
-  return { ...host, adopt, commit, warm };
-}
-
 function harness(
   options: {
     state?: OnboardingStateReply | null;
     observation?: SafariSetupObservation | null;
     complete?: boolean;
-    sharing?: ReturnType<typeof nativeConsent> | null;
-    purposesVerified?: boolean;
-    purposes?: AppleOnboardingHostDeps["consent"]["purposes"];
+    offer?: AppleOnboardingHostDeps["offer"];
     openSetup?: boolean;
-    consentDeadlineMs?: number;
     destinations?: AppleOnboardingHostDeps["destinations"];
   } = {},
 ) {
@@ -91,39 +72,31 @@ function harness(
         options.observation === undefined ? ios : options.observation,
     ),
   };
-  const sharing =
-    options.sharing === null ? undefined : (options.sharing ?? nativeConsent());
   const onDone = vi.fn();
   const openSetup = vi.fn();
   const openSafari = vi.fn();
   const views: AppleOnboardingHostView[] = [];
-  const consent: AppleOnboardingHostDeps["consent"] = {
-    purposes: options.purposes ?? purposes,
-    purposesVerified: options.purposesVerified ?? true,
-    sharing: sharing && { commit: sharing.commit, warm: sharing.warm },
-  };
   const host = createAppleOnboardingHost({
     bridge,
     openSetup: options.openSetup === false ? undefined : openSetup,
     openSafari,
     destinations: options.destinations,
-    consent,
+    offer: options.offer,
     onDone,
     onChange: (view) => views.push(view),
     deadlineMs: 50,
-    consentDeadlineMs: options.consentDeadlineMs,
   });
   const props = (): AppleOnboardingProps => {
     const view = host.view;
     if (!view.visible) throw new Error("onboarding is hidden");
     return view.props;
   };
-  return { bridge, sharing, onDone, openSetup, openSafari, views, host, props };
+  return { bridge, onDone, openSetup, openSafari, views, host, props };
 }
 
 async function toStep(
   h: ReturnType<typeof harness>,
-  step: 2 | 3 | 4,
+  step: 2 | 3,
 ): Promise<void> {
   await h.host.start();
   h.props().onContinue?.();
@@ -131,10 +104,6 @@ async function toStep(
   if (step === 2) return;
   if (h.props().platform === "ios") h.props().onAssertEnabled?.();
   else h.props().onDoLater?.();
-  if (step === 3 || h.props().step !== 3) return;
-  h.props().consent.onDecline?.();
-  for (let i = 0; i < 6; i++) await flush();
-  h.props().onContinue?.();
 }
 
 afterEach(() => {
@@ -147,7 +116,7 @@ describe("approved setup wording", () => {
       expect(setupSteps("ios", major)).toEqual([
         "Open the Settings app.",
         "Go to Apps, then Safari, then Extensions.",
-        "Turn on Still and allow it on every website.",
+        "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
       ]);
   });
 
@@ -156,7 +125,7 @@ describe("approved setup wording", () => {
       expect(setupSteps("ios", major)).toEqual([
         "Open the Settings app.",
         "Go to Safari, then Extensions.",
-        "Turn on Still and allow it on every website.",
+        "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
       ]);
   });
 
@@ -165,7 +134,7 @@ describe("approved setup wording", () => {
       expect(setupSteps("mac", major)).toEqual([
         "Open Safari, then Settings, then Extensions.",
         "Turn on Still.",
-        "Allow it on every website.",
+        "Allow it on YouTube, Instagram, Facebook and TikTok.",
       ]);
   });
 
@@ -333,206 +302,67 @@ describe("step 2", () => {
   });
 });
 
-const settled = async () => {
-  for (let i = 0; i < 6; i++) await flush();
-};
-
-describe("consent never shares on its own", () => {
-  it("walking the whole flow without a choice never writes consent", async () => {
-    const h = harness();
+describe("the final setup offer", () => {
+  it("ignores retained actions while saving, after going back and after disposal", async () => {
+    const offer = { onTryFree: vi.fn(), onSeePlans: vi.fn() };
+    const h = harness({ offer });
     await toStep(h, 3);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(3);
-    expect(h.props().consent.status).toBe("unasked");
-    expect(h.sharing?.commit).not.toHaveBeenCalled();
-    expect(h.sharing?.posted("setAnalyticsConsent")).toBe(0);
-    expect(h.sharing?.native.stored).toBeUndefined();
-  });
-
-  it("warms the native context read when onboarding starts, before step 3", async () => {
-    const h = harness();
-    await h.host.start();
-    await flush();
-    expect(h.props().step).toBe(1);
-    expect(h.sharing?.warm).toHaveBeenCalledOnce();
-    expect(h.sharing?.posted("analyticsContext")).toBe(1);
-    expect(h.sharing?.posted("setAnalyticsConsent")).toBe(0);
-  });
-
-  it("does not ask the native gate's hidden flow to warm anything", async () => {
-    const h = harness({ state: { ...iosState, shouldShow: false } });
-    await h.host.start();
-    expect(h.sharing?.warm).not.toHaveBeenCalled();
-  });
-
-  it("Share writes native once and is saved only when native confirms an explicit on", async () => {
-    const h = harness();
-    await toStep(h, 3);
-    h.props().consent.onShare?.();
-    h.props().consent.onShare?.();
-    expect(h.sharing?.commit).toHaveBeenCalledExactlyOnceWith(true);
-    expect(h.props().consent.status).toBe("saving");
-    await settled();
-    expect(h.sharing?.native.stored).toBe(true);
-    expect(h.props().consent).toMatchObject({ status: "saved", choice: "on" });
-    expect(h.sharing?.adopt).toHaveBeenCalledExactlyOnceWith(true);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(4);
-  });
-
-  it("Share is never Saved from the on-by-default value when nothing was written", async () => {
-    const sharing = nativeConsent();
-    sharing.native.writes = false;
-    const h = harness({ sharing });
-    await toStep(h, 3);
-    h.props().consent.onShare?.();
-    await settled();
-    expect(sharing.native.stored).toBeUndefined();
-    expect(h.props().consent.status).toBe("failed");
-    expect(
-      h.views.some((v) => v.visible && v.props.consent.status === "saved"),
-    ).toBe(false);
-  });
-
-  it("Don't share is saved as off once native confirms it", async () => {
-    const h = harness();
-    await toStep(h, 3);
-    h.props().consent.onDecline?.();
-    expect(h.sharing?.commit).toHaveBeenCalledExactlyOnceWith(false);
-    await settled();
-    expect(h.sharing?.native.stored).toBe(false);
-    expect(h.props().consent).toMatchObject({ status: "saved", choice: "off" });
-  });
-
-  it("a Don't share that never reached native is a failure with the approved retry, never Saved", async () => {
-    const sharing = nativeConsent();
-    sharing.native.writesOff = false; // like a permission-gated writer that never writes off
-    const h = harness({ sharing });
-    await toStep(h, 3);
-    h.props().consent.onDecline?.();
-    await settled();
-    expect(sharing.native.stored).toBeUndefined();
-    const consent = h.props().consent;
-    expect(consent.status).toBe("failed");
-    expect(consent.operation).toMatchObject({
-      tone: "failed",
-      text: "We couldn’t save your choice. Still works either way.",
-      actionLabel: "Try again",
-    });
-    expect(
-      h.views.some((v) => v.visible && v.props.consent.status === "saved"),
-    ).toBe(false);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(3);
-    sharing.native.writesOff = true;
-    consent.operation?.onAction?.();
-    expect(sharing.commit).toHaveBeenLastCalledWith(false);
-    await settled();
-    expect(h.props().consent).toMatchObject({ status: "saved", choice: "off" });
-  });
-
-  it.each([
-    ["refused write", (n: ReturnType<typeof nativeConsent>) => (n.native.refuseWrite = true)],
-    ["older native reply", (n: ReturnType<typeof nativeConsent>) => (n.native.replyAnswered = false)],
-  ])("a %s fails and Share can be retried", async (_label, breakIt) => {
-    const sharing = nativeConsent();
-    breakIt(sharing);
-    const h = harness({ sharing });
-    await toStep(h, 3);
-    h.props().consent.onShare?.();
-    await settled();
-    expect(h.props().consent.status).toBe("failed");
-    sharing.native.refuseWrite = false;
-    sharing.native.replyAnswered = true;
-    h.props().consent.operation?.onAction?.();
-    await settled();
-    expect(h.props().consent).toMatchObject({ status: "saved", choice: "on" });
-  });
-
-  it("a commit that never settles fails at the outer deadline", async () => {
-    const sharing = nativeConsent();
-    const h = harness({ sharing, consentDeadlineMs: 80 });
-    await toStep(h, 3);
-    vi.useFakeTimers();
-    sharing.commit.mockImplementation(() => new Promise(() => {}));
-    h.props().consent.onDecline?.();
-    await vi.advanceTimersByTimeAsync(80);
-    expect(h.props().consent.status).toBe("failed");
-  });
-
-  it.each([
-    ["purposes are not verified", { purposesVerified: false }],
-    ["there are no purposes", { purposes: [] }],
-  ] as const)(
-    "with a committer but %s, the question is skipped like a build without one",
-    async (_label, over) => {
-      const h = harness(over);
-      await toStep(h, 2);
-      h.props().onAssertEnabled?.();
-      expect(h.props().step).toBe(4);
-      expect(h.views.some((v) => v.visible && v.props.step === 3)).toBe(false);
-      const labels = h.views
-        .filter((v) => v.visible)
-        .map((v) => `${v.props.progress?.current} of ${v.props.progress?.total}`);
-      expect([...new Set(labels)]).toEqual(["1 of 3", "2 of 3", "3 of 3"]);
-      expect(h.props().consent.onShare).toBeUndefined();
-      expect(h.props().consent.onDecline).toBeUndefined();
-      expect(h.sharing?.warm).not.toHaveBeenCalled();
-      expect(h.sharing?.commit).not.toHaveBeenCalled();
-      h.props().onBack?.();
-      expect(h.props().step).toBe(2);
-    },
-  );
-
-  it("a build that cannot record a choice skips the question and never shows Saved", async () => {
-    const h = harness({ sharing: null });
-    await toStep(h, 2);
-    h.props().onAssertEnabled?.();
-    expect(h.props().step).toBe(4);
-    expect(h.views.some((v) => v.visible && v.props.step === 3)).toBe(false);
-    expect(
-      h.views.some((v) => v.visible && v.props.consent.status === "saved"),
-    ).toBe(false);
-    expect(h.props().consent.onShare).toBeUndefined();
-    expect(h.props().consent.onDecline).toBeUndefined();
+    const card = h.props().offer!;
+    card.onTryFree();
+    card.onSeePlans();
     h.props().onBack?.();
     expect(h.props().step).toBe(2);
-  });
-
-  it("a mac build that cannot record a choice also goes from setup to step 4", async () => {
-    const h = harness({
-      sharing: null,
-      state: macState,
-      observation: mac("enabled"),
-    });
-    await toStep(h, 2);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(4);
-  });
-});
-
-describe("step labels follow the actual flow", () => {
-  it("counts four steps when consent is asked", async () => {
-    const h = harness();
-    await h.host.start();
-    const seen: string[] = [];
-    const label = () => `${h.props().progress?.current} of ${h.props().progress?.total}`;
-    seen.push(label());
-    await toStep(h, 4);
-    for (const view of h.views)
-      if (view.visible)
-        seen.push(`${view.props.progress?.current} of ${view.props.progress?.total}`);
-    expect([...new Set(seen)]).toEqual(["1 of 4", "2 of 4", "3 of 4", "4 of 4"]);
-  });
-
-  it("counts three steps without a consent step, never jumping 2 to 4", async () => {
-    const h = harness({ sharing: null });
-    await toStep(h, 2);
+    expect(h.props().offer).toBeUndefined();
+    card.onTryFree();
     h.props().onAssertEnabled?.();
-    const labels = h.views
-      .filter((v) => v.visible)
-      .map((v) => `${v.props.progress?.current} of ${v.props.progress?.total}`);
-    expect([...new Set(labels)]).toEqual(["1 of 3", "2 of 3", "3 of 3"]);
+    h.props().onGoToSettings?.();
+    expect(h.props().offer?.disabled).toBe(true);
+    card.onSeePlans();
+    h.host.dispose();
+    card.onTryFree();
+    expect(offer.onTryFree).toHaveBeenCalledOnce();
+    expect(offer.onSeePlans).toHaveBeenCalledOnce();
+  });
+
+  it("never reads a flag without sharing permission, and never measures an unassigned control", async () => {
+    const read = vi.fn(() => "holdout" as const);
+    const onExposed = vi.fn();
+    const h = harness({ offer: { get variant() { return read(); }, usageAllowed: () => false,
+      onTryFree: vi.fn(), onSeePlans: vi.fn(), onExposed } });
+    await toStep(h, 3);
+    expect(h.props().offer).toBeDefined();
+    h.props().onSetupShown?.();
+    expect(read).not.toHaveBeenCalled();
+    expect(onExposed).not.toHaveBeenCalled();
+  });
+
+  it("restores the default card when consent is revoked while the app is away", async () => {
+    let allowed = true;
+    const onExposed = vi.fn();
+    const h = harness({ offer: { variant: "holdout", usageAllowed: () => allowed,
+      onTryFree: vi.fn(), onSeePlans: vi.fn(), onExposed } });
+    await toStep(h, 3);
+    expect(h.props().offer).toBeUndefined();
+    h.props().onSetupShown?.();
+    allowed = false;
+    await h.host.refreshSetup();
+    expect(h.props().offer).toBeDefined();
+    h.props().onSetupShown?.();
+    expect(onExposed).toHaveBeenCalledExactlyOnceWith("holdout");
+  });
+
+  it("rechecks consent at the point of exposure and never holds up completion", async () => {
+    let allowed = true;
+    const onExposed = vi.fn();
+    const h = harness({ offer: { variant:"control", usageAllowed: () => allowed,
+      onTryFree: vi.fn(), onSeePlans: vi.fn(), onExposed } });
+    await toStep(h, 3);
+    allowed = false;
+    h.props().onSetupShown?.();
+    expect(onExposed).not.toHaveBeenCalled();
+    h.props().onGoToSettings?.();
+    await flush();
+    expect(h.onDone).toHaveBeenCalledOnce();
   });
 });
 
@@ -546,8 +376,8 @@ describe("completion", () => {
       const pending = deferred<boolean>();
       const h = harness();
       h.bridge.completeOnboarding.mockReturnValueOnce(pending.promise);
-      await toStep(h, 4);
-      expect(h.props().step).toBe(4);
+      await toStep(h, 3);
+      expect(h.props().step).toBe(3);
       h.props()[port]?.();
       h.props()[port]?.();
       await Promise.resolve();
@@ -567,12 +397,12 @@ describe("completion", () => {
 
   it("a refused completion keeps onboarding visible and lets the user retry", async () => {
     const h = harness({ complete: false });
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onOpenSafari?.();
     await flush();
     const failed = h.host.view;
     expect(failed.visible && failed.completion).toBe("failed");
-    expect(h.props().step).toBe(4);
+    expect(h.props().step).toBe(3);
     expect(h.onDone).not.toHaveBeenCalled();
     h.bridge.completeOnboarding.mockResolvedValueOnce(true);
     h.props().onOpenSafari?.();
@@ -583,7 +413,7 @@ describe("completion", () => {
 
   it("a failed completion shows the approved line, and Try again retries the same destination once per tap", async () => {
     const h = harness({ complete: false });
-    await toStep(h, 4);
+    await toStep(h, 3);
     expect(h.props().completion).toBeUndefined();
     h.props().onGoToSettings?.();
     await flush();
@@ -605,24 +435,44 @@ describe("completion", () => {
     expect(h.onDone).toHaveBeenCalledExactlyOnceWith("settings");
   });
 
-  it("a failure from an earlier attempt is gone when step 4 is entered again", async () => {
+  it("a failure from an earlier attempt is gone when step 3 is entered again", async () => {
     const h = harness({ complete: false });
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onOpenSafari?.();
     await flush();
     expect(h.props().completion?.text).toBe("We couldn’t finish setup.");
     h.props().onBack?.();
+    expect(h.props().step).toBe(2);
+    h.props().onAssertEnabled?.();
     expect(h.props().step).toBe(3);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(4);
     expect(h.props().completion).toBeUndefined();
     const view = h.host.view;
     expect(view.visible && view.completion).toBe("idle");
   });
 
+  it.each(["onTryFree", "onSeePlans"] as const)("waits for confirmed setup before %s, including after retry", async action => {
+    const offer = { completeBeforeAction: true, onTryFree: vi.fn(), onSeePlans: vi.fn() };
+    const h = harness({ complete: false, offer });
+    await toStep(h, 3);
+    const original = h.props().offer!;
+    original[action]();
+    original[action]();
+    await flush();
+    expect(h.bridge.completeOnboarding).toHaveBeenCalledOnce();
+    expect(offer[action]).not.toHaveBeenCalled();
+    h.bridge.completeOnboarding.mockResolvedValueOnce(true);
+    h.props().completion?.onAction?.();
+    await flush();
+    expect(h.bridge.completeOnboarding).toHaveBeenCalledTimes(2);
+    expect(offer[action]).toHaveBeenCalledOnce();
+    expect(offer[action === "onTryFree" ? "onSeePlans" : "onTryFree"]).not.toHaveBeenCalled();
+    original[action]();
+    expect(offer[action]).toHaveBeenCalledOnce();
+  });
+
   it("a completion that never answers fails at the deadline instead of hanging", async () => {
     const h = harness();
-    await toStep(h, 4);
+    await toStep(h, 3);
     vi.useFakeTimers();
     h.bridge.completeOnboarding.mockImplementation(() => new Promise(() => {}));
     h.props().onGoToSettings?.();
@@ -632,9 +482,9 @@ describe("completion", () => {
     expect(h.onDone).not.toHaveBeenCalled();
   });
 
-  it("completion is not reachable before step 4", async () => {
+  it("completion is not reachable before step 3", async () => {
     const h = harness();
-    await toStep(h, 3);
+    await toStep(h, 2);
     h.props().onOpenSafari?.();
     h.props().onGoToSettings?.();
     expect(h.bridge.completeOnboarding).not.toHaveBeenCalled();
@@ -644,7 +494,7 @@ describe("completion", () => {
     const pending = deferred<boolean>();
     const h = harness();
     h.bridge.completeOnboarding.mockReturnValueOnce(pending.promise);
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onOpenSafari?.();
     h.host.dispose();
     pending.resolve(true);
@@ -672,7 +522,7 @@ describe("leaving the app (fixed native destinations)", () => {
     h.openSafari.mockImplementation(() => order.push("open safari"));
     h.onDone.mockImplementation(() => order.push("done"));
     h.bridge.completeOnboarding.mockReturnValueOnce(pending.promise);
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onOpenSafari?.();
     await Promise.resolve();
     expect(h.openSafari).not.toHaveBeenCalled();
@@ -683,7 +533,7 @@ describe("leaving the app (fixed native destinations)", () => {
 
   it("a refused or late completion never opens Safari", async () => {
     const h = harness({ state: macState, observation: mac("disabled"), complete: false });
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onOpenSafari?.();
     await flush();
     expect(h.openSafari).not.toHaveBeenCalled();
@@ -691,7 +541,7 @@ describe("leaving the app (fixed native destinations)", () => {
 
   it("Go to Settings never opens Safari", async () => {
     const h = harness({ state: macState, observation: mac("disabled") });
-    await toStep(h, 4);
+    await toStep(h, 3);
     h.props().onGoToSettings?.();
     await flush();
     expect(h.onDone).toHaveBeenCalledExactlyOnceWith("settings");
@@ -702,22 +552,22 @@ describe("leaving the app (fixed native destinations)", () => {
     const destinations = (platform: "ios" | "mac") =>
       platform === "mac" ? (["safari", "settings"] as const) : (["settings"] as const);
     const m = harness({ state: macState, observation: mac("disabled"), destinations });
-    await toStep(m, 4);
+    await toStep(m, 3);
     expect(m.props().onOpenSafari).toBeTypeOf("function");
     const i = harness({ destinations });
-    await toStep(i, 4);
+    await toStep(i, 3);
     expect(i.props().onOpenSafari).toBeUndefined();
     expect(i.props().onGoToSettings).toBeTypeOf("function");
   });
 
-  // #282 review P3-3: the complete() destination guard. Every port step 4 exposes, including the
+  // #282 review P3-3: the complete() destination guard. Every port step 3 exposes, including the
   // failure line's Try again, is driven; a destination left out must never reach the native gate.
   it.each([
     ["a fixed list", ["settings"] as const],
     ["a per-platform rule", () => ["settings"] as const],
   ])("a destination left out (%s) never completes through any port", async (_name, destinations) => {
     const h = harness({ destinations, complete: false });
-    await toStep(h, 4);
+    await toStep(h, 3);
     const portsOf = (props: AppleOnboardingProps) =>
       [props.onOpenSafari, props.completion?.onAction, props.onContinue].filter(
         (port): port is () => void => typeof port === "function",
@@ -746,10 +596,7 @@ describe("leaving the app (fixed native destinations)", () => {
     h.props().onContinue?.();
     await vi.advanceTimersByTimeAsync(0);
     h.props().onDoLater?.();
-    h.props().consent.onDecline?.();
-    await vi.advanceTimersByTimeAsync(0);
-    h.props().onContinue?.();
-    expect(h.props().step).toBe(4);
+    expect(h.props().step).toBe(3);
     let confirm!: (ok: boolean) => void;
     h.bridge.completeOnboarding.mockReturnValueOnce(
       new Promise<boolean>((resolve) => {

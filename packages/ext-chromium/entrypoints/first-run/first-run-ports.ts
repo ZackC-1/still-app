@@ -1,12 +1,16 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type { UiAnalytics } from "@still/core/ui";
 import type { BrowserEvent } from "../../lib/site-access.js";
 import { isFirefoxAndroid, type RuntimePlatform } from "../../lib/runtime-platform.js";
 
-/** The existing page analytics minus event recording. The closed event schema has no first-run
- * surface, so this page records no events; the usage-sharing switch and the account attribution
- * that the existing sign-in carries keep their existing meaning. */
+/** The setup page has no general opened surface. Keep the trial sign-in funnel on the
+ * consent-aware page port without reporting a fictitious options-page opening. */
 export function firstRunAnalytics(page: UiAnalytics): UiAnalytics {
-  return { ...page, track: () => {} };
+  if (!PAID_TIER_ENABLED) return { ...page, track: () => {} };
+  return { ...page, track(name, props) {
+    if (["sign_in_opened", "sign_in_abandoned", "code_requested", "code_failed", "signed_in"].includes(name))
+      page.track(name, props);
+  } };
 }
 
 /** The slice of chrome.action this page uses (getUserSettings: Chrome 91+ and desktop Firefox 116+;

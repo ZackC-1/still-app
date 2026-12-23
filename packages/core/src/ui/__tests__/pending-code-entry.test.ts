@@ -4,7 +4,7 @@ import { restoredCodeEntry } from "../pending-code-entry.js";
 // The Apple app saves the pending code entry as JSON and reads it back on relaunch (ISS-0123).
 describe("restoredCodeEntry", () => {
   it("brings back the sheet's purpose with the code entry", () => {
-    for (const purpose of ["link", "purchase", "restore", "sync"] as const)
+    for (const purpose of ["link", "purchase", "restore", "sync", "trial"] as const)
       expect(restoredCodeEntry(JSON.stringify({ email: "a@still.test", requestedAt: 5, purpose }), false)).toEqual({
         email: "a@still.test",
         requestedAt: 5,

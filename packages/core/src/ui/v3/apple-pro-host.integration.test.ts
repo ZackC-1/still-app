@@ -8,11 +8,6 @@ import {
   waitFor,
   within,
 } from "@testing-library/svelte";
-vi.mock("@still/core/invitations/rating-hold", async (original) => ({
-  ...(await original<typeof import("../../invitations/rating-hold.js")>()),
-  reportRatingHold: vi.fn(),
-}));
-import { reportRatingHold } from "../../invitations/rating-hold.js";
 import { resolve } from "node:path";
 import type { Component } from "svelte";
 vi.mock("@still/shared-types", async (original) => ({
@@ -1058,9 +1053,8 @@ describe("Restore signed-verifier progress survives accepted cache publications"
       })),
     ),
   )(
-    "retains $surface checking and rating hold until verifier $result",
+    "retains $surface checking until verifier $result",
     async ({ surface, result }) => {
-      vi.mocked(reportRatingHold).mockClear();
       const f = await compose({
         verificationFails: result === "failed",
         verificationHeld: result === "held",
@@ -1098,9 +1092,6 @@ describe("Restore signed-verifier progress survives accepted cache publications"
         });
         // The shared purchase screen hides held Restore; the card may render it disabled.
         if (restore) expect(restore).toBeDisabled();
-        await waitFor(() =>
-          expect(reportRatingHold).toHaveBeenLastCalledWith("restore"),
-        );
         release();
         await waitFor(() =>
           expect(
@@ -1202,6 +1193,18 @@ describe("mounted Apple account-only native authority", () => {
 
 
 describe("mounted Apple known account removal", () => {
+  it("drops the account-only Restore notice after signing out", async () => {
+    const f = await compose({ accountOnly: true, accountState: "locked" });
+    f.setAccountState("purchased");
+    await fireEvent.click(await screen.findByRole("button", { name: "Restore purchase" }));
+    await screen.findByText("Still Pro is restored on this device.");
+    f.controller.userId = null;
+    f.controller.accountEmail = null;
+    f.setNativeAccess("locked");
+    window.dispatchEvent(new Event("still:accountAccess"));
+    await waitFor(() => expect(f.authority.entitlement.currentAccessSnapshot().states["youtube.related"]).toBe("locked"));
+    await waitFor(() => expect(screen.queryByText("Still Pro is restored on this device.")).toBeNull());
+  });
   it("native account-only removal after sign-out updates an already open purchase view", async () => {
     const f = await compose({accountOnly: true});
     f.setRoute(93);
@@ -1250,7 +1253,7 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     expect(within(sheet).getByRole("textbox", { name: STRINGS.auth.emailLabel })).toBeVisible();
     // The Apple apps never show the browsers' notice (#613 C), and the email step's order is
     // heading, prompt, label, field, Send code, Buy without an account, Cancel (#613 B6).
-    expect(within(sheet).queryByText(/^By sending the code you agree/)).toBeNull();
+    expect(within(sheet).queryByText(/^By sending the code, you agree/)).toBeNull();
     expect(
       [...sheet.querySelectorAll("h2, p, label, input, button")].map((el) => el.textContent?.trim() || el.tagName),
     ).toEqual([
@@ -1434,7 +1437,7 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     const card = await screen.findByRole("region", { name: "Link Still Pro" });
     expect(within(card).getByRole("heading", { name: "Link Still Pro to this account?" })).toBeVisible();
     expect(within(card).getByText(ACCOUNT)).toBeVisible();
-    expect(within(card).getByText("You’ll use this account to restore Still Pro in other browsers.")).toBeVisible();
+    expect(within(card).getByText("Use this account to restore Still Pro in other browsers.")).toBeVisible();
     expect(within(card).getByRole("button", { name: "Link to this account" })).toBeVisible();
     expect(within(card).getByRole("button", { name: "Use a different account" })).toBeVisible();
     return card;
@@ -1541,10 +1544,8 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     // on the settings mirror: the confirmation can appear here, one revision early.
     await waitFor(() => expect(f.controller.accountConfirmed).toBe(true));
     await confirmation();
-    await waitFor(() => expect(reportRatingHold).toHaveBeenLastCalledWith("purchase"));
-    vi.mocked(reportRatingHold).mockClear();
     // Watch every node the screen adds between the two revisions: neither the offer line nor the
-    // invitation may render, even for one frame, and the rating prompt stays held throughout.
+    // invitation may render, even for one frame.
     const added: string[] = [];
     const watcher = new MutationObserver((records) => {
       for (const record of records)
@@ -1559,7 +1560,6 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     const card = await confirmation();
     watcher.disconnect();
     expect(added.filter((text) => text.includes(OFFER) || text.includes(INVITE))).toEqual([]);
-    for (const [flow] of vi.mocked(reportRatingHold).mock.calls) expect(flow).toBe("purchase");
     expect(screen.queryByRole("region", { name: OFFER })).toBeNull();
     expect(f.linkPurchase).not.toHaveBeenCalled();
     await fireEvent.click(within(card).getByRole("button", { name: "Link to this account" }));

@@ -1,3 +1,11 @@
+import { resolve } from "node:path";
+import * as ed from "@noble/ed25519";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import vectors from "../../../../../tests/access-proof/vectors.json";
+import { TEST_PERMISSION, TEST_PRIVACY_POLICY, TEST_SUBJECTS, testSubjectFor } from "../../analytics/__tests__/privacy-fixture.js";
+import { createAppAnalytics } from "../../analytics/apple-app.js";
+import { QUEUE_KEY } from "../../analytics/client.js";
+import { accessSigningBytes, encodeAccessBase64 } from "../../entitlement/access-proof.js";
 import { describe, it, expect, vi } from "vitest";
 import {
   FEATURE_REGISTRY,
@@ -138,7 +146,7 @@ describe("real Apple Pro host composition", () => {
     }
   });
 
-  it("measures a deliberate offer opening once, dismissal, and native start without inventing a sale", async () => {
+  it("measures one opening and native completion without counting the completed purchase as a dismissal", async () => {
     const analytics = { track: vi.fn() };
     const { host, settle } = await harness({ analytics });
     host.settings().pro?.onBuy?.();
@@ -154,7 +162,6 @@ describe("real Apple Pro host composition", () => {
       // (a sandbox or App Review right ends here too); the sale itself is the server-authored
       // purchase_recorded, which the host never invents from a generic accepted local proof.
       ["purchase_completed", { purchase_origin: "unknown", product: "still-pro-v3" }],
-      ["paywall_dismissed", { trigger: "upgrade_button", where: "app" }],
     ]);
     expect(analytics.track.mock.calls.some(([name]) => name === "purchase_recorded")).toBe(false);
   });
@@ -2804,5 +2811,451 @@ describe("a held right is verified by the screen itself (ISS-0137)", () => {
     expect(pending.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
     await pending.host.refresh();
     expect(pending.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Apple trial and plan controls", () => {
+  const catalog = {
+    lifetime: offer,
+    monthly: { ...offer, kind: "monthly", price: "$0.99", productId: "still_pro_monthly", packageId: "$rc_monthly" },
+    yearly: { ...offer, kind: "yearly", price: "$5.99", productId: "still_pro_yearly", packageId: "$rc_annual" },
+  } as const;
+  const subscription = { store: "apple", term: "yearly", auto_renew: true,
+    expires_at: Date.now() + 86_400_000, billing_retry: false } as const;
+  const facts = { trial: "never", apple_backup_trial_enabled: false, subscription: null } as const;
+  const available = { ...access("locked"), offer: facts };
+  const lifetime = { ...access("purchased"), term: "lifetime" } as const;
+  const trial = { ...access("purchased"), term: "trial", endsAt: Date.now() + 86400000,
+    accountHoldsProFor: user.id, offer: { ...facts, trial: "running" } } as const;
+  const subscriber = { ...access("purchased"), term: "subscription", endsAt: subscription.expires_at,
+    offer: { ...facts, trial: "used", subscription } } as const;
+  async function setup(initial: BenefitAccessSnapshot = available) {
+    let current = initial;
+    const start = vi.fn(async (_holder: string) => {
+      current = trial;
+      return { status: "active" } as const;
+    });
+    const track = vi.fn(), exposed = vi.fn(async () => {}), manage = vi.fn(async () => true);
+    const h = await harness({
+      analytics: { track }, canSignIn: () => true,
+      readAccess: async () => current, refreshAccountAccess: async () => current,
+      verifyLocalPurchase: async () => current,
+      plans: { prepare: () => start, manage, assign: async () => ({ variant: "lifetime_first", exposed }) },
+    });
+    h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+    await h.host.refresh();
+    return { ...h, track, start, manage, exposed, setAccess(next: BenefitAccessSnapshot) { current = next; } };
+  }
+
+  it("keeps Restore success until a signed-out read loses the last right", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.setAccess({ ...lifetime, accountHoldsProFor: user.id });
+    h.host.settings().pro?.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).not.toHaveBeenCalled();
+    h.setAccount(null);
+    h.host.observeAccess(access("checking"));
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.host.observeAccess(lifetime);
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.setAccess(available);
+    await h.host.refresh();
+    expect(h.host.settings().pro?.ownership).toBe("none");
+    expect(h.host.settings().restore).toBeUndefined();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
+  it("measures a visible Settings card once and continues a signed-out trial once after the code", async () => {
+    const h = await setup();
+    h.host.settingsShown();
+    h.host.settingsShown();
+    expect(h.track.mock.calls).toEqual([["offer_shown", { placement: "settings", offer: "trial", where: "app" }]]);
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.deps.signIn).toHaveBeenCalledWith("trial");
+    expect(h.start).not.toHaveBeenCalled();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    h.host.trialVerified(user.id);
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+  it.each(["sharing", "off", "withdrawn", "replay", "already_used", "not_eligible", "outage"] as const)(
+    "delivers Apple Settings trial events through the actual consent boundary (%s)", async mode => {
+      // Keep the WebView package outside core's rootDir, as in the Settings host tests.
+      const path = resolve(import.meta.dirname, "../../../../app-webview/src/apple-plan-actions.ts");
+      const { createApplePlanActions } = await import(/* @vite-ignore */ path);
+      const account = vectors.account;
+      const store = new Map<string, unknown>();
+      const fetch = vi.fn(async () => { throw new TypeError("offline"); });
+      const analytics = createAppAnalytics({
+        config: { key: "phc_test", host: "https://us.i.posthog.com" },
+        permission: async () => TEST_PERMISSION, privacyPolicy: TEST_PRIVACY_POLICY, subjects: TEST_SUBJECTS,
+        store: { get: async key => structuredClone(store.get(key)),
+          set: async (key, value) => { store.set(key, structuredClone(value)); } },
+        bridge: {
+          analyticsContext: async () => ({
+            platform: "macos", appVersion: "3.2.0", device: "desktop",
+            installId: TEST_PERMISSION.provider.deviceId, anchorId: TEST_PERMISSION.provider.anonymousId,
+            created: true, returning: false, previousVersion: null,
+            consent: mode !== "off", noticeSeen: true, extensionEnabled: false,
+          }),
+          setAnalyticsConsent: async enabled => enabled, acknowledgeAnalyticsNotice: async () => {},
+        },
+        fetch,
+      });
+      await analytics.identifyAccount(account);
+      await analytics.start();
+
+      // Only production grants can count. Sign a synthetic trial locally and keep all IO in memory.
+      const key = crypto.getRandomValues(new Uint8Array(32));
+      const publicKeyHex = bytesToHex(await ed.getPublicKeyAsync(key));
+      const envelope = JSON.parse(vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope);
+      const payload = Buffer.from(envelope.payload, "base64url").toString().replace('"sandbox"', '"production"');
+      const signature = encodeAccessBase64(await ed.signAsync(accessSigningBytes(payload, 2), key));
+      const proof = JSON.stringify({ ...envelope, signature, payload: encodeAccessBase64(new TextEncoder().encode(payload)) });
+      const invoke = vi.fn(async () => {
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          const context = Response.json({ error: mode }, { status: mode === "outage" ? 503 : 409 });
+          return { data: null, error: { context } };
+        }
+        if (mode === "withdrawn") analytics.adoptCommittedConsent(false);
+        return { error: null, data: { started: mode !== "replay", access: {
+          schema: 2, environment: "production", status: "verified", issuer_time: vectors.verifiedAt,
+          proofs: [proof], revocations: [], offer: trial.offer,
+        } } };
+      });
+      let current: BenefitAccessSnapshot = available;
+      const plans: NonNullable<AppleProHostDeps["plans"]> = createApplePlanActions({
+        client: { functions: { invoke }, auth: {
+          getSession: async () => ({ data: { session: { user: { id: account }, access_token: "synthetic" } } }),
+          getClaims: async () => ({ data: { claims: { sub: account, session_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } } }),
+        } },
+        bridge: { proBuild: async () => ({ surface: "apple_macos_host", build: "3.2.0" }) },
+        trust: { environment: "production", keys: [{ kid: envelope.kid, publicKeyHex, environment: "production", purpose: "access" }] },
+        epoch: () => 1, routeProfile: "production", analytics,
+        async refresh(afterGrant: boolean) {
+          if (afterGrant) current = { ...trial, accountHoldsProFor: account };
+          return current;
+        },
+      });
+      const h = await harness({ plans, analytics: analytics.ui, readAccess: async () => current,
+        refreshAccountAccess: async () => current, verifyLocalPurchase: async () => current });
+      try {
+        h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+        h.setAccount({ ...user, id: account });
+        await h.host.refresh();
+        h.host.settingsShown();
+        h.host.settingsShown();
+        const events = () => (store.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[] ?? []);
+        const tap = h.host.settings().pro?.plans?.onTrial;
+        tap?.();
+        tap?.();
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          await vi.waitFor(() => expect(h.host.props([]).plans?.trial).toBe(mode === "outage" ? "failed" : "idle"));
+          await vi.waitFor(() => expect(events().filter(row => row.event === "trial_start_failed")).toMatchObject([
+            { properties: { reason: mode === "outage" ? "not_available" : mode } },
+          ]));
+          expect(events().some(row => row.event === "trial_started")).toBe(false);
+          expect(h.host.settings().pro?.ownership).toBe("none");
+          const expected = mode === "outage" ? "trial_available" : mode === "already_used" ? "plans_only" : "unknown";
+          expect(h.host.settings().pro?.plans?.offer.state).toBe(expected);
+          expect(h.host.props([]).plans?.offer.state).toBe(expected);
+          if (mode === "not_eligible") expect(h.host.settings().pro?.channel).toBe("unavailable");
+          expect(invoke).toHaveBeenCalledOnce();
+          expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+          return;
+        }
+        await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+        expect(invoke.mock.calls).toEqual([["start-trial", expect.objectContaining({
+          body: { access_schema: 2, surface: "apple_macos_host", build: "3.2.0" },
+        })]]);
+        if (mode === "off" || mode === "withdrawn") {
+          const priorRequests = fetch.mock.calls.length;
+          await plans.assign();
+          expect(events()).toEqual([]);
+          expect(fetch).toHaveBeenCalledTimes(mode === "off" ? 0 : priorRequests);
+        } else {
+          await vi.waitFor(() => expect(events().filter(row => row.event === "offer_tapped")).toHaveLength(1));
+          if (mode === "sharing") await vi.waitFor(() => expect(events().some(row => row.event === "trial_started")).toBe(true));
+          expect(events().filter(row => row.event === "offer_shown")).toMatchObject([
+            { properties: { placement: "settings", offer: "trial", where: "app" } },
+          ]);
+          expect(events().filter(row => row.event === "trial_started")).toMatchObject(mode === "sharing"
+            ? [{ properties: { distinct_id: testSubjectFor(account), where: "app" } }] : []);
+          expect(events().some(row => row.event === "paywall_viewed" || row.event === "trial_start_failed")).toBe(false);
+          expect(JSON.stringify(events())).not.toContain(account);
+        }
+      } finally { h.host.stop(); }
+    },
+  );
+  it.each(["already_used", "not_eligible", "not_available"] as const)(
+    "keeps the welcome trial result scoped to the account after %s", async reason => {
+      const h = await setup();
+      const request = vi.fn(async () => ({ status: "failed", reason } as const));
+      vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(request);
+      h.setAccount(user);
+      await h.host.refresh();
+      const savedTap = h.host.settings().pro?.plans?.onTrial;
+      h.host.setupTrial();
+      await h.settle();
+      expect(request).toHaveBeenCalledOnce();
+      expect(h.host.settings().pro?.ownership).toBe("none");
+      const result = h.host.props([]).plans!;
+      if (reason === "not_available") {
+        expect(result.trial).toBe("failed");
+        expect(result.offer.state).toBe("trial_available");
+        savedTap?.();
+        await h.settle();
+        expect(request).toHaveBeenCalledTimes(2);
+      } else {
+        expect(result.offer).toEqual(reason === "already_used" ? { state: "plans_only", reason: "used" } : { state: "unknown" });
+        expect(result.onTrial).toBeUndefined();
+        savedTap?.();
+        h.host.setupTrial();
+        h.host.trialVerified(user.id, true);
+        await h.settle();
+        expect(request).toHaveBeenCalledOnce();
+        h.setAccess(lifetime);
+        await h.host.refresh();
+        expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+      }
+      h.setAccess(available);
+      h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+      await h.host.refresh();
+      expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+      expect(h.host.props([]).plans?.trial).toBe("idle");
+      h.host.stop();
+    },
+  );
+  it.each([false, true])("keeps the trial started on the verified code revision (resumed: %s)", async resumed => {
+    const h = await setup();
+    if (!resumed) h.host.setupTrial();
+    h.setAccount(user); // Entering the session publishes the account before code verification finishes.
+    await h.host.refresh();
+    // The controller advances the revision and calls the trial continuation before Svelte's effect.
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, revision: 2 });
+    h.host.trialVerified(user.id, resumed);
+    h.host.accountChanged();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("ignores a stale trial refusal on a later sign-in revision of the same account", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    h.setAccount({ ...user, revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
+  it("drops a late trial refusal when the holder changes before the account effect", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.accountChanged();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    h.host.stop();
+  });
+  it("ignores a late trial refusal after changing accounts without an intervening sign-out", async () => {
+    const h = await setup();
+    let finish!: () => void;
+    const pending = new Promise<{ status: "failed"; reason: "already_used" }>(resolve => {
+      finish = () => resolve({ status: "failed", reason: "already_used" });
+    });
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(() => pending);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.setupTrial();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    finish();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
+  it("drops the pending trial on dismissal and starts explicitly on a later signed-in tap", async () => {
+    const h = await setup();
+    h.host.setupTrial();
+    h.host.signInDismissed();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    await h.host.refresh();
+    expect(h.start).not.toHaveBeenCalled();
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.start).toHaveBeenCalledOnce();
+    h.host.stop();
+  });
+  it("measures the plans page separately from a card and exposes E2 after opening", async () => {
+    const h = await setup();
+    h.host.settings().pro?.plans?.onPlans?.();
+    await h.settle();
+    expect(h.track.mock.calls.some(([name]) => name === "paywall_viewed")).toBe(false);
+    expect(h.exposed).not.toHaveBeenCalled();
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
+    expect(h.host.props([]).plans?.variant).toBe("lifetime_first");
+    expect(h.track).toHaveBeenCalledWith("paywall_viewed", { where: "app", trigger: "upgrade_button" });
+    expect(h.exposed).toHaveBeenCalledOnce();
+    expect(h.track.mock.invocationCallOrder.at(-1)).toBeLessThan(h.exposed.mock.invocationCallOrder[0]!);
+    h.host.props([]).onPlansVisibility?.(false);
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
+    expect(h.exposed).toHaveBeenCalledOnce();
+    h.host.close();
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name === "paywall_dismissed")).toEqual([
+      ["paywall_dismissed", { where: "app", trigger: "upgrade_button" }],
+    ]);
+    h.host.stop();
+  });
+  it("pairs a visible setup visit, but never a hidden one or an account switch", async () => {
+    const h = await setup();
+    h.host.show();
+    h.host.close();
+    expect(h.track).not.toHaveBeenCalled();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.close();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.setAccount(user);
+    h.host.close();
+    const props = { trigger: "setup_card", where: "app" };
+    expect(h.track.mock.calls).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props], ["paywall_viewed", props],
+    ]);
+    h.host.stop();
+  });
+  it.each(["trial_ending", "trial_ended"] as const)("pairs the original %s offer when closed", async trigger => {
+    const h = await setup(trigger === "trial_ending" ? trial : {
+      ...trial, ...access("verification_required"), term: "trial", endsAt: 1,
+      offer: { ...facts, trial: "used" },
+    });
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.props([]).onBack?.();
+    const props = { trigger, where: "app" };
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props],
+    ]);
+    h.host.stop();
+  });
+  it("allows an upgrade from a trial and does not accept the old trial as a paid purchase", async () => {
+    const h = await setup(trial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ ...owned, productId: "still_pro_yearly" });
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledWith(catalog.yearly));
+    expect(h.host.props([]).purchase.confirmed).not.toBe(true);
+    expect(h.host.props([]).purchase.verificationRequired).toBe(true);
+    expect(h.track.mock.calls.some(([name]) => name === "purchase_completed")).toBe(false);
+    h.host.stop();
+  });
+  it("refuses a second subscription and opens Apple settings only after verified lifetime", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return owned;
+    });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.manage).toHaveBeenCalledWith("apple", user.id, "lifetime_purchase"));
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledExactlyOnceWith(offer);
+    expect(h.host.props([]).purchase.confirmed).toBe(true);
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", { trigger: "upgrade_button", where: "app" }],
+    ]);
+    h.host.stop();
+  });
+  it.each([trial, subscriber])("checks the device for lifetime even with an existing $term", async initial => {
+    const h = await setup(initial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.restorePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return { ...owned, outcome: "restored" } as const;
+    });
+    h.host.props([]).native.onRestore?.();
+    await vi.waitFor(() => expect(h.host.props([]).restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).toHaveBeenCalledOnce();
+    expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+    h.host.close();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
+  it("does not put a failed lifetime upgrade into permanent verification for the old subscription", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.state).toBe("failed"));
+    expect(h.host.props([]).purchase.verificationRequired).toBeFalsy();
+    expect(h.host.props([]).plans?.offer.state).toBe("subscribed");
+    h.host.settings().pro?.onRetry?.();
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledTimes(1);
+    h.host.stop();
+  });
+  it("cancels an undispatched Buy when the customer closes during the price read", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onPlans?.();
+    let finish!: (result: typeof catalog) => void;
+    vi.mocked(h.deps.bridge.proOfferings!).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await h.settle();
+    h.host.close();
+    finish(catalog);
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    expect(h.host.props([]).purchase.state).toBe("idle");
+    h.host.stop();
+  });
+  it("continues a saved trial request after a relaunch without reusing a tap", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    const prepare = vi.spyOn(h.deps.plans!, "prepare");
+    h.host.trialVerified(user.id, true);
+    await h.settle();
+    expect(prepare).toHaveBeenCalledExactlyOnceWith("resumed");
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("never starts the store when the selected price changed after display", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.proOfferings!).mockResolvedValueOnce({ ...catalog, monthly: { ...catalog.monthly, price: "$1.09" } });
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.notCharged).toBe(true));
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
   });
 });

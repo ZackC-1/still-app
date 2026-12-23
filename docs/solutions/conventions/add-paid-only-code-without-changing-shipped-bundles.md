@@ -6,7 +6,7 @@ problem_type: maintainability
 module: packages/ext-chromium
 applies_when: Adding behaviour that must exist only in builds compiled with PAID_TIER_ENABLED on
 date: 2026-10-10
-last_updated: 2026-10-10
+last_updated: 2026-12-23
 status: active
 tags: [bundles, paid-tier, rolldown, extensions]
 ---
@@ -52,6 +52,36 @@ Some ways of writing a gate fold away in the minified bundle. Others leave bytes
   therefore uses its own listener (`lib/checkout-availability.ts`). It has the same message kind and
   the same `isExtensionPageSender` rule, and is registered only through the folded factory choice.
 
+## Account checks in shared browser chunks
+
+A conditional that references the shared account predicates can change the proof and session
+chunks even when the paid flag is off. In the browser build, WXT defines
+`import.meta.env.STILL_PAID_ACCOUNT_SCOPE` from the existing `PAID_TIER_ENABLED` source constant.
+The two consumers in `access-record.ts` and `chrome-adapter.ts` test that value locally before
+the ordinary flag so the compiler can discard the unused branch before splitting chunks.
+Outside WXT the extra condition passes and the existing flag still decides which proofs apply.
+
+Compare the full proof and session chunks as well as the workers. Separately check that the
+enabled build rejects a proof for a different account and drops an installed trial or subscription
+when the account changes. The signed vectors in `chrome-account-access.test.ts` cover both cases.
+The disabled build must reject both proof kinds without writing to storage.
+
+## Svelte branches that leave template anchors
+
+A constant condition around an optional Svelte snippet can leave an empty template anchor in
+the disabled build. Even an unused setup loader can reorder shared chunks. The first-run loader
+changed the preload helper and the pages that import it after the visible UI already matched.
+
+For browser UI, use ordinary flag checks first. Where a strict comparison still shows extra
+anchors, bindings or imports, the disabled WXT build runs `paid-markup.ts` before Svelte.
+Mark a whole optional attribute on its own line with `{/* @still-paid */ value}`. For a block,
+put `<!-- @still-paid -->` before it and `<!-- @still-fallback -->` after it. Text inside the
+fallback comment following the marker becomes the disabled replacement. Script markers apply
+only to the explicitly listed entry files. Keep markers separate and never nest them.
+Validate before discarding a branch so a malformed script marker cannot hide inside an HTML
+block. The plugin tests cover all three marker forms. Verify the paid builds separately because
+they use the ordinary Svelte source without this transform.
+
 ## The unreferenced paid chunk
 
 When `PAID_TIER_ENABLED` is the only thing that removes an `import()` (the build-time env check
@@ -67,6 +97,20 @@ chunks to modules that are either theirs alone or already in a chunk shared with
 the paid Settings chunk's two newer modules, the page-lived flow (`browser-pro-page.svelte.ts`) and
 its pure offer verdict (`browser-offer-verdict.ts`). Before treating a difference as shipped
 behaviour, check which files reference a changed chunk.
+
+## Native bridge methods and saved sign-in purposes
+
+A method on a class that the disabled build still instantiates can survive even when the method
+itself checks the flag. Keep the original methods on the base class and put the plan methods on
+a subclass. Choose the constructor at each creation site, including the early availability probe.
+The Apple web view dropped the plan methods only after both sites selected the base class.
+
+When an approved change prevents resuming a saved trial sign-in, include the saved-purpose parser
+in the comparison alongside the controller guards. Without the parser entry, a saved trial loses
+its purpose before the guards run. The dormant-trial test reproduced the unwanted sign-in when
+only that entry was removed. In the Apple web view the same eight bytes appeared in the JavaScript
+and in the HTML that embeds it. Comparing both builds with the purpose preserved gave an exact
+match. Keep the strict comparison and run the paid purchase and restore tests separately.
 
 ## Verification
 

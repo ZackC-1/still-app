@@ -89,11 +89,11 @@ describe("request reading", () => {
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "control", control: "site", source: "direct" })).toBeNull();
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "control", control: "site", signedIn: false })).toBeNull();
   });
-  it("accepts only a sync or rating reservation to commit", () => {
+  it("accepts only a sync reservation to commit", () => {
     const reservation = { kind: "sync", opening: "o", generation: 3 };
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "commit", reservation })).not.toBeNull();
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "commit", reservation: { ...reservation, kind: "rating" } }))
-      .toMatchObject({ reservation: { kind: "rating" } });
+      .toBeNull();
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "commit", reservation: { ...reservation, kind: "link" } })).toBeNull();
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "commit", reservation: { ...reservation, generation: -1 } })).toBeNull();
     expect(readInvitationRequest({ kind: INVITATION_MESSAGE_KIND, op: "commit", reservation: { ...reservation, extra: 1 } })).toBeNull();

@@ -98,7 +98,7 @@ describe("consented canonical purchase dispatch", () => {
     await f.client.identify(ACCOUNT);
     expect(await purchaseAnalyticsContext(f.client, config)()).toBeNull();
   });
-  it("runs after real Supabase Functions authorization and preserves the functional request", async () => {
+  it.each([1, 2])("preserves schema %i after Supabase Functions authorization", async (schema) => {
     const requests: RequestInit[] = [];
     const wire = vi.fn(async (_input: unknown, init?: RequestInit) => {
       requests.push(init!);
@@ -115,7 +115,7 @@ describe("consented canonical purchase dispatch", () => {
         global: { fetch: withCheckoutAnalytics(wire, endpoint, capture) },
       },
     );
-    const body = { access_schema: 1, operation_id: "synthetic" };
+    const body = { access_schema: schema, operation_id: "synthetic" };
     await client.functions.invoke("create-web-checkout", { body });
     expect(capture).toHaveBeenCalledTimes(1);
     expect(JSON.parse(requests[0]!.body as string)).toEqual({
