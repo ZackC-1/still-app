@@ -133,6 +133,16 @@ class ImportTests(TestCase):
                 m.read_database(bad, False, fake)
         self.assertEqual(fake.call_count, 1)
 
+    def test_incomplete_revision_lookups_never_trigger_a_duplicate_capture(self):
+        for error in ({"error": "failed"}, {"query_status": {"complete": False}},
+                      {"query_status": {"error": "partial"}}, {"hasMore": True}, {"has_more": True},
+                      {"warnings": ["partial results"]}):
+            send = mock.Mock(return_value={"results": [], **error})
+            with self.assertRaises(ValueError):
+                m.publish(m.events(totals(), DAY), ENV, send)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.args[0], m.QUERY)
+
     def test_failed_ingest_is_not_acknowledged(self):
         def send(url, *_):
             return {"results": [] if url == m.QUERY else {}}

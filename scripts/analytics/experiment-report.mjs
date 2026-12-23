@@ -163,8 +163,9 @@ export function decideExperiment({id, startDate, now, rows, posthog}) {
 }
 
 // Device and person keys exist only inside PostHog. Every result is a count
-// grouped by one of the two reviewed variant labels. The server purchase has
-// no device ID. Require a single attributable checkout device per person.
+// grouped by one of the two reviewed variant labels. Apple receipts carry a device.
+// A web receipt has only a surface and person, so check every observed checkout on
+// that surface before payment, including devices outside the mature cohort.
 function cohortQuery(id, start, cutoff) {
   const definition = spec(id);
   const from = `fromUnixTimestamp64Milli(toInt64(${start.getTime()}))`;
@@ -175,6 +176,7 @@ function cohortQuery(id, start, cutoff) {
     AND exposure_at < installed_at + INTERVAL 7 DAY
     AND installed_at + INTERVAL 8 DAY <= ${until} AND returning_install IN ('false','0')` :
     `viewed_at >= ${from} AND viewed_at + INTERVAL 30 MINUTE <= ${until}
+    AND (last_dismissal IS NULL OR last_dismissal < viewed_at)
     AND exposure_at >= viewed_at AND exposure_at < viewed_at + INTERVAL 30 MINUTE`;
   const success = setup ?
     "event = 'trial_started' AND timestamp < installed_at + INTERVAL 7 DAY" :
@@ -207,6 +209,7 @@ function cohortQuery(id, start, cutoff) {
   SELECT a.device AS device, a.bucket AS bucket, a.installed_at AS installed_at,
     a.first_returning AS returning_install, a.exposure_at AS exposure_at,
     maxIf(e.timestamp, e.event = 'paywall_viewed' AND e.timestamp <= a.exposure_at) AS viewed_at,
+    maxIf(e.timestamp, e.event = 'paywall_dismissed' AND e.timestamp <= a.exposure_at) AS last_dismissal,
     min(if(e.event IN ('paywall_dismissed','paywall_viewed') AND e.timestamp > a.exposure_at, e.timestamp, NULL)) AS closed_at
   FROM assignments a INNER JOIN device_events e ON e.device = a.device
   GROUP BY a.device, a.bucket, a.installed_at, a.first_returning, a.exposure_at
@@ -227,17 +230,30 @@ function cohortQuery(id, start, cutoff) {
   SELECT bucket, count() AS mature, sum(converted) AS converted_count, sum(retained) AS active_count
   FROM per_device GROUP BY bucket
 ), checkouts AS (
-  SELECT subject, any(bucket) AS bucket, any(device) AS device, min(timestamp) AS checkout_at
-  FROM observed WHERE event = 'purchase_started' AND subject IS NOT NULL
-  GROUP BY subject HAVING count(DISTINCT device) = 1 AND count(DISTINCT bucket) = 1
+  SELECT o.subject AS subject, any(o.bucket) AS bucket, any(o.device) AS device,
+    any(o.surface) AS surface, min(o.timestamp) AS checkout_at
+  FROM observed o WHERE o.event = 'purchase_started' AND o.subject IS NOT NULL
+  GROUP BY o.subject HAVING count(DISTINCT o.device) = 1 AND count(DISTINCT o.bucket) = 1 AND count(DISTINCT o.surface) = 1
 ), receipts AS (
-  SELECT person_id AS subject, uuid AS receipt, timestamp AS paid_at, properties.term AS term
+  SELECT person_id AS subject, uuid AS receipt, timestamp AS paid_at, properties.term AS term,
+    properties.surface AS surface, properties.$device_id AS paid_device
   FROM events WHERE event = 'purchase_recorded' AND timestamp >= ${from} AND timestamp < ${until}
+    AND (properties.surface IN ('chrome','firefox') OR
+      (properties.surface IN ('app-ios','app-macos') AND properties.$device_id IS NOT NULL AND properties.$device_id != ''))
+), matched AS (
+  SELECT r.receipt AS receipt, any(r.subject) AS subject, any(r.surface) AS surface,
+    any(r.paid_at) AS paid_at, any(r.term) AS term, any(e.device) AS device
+  FROM receipts r INNER JOIN device_events e ON e.subject = r.subject AND e.surface = r.surface
+  WHERE e.event = 'purchase_started' AND e.timestamp <= r.paid_at
+    AND (r.paid_device IS NULL OR r.paid_device = e.device)
+  GROUP BY r.receipt HAVING count(DISTINCT e.device) = 1 AND count(DISTINCT r.subject) = 1
+    AND count(DISTINCT r.surface) = 1 AND count(DISTINCT r.paid_at) = 1
+    AND count(DISTINCT coalesce(r.term, 'unknown')) = 1
 ), sales AS (
   SELECT c.bucket AS bucket, count(DISTINCT c.device) AS buyers, count(DISTINCT r.receipt) AS paid,
     count(DISTINCT if(r.term = 'lifetime', r.receipt, NULL)) AS lifetime,
     count(DISTINCT if(r.term IS NULL OR r.term NOT IN ('monthly','yearly','lifetime'), r.receipt, NULL)) AS unknown
-  FROM checkouts c INNER JOIN receipts r ON c.subject = r.subject
+  FROM checkouts c INNER JOIN matched r ON c.subject = r.subject AND c.device = r.device AND c.surface = r.surface
   WHERE r.paid_at >= c.checkout_at GROUP BY c.bucket
 )
 SELECT a.bucket, a.mature, a.converted_count, a.active_count,

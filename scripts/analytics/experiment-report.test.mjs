@@ -314,6 +314,44 @@ test("E2 counts a visit once, excludes late and dismissed starts, and deduplicat
   assert.deepEqual(rows,[["control",5,2,0,1,1,1,0]]);
 });
 
+test("E2 never attaches an exposure to an already dismissed visit", async () => {
+  const rows = await runFixture("E2", add => {
+    for (const device of ["closed", "reopened"]) {
+      add(device, "paywall_viewed", 1);
+      add(device, "paywall_dismissed", 2);
+      if (device === "reopened") add(device, "paywall_viewed", 3);
+      add(device, "experiment_exposed", 4);
+      add(device, "trial_started", 5);
+    }
+  });
+  assert.deepEqual(rows, [["control", 1, 1, 0, 0, 0, 0, 0]]);
+});
+
+test("receipts require a matching surface and one attributable device, including unexposed checkout attempts", async () => {
+  for (const id of ["E1", "E2"]) {
+    const rows = await runFixture(id, add => {
+      const apple = {surface: "app-ios"};
+      for (const device of ["web", "ambiguous", "foreign", "apple", "different", "missing"]) {
+        const props = ["apple", "different", "missing"].includes(device) ? apple : {};
+        add(device, id === "E1" ? "installed" : "paywall_viewed", 1, props);
+        add(device, "experiment_exposed", 2, props);
+        add(device, "purchase_started", 3, props);
+      }
+      // A different, unexposed device also opened a checkout on this account and browser.
+      add("second", "purchase_started", 4, {person:"ambiguous"});
+      add(null, "purchase_recorded", 5, {person:"ambiguous", term:"lifetime"});
+      add(null, "purchase_recorded", 5, {person:"foreign", surface:"firefox", term:"lifetime"});
+      add("somewhere-else", "purchase_recorded", 5, {...apple, person:"different", term:"lifetime"});
+      add(null, "purchase_recorded", 5, {...apple, person:"missing", term:"lifetime"});
+      // A competing attempt after payment cannot make this web receipt ambiguous retroactively.
+      add(null, "purchase_recorded", 5, {person:"web", term:"monthly"});
+      add("late", "purchase_started", 6, {person:"web"});
+      for (let i = 0; i < 2; i++) add("apple", "purchase_recorded", 5, {...apple, term:"lifetime", receipt:"same-apple-sale"});
+    });
+    assert.deepEqual(rows, [["control", 6, id === "E1" ? 0 : 6, 0, 2, 2, 1, 0]]);
+  }
+});
+
 test("an ETA rounded to zero can never substitute for the actual sample", () => {
   const f=fixture("E1",8);
   f.rows[1]=["holdout",100,80,90,1,1,1,0];

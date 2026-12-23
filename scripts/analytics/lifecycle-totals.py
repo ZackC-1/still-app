@@ -163,8 +163,15 @@ def publish(rows, env, send=post):
 FROM events WHERE event IN ('still_lifecycle_daily','still_trial_cohort')
 AND timestamp >= toDateTime('{start} 00:00:00', 'UTC') AND timestamp < toDateTime('{end} 00:00:00', 'UTC')
 AND distinct_id = '{AGGREGATE}' AND toString(uuid) IN ({ids}) GROUP BY uuid LIMIT 100"""
-        previous = send(QUERY, agent, {"query": {"kind": "HogQLQuery", "query": query},
-                                       "refresh": "force_blocking"})["results"]
+        lookup = send(QUERY, agent, {"query": {"kind": "HogQLQuery", "query": query},
+                                     "refresh": "force_blocking"})
+        # A partial lookup cannot establish that any revision is missing.
+        require(isinstance(lookup, dict) and not lookup.get("error") and not lookup.get("warnings")
+                and not lookup.get("hasMore") and not lookup.get("has_more"))
+        status = lookup.get("query_status")
+        require(status is None or (isinstance(status, dict) and not status.get("error")
+                                   and status.get("complete") is True))
+        previous = lookup.get("results")
         require(isinstance(previous, list) and all(isinstance(item, list) and len(item) == 2
                 and item[0] in keys and isinstance(item[1], str) for item in previous))
         seen = dict(previous)
