@@ -26,6 +26,8 @@ it("drops only annotated sender arguments", () => {
 });
 
 it.each([paid, end, paid + paid + end + end, paid + end + end, paid + "<!-- @still-fallbackWrong -->",
+  paid + "/* @still-paid:start */" + end, paid + params + end,
+  paid + "\n  offer={/* @still-paid */ offer}\n" + end,
   "/* @still-paid:start */", "/* @still-paid:end */", "a={/* @still-paid */ value} b={other}"])(
   "rejects ambiguous or incomplete declarations: %s", source => {
     expect(() => paidMarkup.transform(source, popup)).toThrow("Invalid Still paid markup");

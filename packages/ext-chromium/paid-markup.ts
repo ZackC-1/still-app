@@ -23,16 +23,18 @@ export const paidMarkup = {
         const split = part.indexOf(end);
         const close = terminator ? part.indexOf(terminator, split + end.length) : split + end.length;
         if (split < 0 || close < 0 || part.indexOf(end, split + end.length) !== -1) throw invalid();
+        if (/@still-(?:paid|fallback)/.test(part.slice(0, split))) throw invalid();
         const fallback = part.slice(split + end.length, close);
         if (terminator && !fallback.startsWith(" ")) throw invalid();
         code += fallback.trim() + part.slice(close + terminator.length);
       }
       return code;
     }
-    let code = markup ? project(source.replace(attribute, ""), "<!-- @still-paid -->", "<!-- @still-fallback", "-->") : source;
+    let code = markup ? project(source, "<!-- @still-paid -->", "<!-- @still-fallback", "-->") : source;
     if (navigation || id.endsWith("/DesktopPopup.svelte") || id.endsWith("/FirstRunApp.svelte")) {
       code = project(code, "/* @still-paid:start */", "/* @still-paid:end */", "");
     }
+    if (markup) code = code.replace(attribute, "");
     if (code.includes("@still-paid") || code.includes("@still-fallback")) throw invalid();
     return { code, map: null };
   },
