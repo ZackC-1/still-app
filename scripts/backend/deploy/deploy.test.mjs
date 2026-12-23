@@ -2958,3 +2958,26 @@ test("0030 pins every routine it creates at the exact body, and its adoption swe
   const [, value, unit] = /set_config\('lock_timeout','(\d+)(ms|s)',true\)/.exec(adopt);
   assert.ok(Number(value) * (unit === "s" ? 1000 : 1) < 1000);
 });
+
+test("checkout rehearsal seeds historical buyers before comparing the rights migration snapshots", async () => {
+  const workflow = await readFile(new URL("../../../.github/workflows/supabase-production-checkout-rehearsal.yml", import.meta.url), "utf8");
+  const steps = [
+    "supabase db reset --local --no-seed --version 0030",
+    "supabase/tests/access_right_terms_seed.sql",
+    "snapshot_rights before",
+    "supabase migration up --local",
+    "snapshot_rights after",
+    'cmp -s "$RUNNER_TEMP/0031.before" "$RUNNER_TEMP/0031.after"',
+    "STILL_ACCESS_RIGHT_TERMS_TEST_DATABASE_URL=",
+    "supabase/tests/access_right_terms_test.ts",
+  ];
+  let offset = 0;
+  for (const step of steps) {
+    const index = workflow.indexOf(step, offset);
+    assert.ok(index >= 0, `Missing or out-of-order rehearsal step: ${step}`);
+    offset = index + step.length;
+  }
+  const snapshot = workflow.match(/snapshot_rights\(\) \{([\s\S]+?)\n          \}/)?.[1] ?? "";
+  assert.match(snapshot, /0031_access_right_terms\.invariant\.sql/);
+  assert.match(snapshot, /parseRowCounts\(readFileSync/);
+});

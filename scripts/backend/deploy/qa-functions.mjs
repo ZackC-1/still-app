@@ -29,7 +29,7 @@ import {
 export const QA_OPERATION = "qa-sandbox-functions";
 export const QA_KIND = "supabase-exact-qa-functions";
 export const QA_GATE =
-  "scripts/backend/deploy/verify/0021_qa_sandbox_access.sql";
+  "scripts/backend/deploy/verify/qa-sandbox-access.sql";
 export const PREREQUISITES =
   "scripts/backend/deploy/verify/qa-function-prerequisites.sql";
 const ROLE_FACTS = "scripts/backend/deploy/sql/role-facts.sql";

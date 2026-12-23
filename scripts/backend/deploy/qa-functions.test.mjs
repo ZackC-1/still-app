@@ -894,7 +894,7 @@ test("readiness prefix allowlist equals the codes both gate SQL files can emit",
   for (
     const file of [
       "./verify/qa-function-prerequisites.sql",
-      "./verify/0021_qa_sandbox_access.sql",
+      "./verify/qa-sandbox-access.sql",
     ]
   ) {
     const sql = await readFile(new URL(file, import.meta.url), "utf8");
