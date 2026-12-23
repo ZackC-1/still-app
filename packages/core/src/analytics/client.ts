@@ -108,7 +108,7 @@ export interface AnalyticsClientDeps {
    * Unknown access omits the property. */
   readonly plan?: (accountId: string | null | undefined) =>
     AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
-  /** Firefox checks usage and purchase grants together for plans and paid checkout results. */
+  /** Firefox checks usage and purchase grants together for plans, paid checkout results and subscription management. */
   readonly purchaseDataAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
@@ -138,13 +138,15 @@ interface QueuedEvent {
 }
 
 type AnalyticsPayload = Pick<QueuedEvent, "event" | "properties">;
-const carriesCheckoutResult = (event: AnalyticsPayload): boolean =>
-  event.event === "purchase_completed" ||
+// Opening subscription management can itself disclose ownership, even without a plan property.
+const purchaseOnlyEvent = (name: string) => name === "purchase_completed" || name === "manage_subscriptions_opened";
+const carriesPurchaseOutcome = (event: AnalyticsPayload): boolean =>
+  purchaseOnlyEvent(event.event) ||
   (event.event === "checkout_returned" && event.properties.outcome === "success");
 
-function withoutCheckoutResults<T extends AnalyticsPayload>(events: readonly T[]): T[] {
-  return events.flatMap((event) => event.event === "purchase_completed" ? []
-    : [carriesCheckoutResult(event)
+function withoutPurchaseOutcomes<T extends AnalyticsPayload>(events: readonly T[]): T[] {
+  return events.flatMap((event) => purchaseOnlyEvent(event.event) ? []
+    : [carriesPurchaseOutcome(event)
       ? { ...event, properties: { ...event.properties, outcome: "unknown" } }
       : event]);
 }
@@ -412,7 +414,7 @@ export class AnalyticsClient {
   private readonly configured: boolean;
   private chain: Promise<unknown> = Promise.resolve();
   private flushScheduled = false;
-  private checkoutDataDropOwed = false;
+  private purchaseDataDropOwed = false;
   /** Bumped synchronously whenever sharing is switched off or an account is forgotten, so a flush
    * in progress stops before its next request and one still waiting its turn never starts (rule
    * 1's only exception). */
@@ -1685,6 +1687,8 @@ export class AnalyticsClient {
       queue === null ||
       !this.isCurrent(stamp) ||
       !(await this.allowed(permission)) ||
+      (event.event === "manage_subscriptions_opened" && this.requiresPurchaseGrant &&
+        (!(await this.checkPurchaseDataGrant()) || !this.isCurrent(stamp))) ||
       !(await this.writeQueue(
         bounded(
           event.attributeLater ? withoutStaleWaiting(queue, this.deps.now()) : queue,
@@ -1752,6 +1756,7 @@ export class AnalyticsClient {
     permission = this.permission,
   ): Promise<string | undefined> {
     if (!permission || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
+    if (name === "manage_subscriptions_opened" && this.requiresPurchaseGrant && !(await this.checkPurchaseDataGrant())) return;
     const identity = await this.identity();
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
@@ -1788,6 +1793,10 @@ export class AnalyticsClient {
     } catch {
       // Access is unknown if its observation failed.
     }
+  }
+
+  private get requiresPurchaseGrant(): boolean {
+    return this.deps.purchaseDataAllowed !== undefined || this.deps.surface === "firefox" || this.deps.surface === "firefox-android";
   }
 
   private async checkPurchaseDataGrant(): Promise<boolean> {
@@ -1891,24 +1900,24 @@ export class AnalyticsClient {
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
-    const hasCheckoutResult = outbound.some(carriesCheckoutResult);
+    const hasPurchaseOutcome = outbound.some(carriesPurchaseOutcome);
     const hasPlan = outbound.some((event) => event.properties.plan !== undefined);
-    if (this.deps.purchaseDataAllowed && (hasCheckoutResult || hasPlan)) {
-      // One final Firefox read covers both usage and purchase data. Retrying an owed checkout
-      // downgrade also keeps this batch free of purchase data while the queue is repaired.
-      const permitted = !(hasCheckoutResult && this.checkoutDataDropOwed) &&
+    if (this.requiresPurchaseGrant && (hasPurchaseOutcome || hasPlan)) {
+      // One final Firefox read covers both usage and purchase data. An interrupted queue
+      // repair must finish before a later grant can send anything it was meant to remove.
+      const permitted = !(hasPurchaseOutcome && this.purchaseDataDropOwed) &&
         await this.checkPurchaseDataGrant();
       if (epoch !== this.epoch) return "retry";
       if (!permitted) {
-        if (hasCheckoutResult) {
-          this.checkoutDataDropOwed = true;
+        if (hasPurchaseOutcome) {
+          this.purchaseDataDropOwed = true;
           const queued = await this.loadQueue();
           if (!queued || epoch !== this.epoch ||
-              !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
+              !(await this.writeQueue(withoutPurchaseOutcomes(queued)))) return "retry";
           const persisted = await this.loadQueue();
-          if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
-          this.checkoutDataDropOwed = false;
-          outbound = withoutCheckoutResults(outbound);
+          if (!persisted || persisted.some(carriesPurchaseOutcome) || epoch !== this.epoch) return "retry";
+          this.purchaseDataDropOwed = false;
+          outbound = withoutPurchaseOutcomes(outbound);
           if (!outbound.length) return "done";
         }
         if (hasPlan) {

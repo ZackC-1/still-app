@@ -138,6 +138,72 @@ describe("checkout measurement scope at admission", () => {
   });
 });
 
+describe("Firefox subscription management analytics", () => {
+  const name = "manage_subscriptions_opened";
+  const props = { where: "options", reason: "multiple_subscriptions" } as const;
+
+  it("does not observe payment permission or report anything with sharing off", async () => {
+    const purchaseDataAllowed = vi.fn(async () => true);
+    const h = harness({ surface: "firefox", consent: async () => false, purchaseDataAllowed });
+    await h.client.track(name, props);
+    await h.client.flush();
+    expect(purchaseDataAllowed).not.toHaveBeenCalled();
+    expect(h.sink).not.toHaveBeenCalled();
+  });
+
+  it("keeps technical-only trial activity and drops all management reasons before queueing", async () => {
+    let granted = false;
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted });
+    for (const reason of EVENT_SCHEMA.manage_subscriptions_opened.reason) {
+      await h.client.track(name, { where: "options", reason });
+    }
+    await h.client.track("offer_tapped", { where: "options", placement: "settings", action: "start_trial" });
+    expect(await h.store.get(QUEUE_KEY)).toEqual([expect.objectContaining({ event: "offer_tapped" })]);
+    granted = true;
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(event => event.event))).toEqual(["offer_tapped"]);
+  });
+
+  it("fails closed on missing or unreadable financial permission, including a withdrawal during admission", async () => {
+    for (const purchaseDataAllowed of [undefined, async () => { throw new Error("unavailable"); },
+      vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)]) {
+      const h = harness({ surface: "firefox", purchaseDataAllowed });
+      await h.client.track(name, props);
+      expect(await h.store.get(QUEUE_KEY) ?? []).toEqual([]);
+      await h.client.flush();
+      expect(h.sink).not.toHaveBeenCalled();
+    }
+  });
+
+  it("removes management from a mixed batch and its durable retry even after a later regrant", async () => {
+    let granted = true;
+    const sent: string[][] = [];
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted, fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      sent.push(body.batch.map(({ event }: { event: string }) => event));
+      return new Response("{}", { status: sent.length === 1 ? 503 : 200 });
+    } });
+    await h.client.track(name, props);
+    await h.client.track("active", {});
+    granted = false;
+    await h.client.flush();
+    expect(await h.store.get(QUEUE_KEY)).toEqual([expect.objectContaining({ event: "active" })]);
+    granted = true;
+    await h.client.flush();
+    expect(sent).toEqual([["active"], ["active"]]);
+  });
+
+  it("sends management only while both permissions hold and leaves other hosts alone", async () => {
+    for (const h of [harness({ surface: "firefox", purchaseDataAllowed: async () => true }), harness({ surface: "app-ios" })]) {
+      await h.client.track(name, props);
+      await h.client.flush();
+      expect(h.bodies.flatMap(({ batch }) => batch)).toEqual([
+        expect.objectContaining({ event: name, properties: expect.objectContaining(props) }),
+      ]);
+    }
+  });
+});
+
 describe("Firefox checkout results at delivery", () => {
   it("checks the grant once for a mixed batch and removes both kinds of purchase data after revocation", async () => {
     const finalRead = gate();
