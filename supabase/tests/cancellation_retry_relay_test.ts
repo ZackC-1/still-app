@@ -33,6 +33,9 @@ Deno.test({
       }
       for (const [change, code] of [
         ["grant select (immediate) on private.pending_subscription_cancellations to still_cancellation_relay", "relay_extra_access"],
+        ["create function public.rls_auto_enable(integer) returns boolean language sql as 'select true'; " +
+          "grant usage on schema public to still_cancellation_relay; " +
+          "grant execute on function public.rls_auto_enable(integer) to still_cancellation_relay", "relay_extra_access"],
         ["grant execute on function still_retry.redeem() to anon", "relay_routine_grant"],
         ["grant still_cancellation_relay to still_lifecycle_reader", "relay_role"],
         ["grant select on private.cancellation_retry_relay to authenticated", "relay_storage"],
