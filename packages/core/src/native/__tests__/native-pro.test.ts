@@ -287,6 +287,27 @@ describe("Apple plan catalog and receipt binding", () => {
     expect(other.outcome).toBe("pending");
     expect(other.newPurchaseEvidence).toBeUndefined();
   });
+  it("keeps the displayed lifetime price tuple stable across single-offer and catalog replies", async () => {
+    const single = await host(async () => ({ offer })).bridge.proOffering();
+    const catalog = await host(async () => ({ offers: [monthly, yearly, offer] })).bridge.proOffering();
+    // The host compares the serialized tuples again before dispatching a purchase.
+    expect(single).toEqual(offer);
+    expect(JSON.stringify(single)).toBe(JSON.stringify(catalog));
+  });
+  it.each([monthly, yearly, offer])("does not turn a $kind receipt returned by restore into a new sale", async selected => {
+    const evidence = { productId: selected.productId, bundleId: "com.chartash.still", signedTransaction: "a.b.c" };
+    const result = { outcome: "purchased", receipt: "entitled", productId: selected.productId, newPurchaseEvidence: evidence };
+    const { bridge } = host(async () => result);
+    expect(await bridge.restorePro()).toEqual({ outcome: "pending", receipt: "entitled", productId: selected.productId });
+  });
+  it("does not reuse a monthly transaction as evidence for a yearly purchase", async () => {
+    const evidence = { productId: monthly.productId, bundleId: "com.chartash.still", signedTransaction: "a.b.c" };
+    const { bridge } = host(async () => ({
+      outcome: "purchased", receipt: "entitled", productId: yearly.productId, newPurchaseEvidence: evidence,
+    }));
+    expect(await bridge.purchasePro(yearly)).toEqual({ outcome: "purchased", receipt: "entitled", productId: yearly.productId });
+    expect(await bridge.purchasePro(monthly)).toEqual({ outcome: "pending", receipt: "entitled", productId: yearly.productId });
+  });
   it("only forwards the exact zero-price backup evidence for an identified session", async () => {
     const transaction = { productId: "still_pro_trial_30d", bundleId: "com.chartash.still", signedTransaction: "a.b.c" };
     const { bridge, post } = host(async () => ({ outcome: "purchased", evidence: transaction }));

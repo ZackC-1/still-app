@@ -694,8 +694,9 @@ export class NativeBridgeBase {
 
   async proOffering(): Promise<NativeLifetimeOffering | null> {
     const reply = asObject(await boundedNativeRead(() => this.post({ kind: "proOffering" }), null));
-    const lifetime = parseLifetimeOffering(reply?.offer);
-    return PAID_TIER_ENABLED ? lifetime ?? parsePlanCatalog(reply)?.lifetime ?? null : lifetime;
+    if (!PAID_TIER_ENABLED) return parseLifetimeOffering(reply?.offer);
+    const legacy = parsePlanOffering(reply?.offer);
+    return legacy?.kind === "lifetime" ? legacy : parsePlanCatalog(reply)?.lifetime ?? null;
   }
 
   /** Buy Still Pro, or with `join` wait again for the purchase native already started (ISS-0134).

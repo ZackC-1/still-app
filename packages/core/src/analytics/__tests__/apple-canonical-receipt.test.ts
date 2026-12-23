@@ -399,6 +399,21 @@ describe("Apple term-aware descriptors", () => {
     expect(h.fetch).not.toHaveBeenCalled();
   });
 
+  it("commits a prepared purchase only once when native repeats the completion", async () => {
+    const h = harness();
+    const request = vi.fn(async (body: Record<string, unknown>) =>
+      body.action === "prepare" ? prepared : { schema: 2, status: "canonical", events: [recorded("lifetime")] });
+    const a = createApplePurchaseAnalytics({ context: h.context, store: h.store, projectKey: "phc_test", request });
+    const complete = (await a.begin())!;
+    complete(completion);
+    complete(completion);
+    await vi.waitFor(() => expect(h.fetch).toHaveBeenCalledOnce());
+    complete(completion);
+    await a.observe();
+    expect(request.mock.calls.filter(([body]) => body.action === "commit")).toHaveLength(1);
+    expect(h.fetch).toHaveBeenCalledOnce();
+  });
+
   it("does not race a foreground observation against delivery of the same purchase", async () => {
     const h = harness();
     let release!: (value: unknown) => void;
