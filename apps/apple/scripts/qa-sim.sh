@@ -17,6 +17,9 @@
 #                                  screens (iOS simulator uses ad hoc signing, Mac uses local signing)
 #   verify-release                 build Release for the simulator and prove the QA hooks are absent
 #                                  (and present in the Debug build: the positive control)
+#                                  Use a separate QA_RUN_ID for this check. It overwrites the
+#                                  Debug app with an unsigned control. Run build ios again before
+#                                  installing from the same run directory.
 #   create <label> <device type> [runtime id]
 #                                  create a run device, e.g. create se "iPhone SE (3rd generation)";
 #                                  prints its UDID and records it for `cleanup`
