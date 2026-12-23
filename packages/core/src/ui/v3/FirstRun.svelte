@@ -181,8 +181,8 @@
                 : 2}{/if}</span
           >
           <span class="t"
-            >Settings sync{#if !PAID_TIER_ENABLED}<span class="access-tag boxed">Optional</span
-              >{/if}{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
+            >Settings sync<!-- @still-paid -->{#if !PAID_TIER_ENABLED}<!-- @still-fallback --><span class="access-tag boxed">Optional</span
+              ><!-- @still-paid -->{/if}<!-- @still-fallback -->{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
           >
           <span class="b"
             >{signedIn
@@ -203,7 +203,7 @@
         </li>
       </ol>
     </section>
-    {#if PAID_TIER_ENABLED}{@render offer?.()}{/if}
+    <!-- @still-paid -->{#if PAID_TIER_ENABLED}{@render offer?.()}{/if}<!-- @still-fallback -->
     {#if consent}
       {#if consent.status === "saved"}
         <section class="card card-stack">

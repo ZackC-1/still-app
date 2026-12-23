@@ -1,6 +1,7 @@
 import { mount } from "svelte";
 import { browser } from "wxt/browser";
 import "@still/core/ui/tokens.css";
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import {
   createExtensionUiController,
   PRIVACY_POLICY_URL,
@@ -31,10 +32,10 @@ function init(isFirefox: boolean, platform: RuntimePlatform): void {
   );
   let binding: CommittedPopupBinding | undefined;
   let legacy: LegacyPopupAuthority | undefined;
-  const analytics = createPageAnalytics(isFirefox);
+  const analytics = PAID_TIER_ENABLED ? createPageAnalytics(isFirefox) : undefined;
   const controller = createExtensionUiController(extensionPurchaseDeps(), {
     emailConsent,
-    analytics: firstRunAnalytics(analytics),
+    analytics: firstRunAnalytics(PAID_TIER_ENABLED ? analytics! : createPageAnalytics(isFirefox)),
     onCommittedPopupBinding: settingsRuntime.atomicLocal
       ? (committed) => {
           binding = committed;
@@ -66,7 +67,7 @@ function init(isFirefox: boolean, platform: RuntimePlatform): void {
     target: document.getElementById("app")!,
     props: {
       controller,
-      analytics,
+      ...(PAID_TIER_ENABLED ? { analytics } : {}),
       browser: isFirefox ? "firefox" : "chrome",
       binding,
       legacy,

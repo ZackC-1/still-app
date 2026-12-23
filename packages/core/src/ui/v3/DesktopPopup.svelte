@@ -84,10 +84,11 @@
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
-  function openPro(feature?: FeatureId) {
+  function openPro(/* @still-paid:start */feature?: FeatureId/* @still-paid:end */) {
     if (!proDestinationReady) return;
+    /* @still-paid:start */
     if (PAID_TIER_ENABLED && feature && plans) onSeePro?.(feature);
-    else onSeePro?.();
+    else /* @still-paid:end */ onSeePro?.();
   }
   // A normal settings refresh does not change Pro access. Keep its offer mounted while syncing;
   // setup and sync failures still take priority, and the destination checks sales readiness.
@@ -181,7 +182,7 @@
 </script>
 
 <div
-  bind:this={popupRoot}
+  bind:this={/* @still-paid */ popupRoot}
   class="still-ui app"
   data-density="compact"
   class:app-handoff={appHandoff}
@@ -311,7 +312,7 @@
                       onLock={proDestinationReady
                   ? () => {
                       proInterest?.lockTapped(row.id, !PAID_TIER_ENABLED || !plans);
-                      openPro(row.id);
+                      openPro(/* @still-paid:start */row.id/* @still-paid:end */);
                     }
                   : undefined}
                     />
@@ -329,7 +330,7 @@
     <PopupSyncBox {account} {stillPro} {onSignIn} {appHandoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
-      {plans}
+      plans={/* @still-paid */ plans}
       onOpen={() => {
         proInterest?.upgradeTapped();
         openPro();

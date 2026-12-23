@@ -37,6 +37,7 @@
       </div>
     </div>
   </section>
+<!-- @still-paid -->
 {:else if PAID_TIER_ENABLED && plans}
   {#if plans.offer.state !== "owned_lifetime" && plans.offer.state !== "unknown"}
     <!-- Keep the full trial offer and footer inside the 600px desktop popup at 1×. -->
@@ -46,6 +47,7 @@
       <plans.card model={plans} placement="popup" host={appHandoff ? "safari" : "browser"} />
     </section>
   {/if}
+<!-- @still-fallback -->
 {:else}
 <section class="card card-stack pro-entry" aria-labelledby="popup-pro-h">
   <div class="sync-row">

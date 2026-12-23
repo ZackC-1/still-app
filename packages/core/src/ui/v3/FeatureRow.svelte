@@ -86,7 +86,7 @@
     <button
       type="button"
       class="lock-pro"
-      style:color={PAID_TIER_ENABLED ? "var(--link)" : undefined}
+      style:color={/* @still-paid */ PAID_TIER_ENABLED ? "var(--link)" : undefined}
       aria-label={`${label}. Included in Still Pro.${lockAction ? ` ${host === "safari" ? "Open the Still app" : "See Still Pro"}` : ""}`}
       aria-describedby={[`${key}-l`, visibleNote ? `${key}-s` : undefined]
         .filter(Boolean)
@@ -95,7 +95,7 @@
       onclick={lockAction
         ? (event) => lockAction?.(event.currentTarget as HTMLElement)
         : undefined}
-      ><Glyph name="lock" size={14} /><span>{PAID_TIER_ENABLED && !dormant ? "Pro" : "Still Pro"}</span></button
+      ><Glyph name="lock" size={14} /><span><!-- @still-paid -->{PAID_TIER_ENABLED && !dormant ? "Pro" : "Still Pro"}<!-- @still-fallback Still Pro --></span></button
     >
   {/if}
 </div>

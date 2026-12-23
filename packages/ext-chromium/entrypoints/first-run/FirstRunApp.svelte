@@ -73,7 +73,9 @@
     );
     const stopChoices = binding
       ? binding.subscribe((state) => {
+          /* @still-paid:start */
           if (PAID_TIER_ENABLED) accessSnapshot = state.access;
+          /* @still-paid:end */
           choices = state.settings
             ? {
                 globalOn: state.settings.globalOn,
@@ -104,10 +106,12 @@
       ? { globalOn: saved.globalOn, services: { ...saved.services } }
       : null;
   }
+  /* @still-paid:start */
   let accessSnapshot = $state.raw<BenefitAccessSnapshot>();
+  /* @still-paid:end */
   onDestroy(observe());
 
-  // Fold the entire optional Svelte module out of configured 2.x builds (KTD17).
+  /* @still-paid:start */
   function loadSetupOffer() {
     return PAID_TIER_ENABLED &&
       (!(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY) ||
@@ -117,6 +121,7 @@
         : undefined;
   }
   const offerModule = loadSetupOffer();
+  /* @still-paid:end */
 
   let firstRunProps = $derived(
     firstRunHostProps({
@@ -162,6 +167,7 @@
   {/if}
 {/snippet}
 
+<!-- @still-paid -->
 {#snippet setupOffer()}
   {#if offerModule && analytics}
     {#await offerModule then Offer}
@@ -169,8 +175,11 @@
     {/await}
   {/if}
 {/snippet}
+<!-- @still-fallback -->
 
-<FirstRun {...firstRunProps} privacyActions={usageActions} offer={offerModule ? setupOffer : undefined} />
+<FirstRun {...firstRunProps} privacyActions={usageActions}
+  offer={/* @still-paid */ offerModule ? setupOffer : undefined}
+/>
 
 {#if c.signInOpen && (c.popupState === "signed-out" || c.popupState === "pro-no-account")}
   <SignInSheet controller={c} onDismiss={() => c.dismissSignIn()} />

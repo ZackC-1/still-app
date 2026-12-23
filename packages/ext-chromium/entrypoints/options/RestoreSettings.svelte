@@ -101,7 +101,7 @@
   {labels}
   {phone}
   {proReturnGuidance}
-  {onOpenLockedPro}
+  onOpenLockedPro={/* @still-paid */ onOpenLockedPro}
   {platformKnown}
   {commandsDisabled}
   {sync}

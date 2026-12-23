@@ -89,14 +89,20 @@ export function canNavigateToPro(): boolean {
 }
 
 /** The browser focuses/reuses its own options page; no tab permission or tab URL read is needed. */
-export async function openBrowserPro(trigger?: ProNavigationTrigger, feature?: FeatureId): Promise<void> {
+export async function openBrowserPro(
+  /* @still-paid:start */
+  trigger?: ProNavigationTrigger, feature?: FeatureId,
+  /* @still-paid:end */
+): Promise<void> {
   if (!canNavigateToPro()) return;
   try {
     await chrome.storage.session.set({
       [PRO_NAVIGATION_KEY]: {
         target: "pro",
+        /* @still-paid:start */
         ...(PAID_TIER_ENABLED && trigger ? { trigger } : {}),
         ...(PAID_TIER_ENABLED && trigger === "locked_switch" && feature ? { feature } : {}),
+        /* @still-paid:end */
         token: crypto.randomUUID(),
         expiresAt: Date.now() + REQUEST_LIFETIME_MS,
       } satisfies Request,

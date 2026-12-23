@@ -1,3 +1,4 @@
+import { paidMarkup } from "./paid-markup.js";
 import { readFileSync } from "node:fs";
 import { defineConfig } from "wxt";
 import { PAID_TIER_ENABLED } from "@still/shared-types/entitlement";
@@ -216,6 +217,7 @@ export function settingsPageHost<M extends { options_ui?: { open_in_tab?: boolea
 export default defineConfig({
   modules: ["@wxt-dev/module-svelte"],
   vite: () => ({
+    plugins: PAID_TIER_ENABLED ? [] : [paidMarkup],
     // Fold account-kind branches before chunk splitting so disabled pages retain the
     // original session and proof bundles. Both consumers use the same flag outside WXT.
     define: { "import.meta.env.STILL_PAID_ACCOUNT_SCOPE": JSON.stringify(PAID_TIER_ENABLED) },

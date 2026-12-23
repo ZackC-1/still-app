@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -123,6 +124,14 @@ function plans(overrides: Partial<PlanPresentation> = {}): PlanPresentation {
     ...overrides,
   };
 }
+function restoreOnlyButton() {
+  expect(screen.getByText("Still Pro can’t be bought here yet.")).toBeVisible();
+  expect(screen.getByText("Already bought it somewhere else? Restore it below.")).toBeVisible();
+  expect(screen.queryByText(/trial|see plans|get still pro/i)).toBeNull();
+  const restore = screen.getByRole("button", { name: "Restore purchase" });
+  expect(screen.getAllByRole("button")).toEqual([restore]);
+  return restore;
+}
 function showPlans(model: PlanPresentation, host: "apple" | "browser" = "browser", verified = true) {
   const held = ["owned_lifetime", "trial_active", "trial_ending", "subscribed"].includes(model.offer.state);
   return render(PurchaseView, { props: {
@@ -181,6 +190,12 @@ describe("approved Still Pro offer and plan copy", () => {
     const model = { ...plans(), card: TrialStatusCard };
     const props = { ownership: "none", channel: "ready", knownMissing: true, confirmedAccount: true, onSignIn: vi.fn(), plans: model } as const;
     const view = render(ProOfferCard, { props });
+    if (!PAID_TIER_ENABLED) {
+      expect(restoreOnlyButton()).toBeDisabled();
+      expect(model.onTrial).not.toHaveBeenCalled();
+      expect(props.onSignIn).not.toHaveBeenCalled();
+      return;
+    }
     const action = screen.getByText("Try Still Pro free");
     const description = screen.getByText("Block more on Instagram, Facebook and YouTube.");
     expect(action.compareDocumentPosition(description) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -208,9 +223,15 @@ describe("approved Still Pro offer and plan copy", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/left, ends/);
     expect(screen.getByText("Works on every device where you’re signed in.")).toBeVisible();
   });
-  it("shows browser recovery for an ended trial and no second trial", () => {
+  it("shows browser recovery for an ended trial and no second trial", async () => {
+    const onRestore = vi.fn();
     render(ProOfferCard, { props: { ownership: "none", channel: "ready", knownMissing: true, confirmedAccount: true,
-      onRestore: vi.fn(), plans: { ...plans({ offer: { state: "trial_ended", endsAt: 1 } }), card: TrialStatusCard } } });
+      onRestore, plans: { ...plans({ offer: { state: "trial_ended", endsAt: 1 } }), card: TrialStatusCard } } });
+    if (!PAID_TIER_ENABLED) {
+      await fireEvent.click(restoreOnlyButton());
+      expect(onRestore).toHaveBeenCalledOnce();
+      return;
+    }
     for (const copy of ["Your free trial has ended.", freeLine, "Get Still Pro", "See plans", "Restore purchase"]) {
       expect(screen.getByText(copy)).toBeVisible();
     }
