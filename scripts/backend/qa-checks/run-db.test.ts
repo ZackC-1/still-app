@@ -155,6 +155,33 @@ Deno.test({
         assertEquals(verdictFor(resolveRequest({ check: "DB-02" }), (await report("DB-02")).run), "pass");
       });
 
+      await t.step("DB-09 derives sandbox trials from the fixed deadline and never estimates subscription expiry", async () => {
+        const facts = async (account: string) => {
+          const { run } = await report("DB-09", account);
+          return run.results.find(({ query }) => "right_history" in query.fields)!.rows;
+        };
+        assertEquals(await facts("fresh"), [{
+          sandbox_enabled: true, right_history: "clear", plan: null, trial_ends: null, trial_running: null,
+        }]);
+        assertEquals((await facts("web-chrome"))[0].plan, "lifetime");
+        try {
+          await admin`insert into private.access_rights
+            (environment, provider_key, provider_source, provider_product, holder, verified_at, active, term, expires_at, auto_renew, billing_retry)
+            values ('sandbox', repeat('1',64), 'still', 'still_pro_v3', ${holder("fresh")}, 1000, true, 'trial', 2592001000, null, null),
+                   ('sandbox', repeat('2',64), 'apple', 'still_pro_monthly', ${holder("fresh")}, 2000, true, 'subscription', 3000, true, false),
+                   ('sandbox', repeat('3',64), 'revenuecat', 'still_pro_yearly', ${holder("fresh")}, 3000, true, 'subscription', 4000, true, false)`;
+          const rows = await facts("fresh");
+          assertEquals(rows.map((row) => row.plan), ["trial", "monthly", "yearly"]);
+          assert(rows.every((row) => row.right_history === "used"));
+          assertEquals(rows[0].trial_ends, new Date(2592001000));
+          assertEquals(rows[0].trial_running, false);
+          assert(rows.slice(1).every((row) => row.trial_ends === null && row.trial_running === null));
+        } finally {
+          await admin`delete from private.access_rights where holder = ${holder("fresh")} and environment = 'sandbox'
+            and provider_key in (repeat('1',64), repeat('2',64), repeat('3',64))`;
+        }
+      });
+
       await t.step("non-QA rights, pre-run holder-less rights, customers and old erasure jobs are invisible", async () => {
         const [row] = await checker!.begin("read only", (tx) => tx.unsafe(
           `select (select count(*) from still_qa_checks.profiles where id = $1::uuid) as profiles,
