@@ -257,6 +257,34 @@ test("weekly workflow defaults to plan, serializes configuration, isolates secre
   assert.match(secretSteps[0], /setup\|paywall\|complete/);
 });
 
+test("neither query can authorize shipment with an incomplete status and otherwise winning data", async () => {
+  const f = await project();
+  await f.apply();
+  const writes = f.writes.length;
+  const responses = {
+    HogQLQuery: { results: [["control", 8000, 800, 4000, 0, 0, 0, 0], ["holdout", 2000, 400, 1000, 0, 0, 0, 0]] },
+    ExperimentQuery: {
+      kind: "ExperimentQuery",
+      baseline: { key: "control", number_of_samples: 8000, sum: 800 },
+      variant_results: [{ key: "holdout", number_of_samples: 2000, sum: 400, method: "frequentist",
+        significant: true, p_value: 0.000001 }],
+    },
+  };
+  const run = (target, status) => runManager((method, path, body) => {
+    if (path !== "query/") return f.client(method, path, body);
+    const kind = body.query.kind;
+    return { ...responses[kind], query_status: kind === target ? status : { complete: true } };
+  }, { now: date(14), apply: true });
+  f.today = 14;
+  for (const kind of Object.keys(responses)) {
+    for (const status of [{}, { complete: false }, { complete: "false" }, { complete: true, error: "partial" }]) {
+      await assert.rejects(run(kind, status), /evidence could not be verified/);
+      assert.equal(f.writes.length, writes);
+    }
+  }
+  assert.equal((await run("ExperimentQuery", { complete: true })).status, "paywall");
+});
+
 test("the real weekly report rejects a worse guardrail, waits on small samples and stops at the deadline", async () => {
   const f = await project();
   await f.apply();

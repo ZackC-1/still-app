@@ -291,8 +291,9 @@ export async function collectExperimentReport(client, state, now = new Date()) {
     if (weeks < (id === "E1" ? 2 : 1)) return decideExperiment(input);
     async function query(q) {
       const response = await client("POST","query/",{query:q,refresh:"force_blocking"});
-      check(response && !response.error && !response.query_status?.error &&
-        response.query_status?.complete !== false && !response.hasMore && !response.has_more);
+      const status = response?.query_status;
+      check(response && !response.error && !response.hasMore && !response.has_more &&
+        (status == null || (status.complete === true && !status.error)));
       return response;
     }
     let preliminary;
