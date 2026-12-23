@@ -195,7 +195,8 @@ and export the Mac App Store `.pkg` with the same export options. Run locally wi
 `archive.sh` builds the bundles itself as before.
 
 Why experimental: cloud signing needs Apple's cloud-managed distribution certificates, which Apple
-ties to the Admin role or a signing permission. An App Manager key may be refused. The job then stops
+ties to the Admin role or a signing permission. On 22 Dec 2026 Apple refused the App Manager key: the
+iPhone archive succeeded and the export stopped with "Cloud signing permission error". The job then stops
 with `signing-refused`, uploads nothing, and the owner's Mac (`archive.sh` with local signing) stays
 the way to build. The Mac `.pkg` also needs installer signing, which no run has proven. No npm
 install or web build runs while the key file exists, but Xcode's own build phases (the repository's
