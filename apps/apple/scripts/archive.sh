@@ -90,7 +90,16 @@ SERVER_GATE=()
 if [ -n "${ACCESS_SERVER_DIGESTS_FILE:-}" ]; then SERVER_GATE=(--server-secrets-json "$ACCESS_SERVER_DIGESTS_FILE"); fi
 TRUST_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/still-store-trust.XXXXXX")"
 restore_store_trust() { node "$TRUST" apple-restore --backup "$TRUST_BACKUP" && rm -rf "$TRUST_BACKUP"; }
-trap restore_store_trust EXIT
+# The Mac's bash 3.2 reports success from an exit trap after an unset variable stops the script, so
+# only a run that reached one of its two ends counts as finished.
+FINISHED=0
+on_exit() {
+  local status=$?
+  restore_store_trust || status=1
+  if [ "$status" = 0 ] && [ "$FINISHED" != 1 ]; then echo "archive.sh stopped before it finished" >&2; status=1; fi
+  exit "$status"
+}
+trap on_exit EXIT
 node "$TRUST" check ${SERVER_GATE[@]+"${SERVER_GATE[@]}"}
 # Explicit exported inputs take precedence over both packages' .env files. Validate before building;
 # apple-apply consumes these same inputs and refuses incomplete or non-production configuration.
@@ -126,6 +135,7 @@ else
 fi
 if [ "$WEB_BUNDLES" = only ]; then
   echo "==> Web bundles built and checked; nothing archived."
+  FINISHED=1
   exit 0
 fi
 
@@ -138,7 +148,7 @@ if [ "${STILL_KEY_HANDSHAKE:-0}" = "1" ]; then
   if [ ! -f "$ASC_KEY_PATH" ]; then echo "no key file at ASC_KEY_PATH" >&2; exit 1; fi
 fi
 
-echo "==> Archiving $SCHEME…"
+echo "==> Archiving ${SCHEME}…"
 cd "$PROJECT_DIR"
 xcodebuild archive \
   -scheme "$SCHEME" \
@@ -173,4 +183,5 @@ if [ "${UPLOAD:-0}" = "1" ]; then
 else
   echo "==> Skipping upload (set UPLOAD=1 to upload via altool, or drop the package into Transporter)."
 fi
+FINISHED=1
 echo "==> Done."

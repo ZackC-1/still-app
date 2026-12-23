@@ -10,8 +10,8 @@ gap found halfway through a release leaves the stores in different states.
 ```sh
 gh workflow run abilities-check.yml --ref main
 gh workflow run release-apple.yml --ref main -f mode=abilities -f version=<apple in version.json> -f build_number=<appleBuild in version.json>
-gh workflow run release-chrome.yml --ref main -f mode=status
-gh workflow run release-firefox.yml --ref main -f mode=status
+gh workflow run release-chrome.yml --ref main -f mode=status -f commit=<newest commit on main> -f version=<extension in version.json> -f chrome_zip_sha256=<fingerprint a package-only run of that commit printed>
+gh workflow run release-firefox.yml --ref main -f mode=status -f commit=<newest commit on main> -f version=<extension in version.json> -f firefox_zip_sha256=<fingerprint a package-only run of that commit printed>
 gh workflow run purchase-gate.yml --ref main
 ```
 
