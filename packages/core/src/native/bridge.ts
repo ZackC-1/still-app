@@ -304,7 +304,7 @@ export function openNativeDestination(
       );
     },
     false,
-    options.deadlineMs ?? NATIVE_READ_DEADLINE_MS,
+    options.deadlineMs ?? (destination === "manageSubscriptions" ? NATIVE_PURCHASE_DEADLINE_MS : NATIVE_READ_DEADLINE_MS),
   );
 }
 
@@ -368,6 +368,9 @@ export type NativeMessage =
   | { readonly kind: "configurePurchases"; readonly appUserID: string }
   | { readonly kind: "purchase" }
   | { readonly kind: "proOffering" }
+  | { readonly kind: "proBuild" }
+  | { readonly kind: "manageSubscriptionsAfterPurchase" }
+  | { readonly kind: "manageWebSubscription"; readonly url: string }
   | { readonly kind: "appleDeviceSubscription" }
   | { readonly kind: "purchaseTrial"; readonly accountId: string; readonly sessionId: string }
   | { readonly kind: "purchasePro"; readonly offer: NativePlanOffering; readonly join?: true }
@@ -696,6 +699,30 @@ export class NativeBridge {
 
   async proOfferings(): Promise<NativePlanCatalog | null> {
     return parsePlanCatalog(await boundedNativeRead(() => this.post({ kind: "proOffering" }), null));
+  }
+
+  /** Functional build admission is independent of usage sharing and carries no analytics identity. */
+  async proBuild(): Promise<{ surface: "apple_mobile_host" | "apple_macos_host"; build: string } | null> {
+    const result = asObject(await boundedNativeRead(() => this.post({ kind: "proBuild" }), null));
+    if (!result || Object.keys(result).sort().join() !== "build,surface" ||
+      (result.surface !== "apple_mobile_host" && result.surface !== "apple_macos_host") ||
+      typeof result.build !== "string" || !/^\d+\.\d+\.\d+$/.test(result.build)) return null;
+    return { surface: result.surface, build: result.build };
+  }
+
+  /** Native consumes a single, recent lifetime-purchase authorization. */
+  async manageSubscriptionsAfterPurchase(): Promise<boolean> {
+    if (!this.available) return false;
+    const reply = asObject(await boundedNativeRead(
+      () => this.post({ kind: "manageSubscriptionsAfterPurchase" }), null, NATIVE_PURCHASE_DEADLINE_MS,
+    ));
+    return !!reply && Object.keys(reply).length === 1 && reply.ok === true;
+  }
+
+  async manageWebSubscription(url: string): Promise<boolean> {
+    if (!/^https:\/\/billing\.stripe\.com\/p\/session\/[a-zA-Z0-9_-]{1,2048}$/.test(url)) return false;
+    const reply = asObject(await boundedNativeRead(() => this.post({ kind: "manageWebSubscription", url }), null));
+    return reply?.opened === true && Object.keys(reply).length === 1;
   }
 
   async appleDeviceSubscription(): Promise<AccountOfferFacts["subscription"]> {

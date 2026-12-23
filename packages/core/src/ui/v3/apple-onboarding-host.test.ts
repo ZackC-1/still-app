@@ -450,6 +450,26 @@ describe("completion", () => {
     expect(view.visible && view.completion).toBe("idle");
   });
 
+  it.each(["onTryFree", "onSeePlans"] as const)("waits for confirmed setup before %s, including after retry", async action => {
+    const offer = { completeBeforeAction: true, onTryFree: vi.fn(), onSeePlans: vi.fn() };
+    const h = harness({ complete: false, offer });
+    await toStep(h, 3);
+    const original = h.props().offer!;
+    original[action]();
+    original[action]();
+    await flush();
+    expect(h.bridge.completeOnboarding).toHaveBeenCalledOnce();
+    expect(offer[action]).not.toHaveBeenCalled();
+    h.bridge.completeOnboarding.mockResolvedValueOnce(true);
+    h.props().completion?.onAction?.();
+    await flush();
+    expect(h.bridge.completeOnboarding).toHaveBeenCalledTimes(2);
+    expect(offer[action]).toHaveBeenCalledOnce();
+    expect(offer[action === "onTryFree" ? "onSeePlans" : "onTryFree"]).not.toHaveBeenCalled();
+    original[action]();
+    expect(offer[action]).toHaveBeenCalledOnce();
+  });
+
   it("a completion that never answers fails at the deadline instead of hanging", async () => {
     const h = harness();
     await toStep(h, 3);

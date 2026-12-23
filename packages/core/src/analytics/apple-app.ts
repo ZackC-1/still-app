@@ -53,7 +53,11 @@ export interface AppAnalyticsDeps {
   readonly uuid?: () => string;
 }
 
+type TrialObservation = { client: AnalyticsClient; observation: AnalyticsObservation };
 export interface AppAnalytics {
+  /** Keep measurement on the same consent and identity boundaries as other Apple events. */
+  observeTrial?(signedOut: boolean): Promise<((holder: string) => Promise<TrialObservation | null>) | null>;
+  assignedVariant?: AnalyticsClient["assignedVariant"];
   readonly purchases?: ApplePurchaseAnalytics;
   /** The controller's seam. */
   readonly ui: UiAnalytics;
@@ -110,6 +114,11 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   /** The latest account answer from the host: an account, nobody, or not known yet. A client made
    * when sharing is turned back on is told it before it records anything (ISS-0113). */
   let account: string | null | undefined;
+  let accountRevision = 0;
+  function setAccount(next: string | null) {
+    if (account !== next) accountRevision++;
+    account = next;
+  }
   /** Settles once the client has been given its first account answer (or there is no client to
    * give it to). The launch events wait for it: a first confirmation fences every observation made
    * before it, so a launch observed just before the session check answered was dropped whole
@@ -304,7 +313,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       }),
     identify: (userId) => {
       if (account !== undefined && account !== userId) purchases?.clear();
-      account = userId;
+      setAccount(userId);
       withReady(async (r) => {
         await r.identify(userId); // a completed sign-in confirms the account
         // With per-device subjects the identify was the server request; a failure is retried at
@@ -316,7 +325,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     // device's cached per-device subject for the account.
     reset: (options) => {
       purchases?.clear();
-      account = null;
+      setAccount(null);
       return ready()
         .then(async (r) => {
           if (!r) return;
@@ -395,6 +404,30 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   return {
     ui,
     purchases,
+    async observeTrial(signedOut) {
+      // A deliberate trial sign-in is the only identity change this observation can cross.
+      // Never move an earlier event or its anonymous attribution to the new account.
+      const revision = accountRevision;
+      const consentEpoch = epoch;
+      const owner = account;
+      if (signedOut ? owner !== null : !owner) return null;
+      const tap = await observed();
+      if (!tap) return null;
+      return async holder => {
+        const allowed = () => epoch === consentEpoch && account === holder &&
+          accountRevision === revision + (signedOut ? 1 : 0);
+        if (!allowed() || await tap.client.accountInForce() !== holder || !allowed()) return null;
+        const current = signedOut ? await observed() : tap;
+        if (!current || !allowed() || current.client !== tap.client ||
+            !samePermission(tap.observation.permission, current.observation.permission) ||
+            !await current.client.observationCurrent(current.observation) || !allowed()) return null;
+        return { client: current.client, observation: current.observation };
+      };
+    },
+    async assignedVariant(experiment) {
+      const state = await observed();
+      return state ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
+    },
     async start() {
       if (!(await ready())) return; // no client reports: nothing to wait for
       // The launch's account answer first (bounded): observed before it, the launch would be fenced
@@ -459,7 +492,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async identifyAccount(userId) {
       if (account !== undefined && account !== userId) purchases?.clear();
-      account = userId;
+      setAccount(userId);
       const r = await (async () => {
         try {
           const answered = await ready();
@@ -476,7 +509,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async accountAbsent() {
       if (account !== undefined && account !== null) purchases?.clear();
-      account = null;
+      setAccount(null);
       try {
         const r = await ready();
         if (!r) return;

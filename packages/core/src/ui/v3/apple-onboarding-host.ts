@@ -25,6 +25,8 @@ import {
 export type SetupOfferVariant = "control" | "holdout";
 
 export interface AppleSetupOffer {
+  readonly completeBeforeAction?: boolean;
+  readonly onEnterSetup?: () => void;
   readonly onTryFree: () => void;
   readonly onSeePlans: () => void;
   /** An absent assignment is the default experience and never counts as an exposure. */
@@ -215,8 +217,10 @@ export function createAppleOnboardingHost(
     if (active() && step === 2) goTo(3);
   }
 
-  function complete(destination: AppleOnboardingDestination): void {
+  let afterCompletion: (() => void) | undefined;
+  function complete(destination: AppleOnboardingDestination, then?: () => void): void {
     if (!active() || step !== 3 || busy() || !reachable(destination)) return;
+    afterCompletion = then;
     lastDestination = destination;
     completion = "saving";
     emit();
@@ -235,6 +239,9 @@ export function createAppleOnboardingHost(
       visible = false;
       done = true;
       if (destination === "safari") deps.openSafari?.();
+      const action = afterCompletion;
+      afterCompletion = undefined;
+      action?.();
       emit();
       deps.onDone(destination);
     });
@@ -264,13 +271,17 @@ export function createAppleOnboardingHost(
       } catch { /* Measuring a placement must never interrupt setup. */ }
     };
     if (variant === "holdout") return { onSetupShown };
-    const canAct = () => active() && step === 3 && !busy();
+    const act = (action: () => void) => {
+      if (!active() || step !== 3 || busy()) return;
+      if (offer.completeBeforeAction) complete("settings", action);
+      else action();
+    };
     return {
       onSetupShown,
       offer: {
         disabled: busy(),
-        onTryFree: () => { if (canAct()) offer.onTryFree(); },
-        onSeePlans: () => { if (canAct()) offer.onSeePlans(); },
+        onTryFree: () => act(offer.onTryFree),
+        onSeePlans: () => act(offer.onSeePlans),
       },
     };
   }
@@ -301,7 +312,7 @@ export function createAppleOnboardingHost(
               tone: "failed",
               text: COMPLETION_FAILED_TEXT,
               actionLabel: RETRY_LABEL,
-              onAction: () => complete(lastDestination),
+              onAction: () => complete(lastDestination, afterCompletion),
             }
           : undefined,
     };
@@ -327,6 +338,7 @@ export function createAppleOnboardingHost(
       platform = reply.platform === "macos" ? "mac" : "ios";
       osMajorVersion = reply.osMajorVersion;
       visible = true;
+      try { deps.offer?.onEnterSetup?.(); } catch { /* Optional assignment cannot block setup. */ }
       step = 1;
       emit();
     },

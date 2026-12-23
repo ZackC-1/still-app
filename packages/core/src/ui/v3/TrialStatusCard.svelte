@@ -69,7 +69,13 @@
     {/if}
   {/if}
   {#if (offer.state === "subscribed" || reminder || model.twoRenewals) && model.onManage}
-    <button type="button" class="link" disabled={disabled} onclick={model.onManage}>Manage subscription</button>
+    {#if model.managementFailed}<p role="alert" class="caption">Subscription settings couldn’t be opened. Try again.</p>{/if}
+    {#if model.twoRenewals && model.onManageOther && "subscription" in offer && offer.subscription}
+      <button type="button" class="link" disabled={disabled} onclick={model.onManage}>{offer.subscription.store === "apple" ? "Manage Apple subscription" : "Manage web subscription"}</button>
+      <button type="button" class="link" disabled={disabled} onclick={model.onManageOther}>{offer.subscription.store === "apple" ? "Manage web subscription" : "Manage Apple subscription"}</button>
+    {:else}
+      <button type="button" class="link" disabled={disabled} onclick={model.onManage}>Manage subscription</button>
+    {/if}
   {/if}
   {#if !plans && model.onPlans && offer.state !== "owned_lifetime"}
     {#if ended && host === "browser" && !popup}

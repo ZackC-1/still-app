@@ -203,8 +203,11 @@
 </script>
 
 {#snippet proCard()}
-  <!-- Owned: no card (owner, 19 Oct); the sync card's Still Pro tag is the signal. -->
-  {#if pro && pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))}
+  {@const offer = pro?.plans?.offer}
+  {@const needsStatus = offer && (offer.state === "trial_active" || offer.state === "trial_ending" ||
+    offer.state === "trial_ended" || offer.state === "plan_ended" || offer.state === "subscribed" ||
+    (offer.state === "owned_lifetime" && offer.renewalReminder))}
+  {#if pro && (needsStatus || (pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))))}
     <!-- Checking and verify stay separate so the card shows the matching presentation;
       accessHeld covers only rights not known missing for any other reason. -->
     <div class="pro-slot" bind:this={proSection} style="display:contents;">
@@ -394,7 +397,9 @@
   <ConfirmationDialog
     open={confirming}
     title="Delete your account?"
-    body="This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device."
+    body={"This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device." +
+      (pro?.plans && ("subscription" in pro.plans.offer && pro.plans.offer.subscription?.store === "apple" || pro.plans.twoRenewals)
+        ? " Deleting your account won’t cancel your Apple subscription. Cancel it in your Apple settings." : "")}
     confirmLabel="Delete account"
     onConfirm={deleteConfirmation}
     onCancel={cancelDelete}

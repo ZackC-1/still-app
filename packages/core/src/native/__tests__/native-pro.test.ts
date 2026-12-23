@@ -307,3 +307,22 @@ describe("Apple plan catalog and receipt binding", () => {
     }
   });
 });
+
+describe("Apple subscription management after a lifetime upgrade", () => {
+  it("asks native to consume the authorization without supplying purchase or account data", async () => {
+    const { bridge, post } = host(async () => ({ ok: true }));
+    expect(await bridge.manageSubscriptionsAfterPurchase()).toBe(true);
+    expect(post).toHaveBeenCalledExactlyOnceWith({ kind: "manageSubscriptionsAfterPurchase" });
+  });
+
+  it("rejects denied, unrecognized and unavailable native replies without retrying", async () => {
+    for (const reply of [null, true, { ok: false }, { ok: "true" }, { ok: true, extra: "unknown" }]) {
+      const { bridge, post } = host(async () => reply);
+      expect(await bridge.manageSubscriptionsAfterPurchase()).toBe(false);
+      expect(post).toHaveBeenCalledOnce();
+    }
+    const unavailable = host(async () => { throw new Error("closed"); });
+    expect(await unavailable.bridge.manageSubscriptionsAfterPurchase()).toBe(false);
+    expect(unavailable.post).toHaveBeenCalledOnce();
+  });
+});

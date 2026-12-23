@@ -106,6 +106,11 @@
 //
 
 import WebKit
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 import os
 import StoreKit
 import StillKit
@@ -163,6 +168,8 @@ final class WebBridgeRouter {
   private let accessSessionVerifier: NativeAccessSessionVerifier?
   /// Native arrival-order fence; display state supplies lineage only, never authentication.
   private var accessAccountLineage = 0
+  // Only a successful lifetime purchase may continue directly to Apple renewal management.
+  private var lifetimeManagementPermit: (deadline: TimeInterval, account: String?)?
   private var trialPermit: AppleBackupTrialPermit?
   private var transactionListener: Task<Void, Never>?
   var onTransactionsChanged: (() -> Void)?
@@ -564,6 +571,44 @@ final class WebBridgeRouter {
         } catch { reply(nil, "still: Apple link eligibility requires verification") }
       }
 
+    case "proBuild":
+      guard frame.isTrusted, Set(dict.keys) == ["kind"], MonetizationConfig.paidTierEnabled else {
+        refuse(kind, "invalid app build request", reply); return
+      }
+      reply(Self.json(["surface": ProductPolicy.appSurface, "build": Self.marketingVersion]), nil)
+
+    case "manageSubscriptionsAfterPurchase":
+      guard MonetizationConfig.paidTierEnabled, frame.isTrusted, Set(dict.keys) == ["kind"],
+            let permit = lifetimeManagementPermit else {
+        refuse(kind, "no lifetime purchase to manage", reply); return
+      }
+      lifetimeManagementPermit = nil
+      guard permit.deadline >= ProcessInfo.processInfo.systemUptime,
+            permit.account == accountSyncStatus.peek()?.accountId,
+            SafariExtensionBridge.appIsActive, accessRevocations.ready else {
+        refuse(kind, "expired lifetime purchase handoff", reply); return
+      }
+      Task {
+        let opened = await SafariExtensionBridge.open(.manageSubscriptions)
+        if opened { await self.refreshReceiptStamp() }
+        reply(Self.json(["ok": opened]), nil)
+      }
+
+    case "manageWebSubscription":
+      guard frame.isTrusted, SafariExtensionBridge.appIsActive, MonetizationConfig.paidTierEnabled,
+            Set(dict.keys) == ["kind", "url"], let raw = dict["url"] as? String,
+            raw.range(of: #"\Ahttps://billing\.stripe\.com/p/session/[a-zA-Z0-9_-]{1,2048}\z"#,
+                      options: .regularExpression) != nil, let url = URL(string: raw) else {
+        refuse(kind, "invalid management request", reply); return
+      }
+      #if os(iOS)
+      UIApplication.shared.open(url, options: [:]) { opened in
+        reply(Self.json(["opened": opened]), nil)
+      }
+      #else
+      reply(Self.json(["opened": NSWorkspace.shared.open(url)]), nil)
+      #endif
+
     case "appleDeviceSubscription":
       guard frame.isTrusted, Set(dict.keys) == ["kind"] else {
         refuse(kind, "invalid Apple subscription request", reply); return
@@ -623,6 +668,8 @@ final class WebBridgeRouter {
       guard MonetizationConfig.paidTierEnabled else {
         reply(Self.json(ApplePurchaseActionResult(.unavailable).payload), nil); return
       }
+      if !join { lifetimeManagementPermit = nil }
+      let purchaseAccount = accountSyncStatus.peek()?.accountId
       Task {
         let result = await self.purchases.purchasePro(offer: offer, join: join, onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
         // An unsettled wait changed nothing on the device; the stamp follows the real outcome.
@@ -632,6 +679,10 @@ final class WebBridgeRouter {
         // have completed, and the page then verifies the device instead of waiting again.
         self.retryVerifiedRevocations()
         guard self.accessRevocations.ready else { self.refuse(kind, "Apple revocation commit requires verification", reply); return }
+        if result.outcome == .purchased, result.productId == ApplePurchaseCatalog.stillProV3.productID,
+           offer.kind == "lifetime", purchaseAccount == self.accountSyncStatus.peek()?.accountId {
+          self.lifetimeManagementPermit = (ProcessInfo.processInfo.systemUptime + 120, purchaseAccount)
+        }
         Self.bridgeLog.notice("bridge: purchasePro\(join ? " join" : "", privacy: .public) replied \(result.outcome.rawValue, privacy: .public), receipt \(result.receipt.rawValue, privacy: .public)")
         reply(Self.json(result.payload), nil)
       }

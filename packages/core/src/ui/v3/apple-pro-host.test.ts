@@ -2806,3 +2806,171 @@ describe("a held right is verified by the screen itself (ISS-0137)", () => {
     expect(pending.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("Apple trial and plan controls", () => {
+  const catalog = {
+    lifetime: offer,
+    monthly: { ...offer, kind: "monthly", price: "$0.99", productId: "still_pro_monthly", packageId: "$rc_monthly" },
+    yearly: { ...offer, kind: "yearly", price: "$5.99", productId: "still_pro_yearly", packageId: "$rc_annual" },
+  } as const;
+  const subscription = { store: "apple", term: "yearly", auto_renew: true,
+    expires_at: Date.now() + 86_400_000, billing_retry: false } as const;
+  const facts = { trial: "never", apple_backup_trial_enabled: false, subscription: null } as const;
+  const available = { ...access("locked"), offer: facts };
+  const lifetime = { ...access("purchased"), term: "lifetime" } as const;
+  const trial = { ...access("purchased"), term: "trial", endsAt: Date.now() + 86400000,
+    accountHoldsProFor: user.id, offer: { ...facts, trial: "running" } } as const;
+  const subscriber = { ...access("purchased"), term: "subscription", endsAt: subscription.expires_at,
+    offer: { ...facts, trial: "used", subscription } } as const;
+  async function setup(initial: BenefitAccessSnapshot = available) {
+    let current = initial;
+    const start = vi.fn(async (_holder: string) => {
+      current = trial;
+      return { status: "active" } as const;
+    });
+    const track = vi.fn(), exposed = vi.fn(async () => {}), manage = vi.fn(async () => true);
+    const h = await harness({
+      analytics: { track }, canSignIn: () => true,
+      readAccess: async () => current, refreshAccountAccess: async () => current,
+      verifyLocalPurchase: async () => current,
+      plans: { prepare: () => start, manage, assign: async () => ({ variant: "lifetime_first", exposed }) },
+    });
+    h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+    await h.host.refresh();
+    return { ...h, track, start, manage, exposed, setAccess(next: BenefitAccessSnapshot) { current = next; } };
+  }
+
+  it("measures a visible Settings card once and continues a signed-out trial once after the code", async () => {
+    const h = await setup();
+    h.host.settingsShown();
+    h.host.settingsShown();
+    expect(h.track.mock.calls).toEqual([["offer_shown", { placement: "settings", offer: "trial", where: "app" }]]);
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.deps.signIn).toHaveBeenCalledWith("trial");
+    expect(h.start).not.toHaveBeenCalled();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    h.host.trialVerified(user.id);
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+  it("drops the pending trial on dismissal and starts explicitly on a later signed-in tap", async () => {
+    const h = await setup();
+    h.host.setupTrial();
+    h.host.signInDismissed();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    await h.host.refresh();
+    expect(h.start).not.toHaveBeenCalled();
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.start).toHaveBeenCalledOnce();
+    h.host.stop();
+  });
+  it("measures the plans page separately from a card and exposes E2 after opening", async () => {
+    const h = await setup();
+    h.host.settings().pro?.plans?.onPlans?.();
+    await h.settle();
+    expect(h.host.props([]).plans?.variant).toBe("lifetime_first");
+    expect(h.track).toHaveBeenCalledWith("paywall_viewed", { where: "app", trigger: "upgrade_button" });
+    expect(h.exposed).toHaveBeenCalledOnce();
+    expect(h.track.mock.invocationCallOrder.at(-1)).toBeLessThan(h.exposed.mock.invocationCallOrder[0]!);
+    h.host.stop();
+  });
+  it("allows an upgrade from a trial and does not accept the old trial as a paid purchase", async () => {
+    const h = await setup(trial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ ...owned, productId: "still_pro_yearly" });
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledWith(catalog.yearly));
+    expect(h.host.props([]).purchase.confirmed).not.toBe(true);
+    expect(h.host.props([]).purchase.verificationRequired).toBe(true);
+    expect(h.track.mock.calls.some(([name]) => name === "purchase_completed")).toBe(false);
+    h.host.stop();
+  });
+  it("refuses a second subscription and opens Apple settings only after verified lifetime", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return owned;
+    });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.manage).toHaveBeenCalledWith("apple", user.id, "lifetime_purchase"));
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledExactlyOnceWith(offer);
+    expect(h.host.props([]).purchase.confirmed).toBe(true);
+    h.host.stop();
+  });
+  it.each([trial, subscriber])("checks the device for lifetime even with an existing $term", async initial => {
+    const h = await setup(initial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.restorePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return { ...owned, outcome: "restored" } as const;
+    });
+    h.host.props([]).native.onRestore?.();
+    await vi.waitFor(() => expect(h.host.props([]).restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).toHaveBeenCalledOnce();
+    expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+    h.host.close();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
+  it("does not put a failed lifetime upgrade into permanent verification for the old subscription", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.state).toBe("failed"));
+    expect(h.host.props([]).purchase.verificationRequired).toBeFalsy();
+    expect(h.host.props([]).plans?.offer.state).toBe("subscribed");
+    h.host.settings().pro?.onRetry?.();
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledTimes(1);
+    h.host.stop();
+  });
+  it("cancels an undispatched Buy when the customer closes during the price read", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onPlans?.();
+    let finish!: (result: typeof catalog) => void;
+    vi.mocked(h.deps.bridge.proOfferings!).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await h.settle();
+    h.host.close();
+    finish(catalog);
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    expect(h.host.props([]).purchase.state).toBe("idle");
+    h.host.stop();
+  });
+  it("continues a saved trial request after a relaunch without reusing a tap", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    const prepare = vi.spyOn(h.deps.plans!, "prepare");
+    h.host.trialVerified(user.id, true);
+    await h.settle();
+    expect(prepare).toHaveBeenCalledExactlyOnceWith("resumed");
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("never starts the store when the selected price changed after display", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.proOfferings!).mockResolvedValueOnce({ ...catalog, monthly: { ...catalog.monthly, price: "$1.09" } });
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.notCharged).toBe(true));
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+});

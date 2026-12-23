@@ -656,3 +656,77 @@ describe("AppleProBuyButton without a price (#613 A2)", () => {
     expect(source).not.toMatch(/[$€£¥]\s?\d|\d[.,]\d\d/);
   });
 });
+
+describe("Apple plan access on the purchase screen", () => {
+  const endsAt = Date.UTC(2031, 3, 12);
+  const trial = {
+    state: "trial_active", daysLeft: 11, endsAt, statusLine: "11 days left, ends 12 Apr",
+  } as const;
+  const subscription = {
+    state: "subscribed", endsAt,
+    subscription: {
+      store: "apple", term: "yearly", expires_at: endsAt, auto_renew: true, billing_retry: false,
+    },
+  } as const;
+  const prices = { monthly: "0,99 €", yearly: "5,99 €", lifetime: "9,99 €" };
+
+  it.each([trial, { ...trial, state: "trial_ending" as const, daysLeft: 2, statusLine: "2 days left, ends 12 Apr" }, subscription])(
+    "allows Restore purchase while $state is verified without starting an upgrade",
+    async offer => {
+      const onRestore = vi.fn(), onBuy = vi.fn(), onBuyPlan = vi.fn();
+      const props = apple({
+        native: { verified: true, onBuy, onRestore },
+        access: { state: "purchased", verified: true },
+        plans: { offer, prices, onBuyPlan },
+      });
+      const view = render(PurchaseView, { props });
+      expect(screen.getByText(offer.state === "subscribed" ? "Yearly plan" : offer.statusLine)).toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "Restore purchase" }));
+      expect(onRestore).toHaveBeenCalledOnce();
+      expect(onBuyPlan).not.toHaveBeenCalled();
+      expect(onBuy).not.toHaveBeenCalled();
+      await view.rerender({ ...props, restore: { state: "checking", verified: true } });
+      expect(screen.queryByRole("button", { name: "Restore purchase" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Get lifetime|Switch to lifetime/ })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["trial_ended", "Your free trial has ended."],
+    ["plan_ended", "Your plan has ended."],
+  ] as const)("shows the plan picker for %s despite held access", async (state, message) => {
+    const onBuyPlan = vi.fn(), onTrial = vi.fn();
+    const props = apple({
+      access: { state: "verify", verified: true },
+      plans: { offer: { state, endsAt: 1 }, prices, onBuyPlan, onTrial },
+    });
+    render(PurchaseView, { props });
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.getAllByRole("radio")).toHaveLength(3);
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    await fireEvent.click(screen.getByRole("radio", { name: /Yearly/ }));
+    expect(onBuyPlan).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: /Subscribe · 5,99 € a year/ }));
+    expect(onBuyPlan).toHaveBeenCalledExactlyOnceWith("yearly");
+    expect(props.native.onBuy).not.toHaveBeenCalled();
+    expect(onTrial).not.toHaveBeenCalled();
+  });
+
+  it("retains the verified trial and its original end after a failed upgrade", async () => {
+    const onBuyPlan = vi.fn();
+    const props = apple({
+      access: { state: "purchased", verified: true },
+      plans: { offer: trial, prices, onBuyPlan },
+    });
+    const view = render(PurchaseView, { props });
+    await fireEvent.click(screen.getByRole("button", { name: /Get lifetime · 9,99 €/ }));
+    await view.rerender({ ...props, purchase: { state: "pending" } });
+    expect(screen.queryByRole("button", { name: "Restore purchase" })).toBeNull();
+    await view.rerender({ ...props, purchase: { state: "failed", notCharged: true } });
+    expect(screen.getByText("Still Pro couldn’t be bought right now.")).toBeTruthy();
+    expect(screen.getByText(trial.statusLine)).toBeTruthy();
+    expect(screen.queryByText("You have Still Pro for life.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore purchase" })).toBeTruthy();
+    expect(onBuyPlan).toHaveBeenCalledExactlyOnceWith("lifetime");
+  });
+});

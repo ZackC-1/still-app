@@ -41,6 +41,7 @@ function setup(
     /** A build without per-device subjects at all. */
     noSubjects?: boolean;
     holdAccount?: boolean;
+    production?: boolean;
     fetch?: typeof globalThis.fetch;
     /** The native context read waits for this (a first launch can wait up to 5 s for iCloud). */
     gate?: Promise<void>;
@@ -70,6 +71,7 @@ function setup(
   let n = 0;
   const app = createAppAnalytics({
     ...TEST_PRIVACY,
+    ...(over.production ? { envelope: undefined } : {}),
     ...(over.permission ? { permission: over.permission } : {}),
     bridge,
     config: { key: "phc_test", host: "https://us.i.posthog.com" },
@@ -810,4 +812,52 @@ describe("Apple app server identification recovery", () => {
       }
     },
   );
+});
+
+describe("Apple trial observation", () => {
+  const grant = { started: true, access: { schema: 2, environment: "production", status: "verified",
+    offer: { trial: "running", subscription: null } } };
+  it("attributes one verified start to the intended sign-in and ignores a replay", async () => {
+    const { app, events } = setup({}, { production: true });
+    await app.start();
+    const bind = await app.observeTrial!(true);
+    expect(bind).toBeTypeOf("function");
+    await app.identifyAccount(U1);
+    app.ui.identify?.(U1);
+    const measurement = await bind!(U1);
+    expect(measurement).not.toBeNull();
+    for (const started of [true, true, false]) {
+      await measurement!.client.trackTrialStarted({ ...grant, started }, "app", measurement!.observation);
+    }
+    const trials = events().filter(row => row.event === "trial_started");
+    expect(trials).toHaveLength(1);
+    expect(trials[0]?.properties.distinct_id).toBe(testSubjectFor(U1));
+    expect(JSON.stringify(trials)).not.toContain(U1);
+  });
+  it.each(["sign-out", "another account", "opt-out", "permission replaced"])("rejects a tap across %s", async change => {
+    let permission = TEST_PERMISSION;
+    const { app } = setup({}, { production: true, permission: async () => permission });
+    await app.start();
+    const bind = await app.observeTrial!(true);
+    expect(bind).toBeTypeOf("function");
+    if (change === "another account") await app.identifyAccount("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    if (change === "sign-out") { await app.identifyAccount(U1); await app.accountAbsent(); }
+    if (change === "opt-out") { app.adoptCommittedConsent(false); app.adoptCommittedConsent(true); }
+    if (change === "permission replaced") permission = { ...TEST_PERMISSION, generation: TEST_PERMISSION.generation + 1 };
+    await app.identifyAccount(U1);
+    expect(await bind!(U1)).toBeNull();
+  });
+  it("keeps a signed-in tap with its original account and drops prior observations on logout", async () => {
+    const { app, events } = setup({}, { production: true });
+    await app.start();
+    await app.identifyAccount(U1);
+    const bind = await app.observeTrial!(false);
+    const measurement = await bind!(U1);
+    expect(measurement).not.toBeNull();
+    await app.accountAbsent();
+    await app.identifyAccount(U1);
+    expect(await bind!(U1)).toBeNull();
+    await measurement!.client.trackTrialStarted(grant, "app", measurement!.observation);
+    expect(events().some(row => row.event === "trial_started")).toBe(false);
+  });
 });

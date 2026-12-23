@@ -1,9 +1,14 @@
 import type { ApplePurchaseAnalytics } from "../../analytics/apple-purchase-analytics.js";
-import type { BenefitAccessSnapshot } from "@still/shared-types";
+import type { TrialOutcome } from "../../entitlement/start-trial.js";
+import type { AppAnalytics } from "../../analytics/apple-app.js";
+import { trialAvailable, type PlanPresentation, type PlanTerm } from "./offer-presentation.js";
+import type { OfferState } from "./offer-state.js";
+import type { AccountOfferFacts, BenefitAccessSnapshot } from "@still/shared-types";
 import type {
   NativeBridge,
   NativeAppRoute,
   NativeLifetimeOffering,
+  NativePlanCatalog,
   NativeProResult,
 } from "../../native/bridge.js";
 import type {
@@ -12,7 +17,7 @@ import type {
 } from "../../sync/apple-session.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { PurchaseViewProps } from "./purchase-presentation.js";
-import { appleProOwnership, proAccessVerdict } from "./pro-access-verdict.js";
+import { appleProOwnership, proAccessVerdict, proOfferState } from "./pro-access-verdict.js";
 import { STRINGS } from "../strings.js";
 import type { AnalyticsEventProps } from "../../analytics/events.js";
 import { proInterestFeature } from "../pro-interest-analytics.js";
@@ -24,7 +29,15 @@ export interface AppleProAccount {
   revision: number;
   confirmed: boolean;
 }
+export interface ApplePlanActions {
+  prepare(mode?: "signed-in" | "signed-out" | "resumed"): (accountId: string) => Promise<TrialOutcome>;
+  manage(store: "web" | "apple", account: string | null, reason?: "manage" | "lifetime_purchase" | "multiple_subscriptions"): Promise<boolean>;
+  assign(): ReturnType<NonNullable<AppAnalytics["assignedVariant"]>>;
+  dismissal?: { dismiss(end: number): void; dismissed(end: number): boolean };
+}
+
 export interface AppleProHostDeps {
+  plans?: ApplePlanActions;
   /** Consent and device identity remain owned by the existing app analytics client. */
   analytics?: Pick<UiAnalytics, "track">;
   purchaseAnalytics?: Pick<ApplePurchaseAnalytics, "begin">;
@@ -36,7 +49,7 @@ export interface AppleProHostDeps {
     | "restorePro"
     | "pendingAppRoute"
     | "acknowledgeAppRoute"
-  >;
+  > & Partial<Pick<NativeBridge, "proOfferings" | "appleDeviceSubscription">>;
   readAccess(): Promise<BenefitAccessSnapshot>;
   /** Verifies and atomically installs signed local rights, then returns the current accepted
    * authority snapshot. A generic access read cannot fulfill this port. */
@@ -60,7 +73,7 @@ export interface AppleProHostDeps {
     intent: ApplePurchaseLinkIntent,
   ): Promise<ApplePurchaseLinkResult>;
   /** Open the sign-in sheet; `purpose` gives it the words for what asked (ISS-0123). */
-  signIn(purpose?: "purchase" | "link" | "restore"): void;
+  signIn(purpose?: "purchase" | "link" | "restore" | "trial"): void;
   /** ISS-0137: the launch's own device purchase verification (main.ts starts it before the screen
    * exists). When access reads "verify again", the host waits for it before verifying the device
    * itself, so a launch never asks the server twice for the same right. Absent, or rejected, the
@@ -147,6 +160,21 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let opening = false;
   let measuredOffer: AnalyticsEventProps<"paywall_dismissed"> | undefined;
   let offer: NativeLifetimeOffering | null = null;
+  let catalog: NativePlanCatalog | null = null;
+  let selected: PlanTerm = "lifetime";
+  let deviceSubscription: AccountOfferFacts["subscription"] = null;
+  let trial: "busy" | "failed" | "idle" = "idle";
+  let trialRequest: ReturnType<ApplePlanActions["prepare"]> | undefined;
+  let trialAttempt = 0;
+  let trialUsed = false;
+  let assignmentEpoch = 0;
+  let emphasisRequested = false;
+  let refreshAfterTransaction = false;
+  let variant: PlanPresentation["variant"] = "control";
+  let managing = false;
+  let managementFailed = false;
+  const settingsImpressions = new Set<string>();
+  let freshFacts: AccountOfferFacts | undefined;
   let access: BenefitAccessSnapshot | null = null;
   let purchase: PurchaseViewProps["purchase"] = { state: "idle" };
   let restore: AppleSettingsProps["restore"];
@@ -196,12 +224,25 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     else track("purchase_failed", { ...attempt, reason: outcome.failed });
   };
   function closeOffer() {
+    // A dismissed purchase must not start a sheet. Once dispatched, keep listening
+    // for the original transaction so a late receipt can still be recovered.
+    if (deps.plans && preflightGeneration === epoch && purchase.state === "pending" && !pendingKind) {
+      epoch++;
+      preflightGeneration = signInContinuation = undefined;
+      busy = false;
+      purchase = { state: "idle" };
+    }
+    emphasisRequested = false;
+    if (deps.plans && restore?.state === "restored") restore = undefined;
+    if (deps.plans && !busy && !pendingKind && purchase.state === "success") purchase = { state: "idle" };
     if (measuredOffer) {
       const dismissed = measuredOffer;
       measuredOffer = undefined;
       track("paywall_dismissed", dismissed);
     }
     opening = false;
+    assignmentEpoch++;
+    variant = "control";
     purchaseSignIn = false;
     changed();
   }
@@ -228,6 +269,142 @@ export function createAppleProHost(deps: AppleProHostDeps) {
    * verification, which the server refuses for that product. */
   const signInToRestore = () =>
     historical && owner() === "none" && signedOut() && Boolean(deps.canSignIn?.());
+  function currentOffer(): OfferState {
+    if (!access) return { state: "unknown" };
+    const holder = signedOut() ? null : deps.account()?.confirmed ? deps.account()?.id : undefined;
+    const state = proOfferState(access, holder, Date.now(), freshFacts ?? access.offer);
+    if (state.state === "owned_lifetime" && deviceSubscription?.auto_renew)
+      return { ...state, renewalReminder: true, subscription: deviceSubscription };
+    if (state.state === "subscribed" && deviceSubscription && !state.subscription)
+      return { ...state, endsAt: deviceSubscription.expires_at, subscription: deviceSubscription };
+    if (trialUsed && trialAvailable(state)) return { state: "plans_only", reason: "used" };
+    return state;
+  }
+
+  function permitsPurchase(term: PlanTerm) {
+    if (!deps.plans) return owner() === "none";
+    const state = currentOffer().state;
+    if (state === "unknown" || state === "owned_lifetime" || signInToRestore()) return false;
+    if (state === "subscribed") return term === "lifetime";
+    if (state === "trial_active" || state === "trial_ending") return true;
+    return owner() === "none" || state === "trial_ended" || state === "plan_ended";
+  }
+
+  function confirmsPurchase(snapshot: BenefitAccessSnapshot, kind: "restore" | "buy") {
+    if (appleProOwnership(proAccessVerdict(snapshot)) !== "owned") return false;
+    if (!deps.plans) return true;
+    if (snapshot.term === "trial") return false;
+    return kind === "restore" || (selected === "lifetime" ? snapshot.term === "lifetime" : snapshot.term === "subscription");
+  }
+
+  async function readOffers() {
+    if (!deps.plans) return { lifetime: await deps.bridge.proOffering(), catalog: null };
+    const products = await deps.bridge.proOfferings?.() ?? null;
+    return { lifetime: products?.lifetime ?? null, catalog: products };
+  }
+
+  function measurePlans(trigger: "setup_card" | "upgrade_button" | "trial_ending" | "trial_ended" = "upgrade_button") {
+    if (opening || stopped) return;
+    track("paywall_viewed", { trigger, where: "app" });
+    if (trigger === "upgrade_button") measuredOffer = { trigger, where: "app" };
+    opening = true;
+    changed();
+    assignEmphasis();
+  }
+
+  function assignEmphasis() {
+    if (emphasisRequested || !deps.plans || !opening || !catalog || signInToRestore() ||
+        pendingKind || busy || !trialAvailable(currentOffer())) return;
+    emphasisRequested = true;
+    const visit = ++assignmentEpoch;
+    void deps.plans.assign().then(assignment => {
+      if (stopped || visit !== assignmentEpoch || !opening || !catalog || !trialAvailable(currentOffer())) return;
+      variant = assignment.variant === "lifetime_first" ? "lifetime_first" : "control";
+      changed();
+      return assignment.exposed();
+    }).catch(() => {});
+  }
+
+  async function startTrial(holder: string) {
+    const request = trialRequest;
+    if (!request || stopped || trial === "busy" || busy || pendingKind || !deps.plans) return;
+    trialRequest = undefined;
+    const attempt = ++trialAttempt;
+    trial = "busy";
+    changed();
+    const result = await request(holder).catch(() => ({ status: "failed", reason: "not_available" } as const));
+    if (stopped || trialAttempt !== attempt) return;
+    trial = "idle";
+    if (result.status === "failed") {
+      if (result.reason === "already_used") trialUsed = true;
+      else if (result.reason !== "not_eligible") trial = "failed";
+    }
+    await refresh();
+    changed();
+  }
+
+  function tryFree(placement: "setup" | "settings" | "locked_control" = "settings") {
+    if (!deps.plans || stopped || trialRequest || busy || trial === "busy" || pendingKind ||
+        signInToRestore() || !trialAvailable(currentOffer())) return;
+    track("offer_tapped", { placement, action: "start_trial", where: "app" });
+    trialRequest = deps.plans.prepare(signedOut() ? "signed-out" : "signed-in");
+    const account = deps.account();
+    if (account?.confirmed) void startTrial(account.id);
+    else if (signedOut() && deps.canSignIn?.()) deps.signIn("trial");
+    else trialRequest = undefined;
+  }
+
+  async function manage(store: "apple" | "web", reason: "manage" | "lifetime_purchase" | "multiple_subscriptions") {
+    if (!deps.plans || stopped || managing) return;
+    managing = true;
+    managementFailed = false;
+    try {
+      if (await deps.plans.manage(store, deps.account()?.id ?? null, reason)) {
+        track("manage_subscriptions_opened", { where: "app", reason });
+        if (store === "apple") {
+          if (busy) refreshAfterTransaction = true;
+          else await refresh();
+        }
+      } else managementFailed = true;
+    } catch { managementFailed = true; }
+    finally { managing = false; changed(); }
+  }
+
+  function presentation(): PlanPresentation | undefined {
+    if (!deps.plans) return;
+    const state = currentOffer();
+    const subscription = "subscription" in state ? state.subscription : null;
+    const dual = deviceSubscription?.auto_renew === true && freshFacts?.subscription?.store === "web" &&
+      freshFacts.subscription.auto_renew;
+    const placement = state.state === "trial_ending" || state.state === "trial_ended" ? state.state : "settings";
+    return {
+      offer: state, trial, variant, twoRenewals: dual, managementFailed,
+      ...(catalog ? { prices: { monthly: catalog.monthly.price, yearly: catalog.yearly.price, lifetime: catalog.lifetime.price } } : {}),
+      onTrial: () => tryFree(),
+      onPlans: () => {
+        track("offer_tapped", { placement, action: "see_plans", where: "app" });
+        measurePlans(placement === "settings" ? "upgrade_button" : placement);
+      },
+      onSelect: term => track("plan_selected", { term, where: "app" }),
+      onBuyPlan: term => {
+        if (stopped || busy || trial === "busy" || pendingKind || !catalog || !permitsPurchase(term)) return;
+        selected = term;
+        if (term === "lifetime") track("offer_tapped", { placement, action: "get_lifetime", where: "app" });
+        buy();
+      },
+      ...(subscription ? { onManage: () => void manage(subscription.store, dual ? "multiple_subscriptions" : "manage") } : {}),
+      ...(dual ? { onManageOther: () => void manage(subscription?.store === "apple" ? "web" : "apple", "multiple_subscriptions") } : {}),
+      ...(state.state === "trial_ending" ? {
+        endingDismissed: deps.plans.dismissal?.dismissed(state.endsAt) ?? false,
+        onDismissEnding: () => {
+          deps.plans?.dismissal?.dismiss(state.endsAt);
+          track("offer_tapped", { placement: "trial_ending", action: "not_now", where: "app" });
+          changed();
+        },
+      } : {}),
+    };
+  }
+
   function openRestoreSignIn() {
     if (stopped) return;
     purchaseSignIn = false;
@@ -418,19 +595,23 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let lastHeldVerification = -Infinity;
   /** `explicitVerify`: Verify purchase was tapped for a purchase awaiting verification. */
   async function refresh(explicitVerify = false) {
-    if (stopped || busy) return;
+    if (stopped || busy || trial === "busy") return;
     const generation = ++epoch;
     const observed = accessEpoch;
-    const [rights, offering, held] = await Promise.allSettled([
+    const [rights, offering, held, subscription] = await Promise.allSettled([
       pendingKind ? deps.verifyLocalPurchase() :
         deps.account()?.confirmed && deps.refreshAccountAccess ? deps.refreshAccountAccess() : deps.readAccess(),
-      deps.bridge.proOffering(),
+      readOffers(),
       deps.readHistoricalPurchase ? deps.readHistoricalPurchase() : Promise.resolve(false),
+      deps.plans ? deps.bridge.appleDeviceSubscription?.() : null,
     ]);
     if (stopped || generation !== epoch) return;
     if (observed === accessEpoch)
       access = rights.status === "fulfilled" ? rights.value : access;
-    offer = offering.status === "fulfilled" ? offering.value : null;
+    offer = offering.status === "fulfilled" ? offering.value.lifetime : null;
+    catalog = offering.status === "fulfilled" ? offering.value.catalog : null;
+    deviceSubscription = subscription.status === "fulfilled" ? subscription.value ?? null : null;
+    freshFacts = rights.status === "fulfilled" ? rights.value.offer : undefined;
     historical = held.status === "fulfilled" && held.value === true;
     // Successful signed installation alone cannot publish an older result over newer access.
     // The existing authority returns its accepted snapshot, including its own publication.
@@ -438,7 +619,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       pendingKind &&
       rights.status === "fulfilled" &&
       access === rights.value &&
-      appleProOwnership(proAccessVerdict(rights.value)) === "owned"
+      confirmsPurchase(rights.value, pendingKind)
     ) {
       purchase =
         pendingKind === "buy"
@@ -465,6 +646,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       void verifyHeldRight();
     }
     await refreshLinkEligibility();
+    if (!stopped && generation === epoch) assignEmphasis();
     changed();
   }
   /** ISS-0137: access reads "Still Pro needs to be verified again" (a purchase on this device
@@ -569,11 +751,13 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         : await deps.readAccess();
       if (stopped || generation !== epoch) return;
       if (observed === accessEpoch) access = read;
-      if (kind === "buy" && owner() !== "none") {
+      if (deps.plans) freshFacts = read.offer;
+      if (kind === "buy" && !permitsPurchase(selected)) {
         purchase = { state: "idle" };
         return;
       }
-      if (kind === "restore" && accountCheck && !accountUnknown && owner() === "owned") {
+      if (kind === "restore" && accountCheck && !accountUnknown && owner() === "owned" &&
+          (!deps.plans || (access === read && confirmsPurchase(read, "restore") && read.term !== "subscription"))) {
         restore = { state: "restored" };
         purchase = { state: "idle" };
         return;
@@ -582,20 +766,25 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       // Both checks follow the person's Buy action and the ownership read. The callback only
       // observes a native result if the fresh offering and the account still agree at dispatch.
       const preparation = kind === "buy" && deps.purchaseAnalytics ? preparePurchaseAnalytics(deps.purchaseAnalytics) : null;
-      const fresh = kind === "buy" ? await deps.bridge.proOffering() : null;
+      const latest = kind === "buy" ? await readOffers() : null;
+      const fresh = latest?.catalog?.[selected] ?? (selected === "lifetime" ? latest?.lifetime : null);
+      const displayed = catalog?.[selected] ?? (selected === "lifetime" ? offer : null);
+      const stopAppleRenewal = selected === "lifetime" && (deviceSubscription?.auto_renew ||
+        (freshFacts?.subscription?.store === "apple" && freshFacts.subscription.auto_renew));
       if (stopped || generation !== epoch) return;
       if (
         kind === "buy" &&
-        (acquisition !== accessEpoch || owner() !== "none")
+        (acquisition !== accessEpoch || !permitsPurchase(selected))
       ) {
         purchase = { state: "idle" };
         return;
       }
       if (
         kind === "buy" &&
-        (!fresh || !offer || JSON.stringify(fresh) !== JSON.stringify(offer))
+        (!fresh || !displayed || JSON.stringify(fresh) !== JSON.stringify(displayed))
       ) {
-        offer = fresh;
+        offer = latest?.lifetime ?? null;
+        catalog = latest?.catalog ?? null;
         // Nothing was dispatched: this Buy never reached the App Store.
         purchase = { state: "failed", notCharged: true };
         return;
@@ -603,7 +792,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       const purchaseObserved = preparation ? await preparation : null;
       // Analytics preparation is another asynchronous pre-charge boundary.
       if (stopped || generation !== epoch) return;
-      if (kind === "buy" && (acquisition !== accessEpoch || owner() !== "none")) {
+      if (kind === "buy" && (acquisition !== accessEpoch || !permitsPurchase(selected))) {
         purchase = { state: "idle" };
         return;
       }
@@ -648,7 +837,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         if (stopped) return;
         if (verified) {
           if (verifying === accessEpoch) access = verified;
-          if (owner() === "owned") {
+          if (access === verified && confirmsPurchase(verified, kind)) {
             // The signed right is installed natively: owned now is the purchase for the page.
             // The store did not report it as this attempt's purchase (a conclusive rescue is
             // already `purchased` natively), so for the funnel it is a generic accepted right:
@@ -659,11 +848,14 @@ export function createAppleProHost(deps: AppleProHostDeps) {
             restore = undefined;
             return;
           }
-          pendingKind = kind;
-          outcome = "pending";
-          purchase = { state: "pending" };
-          restore = undefined;
-          return;
+          // A current, different right is not evidence of an unfinished upgrade.
+          if (!deps.plans || access !== verified || appleProOwnership(proAccessVerdict(verified)) !== "owned") {
+            pendingKind = kind;
+            outcome = "pending";
+            purchase = { state: "pending" };
+            restore = undefined;
+            return;
+          }
         }
         outcome = { failed: "store_error" };
         purchase = { state: "failed" };
@@ -686,12 +878,15 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         const verified = await deps.verifyLocalPurchase();
         if (stopped) return;
         if (verifying === accessEpoch) access = verified;
-        if (access === verified && appleProOwnership(proAccessVerdict(verified)) === "owned") {
+        if (access === verified && confirmsPurchase(verified, kind)) {
           // This also accepts isolated App Review rights: canonical production purchase
           // attribution (purchase_recorded) is the server's own event over the native
           // new-purchase evidence, never this.
           pendingKind = undefined;
-          if (answer === "purchased") outcome = "completed";
+          if (answer === "purchased") {
+            outcome = "completed";
+            if (stopAppleRenewal && generation === epoch) void manage("apple", "lifetime_purchase");
+          }
           else if (answer === "pending") outcome = "pending";
           // A replaced account (a sign-out or another account meanwhile) links nothing.
           linkTo = generation === epoch ? buyer : null;
@@ -844,6 +1039,10 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         if (linkTo) void linkPurchased(linkTo);
         else void refreshLinkEligibility();
         changed();
+        if (refreshAfterTransaction) {
+          refreshAfterTransaction = false;
+          void refresh();
+        }
       }
     }
   }
@@ -1087,7 +1286,31 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   return {
     refresh,
     observeAccess,
+    trialVerified(holder: string, resumed = false) {
+      if (resumed && !trialRequest && !stopped && trial !== "busy")
+        trialRequest = deps.plans?.prepare("resumed");
+      void startTrial(holder);
+    },
+    setupTrial() { tryFree("setup"); },
+    settingsShown() {
+      if (!deps.plans || stopped || opening || busy || signInToRestore()) return;
+      const state = currentOffer();
+      if (state.state === "unknown" || state.state === "owned_lifetime") return;
+      const placement = state.state === "trial_ending" || state.state === "trial_ended" ? state.state : "settings";
+      const type = trialAvailable(state) ? "trial" : state.state === "subscribed" ? "lifetime" : "plans";
+      const key = placement + "/" + type;
+      if (settingsImpressions.has(key)) return;
+      settingsImpressions.add(key);
+      track("offer_shown", { placement, offer: type, where: "app" });
+    },
+    async transactionsChanged() {
+      if (stopped) return;
+      if (busy) { refreshAfterTransaction = true; return; }
+      await deps.verifyLocalPurchase().catch(() => {});
+      if (!stopped && !busy) await refresh();
+    },
     show() {
+      if (deps.plans) { measurePlans("setup_card"); void refresh(); return; }
       opening = true;
       changed();
       void refresh();
@@ -1101,6 +1324,17 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       const replaced = accountKey(deps.account()) !== seenAccount;
       seenAccount = accountKey(deps.account());
       if (replaced) {
+        freshFacts = undefined;
+        trialUsed = false;
+        settingsImpressions.clear();
+        assignmentEpoch++;
+        emphasisRequested = false;
+        variant = "control";
+        if (signedOut()) {
+          ++trialAttempt;
+          trial = "idle";
+          trialRequest = undefined;
+        }
         // Dismissal must not be attributed to a replacement account that never saw this opening.
         measuredOffer = undefined;
         // Cancel only checks that have not reached native purchase/Restore. A dispatched
@@ -1185,8 +1419,8 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       const route = pending ?? (await deps.bridge.pendingAppRoute());
       // still://sync belongs to the sync route (apple-sync-route); leave it pending for it.
       if (stopped || !route || route.route !== "pro") return;
-      opening = true;
-      changed();
+      if (deps.plans) measurePlans();
+      else { opening = true; changed(); }
       // Acknowledge only after the current host accepted the represented destination.
       await deps.bridge.acknowledgeAppRoute(route.revision);
       await refresh();
@@ -1198,6 +1432,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       return {
         host: "apple",
         controls,
+        plans: presentation(),
         access: { state: ownership, verified: access !== null },
         channel: offer && deps.bridge.available ? "ready" : "unavailable",
         ...(offer ? { offer: { price: offer.price, verified: true } } : {}),
@@ -1230,6 +1465,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       return {
         pro: {
           ownership: owner(),
+          plans: presentation(),
           channel: offer && deps.bridge.available ? "ready" : "unavailable",
           ...(offer
             ? {
@@ -1254,9 +1490,17 @@ export function createAppleProHost(deps: AppleProHostDeps) {
             }
             opening = true;
             changed();
+            assignEmphasis();
           },
           onRestore: () => void transact("restore"),
-          onRetry: () => (pendingKind ? void refresh(true) : void transact("buy")),
+          onRetry: () => {
+            if (pendingKind) void refresh(true);
+            else if (deps.plans) {
+              purchase = { state: "idle" };
+              measurePlans();
+              void refresh();
+            } else void transact("buy");
+          },
         },
         restore,
         link,
@@ -1266,6 +1510,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     /** The sign-in sheet was closed without signing in: nothing is bought, and a link request
      * that opened it is dropped (a later sign-in offers the link card, not the confirmation). */
     signInDismissed() {
+      trialRequest = undefined;
       let dropped = false;
       if (purchaseSignIn) {
         purchaseSignIn = false;

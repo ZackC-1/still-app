@@ -36,11 +36,6 @@
     type UiController,
   } from "@still/core/ui";
   import type { NativeBridge } from "@still/core/native";
-  import {
-    appleRatingHold,
-    reportRatingHold,
-  } from "@still/core/invitations/rating-hold";
-
   interface Props {
     controller: UiController;
     /** Committed binding, access and recovery over the entry's one cache; stopped on unmount. */
@@ -52,8 +47,11 @@
     restoreBridge?: AppleRestoreBridge;
     /** Opens the setup card's fixed destination from a tap; absent, its button stays disabled. */
     openDestination?: AppleSetupOpener;
+    setupAction?: "trial" | "plans";
+    consumeRestoredTrial?: () => boolean;
     proServices?: Pick<
       AppleProHostDeps,
+      | "plans"
       | "analytics"
       | "bridge"
       | "refreshAccountAccess"
@@ -81,6 +79,8 @@
     onCommittedToggle,
     proInterest,
     proServices,
+    setupAction,
+    consumeRestoredTrial,
     appRoutes,
     accountSettled,
   }: Props = $props();
@@ -99,8 +99,9 @@
           readAccess: () => authority.entitlement.refreshAccess(),
           ...(proServices.refreshAccountAccess ? {
             refreshAccountAccess: async () => {
-              await proServices.refreshAccountAccess!();
-              return readCommittedAccess();
+              const account = await proServices.refreshAccountAccess!();
+              const committed = await readCommittedAccess();
+              return account.offer ? { ...committed, offer: account.offer } : committed;
             },
           } : {}),
           verifyLocalPurchase: async () => {
@@ -133,6 +134,25 @@
         })
       : undefined,
   );
+  $effect(() => {
+    if (!proHost) return;
+    c.onTrialVerified = holder => proHost.trialVerified(holder, consumeRestoredTrial?.() === true);
+    return () => { c.onTrialVerified = undefined; };
+  });
+  let initialActionHandled = false;
+  $effect(() => {
+    if (!proHost || !proState?.pro?.plans || purchaseOpen || c.signInOpen) return;
+    const state = proState.pro.plans.offer.state;
+    if (state === "unknown") return;
+    if (!initialActionHandled && setupAction) {
+      initialActionHandled = true;
+      if (setupAction === "trial" && (state === "trial_available_signed_out" || state === "trial_available")) {
+        untrack(() => proHost.setupTrial());
+      } else untrack(() => proHost.show());
+      return;
+    }
+    untrack(() => proHost.settingsShown());
+  });
   $effect(() => {
     if (!proHost) return;
     const entitlement = authority.entitlement;
@@ -178,7 +198,10 @@
   });
   // Closed without signing in (Cancel, the scrim, Escape or any other close): nothing is bought.
   $effect(() => {
-    if (!c.signInOpen && c.userId === null) untrack(() => proHost?.signInDismissed());
+    if (!c.signInOpen && c.userId === null) untrack(() => {
+      consumeRestoredTrial?.();
+      proHost?.signInDismissed();
+    });
   });
   function buyWithoutAccount() {
     proHost?.buyWithoutAccount();
@@ -207,6 +230,8 @@
     const refresh = () => {
       if (document.visibilityState === "visible") void proHost.refresh();
     };
+    const transactionsChanged = () => void proHost.transactionsChanged().catch(() => {});
+    window.addEventListener("still:apple-transactions-changed", transactionsChanged);
     window.addEventListener("still:route", route);
     window.addEventListener("still:accountAccess", accountAccess);
     window.addEventListener("online", refresh);
@@ -214,6 +239,7 @@
     route();
     void untrack(() => proHost.refresh());
     return () => {
+      window.removeEventListener("still:apple-transactions-changed", transactionsChanged);
       window.removeEventListener("still:route", route);
       window.removeEventListener("still:accountAccess", accountAccess);
       window.removeEventListener("online", refresh);
@@ -342,38 +368,6 @@
       live = false;
     };
   });
-  // Tell the app what this screen is in the middle of, so Apple's rating sheet waits (U13-P3).
-  // One closed word per change; the app holds until the first report arrives.
-  let ratingHold = $derived(
-    appleRatingHold({
-      authFlow: c.authFlow,
-      signInOpen: c.signInOpen,
-      usageNoticeVisible: c.usageNoticeVisible,
-      deleteFlow: c.deleteFlow,
-      purchaseFlow:
-        proState?.pro?.state === "pending" ? "purchasing" : c.purchaseFlow,
-      checkoutFlow: c.checkoutFlow,
-      // ISS-0104: the "linked to another account" card states a fact and asks nothing, like
-      // the linked status; neither holds the rating prompt.
-      paywallOpen:
-        purchaseOpen ||
-        (proState?.link !== undefined &&
-          proState.link.state !== "linked" &&
-          proState.link.state !== "elsewhere") ||
-        c.paywallOpen,
-      successScreen:
-        purchaseOpen && proState?.pro?.state === "success"
-          ? "synced"
-          : c.successScreen,
-      signedIn: c.userId !== null,
-      cloudReachable: c.cloudReachable,
-      restoreShown: restore !== undefined,
-      settingsHeld:
-        !(view.settings && view.state && view.commands) ||
-        view.settingsUnavailable,
-    }),
-  );
-  $effect(() => reportRatingHold(ratingHold));
   let settingsScreen: HTMLDivElement | undefined = $state();
   let purchaseScreen: HTMLDivElement | undefined = $state();
   let purchaseReturnFocus: HTMLElement | undefined;

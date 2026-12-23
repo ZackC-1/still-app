@@ -83,14 +83,17 @@
   );
   let showPlans = $derived(
     props.plans && props.plans.offer.state !== "unknown" && props.access.verified &&
-      (props.access.state === "none" || owned) &&
+      (props.access.state === "none" || owned ||
+        (props.host === "apple" && props.access.state === "verify" &&
+          (props.plans.offer.state === "trial_ended" || props.plans.offer.state === "plan_ended"))) &&
       !props.purchase.verificationRequired && !signInToRestore && !restoreHeld &&
-      props.purchase.state !== "success",
+      (props.host === "apple" || props.purchase.state !== "success"),
   );
   let restoreAllowed = $derived(
     props.plans?.trial !== "busy" && props.purchase.state !== "pending" &&
-    !completed &&
-      props.purchase.state !== "success" &&
+    ((!completed && props.purchase.state !== "success") ||
+      (props.host === "apple" && owned && !!props.plans &&
+        ["trial_active", "trial_ending", "subscribed"].includes(props.plans.offer.state))) &&
       !restoreHeld &&
       !signInToRestore,
   );
