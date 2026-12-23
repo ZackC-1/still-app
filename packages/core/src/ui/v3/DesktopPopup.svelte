@@ -76,7 +76,11 @@
   };
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans));
+  let shownAccess = $derived(
+    PAID_TIER_ENABLED
+      ? popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans)
+      : offerAccess(access, proOfferLatchKey(account)),
+  );
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
@@ -92,12 +96,16 @@
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   let proCardShown = $derived(
-    !desktopSetup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear),
+    PAID_TIER_ENABLED
+      ? !desktopSetup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear)
+      : proDestinationReady && proOfferReady && popupClear,
   );
   let popupRoot = $state<HTMLDivElement>();
-  $effect(() => {
-    if (PAID_TIER_ENABLED && proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
-  });
+  if (PAID_TIER_ENABLED) {
+    $effect(() => {
+      if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+    });
+  }
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
     Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
