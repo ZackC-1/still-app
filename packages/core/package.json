@@ -40,6 +40,8 @@
     "./ui/v3/AppleSettings.svelte": "./src/ui/v3/AppleSettings.svelte",
     "./ui/v3/DesktopPopup.svelte": "./src/ui/v3/DesktopPopup.svelte",
     "./ui/v3/ExtensionSettings.svelte": "./src/ui/v3/ExtensionSettings.svelte",
+    "./ui/v3/TrialStatusCard.svelte": "./src/ui/v3/TrialStatusCard.svelte",
+    "./ui/v3/popup-offer": "./src/ui/v3/popup-offer.ts",
     "./ui/v3/FirstRun.svelte": "./src/ui/v3/FirstRun.svelte",
     "./ui/v3/MobilePopup.svelte": "./src/ui/v3/MobilePopup.svelte",
     "./ui/v3/TikTokBlocked.svelte": "./src/ui/v3/TikTokBlocked.svelte",

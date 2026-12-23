@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type { UiAnalytics } from "@still/core/ui";
 import type { BrowserEvent } from "../../lib/site-access.js";
 import { isFirefoxAndroid, type RuntimePlatform } from "../../lib/runtime-platform.js";
@@ -5,6 +6,7 @@ import { isFirefoxAndroid, type RuntimePlatform } from "../../lib/runtime-platfo
 /** The setup page has no general opened surface. Keep the trial sign-in funnel on the
  * consent-aware page port without reporting a fictitious options-page opening. */
 export function firstRunAnalytics(page: UiAnalytics): UiAnalytics {
+  if (!PAID_TIER_ENABLED) return { ...page, track: () => {} };
   return { ...page, track(name, props) {
     if (["sign_in_opened", "sign_in_abandoned", "code_requested", "code_failed", "signed_in"].includes(name))
       page.track(name, props);

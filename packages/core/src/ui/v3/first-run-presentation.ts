@@ -13,8 +13,8 @@ export interface FirstRunGuidance {
 
 /** Dormant presentation ports. No permission, session, consent or install persistence. */
 export interface FirstRunProps {
-  plans?: import("./offer-presentation.js").OfferPresentation;
-  onOfferShown?: () => void;
+  /** Optional, independently loaded. Free setup never depends on an offer. */
+  offer?: Snippet;
   browser: "chrome" | "firefox";
   permission: {
     state: "needed" | "pending" | "denied" | "granted" | "unknown";
