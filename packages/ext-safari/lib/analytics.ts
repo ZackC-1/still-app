@@ -232,7 +232,11 @@ export function createSafariBackgroundAnalytics(
             after.generation !== before.generation || stopped) return;
         const displayed = accountOf(await deps.sendNative({ kind: "getAccountSyncStatus" }));
         const displayedAccount = displayed === null ? null : displayed?.toLowerCase();
-        if (!stopped && displayedAccount === accountId) return analyticsPlanForAccess(access);
+        if (!stopped && displayedAccount === accountId) {
+          const term = access.term === "trial" ? "trial" :
+            access.term === "subscription" ? access.offer?.subscription?.term : undefined;
+          return analyticsPlanForAccess(access, term);
+        }
       })) ?? undefined;
     } : undefined,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of

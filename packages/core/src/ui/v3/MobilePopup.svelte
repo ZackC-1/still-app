@@ -13,6 +13,7 @@
     proRowsDormant,
     rowsFor,
   } from "./presentation.js";
+  import { observePopupOffer, popupOfferAccess, popupOfferVisible } from "./popup-offer.js";
   import PopupProCard from "./PopupProCard.svelte";
   import { DESKTOP_LAYOUT_ONLY_PRO } from "../../entitlement/access-policy.js";
   import type { MobilePopupProps } from "./mobile-presentation.js";
@@ -32,6 +33,8 @@
     channelReady = false,
     onSeePro,
     proInterest,
+    plans,
+    onOfferShown,
     appHandoff,
     proOfferReady = true,
     setup,
@@ -80,7 +83,7 @@
   } as const;
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(account)));
+  let shownAccess = $derived(popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans));
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
@@ -108,8 +111,12 @@
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   let proCardShown = $derived(
-    proDestinationReady && proOfferReady && popupClear,
+    !setup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear),
   );
+  let popupRoot = $state<HTMLDivElement>();
+  $effect(() => {
+    if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+  });
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
     Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
@@ -125,6 +132,7 @@
 </script>
 
 <div
+  bind:this={popupRoot}
   class="still-ui app"
   data-density="compact"
   class:app-handoff={handoff}
@@ -254,7 +262,7 @@
                     host={host === "safari" ? "safari" : "browser"}
                     onLock={proDestinationReady
                   ? () => {
-                      proInterest?.lockTapped(row.id, true);
+                      proInterest?.lockTapped(row.id, !plans);
                       openPro();
                     }
                   : undefined}
@@ -272,6 +280,7 @@
     <PopupSyncBox {account} {stillPro} {onSignIn} appHandoff={handoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
+      {plans}
       onOpen={() => {
         proInterest?.upgradeTapped();
         openPro();

@@ -24,6 +24,7 @@
     createPopupViewBinding,
   } from "@still/core/ui";
   import { SERVICE_IDS, type ServiceId } from "@still/shared-types";
+  import { safariPopupOffer } from "../../lib/safari-popup-offer.js";
   import type { SafariV3Composition } from "../../lib/safari-v3-runtime.js";
   import {
     SAFARI_DESKTOP_POPUP_BROWSER,
@@ -56,7 +57,10 @@
     }
     handoffFailed = result === "failed";
   }
-  const onSeePro = () => void handOff("pro");
+  const onSeePro = () => {
+    composition.popupOffer.tapped("locked_control", "see_plans");
+    void handOff("pro");
+  };
   const onSignIn = () => void handOff("sync");
   // One composition per mount; it never changes for this view's lifetime.
   const {
@@ -81,8 +85,12 @@
   const fillsSheet = untrack(() => safariPopupFillsSheet(surface, globalThis.screen?.width));
   // Until the first settings read settles, a hold is "checking", not "unavailable".
   let reading = $state(true);
+  let accountRead = $state(false);
   $effect(() => {
     let live = true;
+    void composition.accountSettled.then(() => {
+      if (live) accountRead = true;
+    });
     void composition.settled.then(() => {
       if (live) reading = false;
     });
@@ -101,6 +109,10 @@
         }
       : null,
   );
+  let plans = $derived(ready && safariPopupOffer(
+    ready.access, accountRead ? c.userId : undefined, c.cloudReachable, Date.now(),
+    composition.popupOffer, () => void handOff("pro"),
+  ));
   // Presentation-only: this origin-local choice never enters the blocking document or sync.
   const sectionMemory = {
     read(): ServiceId | null {
@@ -150,6 +162,8 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
+      plans={plans?.model}
+      onOfferShown={plans?.onShown}
       {proInterest}
       {onSignIn}
       appHandoff
@@ -169,6 +183,8 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
+      plans={plans?.model}
+      onOfferShown={plans?.onShown}
       {proInterest}
       {onSignIn}
       appHandoff
