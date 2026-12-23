@@ -22,7 +22,9 @@ name: Supabase production deploy
 # QA targets use the NONSECRET REPOSITORY variable SUPABASE_PRODUCTION_PROJECT_REF
 # (available to the plan job before environment approval), never an environment-only variable.
 # Protected apply binds/checks that same target against the protected database credential.
-# QA deployments add no migration history and never alter providers, secrets or admissions.
+# QA function deployments add no migration history and never alter providers, secrets or admissions.
+# An explicit QA price preview is a protected GET-only step. The approved digest authorizes only
+# additive Stripe test prices and the fixed QA offer fields. It never invokes the general installer.
 #   plan  (no secrets): binds commit + file hashes + expected history into a digest and rehearses
 #                       the change on a throwaway database inside the runner; shows what changes.
 #                       An operation's SQL must also equal the hash pinned in operations.mjs, and
@@ -105,6 +107,11 @@ on:
         required: false
         default: ""
         type: string
+      qa_stripe_setup:
+        description: "qa-sandbox-secrets only. Use preview with plan-only or the approved preview digest with apply. Sets sandbox trial on, Apple backup off. Leave empty for ordinary operations."
+        required: false
+        default: ""
+        type: string
       mode:
         description: "plan-only shows the plan; apply deploys the planned change; baseline-only checks QA functions or the retry schedule read-only; rotate and disable are qa-sandbox-secrets only (rotate also analytics-subjects-secrets and purchase-secrets)"
         required: true
@@ -146,6 +153,7 @@ jobs:
       DEPLOY_SUBJECTS_SHA256: ${{ inputs.subjects_sha256 }}
       SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
       DEPLOY_MODE: ${{ inputs.mode }}
+      QA_STRIPE_SETUP: ${{ inputs.qa_stripe_setup }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,14 +170,21 @@ jobs:
       - name: Bind the exact change (commit on main, file hashes, expected history)
         id: plan
         run: |
-          node scripts/backend/deploy/deploy.mjs plan --out "$RUNNER_TEMP/deploy-plan.json" --summary \
+          summary=(--summary)
+          if [ -n "$QA_STRIPE_SETUP" ]; then
+            node scripts/release/qa-stripe-setup.mjs validate
+            node --test --test-concurrency=1 scripts/release/qa-stripe-prices.test.mjs scripts/release/qa-stripe-setup.test.mjs
+            summary=()
+            echo 'QA sandbox offer only. Preview reads protected settings. Apply can create test prices, install five QA price fields, enable the sandbox trial and disable the Apple backup trial.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          node scripts/backend/deploy/deploy.mjs plan --out "$RUNNER_TEMP/deploy-plan.json" "${summary[@]}" \
             --source-dir "$RUNNER_TEMP/qa-source" --artifact-dir "$RUNNER_TEMP/qa-uploads"
       - name: Check the approval environment's protection (read-only)
         id: protection
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$DEPLOY_MODE" != plan-only ]; then
+          if [ "$DEPLOY_MODE" != plan-only ] || [ -n "$QA_STRIPE_SETUP" ]; then
             node scripts/backend/deploy/deploy.mjs protection --phase plan --require
           else
             node scripts/backend/deploy/deploy.mjs protection --phase plan
@@ -207,7 +222,7 @@ jobs:
 
   apply:
     needs: plan
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && ((inputs.mode == 'plan-only' && inputs.operation == 'qa-sandbox-secrets' && inputs.qa_stripe_setup == 'preview') || inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Secrets live ONLY in this environment (main only, no admin bypass).
@@ -226,6 +241,7 @@ jobs:
       DEPLOY_SUBJECTS_SHA256: ${{ inputs.subjects_sha256 }}
       SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
       DEPLOY_MODE: ${{ inputs.mode }}
+      QA_STRIPE_SETUP: ${{ inputs.qa_stripe_setup }}
       EXPECTED_PLAN_DIGEST: ${{ needs.plan.outputs.plan-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,7 +326,7 @@ jobs:
         run: node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env PROD_
       # QA prices are separate test-mode IDs. Emergency disable needs no staged values.
       - name: Purchase gate on the staged QA prices (read-only)
-        if: inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable'
+        if: inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable' && inputs.qa_stripe_setup == ''
         env:
           QA_STAGE_STRIPE_PRICE_ID: ${{ secrets.QA_STAGE_STRIPE_PRICE_ID }}
           QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR: ${{ secrets.QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR }}
@@ -322,7 +338,29 @@ jobs:
           QA_STAGE_STRIPE_YEARLY_PRICE_ID: ${{ secrets.QA_STAGE_STRIPE_YEARLY_PRICE_ID }}
           QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: ${{ secrets.QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR }}
         run: node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env QA_STAGE_ --fail-skipped
+      # A separate entry point so it cannot provision logins or install unrelated credentials.
+      # Generated prices go straight into the mapping gate and Secrets API in this one process.
+      - name: Verify or install only the QA sandbox prices and trial switches
+        if: inputs.operation == 'qa-sandbox-secrets' && inputs.qa_stripe_setup != '' && (inputs.mode == 'plan-only' || inputs.mode == 'apply')
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUPABASE_QA_SECRETS_ACCESS_TOKEN: ${{ secrets.SUPABASE_QA_SECRETS_ACCESS_TOKEN }}
+          QA_STAGE_ACCESS_PROOF_KEY_ID: ${{ secrets.QA_STAGE_ACCESS_PROOF_KEY_ID }}
+          QA_STAGE_ACCESS_PROOF_PUBLIC_KEY_HEX: ${{ secrets.QA_STAGE_ACCESS_PROOF_PUBLIC_KEY_HEX }}
+          QA_STAGE_STRIPE_SECRET_API_KEY: ${{ secrets.QA_STAGE_STRIPE_SECRET_API_KEY }}
+          QA_STAGE_STRIPE_PRICE_ID: ${{ secrets.QA_STAGE_STRIPE_PRICE_ID }}
+          QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR: ${{ secrets.QA_STAGE_STRIPE_PRICE_AMOUNT_MINOR }}
+          QA_STAGE_STRIPE_PRODUCT_ID: ${{ secrets.QA_STAGE_STRIPE_PRODUCT_ID }}
+          QA_STAGE_STRIPE_API_VERSION: ${{ secrets.QA_STAGE_STRIPE_API_VERSION }}
+          QA_STAGE_STRIPE_ACCOUNT_ID: ${{ secrets.QA_STAGE_STRIPE_ACCOUNT_ID }}
+          QA_STAGE_STRIPE_MONTHLY_PRICE_ID: ${{ secrets.QA_STAGE_STRIPE_MONTHLY_PRICE_ID }}
+          QA_STAGE_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: ${{ secrets.QA_STAGE_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR }}
+          QA_STAGE_STRIPE_YEARLY_PRICE_ID: ${{ secrets.QA_STAGE_STRIPE_YEARLY_PRICE_ID }}
+          QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: ${{ secrets.QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR }}
+        run: node scripts/release/qa-stripe-setup.mjs run "$RUNNER_TEMP/deploy-plan.json"
       - name: Apply exactly the planned migrations or operation, then verify read-only
+        if: inputs.qa_stripe_setup == ''
         id: apply
         timeout-minutes: 10
         env:
@@ -396,7 +434,7 @@ jobs:
           node scripts/backend/deploy/deploy.mjs apply --plan "$RUNNER_TEMP/deploy-plan.json" --dir "$RUNNER_TEMP/deploy" \
             --source-dir "$RUNNER_TEMP/qa-source" --artifact-dir "$RUNNER_TEMP/qa-uploads" --receipt "$RUNNER_TEMP/deploy-receipt.json"
       - name: Closing record (always; no secret)
-        if: always()
+        if: always() && inputs.qa_stripe_setup == ''
         env:
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
           JOB_STATUS: ${{ job.status }}
