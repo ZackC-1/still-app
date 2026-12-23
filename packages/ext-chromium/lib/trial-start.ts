@@ -1,4 +1,4 @@
-import type { TrialOutcome } from "@still/core/entitlement";
+import type { TrialOutcome } from "@still/core/sync";
 import type { AnalyticsEventProps } from "@still/core/analytics";
 import type { DataPermission } from "@still/core/ui/data-permission";
 import { dataPermission } from "./data-permission.js";

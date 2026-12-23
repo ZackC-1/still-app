@@ -91,6 +91,68 @@ test("a stale account or a cancelled backup never dispatches a trial grant", asy
   }
 });
 
+test("concurrent confirmations share the first tap, one backup sheet and one trial POST", async () => {
+  const { host, state, log } = fixture();
+  state.access = { ...eligible, offer: { ...eligible.offer, apple_backup_trial_enabled: true } };
+  const confirm = host.prepare("signed-out");
+  const first = confirm(account);
+  assert.equal(confirm(account), first);
+  assert.equal(host.prepare("resumed")(account), first);
+  assert.equal((await first).status, "active");
+  assert.deepEqual(log, ["signed-out tap", "preflight", "backup", "start-trial", "install"]);
+  assert.equal(state.request.measurement.where, "app");
+});
+
+test("a resumed code never borrows consent from a competing prepared tap", async () => {
+  const { host, state, log } = fixture();
+  const first = host.prepare("resumed")(account);
+  assert.equal(host.prepare("signed-in")(account), first);
+  assert.equal((await first).status, "active");
+  assert.equal(state.request.measurement, undefined);
+  assert.equal(log.filter(item => item === "start-trial").length, 1);
+});
+
+test("an old pending grant cannot claim or clear a replacement account or auth generation", async () => {
+  const { host, state, log } = fixture();
+  const gate = Promise.withResolvers();
+  const opened = Promise.withResolvers();
+  state.access = { ...eligible, offer: { ...eligible.offer, apple_backup_trial_enabled: true } };
+  state.backup = gate.promise;
+  state.duringBackup = () => opened.resolve();
+  const prior = host.prepare()(account);
+  await opened.promise;
+  assert.equal((await host.prepare()(session)).status, "stale");
+  assert.equal(host.prepare()(account), prior);
+  state.epoch++;
+  const replacement = host.prepare("resumed")(account);
+  assert.notEqual(replacement, prior);
+  gate.resolve({ signedTransaction: "synthetic" });
+  assert.equal((await prior).status, "stale");
+  assert.equal(host.prepare()(account), replacement);
+  assert.equal((await replacement).status, "active");
+  assert.equal(log.filter(item => item === "start-trial").length, 1);
+  assert.equal(state.request.measurement, undefined);
+});
+
+test("a rejected backup is reported once only to its current session and never grants a trial", async () => {
+  for (const stale of [true, false]) {
+    const { host, state, log } = fixture();
+    state.access = { ...eligible, offer: { ...eligible.offer, apple_backup_trial_enabled: true } };
+    state.duringBackup = () => {
+      if (stale) state.session = "replaced";
+      throw new Error("synthetic failure");
+    };
+    const run = host.prepare();
+    const first = run(account);
+    assert.equal(run(account), first);
+    assert.equal((await first).status, stale ? "stale" : "failed");
+    assert.deepEqual(log, ["signed-in tap", "preflight", "backup", ...(stale ? [] : ["not_available"])]);
+    state.access = eligible;
+    state.session = session;
+    assert.equal((await host.prepare()(account)).status, "active");
+  }
+});
+
 test("already-used preflight reports one failure without a purchase or grant", async () => {
   const { host, state, log } = fixture();
   state.access = { ...eligible, offer: { ...eligible.offer, trial: "used" } };

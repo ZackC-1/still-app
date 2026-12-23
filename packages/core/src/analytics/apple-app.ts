@@ -12,9 +12,9 @@ import {
   type AnalyticsPermission,
   type AnalyticsPrivacyPolicy,
 } from "./consent.js";
-import { createAccountIdentifier, type SubjectDeps } from "./extension-host.js";
+import { createAccountIdentifier, SERVER_ATTACH_LIMIT_MS, type SubjectDeps } from "./extension-host.js";
 import type { AnalyticsKeyValue } from "./identity.js";
-import { serverIdentifyFor } from "./events.js";
+import { OFFER_ANALYTICS_ENABLED, serverIdentifyFor } from "./events.js";
 import type { AnalyticsContextReply } from "../native/bridge.js";
 import type { UiAnalytics } from "../ui/controller.svelte.js";
 
@@ -53,7 +53,7 @@ export interface AppAnalyticsDeps {
   readonly uuid?: () => string;
 }
 
-type TrialObservation = { client: AnalyticsClient; observation: AnalyticsObservation };
+type TrialObservation = { client: Pick<AnalyticsClient, "track" | "trackTrialStarted">; observation: AnalyticsObservation };
 export interface AppAnalytics {
   /** Keep measurement on the same consent and identity boundaries as other Apple events. */
   observeTrial?(signedOut: boolean): Promise<((holder: string) => Promise<TrialObservation | null>) | null>;
@@ -115,8 +115,9 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
    * when sharing is turned back on is told it before it records anything (ISS-0113). */
   let account: string | null | undefined;
   let accountRevision = 0;
+  let identifying: Promise<void> | undefined;
   function setAccount(next: string | null) {
-    if (account !== next) accountRevision++;
+    if (OFFER_ANALYTICS_ENABLED && account !== next) accountRevision++;
     account = next;
   }
   /** Settles once the client has been given its first account answer (or there is no client to
@@ -192,7 +193,12 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
         context,
         // Confirms the account (client.ts rule 3) under this device's issued subject once the server
         // has issued it. Without per-device subjects nothing is confirmed: never the account id.
-        identify: (userId: string) => accounts.identify(userId),
+        identify: (userId: string) => {
+          const result = accounts.identify(userId);
+          if (!OFFER_ANALYTICS_ENABLED) return result;
+          identifying = result;
+          return result.finally(() => { if (identifying === result) identifying = undefined; });
+        },
         attach: (observation) => accounts.attach(observation),
         forgetSubjects: (reportingAs: string | null, account?: string) => accounts.forgetSubjects(reportingAs, account),
       };
@@ -295,21 +301,23 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   }) : undefined;
 
   const ui: UiAnalytics = {
-    paywallViewed(props) {
-      const revision = accountRevision, consent = epoch;
-      const current = () => revision === accountRevision && consent === epoch;
-      const impression = observed().then(async state => {
-        if (!state || !current()) return null;
-        await state.client.track("paywall_viewed", props, { observation: state.observation });
-        return state;
-      }).catch(() => null);
-      return () => {
-        void impression.then(async state => {
-          if (state && current() && await state.client.observationCurrent(state.observation) && current())
-            await state.client.track("paywall_dismissed", props, { observation: state.observation });
-        }).catch(() => {});
-      };
-    },
+    ...(OFFER_ANALYTICS_ENABLED ? {
+      paywallViewed(props) {
+        const revision = accountRevision, consent = epoch;
+        const current = () => revision === accountRevision && consent === epoch;
+        const impression = observed().then(async state => {
+          if (!state || !current()) return null;
+          await state.client.track("paywall_viewed", props, { observation: state.observation });
+          return state;
+        }).catch(() => null);
+        return () => {
+          void impression.then(async state => {
+            if (state && current() && await state.client.observationCurrent(state.observation) && current())
+              await state.client.track("paywall_dismissed", props, { observation: state.observation });
+          }).catch(() => {});
+        };
+      },
+    } : {}),
     track: (name, props) =>
       withReady(async (r) => {
         // Purchase UI is shared by iPhone and Mac. Resolve its unspecified origin from the same
@@ -419,30 +427,51 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   return {
     ui,
     purchases,
-    async observeTrial(signedOut) {
-      // A deliberate trial sign-in is the only identity change this observation can cross.
-      // Never move an earlier event or its anonymous attribution to the new account.
-      const revision = accountRevision;
-      const consentEpoch = epoch;
-      const owner = account;
-      if (signedOut ? owner !== null : !owner) return null;
-      const tap = await observed();
-      if (!tap) return null;
-      return async holder => {
-        const allowed = () => epoch === consentEpoch && account === holder &&
-          accountRevision === revision + (signedOut ? 1 : 0);
-        if (!allowed() || await tap.client.accountInForce() !== holder || !allowed()) return null;
-        const current = signedOut ? await observed() : tap;
-        if (!current || !allowed() || current.client !== tap.client ||
-            !samePermission(tap.observation.permission, current.observation.permission) ||
-            !await current.client.observationCurrent(current.observation) || !allowed()) return null;
-        return { client: current.client, observation: current.observation };
-      };
-    },
-    async assignedVariant(experiment) {
-      const state = await observed();
-      return state ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
-    },
+    ...(OFFER_ANALYTICS_ENABLED ? {
+      async observeTrial(signedOut) {
+        // A deliberate trial sign-in is the only identity change this observation can cross.
+        // Never move an earlier event or its anonymous attribution to the new account.
+        const revision = accountRevision;
+        const consentEpoch = epoch;
+        const owner = account;
+        if (signedOut ? owner !== null : !owner) return null;
+        const tap = await observed();
+        if (!tap) return null;
+        return async holder => {
+          const allowed = () => epoch === consentEpoch && account === holder &&
+            accountRevision === revision + (signedOut ? 1 : 0);
+          if (!allowed() || await tap.client.accountInForce() !== holder || !allowed()) return null;
+          const current = signedOut ? await observed() : tap;
+          if (!current || !allowed() || current.client !== tap.client ||
+              !samePermission(tap.observation.permission, current.observation.permission) ||
+              !await current.client.observationCurrent(current.observation) || !allowed()) return null;
+          const { client, observation } = current;
+          const pending = identifying;
+          if (client.accountConfirmed || !pending) return { client, observation };
+          // The grant can beat the identity already being issued for this account.
+          // Only its optional report waits. Never request a new identity or reuse a later sign-in.
+          return { observation, client: {
+            track: client.track.bind(client),
+            async trackTrialStarted(reply, where) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const confirmed = await Promise.race([
+                  pending.then(() => true),
+                  new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), SERVER_ATTACH_LIMIT_MS); }),
+                ]);
+                if (confirmed && allowed() && client.accountConfirmed && client.isCurrent(observation.stamp)) {
+                  await client.trackTrialStarted(reply, where, observation);
+                }
+              } finally { clearTimeout(timer); }
+            },
+          } };
+        };
+      },
+      async assignedVariant(experiment) {
+        const state = await observed();
+        return state ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
+      },
+    } : {}),
     async start() {
       if (!(await ready())) return; // no client reports: nothing to wait for
       // The launch's account answer first (bounded): observed before it, the launch would be fenced

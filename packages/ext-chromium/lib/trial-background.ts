@@ -1,14 +1,15 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { AnalyticsClient, AnalyticsObservation, AnalyticsWhere } from "@still/core/analytics";
-import { isAccessUUID, type TrialStarterDeps } from "@still/core/entitlement";
-import { backendRouteEnvironmentMatches, backendRoutes, createSupabaseTrialStarter } from "@still/core/sync";
+import { samePermission, type AnalyticsClient, type AnalyticsObservation, type AnalyticsWhere } from "@still/core/analytics";
+import { isAccessUUID } from "@still/core/entitlement";
+import { backendRouteEnvironmentMatches, backendRoutes, createSupabaseTrialStarter, type TrialOutcome, type TrialStarterDeps } from "@still/core/sync";
 import { isExtensionPageSender, type SessionMessageListener, type SessionMessageSender } from "./session-messages.js";
 import { TRIAL_MESSAGE, type ManagementOutcome, type ManagementReason, type OfferRequest } from "./trial-start.js";
 
 interface BrowserTrialDeps extends Pick<TrialStarterDeps, "epoch" | "trust" | "routeProfile" | "build" | "install"> {
   readonly client: SupabaseClient;
   readonly surface: Promise<string | null>;
-  readonly analytics: Pick<AnalyticsClient, "captureObservation" | "track" | "trackTrialStarted" | "assignedVariant">;
+  readonly analytics: Pick<AnalyticsClient, "captureObservation" | "track" | "trackTrialStarted" | "assignedVariant" |
+    "accountConfirmed" | "accountInForce" | "lettingGoOfNobody" | "isCurrent">;
   readonly purchaseAllowed: () => Promise<boolean>;
   readonly open: (url: string) => Promise<{ id?: number }>;
   readonly close: (id: number) => Promise<void>;
@@ -33,28 +34,59 @@ function request(value: unknown): value is OfferRequest {
 
 function source(sender: SessionMessageSender, id: string, origin: string) {
   const tab = sender.tab as { id?: number; incognito?: boolean } | undefined;
-  const frame = (sender as { frameId?: number }).frameId;
+  const { frameId: frame, documentId } = sender as { frameId?: number; documentId?: string };
   if (!isExtensionPageSender(sender, id, origin) || sender.incognito || tab?.incognito || (frame !== undefined && frame !== 0)) return;
   const page = sender.url!.slice(origin.length).split(/[?#]/)[0];
   if (page !== "popup.html" && page !== "options.html" && page !== "first-run.html") return;
-  return { page, key: `${page}:${tab?.id ?? ""}`, where: page === "popup.html" ? "popup" as const : "options" as const };
+  return { page, key: `${page}:${tab?.id ?? ""}:${documentId ?? ""}`, where: page === "popup.html" ? "popup" as const : "options" as const };
 }
 
 // A stalled storage or permission read must never leave Try free waiting indefinitely.
-async function capture(analytics: BrowserTrialDeps["analytics"]): Promise<AnalyticsObservation | null> {
+async function bounded<T>(read: () => Promise<T>): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      analytics.captureObservation(),
+      read(),
       new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1_000); }),
     ]);
   } catch { return null; } finally { clearTimeout(timer); }
 }
 
+type TrialTap = { observation: AnalyticsObservation; signedOut: boolean };
+
+function observeTap(analytics: BrowserTrialDeps["analytics"]) {
+  return bounded(async (): Promise<TrialTap | null> => {
+    if (!analytics.accountConfirmed) return null;
+    const [observation, signedOut] = await Promise.all([analytics.captureObservation(), analytics.lettingGoOfNobody()]);
+    if (!observation) return null;
+    return analytics.accountConfirmed && analytics.isCurrent(observation.stamp) ? { observation, signedOut } : null;
+  });
+}
+
+// A signed-out tap authorizes no reattribution. Observe the new grant under the confirmed
+// subject only after one sign-in, with uninterrupted permission from that same tap.
+async function grantObservation(analytics: BrowserTrialDeps["analytics"], account: string, tap: TrialTap | null) {
+  if (!tap || await analytics.accountInForce() !== account) return null;
+  const original = tap.observation;
+  if (!tap.signedOut) return analytics.accountConfirmed && analytics.isCurrent(original.stamp) ? original : null;
+  const fresh = await analytics.captureObservation();
+  if (!fresh || !samePermission(original.permission, fresh.permission)) return null;
+  const before = original.stamp, after = fresh.stamp;
+  // holdForAccount fences once, confirmation continues the hold. A further fence
+  // (opt-out, sign-out, deletion or account switch) makes this interaction ineligible.
+  const held = after.generation === before.generation + 1;
+  const confirmed = after.generation === before.generation + 2;
+  if (before.holds === undefined || after.holds !== before.holds + 1 ||
+      after.epoch !== before.epoch + 1 || (!held && !confirmed)) return null;
+  // A held observation can become reportable only under that exact account's
+  // confirmation. Access never waits for analytics identity issuance.
+  return analytics.isCurrent(after) ? fresh : null;
+}
+
 async function manage(deps: BrowserTrialDeps, accountId: string, reason: ManagementReason,
   where: AnalyticsWhere, current: () => boolean): Promise<ManagementOutcome> {
   const { client, analytics } = deps;
-  const observation = capture(analytics);
+  const observation = bounded(() => analytics.captureObservation());
   if (!(await deps.purchaseAllowed())) return "permission";
   const before = await client.auth.getSession();
   const session = before.data.session;
@@ -89,7 +121,8 @@ async function manage(deps: BrowserTrialDeps, accountId: string, reason: Managem
 /** Dedicated paid-build listener. Capture consent synchronously with the tap. No analytics
  * permission, token or portal URL is sent to a page or persisted across worker restarts. */
 export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: string, origin: string): SessionMessageListener {
-  const observations = new Map<string, { expires: number; observation: Promise<AnalyticsObservation | null> }>();
+  const taps = new Map<string, { expires: number; tap: Promise<TrialTap | null> }>();
+  const starts = new Map<string, { epoch: number; account: string; result: Promise<TrialOutcome> }>();
   const assignments = new Map<string, { ticket: string; exposed(): Promise<void>; expires: number }>();
   const starter = deps.surface.then(surface => {
     if ((surface !== "chrome_desktop" && surface !== "firefox_desktop") ||
@@ -101,7 +134,7 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
     const epoch = deps.epoch();
     const current = () => epoch === deps.epoch();
     const now = Date.now();
-    for (const [key, entry] of observations) if (entry.expires <= now) observations.delete(key);
+    for (const [key, entry] of taps) if (entry.expires <= now) taps.delete(key);
     for (const [key, entry] of assignments) if (entry.expires <= now) assignments.delete(key);
     if (message.action === "assign" || message.action === "expose") {
       if (deps.routeProfile !== "production" || page.page !== (message.experiment === "E1" ? "first-run.html" : "options.html")) return false;
@@ -120,20 +153,37 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
       return { ticket, variant: result.variant };
     }
     if (message.action === "prepareTrial") {
-      observations.set(page.key, { expires: now + 10 * 60_000, observation: capture(deps.analytics) });
+      // A second tap can prepare again while the first proof is being installed.
+      // Keep the existing grant and its original consent observation together.
+      if (starts.get(page.key)?.epoch === epoch) return true;
+      const tap = observeTap(deps.analytics);
+      taps.set(page.key, { expires: now + 10 * 60_000, tap });
+      await tap;
       return true;
     }
     if (message.action === "manage") {
       if (!await starter) return "unavailable";
       return current() ? manage(deps, message.accountId, message.reason, page.where, current) : "stale";
     }
-    const entry = observations.get(page.key);
-    observations.delete(page.key);
-    const [start, observation] = await Promise.all([starter, entry?.observation]);
-    if (!current()) return { status: "stale" };
-    if (!start) return { status: "failed", reason: "not_available" };
-    return start({ accountId: message.accountId, ...(observation
-      ? { measurement: { client: deps.analytics, observation, where: page.where } } : {}) });
+    // Reserve the start before waiting for permission. A concurrent duplicate must
+    // not win the grant with the first tap already consumed and no observation.
+    const prior = starts.get(page.key);
+    const account = message.accountId;
+    if (prior?.epoch === epoch && prior.account === account) return prior.result;
+    const entry = taps.get(page.key);
+    taps.delete(page.key);
+    const result: Promise<TrialOutcome> = (async (): Promise<TrialOutcome> => {
+      const [start, observation] = await Promise.all([starter, entry &&
+        bounded(async () => grantObservation(deps.analytics, account, await entry.tap))]);
+      if (!current()) return { status: "stale" };
+      if (!start) return { status: "failed", reason: "not_available" };
+      return start({ accountId: account, ...(observation
+        ? { measurement: { client: deps.analytics, observation, where: page.where } } : {}) });
+    })().finally(() => {
+      if (starts.get(page.key)?.result === result) starts.delete(page.key);
+    });
+    starts.set(page.key, { epoch, account, result });
+    return result;
   }
   return (message, sender, reply) => {
     if (!request(message)) return false;

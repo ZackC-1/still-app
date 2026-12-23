@@ -72,15 +72,14 @@ export function isDeviceClass(value: unknown): value is AnalyticsDevice {
  * iPhone has). */
 export const SETUP_STEPS = ["app_opened", "extension_enabled"] as const;
 
-const PAYWALL_TRIGGERS = ["locked_switch", "upgrade_button", "setup_card", "popup_card", "trial_ending", "trial_ended"] as const;
+const BASE_TRIGGERS = ["locked_switch", "upgrade_button"] as const;
 const OFFER_PLACEMENTS = ["setup", "popup", "settings", "locked_control", "trial_ending", "trial_ended"] as const;
 const PAID_TERMS = ["lifetime", "monthly", "yearly"] as const;
 export type AnalyticsTerm = (typeof PAID_TERMS)[number] | "trial";
 
 type Spec = "boolean" | "version" | readonly string[];
 
-/** The single closed catalogue. Producer authority is checked separately from property grammar. */
-export const EVENT_SCHEMA = {
+const BASE_EVENTS = {
   installed: {
     returning: "boolean",
   },
@@ -96,7 +95,7 @@ export const EVENT_SCHEMA = {
     step: ["app_opened", "extension_enabled"],
   },
   setup_completed: {},
-  sign_in_opened: { purpose: ["sync", "purchase", "restore", "link", "trial"] },
+  sign_in_opened: { purpose: ["sync", "purchase", "restore", "link"] },
   code_requested: {},
   code_failed: {
     reason: ["wrong", "expired", "rate_limited", "network"],
@@ -167,32 +166,12 @@ export const EVENT_SCHEMA = {
     ],
     where: ["popup", "options", "app"],
   },
-  offer_shown: {
-    placement: OFFER_PLACEMENTS,
-    offer: ["trial", "plans", "lifetime"],
-    where: OPENED_WHERE,
-  },
-  offer_tapped: {
-    placement: OFFER_PLACEMENTS,
-    action: ["start_trial", "see_plans", "get_lifetime", "not_now"],
-    where: OPENED_WHERE,
-  },
-  plan_selected: { term: PAID_TERMS, where: OPENED_WHERE },
-  trial_started: { where: OPENED_WHERE },
-  trial_start_failed: {
-    reason: ["already_used", "not_eligible", "confirmed_account_required", "not_available", "rate_limited", "network"],
-  },
-  manage_subscriptions_opened: {
-    reason: ["manage", "lifetime_purchase", "account_deletion", "multiple_subscriptions"],
-    where: OPENED_WHERE,
-  },
-  experiment_exposed: { experiment: ["E1", "E2"], variant: ["control", "holdout", "lifetime_first"] },
   paywall_viewed: {
-    trigger: [...PAYWALL_TRIGGERS, "settings_card"],
+    trigger: [...BASE_TRIGGERS, "settings_card"],
     where: ["popup", "options", "app"],
   },
   paywall_dismissed: {
-    trigger: PAYWALL_TRIGGERS,
+    trigger: BASE_TRIGGERS,
     where: ["popup", "options", "app"],
   },
   purchase_started: {
@@ -230,7 +209,6 @@ export const EVENT_SCHEMA = {
     outcome: ["restored", "nothing_to_restore", "failed", "pending"],
   },
   purchase_recorded: {
-    term: PAID_TERMS,
     purchase_origin: ["app_store", "mac_app_store", "web"],
     product: ["still-pro-v3"],
   },
@@ -289,6 +267,42 @@ export const EVENT_SCHEMA = {
   },
 } as const satisfies Record<string, Record<string, Spec>>;
 
+/** The complete producer catalogue. A dormant host admits only the base events, including
+ * when validating a queue left behind by a newer version immediately before delivery. */
+function offerCatalogue() {
+  const PAYWALL_TRIGGERS = [...BASE_TRIGGERS, "setup_card", "popup_card", "trial_ending", "trial_ended"] as const;
+  return {
+    ...BASE_EVENTS,
+    sign_in_opened: { purpose: [...BASE_EVENTS.sign_in_opened.purpose, "trial"] },
+    paywall_viewed: { ...BASE_EVENTS.paywall_viewed, trigger: [...PAYWALL_TRIGGERS, "settings_card"] },
+    paywall_dismissed: { ...BASE_EVENTS.paywall_dismissed, trigger: PAYWALL_TRIGGERS },
+    purchase_recorded: { ...BASE_EVENTS.purchase_recorded, term: PAID_TERMS },
+    offer_shown: {
+      placement: OFFER_PLACEMENTS,
+      offer: ["trial", "plans", "lifetime"],
+      where: OPENED_WHERE,
+    },
+    offer_tapped: {
+      placement: OFFER_PLACEMENTS,
+      action: ["start_trial", "see_plans", "get_lifetime", "not_now"],
+      where: OPENED_WHERE,
+    },
+    plan_selected: { term: PAID_TERMS, where: OPENED_WHERE },
+    trial_started: { where: OPENED_WHERE },
+    trial_start_failed: {
+      reason: ["already_used", "not_eligible", "confirmed_account_required", "not_available", "rate_limited", "network"],
+    },
+    manage_subscriptions_opened: {
+      reason: ["manage", "lifetime_purchase", "account_deletion", "multiple_subscriptions"],
+      where: OPENED_WHERE,
+    },
+    experiment_exposed: { experiment: ["E1", "E2"], variant: ["control", "holdout", "lifetime_first"] },
+  } as const satisfies Record<string, Record<string, Spec>>;
+}
+export const EVENT_SCHEMA = /* @__PURE__ */ offerCatalogue();
+const enabledEvents: Readonly<Record<string, Record<string, Spec>>> =
+  OFFER_ANALYTICS_ENABLED ? EVENT_SCHEMA : BASE_EVENTS;
+
 export type CanonicalAnalyticsEventName = keyof typeof EVENT_SCHEMA;
 /** Input compatibility only; these names never widen the outbound catalogue. */
 export type AnalyticsEventName = CanonicalAnalyticsEventName | "service_toggled" | "account_deleted";
@@ -346,14 +360,17 @@ export function buildChannelEnvelope(value: unknown): { readonly build_channel: 
 export function serverIdentifyFor<T>(envelope: { readonly build_channel?: string } | undefined, identifyOnServer: T): T | undefined {
   return envelope?.build_channel === "test" ? undefined : identifyOnServer;
 }
-export const ANALYTICS_PLANS = ["free", "pro", "grandfathered", "trial", "monthly", "yearly"] as const;
-export type AnalyticsPlan = (typeof ANALYTICS_PLANS)[number];
+const BASE_PLANS = ["free", "pro", "grandfathered"] as const;
+export type AnalyticsPlan = (typeof BASE_PLANS)[number] | "trial" | "monthly" | "yearly";
+export const ANALYTICS_PLANS: readonly AnalyticsPlan[] = OFFER_ANALYTICS_ENABLED
+  ? [...BASE_PLANS, "trial", "monthly", "yearly"]
+  : BASE_PLANS;
 
 /** Server canonical sales/account creation and independently consented website events cannot
  * borrow app permission or identity. Their actual producers remain separate integration gates. */
 export function isAppClientEvent(name: string): boolean {
   return (
-    Object.hasOwn(EVENT_SCHEMA, name) &&
+    Object.hasOwn(enabledEvents, name) &&
     ![
       "account_created",
       "purchase_recorded",
@@ -365,20 +382,20 @@ export function isAppClientEvent(name: string): boolean {
 }
 
 export function validateEvent(name: unknown, props: unknown): Record<string, boolean | string> | null {
-  if (typeof name !== "string" || !Object.hasOwn(EVENT_SCHEMA, name)) return null;
+  if (typeof name !== "string" || !Object.hasOwn(enabledEvents, name)) return null;
   const given = props ?? {};
   if (typeof given !== "object" || Array.isArray(given) || given === null) return null;
   const spec: Record<string, Spec> = {
-    ...EVENT_SCHEMA[name as CanonicalAnalyticsEventName],
+    ...enabledEvents[name],
   };
   const input = given as Record<string, unknown>;
   if ((name === "paywall_viewed" || name === "paywall_dismissed") && input.trigger === "locked_switch") {
-    spec.site = EVENT_SCHEMA.locked_switch_tapped.site;
-    spec.switch = EVENT_SCHEMA.locked_switch_tapped.switch;
+    spec.site = BASE_EVENTS.locked_switch_tapped.site;
+    spec.switch = BASE_EVENTS.locked_switch_tapped.switch;
   }
   // Schema-1 canonical receipts have no term. The old descriptor remains valid in flight.
-  if (name === "purchase_recorded" && !Object.hasOwn(input, "term")) delete spec.term;
-  if (name === "experiment_exposed" && input.variant !== "control" &&
+  if (OFFER_ANALYTICS_ENABLED && name === "purchase_recorded" && !Object.hasOwn(input, "term")) delete spec.term;
+  if (OFFER_ANALYTICS_ENABLED && name === "experiment_exposed" && input.variant !== "control" &&
       input.variant !== (input.experiment === "E1" ? "holdout" : "lifetime_first")) return null;
   const entries = Object.entries(input);
   if (entries.length !== Object.keys(spec).length) return null;

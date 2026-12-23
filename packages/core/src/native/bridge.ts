@@ -1,5 +1,5 @@
 import { readOffer } from "../entitlement/account-offer.js";
-import type { AccountOfferFacts, BenefitAccessSnapshot } from "@still/shared-types";
+import { PAID_TIER_ENABLED, type AccountOfferFacts, type BenefitAccessSnapshot } from "@still/shared-types";
 import { boundedAccessRead, parseBenefitAccessSnapshot } from "../entitlement/access-policy.js";
 import type { AccountSyncStatus } from "../sync/account-status.js";
 import type { StillBridgeWindow, StillMessagePort } from "../storage/wkwebview-adapter.js";
@@ -261,7 +261,7 @@ const NATIVE_OPEN_DESTINATIONS: readonly NativeOpenDestination[] = [
   "safariExtensionSettings",
   "settingsAppStillPage",
   "settingsAppSafariExtensionPage",
-  "manageSubscriptions",
+  ...(PAID_TIER_ENABLED ? ["manageSubscriptions" as const] : []),
   "safari",
 ];
 
@@ -698,11 +698,13 @@ export class NativeBridge {
   }
 
   async proOfferings(): Promise<NativePlanCatalog | null> {
+    if (!PAID_TIER_ENABLED) return null;
     return parsePlanCatalog(await boundedNativeRead(() => this.post({ kind: "proOffering" }), null));
   }
 
   /** Functional build admission is independent of usage sharing and carries no analytics identity. */
   async proBuild(): Promise<{ surface: "apple_mobile_host" | "apple_macos_host"; build: string } | null> {
+    if (!PAID_TIER_ENABLED) return null;
     const result = asObject(await boundedNativeRead(() => this.post({ kind: "proBuild" }), null));
     if (!result || Object.keys(result).sort().join() !== "build,surface" ||
       (result.surface !== "apple_mobile_host" && result.surface !== "apple_macos_host") ||
@@ -712,6 +714,7 @@ export class NativeBridge {
 
   /** Native consumes a single, recent lifetime-purchase authorization. */
   async manageSubscriptionsAfterPurchase(): Promise<boolean> {
+    if (!PAID_TIER_ENABLED) return false;
     if (!this.available) return false;
     const reply = asObject(await boundedNativeRead(
       () => this.post({ kind: "manageSubscriptionsAfterPurchase" }), null, NATIVE_PURCHASE_DEADLINE_MS,
@@ -720,12 +723,14 @@ export class NativeBridge {
   }
 
   async manageWebSubscription(url: string): Promise<boolean> {
+    if (!PAID_TIER_ENABLED) return false;
     if (!/^https:\/\/billing\.stripe\.com\/p\/session\/[a-zA-Z0-9_-]{1,2048}$/.test(url)) return false;
     const reply = asObject(await boundedNativeRead(() => this.post({ kind: "manageWebSubscription", url }), null));
     return reply?.opened === true && Object.keys(reply).length === 1;
   }
 
   async appleDeviceSubscription(): Promise<AccountOfferFacts["subscription"]> {
+    if (!PAID_TIER_ENABLED) return null;
     const reply = asObject(await boundedNativeRead(() => this.post({ kind: "appleDeviceSubscription" }), null));
     if (!reply || Object.keys(reply).join() !== "subscription") return null;
     const facts = readOffer({ trial: "unavailable", subscription: reply.subscription, apple_backup_trial_enabled: false });
@@ -733,6 +738,7 @@ export class NativeBridge {
   }
 
   async purchaseTrial(accountId: string, sessionId: string): Promise<BackupTrialEvidence | "cancelled" | null> {
+    if (!PAID_TIER_ENABLED) return null;
     if (!this.available || !isAccessUUID(accountId) || !isAccessUUID(sessionId)) return null;
     const reply = asObject(await boundedNativeRead(
       () => this.post({ kind: "purchaseTrial", accountId, sessionId }), null, NATIVE_PURCHASE_DEADLINE_MS,
@@ -877,7 +883,7 @@ export class NativeBridge {
     const result = asObject(await boundedNativeRead(
       () => this.post({ kind: "reconcileAccountAccess", accessToken }), null, 30_000,
     ));
-    const offer = readOffer(result?.offer);
+    const offer = PAID_TIER_ENABLED ? readOffer(result?.offer) : null;
     const keys = offer ? "accountId,accountStatus,generation,issuerTime,offer,proofIdentities,schema,sessionId,status"
       : "accountId,accountStatus,generation,issuerTime,proofIdentities,schema,sessionId,status";
     if (!result || Array.isArray(result) || Object.keys(result).sort().join(",") !== keys ||
@@ -1038,6 +1044,7 @@ function parsePlanOffering(raw: unknown): NativePlanOffering | null {
     price: value.price, currencyCode: value.currencyCode } as const;
   if (value.kind === "lifetime" && value.productId === "still_pro_v3" && value.packageId === "$rc_lifetime")
     return { ...base, kind: value.kind, productId: value.productId, packageId: value.packageId };
+  if (!PAID_TIER_ENABLED) return null;
   if (value.kind === "monthly" && value.productId === "still_pro_monthly" && value.packageId === "$rc_monthly")
     return { ...base, kind: value.kind, productId: value.productId, packageId: value.packageId };
   if (value.kind === "yearly" && value.productId === "still_pro_yearly" && value.packageId === "$rc_annual")
@@ -1046,6 +1053,7 @@ function parsePlanOffering(raw: unknown): NativePlanOffering | null {
 }
 
 function parsePlanCatalog(raw: unknown): NativePlanCatalog | null {
+  if (!PAID_TIER_ENABLED) return null;
   const reply = asObject(raw);
   if (!reply || Object.keys(reply).join() !== "offers" || !Array.isArray(reply.offers) || reply.offers.length !== 3) return null;
   const offers = reply.offers.map(parsePlanOffering);

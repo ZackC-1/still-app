@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AppAnalytics } from "@still/core/analytics";
-import { isAccessUUID, type AccessTrust, type TrialOutcome } from "@still/core/entitlement";
-import { createSupabaseTrialStarter } from "@still/core/sync";
+import { isAccessUUID, type AccessTrust } from "@still/core/entitlement";
+import { createSupabaseTrialStarter, type TrialOutcome } from "@still/core/sync";
 import { backendRoutes, type BackendRouteProfile } from "@still/core/sync/backend-route-profile";
 import { openNativeDestination, type NativeBridge } from "@still/core/native";
 import type { BenefitAccessSnapshot } from "@still/shared-types";
@@ -28,6 +28,7 @@ export function createApplePlanActions(deps: {
 }): ApplePlanActions {
   const { client, bridge, analytics, trust, routeProfile, epoch } = deps;
   const stale = { status: "stale" } as const;
+  const starts = new Map<string, { boundary: number; result: Promise<TrialOutcome> }>();
   async function sessionFor(account: string) {
     const held = await client.auth.getSession();
     const session = held.data.session;
@@ -45,8 +46,7 @@ export function createApplePlanActions(deps: {
       // A restored OTP carries the requested action only. Never infer previous consent.
       const capture = mode !== "resumed" && trust.environment === "production" && analytics.observeTrial
         ? optional(() => analytics.observeTrial!(mode === "signed-out")) : Promise.resolve(null);
-      return async (accountId: string): Promise<TrialOutcome> => {
-        const boundary = epoch();
+      async function run(accountId: string, boundary: number): Promise<TrialOutcome> {
         const current = () => boundary === epoch();
         const [build, session] = await Promise.all([bridge.proBuild(), sessionFor(accountId)]);
         if (!current() || !session) return stale;
@@ -72,8 +72,8 @@ export function createApplePlanActions(deps: {
         const transaction = access.offer.apple_backup_trial_enabled
           ? await bridge.purchaseTrial(accountId, session.id).catch(() => null) : undefined;
         if (!current() || transaction === "cancelled") return stale;
+        if (transaction !== undefined && ((await sessionFor(accountId))?.id !== session.id || !current())) return stale;
         if (transaction === null) return fail("not_available");
-        if (transaction && ((await sessionFor(accountId))?.id !== session.id || !current())) return stale;
         const start = createSupabaseTrialStarter({
           client, trust, routeProfile, epoch, ...build,
           async install(held, _result, valid) {
@@ -86,6 +86,18 @@ export function createApplePlanActions(deps: {
         });
         return start({ accountId, ...(transaction ? { appleTransaction: transaction } : {}),
           ...(observation ? { measurement: { ...observation, where: "app" } } : {}) });
+      }
+      return accountId => {
+        // Share the whole operation, including the optional StoreKit sheet. The first
+        // interaction owns measurement. Replays and later sign-ins cannot replace it.
+        const boundary = epoch();
+        const pending = starts.get(accountId);
+        if (pending?.boundary === boundary) return pending.result;
+        const result: Promise<TrialOutcome> = run(accountId, boundary).finally(() => {
+          if (starts.get(accountId)?.result === result) starts.delete(accountId);
+        });
+        starts.set(accountId, { boundary, result });
+        return result;
       };
     },
     async manage(store, account, reason) {

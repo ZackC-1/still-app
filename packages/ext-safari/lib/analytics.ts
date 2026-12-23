@@ -1,6 +1,7 @@
 import { parseAccountSyncStatus } from "@still/core/sync";
 import {
   ANALYTICS_MESSAGE_KIND,
+  OFFER_ANALYTICS_ENABLED,
   createExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   isAnalyticsId,
@@ -233,6 +234,7 @@ export function createSafariBackgroundAnalytics(
         const displayed = accountOf(await deps.sendNative({ kind: "getAccountSyncStatus" }));
         const displayedAccount = displayed === null ? null : displayed?.toLowerCase();
         if (!stopped && displayedAccount === accountId) {
+          if (!OFFER_ANALYTICS_ENABLED) return analyticsPlanForAccess(access);
           const term = access.term === "trial" ? "trial" :
             access.term === "subscription" ? access.offer?.subscription?.term : undefined;
           return analyticsPlanForAccess(access, term);

@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
+import { createAppAnalytics } from "../apple-app.js";
 import { AnalyticsClient, QUEUE_KEY } from "../client.js";
 import { createPageAnalytics } from "../extension-host.js";
+import { isAppClientEvent, validateEvent } from "../events.js";
+import { readAppleCanonicalReceipt } from "../apple-canonical-receipt.js";
 import { TEST_PRIVACY } from "./privacy-fixture.js";
 
 vi.mock("@still/shared-types", async importOriginal => ({
@@ -8,13 +11,17 @@ vi.mock("@still/shared-types", async importOriginal => ({
   PAID_TIER_ENABLED: false,
 }));
 
-it("keeps legacy usage working without evaluating offers, starting trial reporting or pairing dismissals", async () => {
+function harness(surface: "chrome" | "firefox" = "chrome") {
   const data = new Map<string, unknown>();
-  const fetch = vi.fn(async () => new Response("{}", { status: 200 }));
+  const batches: { event: string; properties: Record<string, unknown> }[][] = [];
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    batches.push(JSON.parse(String(init?.body)).batch);
+    return new Response("{}", { status: 200 });
+  });
   const client = new AnalyticsClient({
     ...TEST_PRIVACY,
     config: { key: "phc_test", host: "https://metrics.invalid" },
-    surface: "chrome",
+    surface,
     appVersion: "2.1.0",
     store: {
       get: async key => data.get(key),
@@ -31,6 +38,11 @@ it("keeps legacy usage working without evaluating offers, starting trial reporti
     uuid: () => crypto.randomUUID(),
     schedule: () => {},
   });
+  return { client, fetch, data, batches };
+}
+
+it("keeps legacy usage working without evaluating offers, starting trial reporting or pairing dismissals", async () => {
+  const { client, fetch, data } = harness();
   await client.confirm("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", { accountId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" });
   const observation = await client.captureObservation();
   expect(observation).not.toBeNull();
@@ -47,4 +59,61 @@ it("keeps legacy usage working without evaluating offers, starting trial reporti
   expect(fetch).not.toHaveBeenCalled();
   await client.track("active", {});
   expect(data.get(QUEUE_KEY)).toMatchObject([{ event: "active" }]);
+});
+
+it("admits old usage but rejects offer and management events at admission and after downgrade", async () => {
+  const { client, data, batches } = harness("firefox");
+  const name = "manage_subscriptions_opened";
+  const props = { where: "options", reason: "manage" } as const;
+  expect(isAppClientEvent(name)).toBe(false);
+  expect(validateEvent(name, props)).toBeNull();
+  expect(validateEvent("sign_in_opened", { purpose: "trial" })).toBeNull();
+  expect(validateEvent("paywall_viewed", { where: "options", trigger: "trial_ended" })).toBeNull();
+  await client.confirm(null);
+  await client.track(name, props);
+  await client.trackOnce("management", name, props);
+  await client.trackUnchecked("experiment_exposed", { experiment: "E1", variant: "holdout" });
+  await client.track("active", {});
+  const queue = data.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[];
+  expect(queue.map(row => row.event)).toEqual(["active"]);
+  const active = queue[0]!;
+  // Retain the valid permission, account generation and identity from an admitted event.
+  data.set(QUEUE_KEY, [
+    { ...active, uuid: crypto.randomUUID(), event: name, properties: { ...active.properties, ...props } },
+    { ...active, uuid: crypto.randomUUID(), properties: { ...active.properties, plan: "monthly" } },
+    active,
+  ]);
+  await client.flush();
+  expect(batches.flat().map(row => row.event)).toEqual(["active"]);
+  expect(batches.flat()[0]?.properties).not.toHaveProperty("plan");
+  expect(data.get(QUEUE_KEY)).toEqual([]);
+});
+
+it("keeps schema-one Apple receipts and rejects term-bearing receipts in a dormant client", () => {
+  const receipt = {
+    uuid: crypto.randomUUID(), event: "purchase_recorded", timestamp: new Date().toISOString(),
+    properties: { product: "still-pro-v3", purchase_origin: "app_store" },
+  };
+  expect(readAppleCanonicalReceipt(receipt, 1)).toEqual(receipt);
+  expect(readAppleCanonicalReceipt(receipt, 2)).toBeNull();
+  const newer = { ...receipt, properties: { ...receipt.properties, term: "monthly" } };
+  expect(readAppleCanonicalReceipt(newer)).toBeNull();
+  expect(readAppleCanonicalReceipt(newer, 2)).toBeNull();
+});
+
+it("omits trial and paywall observation in dormant Apple hosts", () => {
+  const context = vi.fn(async () => null);
+  const app = createAppAnalytics({
+    bridge: {
+      analyticsContext: context,
+      setAnalyticsConsent: async () => false,
+      acknowledgeAnalyticsNotice: async () => {},
+    },
+    store: { get: async () => undefined, set: async () => {} },
+    config: {},
+  });
+  expect(app.observeTrial).toBeUndefined();
+  expect(app.assignedVariant).toBeUndefined();
+  expect(app.ui.paywallViewed).toBeUndefined();
+  expect(context).not.toHaveBeenCalled();
 });

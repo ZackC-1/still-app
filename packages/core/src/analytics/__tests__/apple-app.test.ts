@@ -1,5 +1,5 @@
 import { TEST_PERMISSION, TEST_PRIVACY, TEST_SUBJECTS, testSubjectFor } from "./privacy-fixture.js";
-import type { SubjectDeps } from "../extension-host.js";
+import { SERVER_ATTACH_LIMIT_MS, type SubjectDeps } from "../extension-host.js";
 import { createStoredConsent, type AnalyticsPermission } from "../consent.js";
 import { describe, it, expect, vi } from "vitest";
 import { LAUNCH_ACCOUNT_WAIT_MS, createAppAnalytics, type AppAnalyticsBridge } from "../apple-app.js";
@@ -834,6 +834,42 @@ describe("Apple trial observation", () => {
     expect(trials[0]?.properties.distinct_id).toBe(testSubjectFor(U1));
     expect(JSON.stringify(trials)).not.toContain(U1);
   });
+  it.each(["confirmed", "refused", "opt-out", "sign-out", "replacement", "changed permission", "timeout"])(
+    "a verified trial beats its pending subject and is reported only if still eligible, %s", async change => {
+      let release!: (value: unknown) => void;
+      const pending = new Promise<unknown>(resolve => { release = resolve; });
+      let permission = TEST_PERMISSION;
+      const issue = vi.fn(() => pending);
+      const { app, events } = setup({}, {
+        production: true, permission: async () => permission, subjects: { ...TEST_SUBJECTS, issue },
+      });
+      await app.start();
+      const bind = await app.observeTrial!(true);
+      const signingIn = app.identifyAccount(U1);
+      await vi.waitFor(() => expect(issue).toHaveBeenCalledOnce());
+      const measurement = await bind!(U1);
+      expect(measurement).not.toBeNull();
+      if (change === "timeout") vi.useFakeTimers();
+      const reporting = measurement!.client.trackTrialStarted(grant, "app", measurement!.observation);
+      if (change === "timeout") {
+        try {
+          await vi.advanceTimersByTimeAsync(SERVER_ATTACH_LIMIT_MS);
+          await reporting;
+        } finally { vi.useRealTimers(); }
+      }
+      if (change === "opt-out") app.adoptCommittedConsent(false);
+      if (change === "sign-out") await app.accountAbsent();
+      if (change === "replacement") app.ui.identify?.("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+      if (change === "changed permission") permission = { ...permission, generation: permission.generation + 1 };
+      release(change === "refused" ? null : { state: "active", subject: testSubjectFor(U1) });
+      await Promise.all([signingIn, reporting]);
+      const trials = events().filter(row => row.event === "trial_started");
+      if (change === "confirmed") {
+        expect(trials).toMatchObject([{ properties: { where: "app", distinct_id: testSubjectFor(U1) } }]);
+        expect(JSON.stringify(trials)).not.toContain(U1);
+      } else expect(trials).toEqual([]);
+    },
+  );
   it.each(["sign-out", "another account", "opt-out", "permission replaced"])("rejects a tap across %s", async change => {
     let permission = TEST_PERMISSION;
     const { app } = setup({}, { production: true, permission: async () => permission });

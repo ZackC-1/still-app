@@ -140,7 +140,9 @@ interface QueuedEvent {
 
 type AnalyticsPayload = Pick<QueuedEvent, "event" | "properties">;
 // Opening subscription management can itself disclose ownership, even without a plan property.
-const purchaseOnlyEvent = (name: string) => name === "purchase_completed" || name === "manage_subscriptions_opened";
+const purchaseOnlyEvent = OFFER_ANALYTICS_ENABLED
+  ? (name: string) => name === "purchase_completed" || name === "manage_subscriptions_opened"
+  : (name: string) => name === "purchase_completed";
 const carriesPurchaseOutcome = (event: AnalyticsPayload): boolean =>
   purchaseOnlyEvent(event.event) ||
   (event.event === "checkout_returned" && event.properties.outcome === "success");
@@ -399,7 +401,7 @@ interface Assignment {
   /** Call after the surface applies this assignment, including an intentional holdout. */
   exposed(): Promise<void>;
 }
-const CONTROL: Assignment = Object.freeze({ variant: "control", exposed: async () => {} });
+const CONTROL: Assignment = /* @__PURE__ */ Object.freeze({ variant: "control", exposed: async () => {} });
 
 function newProductionTrial(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -434,6 +436,8 @@ export class AnalyticsClient {
   /** The account the client is held for, in memory only (never stored: storage keeps its tag), so a
    * repeated sign-in to the same account can be told apart without waiting for storage. */
   private heldAccount: string | null = null;
+  /** One in-memory grant may arrive while the device subject is being issued. */
+  declare private trialConfirmation?: (account?: string) => void;
   /** In-memory twin of `ClientState.heldFor`, for when storage refuses to record it. */
   private heldTag: string | null = null;
   /** Counts holds, so a confirmation asked before a hold, but run after it, cannot release it. */
@@ -518,7 +522,29 @@ export class AnalyticsClient {
    * A successful reread returns started=false and must never count as a second grant. */
   async trackTrialStarted(reply: unknown, where: AnalyticsWhere, observation: AnalyticsObservation | null): Promise<void> {
     if (!OFFER_ANALYTICS_ENABLED || !observation || !newProductionTrial(reply) || this.deps.envelope?.build_channel === "test") return;
-    await this.trackMarked("trial_started", null, "trial_started", { where }, { observation });
+    const report = () => this.trackMarked("trial_started", null, "trial_started", { where }, { observation });
+    if (!this.confirmed && this.heldAccount && this.isCurrent(observation.stamp)) {
+      // Wait outside the queue for this hold only. Keep no grant response, start no
+      // identity request, and drop the callback on withdrawal, switch or timeout.
+      if (this.trialConfirmation) return;
+      const holder = this.heldAccount;
+      const scope = this.cancellationSignal();
+      const abandon = () => finish();
+      const wait = 15_000;
+      const expires = this.deps.now() + wait;
+      const timer = setTimeout(abandon, wait);
+      const finish = (account?: string) => {
+        clearTimeout(timer);
+        scope.removeEventListener("abort", abandon);
+        this.trialConfirmation = undefined;
+        if (account === holder && !scope.aborted && this.deps.now() < expires && this.isCurrent(observation.stamp))
+          void report().catch(() => {});
+      };
+      this.trialConfirmation = finish;
+      scope.addEventListener("abort", abandon, { once: true });
+      return;
+    }
+    await report();
   }
 
   /** Read only the requested flag. No network wait holds the queue or the account switch. */
@@ -598,7 +624,7 @@ export class AnalyticsClient {
     props: unknown,
     options: TrackOptions = {},
   ): Promise<void> {
-    if (name === "trial_started" || name === "experiment_exposed") return Promise.resolve();
+    if (OFFER_ANALYTICS_ENABLED && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve();
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -813,6 +839,7 @@ export class AnalyticsClient {
     }
     this.pending = null;
     this.confirmed = true;
+    if (OFFER_ANALYTICS_ENABLED) this.trialConfirmation?.(options.accountId?.toLowerCase());
     if (sameOwner && fence) this.sameOwnerFences = [...this.sameOwnerFences, fence].slice(-8);
     if (!retrying && !options.quiet && (await this.readQueue()).length > 0) this.scheduleFlush();
   }
@@ -1237,7 +1264,7 @@ export class AnalyticsClient {
     options: TrackOptions,
   ): Promise<string | undefined> {
     // Only the dedicated producers can request a per-account marker.
-    if (value !== null && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve(undefined);
+    if (OFFER_ANALYTICS_ENABLED && value !== null && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve(undefined);
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -1255,8 +1282,8 @@ export class AnalyticsClient {
         return;
       const state = await this.read();
       if (!state) return;
-      if (value === null && (!this.confirmed || (name === "trial_started" && !state.userId))) return;
       // Reuse durable markers without retaining a person or account identifier.
+      if (value === null && (!OFFER_ANALYTICS_ENABLED || !this.confirmed || (name === "trial_started" && !state.userId))) return;
       const mark = value ?? String(state.accountGeneration);
       if (state.daily[marker] === mark) return;
       // The event first, the marker only once it is safely queued: a marker must never stand for
@@ -1688,7 +1715,7 @@ export class AnalyticsClient {
       queue === null ||
       !this.isCurrent(stamp) ||
       !(await this.allowed(permission)) ||
-      (event.event === "manage_subscriptions_opened" && this.requiresPurchaseGrant &&
+      (OFFER_ANALYTICS_ENABLED && event.event === "manage_subscriptions_opened" && this.requiresPurchaseGrant &&
         (!(await this.checkPurchaseDataGrant()) || !this.isCurrent(stamp))) ||
       !(await this.writeQueue(
         bounded(
@@ -1757,7 +1784,7 @@ export class AnalyticsClient {
     permission = this.permission,
   ): Promise<string | undefined> {
     if (!permission || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
-    if (name === "manage_subscriptions_opened" && this.requiresPurchaseGrant && !(await this.checkPurchaseDataGrant())) return;
+    if (OFFER_ANALYTICS_ENABLED && name === "manage_subscriptions_opened" && this.requiresPurchaseGrant && !(await this.checkPurchaseDataGrant())) return;
     const identity = await this.identity();
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();

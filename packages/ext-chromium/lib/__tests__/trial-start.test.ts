@@ -22,7 +22,8 @@ function fixture(sandbox = false, surface = "firefox_desktop") {
   const purchaseAllowed = vi.fn().mockResolvedValue(true);
   const open = vi.fn().mockResolvedValue({ id: 9 });
   const close = vi.fn().mockResolvedValue(undefined);
-  const analytics = { assignedVariant: vi.fn(), captureObservation: vi.fn().mockResolvedValue(observation),
+  const analytics = { accountConfirmed: true, accountInForce: async () => account,
+    lettingGoOfNobody: async () => false, isCurrent: () => true, assignedVariant: vi.fn(), captureObservation: vi.fn().mockResolvedValue(observation),
     track: vi.fn().mockResolvedValue(undefined), trackTrialStarted: vi.fn().mockResolvedValue(undefined) };
   const client = { auth: { getSession, getClaims }, functions: { invoke } } as unknown as SupabaseClient;
   const listener = createBrowserTrialRouter({
@@ -102,9 +103,10 @@ describe("browser trial and subscription authority", () => {
       const h = fixture();
       h.analytics.captureObservation.mockReturnValue(new Promise(() => {}));
       h.invoke.mockRejectedValue(new Error("offline"));
-      await prepareBrowserTrial(h.dispatch);
+      const preparing = prepareBrowserTrial(h.dispatch);
       const grant = startBrowserTrial(account, h.dispatch);
       await vi.advanceTimersByTimeAsync(1_000);
+      await preparing;
       expect(await grant).toEqual({ status: "failed", reason: "network" });
       expect(h.analytics.track).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }

@@ -420,7 +420,7 @@ export class UiController {
   /** Where the price step comes from (#613 D): set only by the browser options page's Pro flow. */
   priceStepPort = $state.raw<PriceStepPort | undefined>(undefined);
   /** Resume only the trial requested on this code flow, scoped to the verified account. */
-  onTrialVerified?: (holder: string) => void;
+  declare onTrialVerified?: (holder: string) => void;
   /** The step is on show, for this account: set when a purchase sign-in completes on a page whose
    * port offers a step. A sign-out or another account closes it. */
   priceStepFor = $state<string | null>(null);
@@ -809,7 +809,7 @@ export class UiController {
   /** Chrome and Firefox purchase or trial sign-in: the store-required notice is drawn on the email
    * step, between the field and Send code, instead of on a separate step. */
   get emailNoticeOnEmailStep(): boolean {
-    return this.emailConsent !== "none" && (this.signInPurpose === "purchase" || this.signInPurpose === "trial");
+    return this.emailConsent !== "none" && ((PAID_TIER_ENABLED && this.signInPurpose === "trial") || this.signInPurpose === "purchase");
   }
 
   /** The host learned that the email permission was withdrawn (Firefox's add-on manager) and the
@@ -914,6 +914,7 @@ export class UiController {
    * continuations, "restore" from a signed-out Restore purchase, "link" from the Apple app's
    * "Link Still Pro to your account", otherwise settings sync. */
   openSignIn(purpose: SignInPurpose = "sync"): void {
+    if (!PAID_TIER_ENABLED && purpose === "trial") return;
     if (!this.signInOpen) this.track("sign_in_opened", { purpose });
     this.signInPurpose = purpose;
     this.signInOpen = true;
@@ -1356,7 +1357,7 @@ export class UiController {
     const asked = this.host.dataPermission?.ask("email");
     this.authFlow = "verifying";
     this.codeErrorKind = null;
-    const purpose = this.signInPurpose;
+    const requestedTrial = PAID_TIER_ENABLED && this.signInPurpose === "trial";
     const expired = this.codeIsExpired(); // judged against the request time, pre-await
     const gen = this.authFlowGeneration;
     const email = this.codeEmail;
@@ -1387,7 +1388,7 @@ export class UiController {
       this.track("signed_in", {});
       this.clearCodeFlow();
       this.authFlow = "idle";
-      const trial = purpose === "trial" && this.signInPurpose === "trial";
+      const trial = requestedTrial && this.signInPurpose === "trial";
       const continueToPaywall = !trial && this.purchaseIntent;
       // Chrome and Firefox Settings (#613 D): a purchase sign-in turns the same panel into the
       // price step, in this same update, so the panel never closes and reopens. Restore and sync
@@ -1484,6 +1485,8 @@ export class UiController {
     purpose?: SignInPurpose;
   }): void {
     if (!this.canUseCode || this.userId) return;
+    // A pending trial from a newer build must never turn into a purchase or a sync sign-in.
+    if (!PAID_TIER_ENABLED && pending.purpose === "trial") return;
     const at = pending.requestedAt;
     const validAt = typeof at === "number" && Number.isFinite(at) ? at : null;
     this.enterCodeEntry(pending.email, validAt);
@@ -1494,13 +1497,13 @@ export class UiController {
       this.codeErrorKind = "expired";
       this.authFlow = "code-error";
     }
-    this.purchaseIntent = pending.purpose !== "trial" && pending.purchaseIntent === true; // already persisted — no seam echo
+    this.purchaseIntent = !(PAID_TIER_ENABLED && pending.purpose === "trial") && pending.purchaseIntent === true; // already persisted — no seam echo
     // A pending code means an address was already collected, with consent, before the popup died.
     // Asking again here would be theatre, and it would sit in front of the code the person is
     // holding in their other hand.
     this.emailConsentGiven = true;
     this.signInPurpose =
-      pending.purpose === "purchase" || pending.purpose === "restore" || pending.purpose === "link" || pending.purpose === "trial"
+      (PAID_TIER_ENABLED && pending.purpose === "trial") || pending.purpose === "purchase" || pending.purpose === "restore" || pending.purpose === "link"
         ? pending.purpose
         : this.purchaseIntent
           ? "purchase"

@@ -406,7 +406,9 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
       );
       if (pending) {
         controller.rehydrateCodeEntry(pending);
-        restoredTrialCode = pending.purpose === "trial" && controller.signInOpen && controller.signInPurpose === "trial";
+        if (PAID_TIER_ENABLED && appleProServices?.plans) {
+          restoredTrialCode = pending.purpose === "trial" && controller.signInOpen && controller.signInPurpose === "trial";
+        }
       }
     } catch {
       /* unreadable record — the user simply starts from the email field */
@@ -489,7 +491,7 @@ async function mountAppleScreens(adapter: WKWebViewStorageAdapter): Promise<void
     const { showAppleOnboardingFirst } = await import("./apple-onboarding.js");
     let assignment: Awaited<ReturnType<NonNullable<typeof analytics.assignedVariant>>> | undefined;
     await showAppleOnboardingFirst({
-      ...(appleProServices?.plans ? { offer: {
+      ...(PAID_TIER_ENABLED && appleProServices?.plans ? { offer: {
         onEnterSetup() {
           void analytics.assignedVariant?.("E1").then(value => { assignment = value; }).catch(() => {});
         },
@@ -539,12 +541,14 @@ async function mountAppleSettings(adapter: WKWebViewStorageAdapter): Promise<voi
         ),
         restoreBridge: appleRestoreBridge(bridge),
         proServices: appleProServices,
-        setupAction,
-        consumeRestoredTrial() {
-          const resume = restoredTrialCode;
-          restoredTrialCode = false;
-          return resume;
-        },
+        ...(PAID_TIER_ENABLED ? {
+          setupAction,
+          consumeRestoredTrial() {
+            const resume = restoredTrialCode;
+            restoredTrialCode = false;
+            return resume;
+          },
+        } : {}),
         appRoutes: bridge,
         accountSettled: () => accountResume,
         // "Open Safari Settings" on the setup card: one fixed destination, from the tap.
