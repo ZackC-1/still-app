@@ -20,6 +20,7 @@ public enum NativeOpenDestination: String, CaseIterable, Equatable, Sendable {
   case settingsAppStillPage
   case settingsAppSafariExtensionPage
   case safari
+  case manageSubscriptions
 
   /// Safari's bundle identifier, the one application `safari` may launch on macOS.
   public static let safariBundleIdentifier = "com.apple.Safari"
@@ -31,10 +32,10 @@ public enum NativeOpenDestination: String, CaseIterable, Equatable, Sendable {
     on platform: SafariSetupObservation.Platform, extensionPageAvailable: Bool = false
   ) -> Set<NativeOpenDestination> {
     switch platform {
-    case .macos: return [.safariExtensionSettings, .safari]
+    case .macos: return [.safariExtensionSettings, .safari, .manageSubscriptions]
     case .ios:
       return extensionPageAvailable
-        ? [.settingsAppStillPage, .settingsAppSafariExtensionPage] : [.settingsAppStillPage]
+        ? [.settingsAppStillPage, .settingsAppSafariExtensionPage, .manageSubscriptions] : [.settingsAppStillPage, .manageSubscriptions]
     }
   }
 }

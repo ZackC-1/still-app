@@ -27,7 +27,7 @@ public struct AppleRightBindingClaims: Codable, Equatable {
   public let ownershipRevision: Int
   public let verifiedAt: Int
   public let expiresAt: Int
-  var isSubscription: Bool { productId == "still_pro_monthly" || productId == "still_pro_yearly" }
+  var isSubscription: Bool { ApplePurchaseCatalog.isSubscription(productId) }
   var isSandboxReview: Bool { schema == 2 }
   var nativeEnvironment: String { transactionEnvironment ?? environment }
   func canonical() -> String {
@@ -57,7 +57,7 @@ public struct VerifiedAppleRightBinding {
       c.schema == version, c.environment == trust.environment, ["production", "sandbox"].contains(c.environment),
       version == 1 || (c.environment == "production" && c.transactionEnvironment == "sandbox"),
       c.appBundleId.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$", options: .regularExpression) != nil,
-      c.isSubscription || ApplePurchaseCatalog.all.contains(where: { $0.productID == c.productId }),
+      ApplePurchaseCatalog.all.contains(where: { $0.productID == c.productId }),
       c.originalTransactionId.range(of: "^[1-9][0-9]{0,39}$", options: .regularExpression) != nil,
       accessUUID(c.right), [c.ownershipRevision, c.verifiedAt, c.expiresAt].allSatisfy(accessInteger),
       c.expiresAt > c.verifiedAt, c.expiresAt <= c.verifiedAt + paidAccessWindowMilliseconds,

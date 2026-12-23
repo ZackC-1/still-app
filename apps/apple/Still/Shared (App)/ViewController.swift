@@ -38,6 +38,7 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
                 self?.safariSetupSheetClosed()
             }
         }
+        router.onTransactionsChanged = { [weak self] in self?.invalidatePurchaseDisplay() }
         return router
     }()
 
@@ -46,10 +47,6 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
     // that can. Held so deinit can remove it.
     private var didBecomeActiveToken: NSObjectProtocol?
     private var appRouteToken: NSObjectProtocol?
-
-    // The Apple rating path (U13-P3): records each app opening locally and, only when the owner's
-    // remote rating policy allows it, asks for Apple's own review sheet. Inert while that is Off.
-    private let ratingPrompt = RatingPromptPresenter()
 
     // The bundled web build's index URL — the only origin trusted to drive privileged native actions
     // and the only navigation we allow (P0 #1). Set once the bundle is located in viewDidLoad.
@@ -129,6 +126,11 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
         }
     }
 
+    /// Fixed invalidation only. The page re-reads native evidence and server facts.
+    private func invalidatePurchaseDisplay() {
+        webView.evaluateJavaScript("window.dispatchEvent(new Event('still:apple-transactions-changed'))")
+    }
+
     // The Safari setup sheet is gone (ISS-0075). A sheet never hides the page, so tell it with one
     // fixed event to re-read the extension state (the Mac's setup card, for one).
     private func safariSetupSheetClosed() {
@@ -172,12 +174,12 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
             forName: becameActive, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                if let self { self.ratingPrompt.appBecameActive(in: self) }
                 self?.pushStoredSettingsToWeb()
                 // Foreground receipt refresh (R13/R18): keeps the cached snapshot and the App
                 // Group stamp current — an Ask-to-Buy approval or refund that landed while the
                 // app was backgrounded is observed here.
                 await self?.router.refreshReceiptStamp()
+                self?.invalidatePurchaseDisplay()
             }
         }
     }

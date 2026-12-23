@@ -3,10 +3,10 @@ import XCTest
 
 final class AppleLifetimeOfferingTests: XCTestCase {
   private func offer(_ offering: String = "still_pro_v3", _ package: String = "$rc_lifetime",
-    _ product: String = "still_pro_v3", lifetime: Bool = true, nonConsumable: Bool = true,
-    price: String = "9,99 €", currency: String = "EUR") -> AppleLifetimeOffering? {
-    ApplePurchaseCatalog.lifetimeOffering(offeringID: offering, packageID: package,
-      productID: product, isLifetime: lifetime, isNonConsumable: nonConsumable,
+    _ product: String = "still_pro_v3",
+    price: String = "9,99 €", currency: String = "EUR") -> ApplePlanOffering? {
+    return ApplePurchaseCatalog.planOffering(offeringID: offering, packageID: package,
+      productID: product, plan: .lifetime,
       price: price, currencyCode: currency)
   }
 
@@ -15,15 +15,13 @@ final class AppleLifetimeOfferingTests: XCTestCase {
     XCTAssertEqual(result.price, "9,99 €")
     XCTAssertEqual(result.currencyCode, "EUR")
     XCTAssertEqual(result.package, "still-pro-v3")
-    XCTAssertEqual(AppleLifetimeOffering.parse(result.payload), result)
+    XCTAssertEqual(ApplePlanOffering.parse(result.payload), result)
   }
 
   func testNoArbitraryOfferingPackageHistoricalProductOrSubscriptionFallback() {
     XCTAssertNil(offer("default"))
     XCTAssertNil(offer("still_pro_v3", "$rc_annual"))
     XCTAssertNil(offer("still_pro_v3", "$rc_lifetime", "still_sync"))
-    XCTAssertNil(offer(lifetime: false))
-    XCTAssertNil(offer(nonConsumable: false))
     XCTAssertNil(offer(price: "  "))
     XCTAssertNil(offer(currency: "usd"))
     XCTAssertNil(offer(currency: "USDD"))
@@ -32,10 +30,10 @@ final class AppleLifetimeOfferingTests: XCTestCase {
   func testCallerCannotAddGrantOrReplaceLifetimeKind() {
     var raw = offer()!.payload
     raw["entitled"] = "true"
-    XCTAssertNil(AppleLifetimeOffering.parse(raw))
+    XCTAssertNil(ApplePlanOffering.parse(raw))
     raw.removeValue(forKey: "entitled")
     raw["kind"] = "subscription"
-    XCTAssertNil(AppleLifetimeOffering.parse(raw))
+    XCTAssertNil(ApplePlanOffering.parse(raw))
   }
 
   func testPurchaseSuccessRequiresFreshExactProductReceipt() {

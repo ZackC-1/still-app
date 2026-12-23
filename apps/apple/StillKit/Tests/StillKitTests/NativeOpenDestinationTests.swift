@@ -54,14 +54,21 @@ final class NativeOpenDestinationTests: XCTestCase {
       .settingsAppStillPage)
     XCTAssertEqual(
       NativeOpenDestination.supported(on: .ios, extensionPageAvailable: true),
-      [.settingsAppStillPage, .settingsAppSafariExtensionPage])
+      [.settingsAppStillPage, .settingsAppSafariExtensionPage, .manageSubscriptions])
     // macOS never opens an iPhone Settings page, whatever the flag says.
     XCTAssertEqual(
       authorize(message("settingsAppSafariExtensionPage"), platform: .macos, extensionPage: true),
       .failure(.unsupported))
     XCTAssertEqual(
       NativeOpenDestination.supported(on: .macos, extensionPageAvailable: true),
-      [.safariExtensionSettings, .safari])
+      [.safariExtensionSettings, .safari, .manageSubscriptions])
+  }
+
+  func testManageSubscriptionsRequiresAnActiveTrustedHost() throws {
+    for platform: SafariSetupObservation.Platform in [.ios, .macos] {
+      XCTAssertEqual(try authorize(message("manageSubscriptions"), platform: platform).get(), .manageSubscriptions)
+      XCTAssertEqual(authorize(message("manageSubscriptions"), platform: platform, active: false), .failure(.inactive))
+    }
   }
 
   func testDestinationsMatchTheSetupReadsEnableLocations() {

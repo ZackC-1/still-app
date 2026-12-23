@@ -115,9 +115,7 @@ enum OnboardingPresenter {
   /// OnboardingGate. False when something is already presented (first-run onboarding included), so
   /// two sheets never stack.
   ///
-  /// While it is up, Apple's rating sheet is held (SafariSetupSheetLifecycle), since Open Settings
-  /// leaves the app and the return counts as an opening. It closes once, dismissing only this
-  /// sheet, and `finished` runs once it is gone, however it went.
+  /// Closing this sheet runs `finished` once, including a system dismissal.
   @MainActor @discardableResult
   static func presentSafariSetup(
     from host: PlatformViewController, finished: @escaping () -> Void
@@ -223,7 +221,7 @@ enum OnboardingPresenter {
 
 #if os(iOS)
 /// The Safari setup sheet's controller (ISS-0075): a swipe down ends the sheet's life the way
-/// Close does, so the rating hold is released and the page re-reads the extension state.
+/// Close does, so the page re-reads the extension state.
 private final class SafariSetupHostingController: UIHostingController<OnboardingView> {
   var lifecycle: SafariSetupSheetLifecycle?
 

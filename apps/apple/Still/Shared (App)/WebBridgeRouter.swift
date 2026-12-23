@@ -37,7 +37,7 @@
 //
 //    • Open a fixed destination (NativeOpenDestination.swift is the contract):
 //        { kind:"openDestination", destination:"safariExtensionSettings"|"settingsAppStillPage"
-//                                               |"settingsAppSafariExtensionPage"|"safari" }
+//                                               |"settingsAppSafariExtensionPage"|"safari"|"manageSubscriptions" }
 //                                             → { ok:true, destination } | error "still: open refused
 //                                               (<reason>)" | error "still: open failed"
 //      Exactly those two keys; no URL ever comes from the page. Native re-checks the bundled main
@@ -51,7 +51,7 @@
 //      The settings Help card's "Safari setup" link. Exactly that one key; native shows onboarding
 //      screen 3 as a closable sheet (OnboardingPresenter.presentSafariSetup), from the bundled main
 //      frame only, while the app is active, and never over another presented screen. It never
-//      touches OnboardingGate. Apple's rating sheet is held while it is up, and once it is gone
+//      touches OnboardingGate. Once it is gone,
 //      the page gets the fixed DOM event `still:safari-setup-closed` (re-read the setup state).
 //
 //    • U19 auth + purchase (reply a small JSON object; purchase-first — plan 2026-07-15-001):
@@ -74,13 +74,6 @@
 //      bought. Display only (the signed-out "Sign in to restore it" prompt); false while the paid
 //      tier is off. It never grants: that purchase's rights come through the signed-in account.
 //        { kind:"signOut" }                   → { ok:true }   (reset RC identity on sign-out)
-//
-//    • Rating hold (U13-P3; RatingHold in StillKit is the contract):
-//        { kind:"ratingHold", flow:"none"|"setup"|"signIn"|"consent"|"restore"|"purchase"|"delete"|"error" }
-//                                             → { ok:Bool }  (false: unknown value, recorded as "error")
-//      The web UI's current flow, kept in memory for this launch only. Until it is first reported,
-//      and while Restore, purchase, attaching purchases or Sign in with Apple run here, Apple's
-//      rating sheet is held.
 //
 //    • Entitlement mirror (reply the envelope JSON string — EntitlementBridge.swift is the contract):
 //        { kind:"setEntitlement", entitled }  → {"entitled":Bool|null,"installId":String|null,
@@ -170,6 +163,9 @@ final class WebBridgeRouter {
   private let accessSessionVerifier: NativeAccessSessionVerifier?
   /// Native arrival-order fence; display state supplies lineage only, never authentication.
   private var accessAccountLineage = 0
+  private var trialPermit: AppleBackupTrialPermit?
+  private var transactionListener: Task<Void, Never>?
+  var onTransactionsChanged: (() -> Void)?
   private var accessRevocations = AppleAccessRevocationFence()
   private let analytics = AnalyticsIdentityStore.appGroup()
   /// Read once per launch: `appContext` records the version it ran, so a second read in the same
@@ -218,7 +214,24 @@ final class WebBridgeRouter {
     self.accountSyncStatus = accountSyncStatus
     self.accessTrust = accessTrust
     self.accessSessionVerifier = accessSessionVerifier
+    // RevenueCat owns paid transaction completion. These notifications only
+    // invalidate previous reads and publish verified removals to the shared cache.
+    transactionListener = Task { @MainActor [weak self] in
+      for await result in StoreKit.Transaction.updates {
+        guard !Task.isCancelled, let self else { return }
+        guard case .verified(let tx) = result,
+          ApplePurchaseCatalog.product(forProductID: tx.productID) != nil else { continue }
+        if let removal = PurchaseManager.verifiedNativeRevocation(tx, jws: result.jwsRepresentation) {
+          self.commitVerifiedRevocation(removal)
+        }
+        self.purchases.forgetWarmedPurchaseChecks()
+        await self.refreshReceiptStamp()
+        self.onTransactionsChanged?()
+      }
+    }
   }
+
+  deinit { transactionListener?.cancel() }
 
   /// Refresh the cached receipt snapshot and route it through the stamp policy (the receipt lane's
   /// restamp — R5/R16). Called at launch (before install-id publication), on foreground, and after
@@ -359,6 +372,7 @@ final class WebBridgeRouter {
       case .success(let destination):
         Task {
           if await SafariExtensionBridge.open(destination) {
+            if destination == .manageSubscriptions { await self.refreshReceiptStamp() }
             reply(Self.json(NativeOpenRequest.reply(destination)), nil)
           } else {
             reply(nil, "still: open failed")
@@ -378,12 +392,7 @@ final class WebBridgeRouter {
       }
 
     case "signInWithApple":
-      Task { await RatingHold.app.during(.signIn) { await self.handleSignIn(reply: reply) } }
-
-    case "ratingHold":
-      // The web UI's current flow, for holding Apple's rating sheet (U13-P3). Process-local only.
-      let known = RatingHold.app.report(dict["flow"])
-      reply(Self.json(["ok": known]), nil)
+      Task { await self.handleSignIn(reply: reply) }
 
     case "configurePurchases":
       guard let appUserID = dict["appUserID"] as? String, !appUserID.isEmpty else {
@@ -483,6 +492,7 @@ final class WebBridgeRouter {
             self.accessRevocations.permitsInstall(revocationLineage)
           else { reply(nil, "still: account access requires verification"); return }
           let committed = try self.entitlement.installAccountAccess(snapshot, session: current, expectedGeneration: generation)
+          self.trialPermit = AppleBackupTrialPermit(commit: committed, lineage: lineage)
           reply(String(data: try JSONEncoder().encode(committed), encoding: .utf8), nil)
         } catch { reply(nil, "still: account access requires verification") }
       }
@@ -535,7 +545,7 @@ final class WebBridgeRouter {
       let revocationLineage = accessRevocations.generation
       let accountLineage = accessAccountLineage
       Task {
-        guard let identities = await self.purchases.verifiedAppleLinkPurchaseIdentities { self.commitVerifiedRevocation($0) },
+        guard let identities = await self.purchases.verifiedAppleLinkPurchaseIdentities(onVerifiedRevocation: { self.commitVerifiedRevocation($0) }),
           self.accessRevocations.permitsInstall(revocationLineage), self.accessAccountLineage == accountLineage
         else { self.refuse(kind, "Apple link purchase requires verification", reply); return }
         do {
@@ -554,18 +564,51 @@ final class WebBridgeRouter {
         } catch { reply(nil, "still: Apple link eligibility requires verification") }
       }
 
+    case "appleDeviceSubscription":
+      guard frame.isTrusted, Set(dict.keys) == ["kind"] else {
+        refuse(kind, "invalid Apple subscription request", reply); return
+      }
+      let absent = Self.json(["subscription": NSNull()])
+      guard MonetizationConfig.paidTierEnabled else { reply(absent, nil); return }
+      let lineage = accessRevocations.generation
+      Task {
+        guard let subscription = await self.purchases.deviceSubscription(),
+              self.accessRevocations.permitsInstall(lineage),
+              let data = try? JSONEncoder().encode(["subscription": subscription]),
+              let json = String(data: data, encoding: .utf8) else { reply(absent, nil); return }
+        reply(json, nil)
+      }
+
+    case "purchaseTrial":
+      guard frame.isTrusted, Set(dict.keys) == ["kind", "accountId", "sessionId"],
+        let account = dict["accountId"] as? String, let session = dict["sessionId"] as? String else {
+        refuse(kind, "invalid trial request", reply); return
+      }
+      guard MonetizationConfig.paidTierEnabled else { reply(Self.json(["outcome": "unavailable"]), nil); return }
+      guard SafariExtensionBridge.appIsActive, let permit = trialPermit else {
+        reply(Self.json(["outcome": "unavailable"]), nil); return
+      }
+      Task {
+        let result = await self.purchases.purchaseTrial {
+          self.accessRevocations.ready && permit == self.trialPermit &&
+            self.accountSyncStatus.peek()?.accountId == account &&
+            permit.matches(accountId: account, sessionId: session, lineage: self.accessAccountLineage)
+        }
+        reply(Self.json(result), nil)
+      }
+
     case "proOffering":
       guard Set(dict.keys) == ["kind"], frame.isTrusted else {
         reply(nil, "still: invalid offering request"); return
       }
-      guard MonetizationConfig.paidTierEnabled else { reply(Self.json(["offer": NSNull()]), nil); return }
+      guard MonetizationConfig.paidTierEnabled else { reply(Self.json(["offers": []]), nil); return }
       // #611: the Still Pro screen asks for the offer when it opens (and again at the tap), so warm
       // the read-only "already has Still Pro" check alongside and the tap finds it ready. It never
       // changes the store identity and never delays this reply.
       purchases.warmPurchaseChecks()
       Task {
-        let offer = await self.purchases.lifetimeOffering()
-        reply(Self.json(["offer": offer?.payload as Any? ?? NSNull()]), nil)
+        let offers = await self.purchases.planOfferings()
+        reply(Self.json(["offers": offers.map(\.payload)]), nil)
       }
 
     case "purchasePro":
@@ -574,19 +617,16 @@ final class WebBridgeRouter {
       // (PurchaseManager.purchasePro). Only exactly `true` is a join; anything else is malformed.
       let join = dict["join"] as? Bool == true
       guard Set(dict.keys) == Set(join ? ["kind", "offer", "join"] : ["kind", "offer"]), frame.isTrusted,
-            let offer = AppleLifetimeOffering.parse(dict["offer"]) else {
+            let offer = ApplePlanOffering.parse(dict["offer"]) else {
         refuse(kind, "invalid purchase offer", reply); return
       }
       guard MonetizationConfig.paidTierEnabled else {
         reply(Self.json(ApplePurchaseActionResult(.unavailable).payload), nil); return
       }
       Task {
-        let result = await RatingHold.app.during(.purchase) {
-          let result = await self.purchases.purchasePro(offer: offer, join: join, onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
-          // An unsettled wait changed nothing on the device; the stamp follows the real outcome.
-          if result.outcome != .unsettled { await self.refreshReceiptStamp() }
-          return result
-        }
+        let result = await self.purchases.purchasePro(offer: offer, join: join, onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
+        // An unsettled wait changed nothing on the device; the stamp follows the real outcome.
+        if result.outcome != .unsettled { await self.refreshReceiptStamp() }
         // A commit that failed earlier is retried before this reply can be refused for it, as the
         // other modern routes do: a refusal here reaches the page after the purchase may already
         // have completed, and the page then verifies the device instead of waiting again.
@@ -614,18 +654,16 @@ final class WebBridgeRouter {
         reply(Self.json(ApplePurchaseActionResult(.unavailable).payload), nil); return
       }
       Task {
-        let result = await RatingHold.app.during(.restore) {
-          // The existing bounded StoreKit check, over the sellable product only (ISS-0132), which
-          // conclusively reports absence only after an actual successful AppStore.sync. Never RC
-          // transfer. The reply's receipt is the same product's, so a historical purchase alone
-          // reads exactly like no purchase, and a conclusive none is a conclusive nothing-found.
-          // #611: a Restore may change what this device owns; no warmed purchase read survives it.
-          self.purchases.forgetWarmedPurchaseChecks()
-          let checked = await self.proRestore.run()
-          await self.refreshReceiptStamp()
-          let read = await self.purchases.sellableReceiptRead { self.commitVerifiedRevocation($0) }
-          return ApplePurchaseActionResult.proRestore(checked, receipt: read.status, productId: read.productID)
-        }
+        // The existing bounded StoreKit check, over the sellable product only (ISS-0132), which
+        // conclusively reports absence only after an actual successful AppStore.sync. Never RC
+        // transfer. The reply's receipt is the same product's, so a historical purchase alone
+        // reads exactly like no purchase, and a conclusive none is a conclusive nothing-found.
+        // #611: a Restore may change what this device owns; no warmed purchase read survives it.
+        self.purchases.forgetWarmedPurchaseChecks()
+        let checked = await self.proRestore.run()
+        await self.refreshReceiptStamp()
+        let read = await self.purchases.sellableReceiptRead { self.commitVerifiedRevocation($0) }
+        let result = ApplePurchaseActionResult.proRestore(checked, receipt: read.status, productId: read.productID)
         // As for purchasePro: retry a failed commit before the fence can refuse this reply.
         self.retryVerifiedRevocations()
         guard self.accessRevocations.ready else { self.refuse(kind, "Apple revocation commit requires verification", reply); return }
@@ -644,13 +682,10 @@ final class WebBridgeRouter {
         return
       }
       Task {
-        let outcome = await RatingHold.app.during(.purchase) {
-          let outcome = await self.purchases.purchaseStillPro { self.commitVerifiedRevocation($0) }
-          // Restamp from the fresh receipt before acknowledging (R5): Safari unlocks even if the
-          // webview dies right after the sheet. Harmless for cancelled/failed (noSignal no-ops).
-          await self.refreshReceiptStamp()
-          return outcome
-        }
+        let outcome = await self.purchases.purchaseStillPro(onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
+        // Restamp from the fresh receipt before acknowledging (R5): Safari unlocks even if the
+        // webview dies right after the sheet. Harmless for cancelled/failed (noSignal no-ops).
+        await self.refreshReceiptStamp()
         reply(Self.json(Self.outcomePayload(outcome)), nil)
       }
 
@@ -663,21 +698,15 @@ final class WebBridgeRouter {
       // tier is off the extension's access snapshot ignores that stamp.
       guard MonetizationConfig.paidTierEnabled else {
         Task {
-          let result = await RatingHold.app.during(.restore) {
-            let result = await self.freePeriodRestore.run()
-            await self.refreshReceiptStamp()
-            return result
-          }
+          let result = await self.freePeriodRestore.run()
+          await self.refreshReceiptStamp()
           reply(Self.json(FreePeriodRestoreCheck.reply(for: result)), nil)
         }
         return
       }
       Task {
-        let restored = await RatingHold.app.during(.restore) {
-          let restored = await self.purchases.restore { self.commitVerifiedRevocation($0) }
-          await self.refreshReceiptStamp()
-          return restored
-        }
+        let restored = await self.purchases.restore { self.commitVerifiedRevocation($0) }
+        await self.refreshReceiptStamp()
         reply(Self.json(["entitled": restored]), nil)
       }
 
@@ -700,7 +729,7 @@ final class WebBridgeRouter {
       // gate (session + SDK identity equality + purchased ownership) refuses the teardown race
       // (AE13) and family-shared transactions (AE14).
       Task {
-        let entitled = await RatingHold.app.during(.purchase) { await self.purchases.attachPurchases { self.commitVerifiedRevocation($0) } }
+        let entitled = await self.purchases.attachPurchases { self.commitVerifiedRevocation($0) }
         reply(Self.json(["entitled": entitled]), nil)
       }
 
