@@ -300,3 +300,11 @@ it("allows a 12s checkout and drops even a valid late response after the 25s dea
     }
   } finally { deadline.mockRestore(); vi.useRealTimers(); }
 });
+
+it.each(["monthly", "yearly", "lifetime"] as const)("passes the %s term and price veto to production with admission", async term => {
+  const { port, invoke } = portWith({});
+  await port.createWebCheckout(undefined, { term, amountMinor: 1499 });
+  expect(invoke).toHaveBeenCalledWith("create-web-checkout", expect.objectContaining({
+    body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1", term, displayed_amount_minor: 1499 },
+  }));
+});

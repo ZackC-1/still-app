@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type { EntitlementRecordStore } from "../entitlement/cache.js";
 import type { AccountSyncStatus } from "./account-status.js";
 import { readAccountDeletionResult, type AccountDeletionResult } from "./account-deletion.js";
@@ -12,6 +13,7 @@ import type {
   RequestCodeOutcome,
   VerifyCodeOutcome,
   WebCheckoutOutcome,
+  WebCheckoutSelection,
   WebCheckoutPort,
 } from "./ports.js";
 import type { LastSyncedIdentityStore, SyncService } from "./service.js";
@@ -270,7 +272,7 @@ export interface ExtensionSession {
   /** Reconcile-only alias backing the paywall's Restore button on web hosts (R5): a web
    * "restore" IS a fresh authenticated reconcile — Web Billing has no store-side restore. */
   restore(): Promise<SessionReconcileOutcome>;
-  createCheckout(): Promise<WebCheckoutOutcome>;
+  createCheckout(selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   claimCheckoutCompletion?(operationId: string, startedAt: number, returned: boolean, permissionOrigin: string): Promise<boolean>;
   signOut(): Promise<SignOutSessionOutcome>;
   deleteAccount(): Promise<DeleteAccountSessionOutcome>;
@@ -693,6 +695,10 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
     },
 
     async createCheckout(): Promise<WebCheckoutOutcome> {
+      // No new formal parameters in the shipped paid-off session (KTD17).
+      // eslint-disable-next-line prefer-rest-params -- a rest parameter changes paid-off bundles.
+      const selection: WebCheckoutSelection | undefined = PAID_TIER_ENABLED ? arguments[0] : undefined;
+      if (PAID_TIER_ENABLED && selection && !backend.managedCheckout) return { kind: "unavailable" };
       if (backend.managedCheckout) {
         if (checkoutInFlight || accountStatusTeardowns > 0 || !stores.checkoutOperation || !auth.currentSettingsSession) return { kind: "unavailable" };
         const operationStore = stores.checkoutOperation;
@@ -711,7 +717,9 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
             const previous = parseCheckoutOperation(await operationStore.get());
             if (!await current()) return { kind: "unavailable" };
             if (!deps.canCreateCheckout || !await deps.canCreateCheckout() || !await current()) return { kind: "unavailable" };
-            const outcome = await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined);
+            const outcome = PAID_TIER_ENABLED && selection
+              ? await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined, selection)
+              : await backend.createWebCheckout(previous?.accountId === session.userId ? previous.operationId : undefined);
             if (!await current()) return { kind: "unavailable" };
             if ("operationId" in outcome && isAccessUUID(outcome.operationId)) {
               // A failed write prevents opening a payment tab. A subsequent create resumes the

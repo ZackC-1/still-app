@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { FunctionsHttpError } from "@supabase/supabase-js";
-import { readSettingsOperationRequest, SETTINGS_FIELDS, type StillSettings, type UntrustedSettingsOperationRequest } from "@still/shared-types";
+import { PAID_TIER_ENABLED, readSettingsOperationRequest, SETTINGS_FIELDS, type StillSettings, type UntrustedSettingsOperationRequest } from "@still/shared-types";
 import { readSettingsReceipt, SettingsStorageRecovery, type CanonicalSettingsEnvelope } from "../storage/atomic-settings.js";
 import { migrateSettingsV2 } from "../storage/settings-v2.js";
 import type { SyncedSettingsEnvelope } from "../storage/adapter.js";
@@ -14,6 +14,7 @@ import type {
   EntitlementRead,
   ReconcileCallOutcome,
   WebCheckoutOutcome,
+  WebCheckoutSelection,
   WebCheckoutCompletion,
   WebCheckoutPort,
 } from "./ports.js";
@@ -94,14 +95,21 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
    * (502, network, malformed body) → unavailable. `functions.invoke` buries the status inside
    * `FunctionsHttpError.context` (the raw Response), so the mapping reads it from there; the
    * response's error strings are never matched. */
+  createWebCheckout(operationId?: string, selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   async createWebCheckout(operationId?: string): Promise<WebCheckoutOutcome> {
+    // Keep the shipped paid-off method arity and body when the paid branch folds away.
+    // eslint-disable-next-line prefer-rest-params -- a rest parameter changes paid-off bundles.
+    const selection: WebCheckoutSelection | undefined = PAID_TIER_ENABLED ? arguments[1] : undefined;
     let signal: AbortSignal | undefined;
     try {
       const admission = this.sandbox ? null : await this.checkoutAdmission;
       if ((!this.sandbox && !admission) || (operationId !== undefined && !isAccessUUID(operationId))) return { kind: "unavailable" };
       signal = AbortSignal.timeout(CHECKOUT_CREATE_TIMEOUT_MS);
       const { data, error } = await this.client.functions.invoke(this.routes.createCheckout, {
-        body: { access_schema: 2, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
+        body: PAID_TIER_ENABLED && selection
+          ? { access_schema: 2, ...admission, term: selection.term, displayed_amount_minor: selection.amountMinor,
+            ...(operationId ? { operation_id: operationId } : {}) }
+          : { access_schema: 2, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
         signal,
       });
       if (signal.aborted) return { kind: "unavailable", timedOut: true };
