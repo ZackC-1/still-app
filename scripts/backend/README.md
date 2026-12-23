@@ -584,8 +584,16 @@ and actual store/device QA remain distinct gates.
 
 ## QA sandbox sales switch and test accounts (owner-approved operations)
 
-Two more operations prepare the QA sandbox lane. Each runs its SQL as one transaction, so a refusal
-writes nothing, and each is chosen with the workflow input `policy_mode`:
+Each protected QA operation runs in one transaction. A refusal leaves the database unchanged.
+
+- `qa-sandbox-admit-builds` takes `policy_mode=none` and `policy_expected_revision=20`. Run
+  `plan-only` on the reviewed main commit, inspect the previous policy digest and the exact revision
+  21 body, then run `apply` with the same inputs through the protected workflow. Leave the migration,
+  function and subject inputs empty. It adds five entries only when the existing, enabled sandbox
+  policy and both paid cutoffs match the reviewed state. Production policies, prior revisions,
+  the cutoffs and all sales switches stay unchanged. Repeating the exact admission verifies the
+  result without publishing again. Any other starting state requires a new review. To stop QA
+  purchases use `pause-qa-sandbox`.
 
 - `qa-sandbox-sales-policy` (`off` / `on`, plus `policy_expected_revision`): publishes the pinned
   sandbox sales body as the next sandbox revision, compare-and-set on the approved expected revision
