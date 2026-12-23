@@ -88,6 +88,26 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     XCTAssertTrue(handler.contains("if result.outcome != .unsettled { await self.refreshReceiptStamp() }"))
   }
 
+  func testOnlyTheOriginalStoreTaskMayAuthorizeSubscriptionManagement() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let purchase = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
+    let router = try source("WebBridgeRouter.swift")
+    let handler = try slice(router, from: "case \"purchasePro\":", to: "\n    case \"")
+    XCTAssertTrue(handler.contains("Task { [lifetimeManagement] in"), "Capture the original account scope before yielding.")
+    XCTAssertFalse(handler.contains("lifetimeManagement.finish("), "Replaying a settled join cannot renew the handoff.")
+    let begin = try XCTUnwrap(purchase.range(of: "lifetimeManagement.begin("))
+    XCTAssertLessThan(try XCTUnwrap(purchase.range(of: "return settled")).lowerBound, begin.lowerBound)
+    let task = try XCTUnwrap(purchase.range(of: "let task = Task"))
+    XCTAssertLessThan(begin.lowerBound, task.lowerBound)
+    let finish = try XCTUnwrap(purchase.range(of: "lifetimeManagement.finish("))
+    XCTAssertLessThan(task.lowerBound, finish.lowerBound)
+    XCTAssertLessThan(finish.lowerBound, try XCTUnwrap(purchase.range(of: "modernPurchaseInFlight = task")).lowerBound)
+    for action in ["signOut", "setAccountSyncStatus"] {
+      let handler = try slice(router, from: "case \"\(action)\":", to: "\n    case \"")
+      XCTAssertTrue(handler.contains("lifetimeManagement = AppleLifetimeManagementHandoff()"), action)
+    }
+  }
+
   /// #611: the tap makes its independent reads together and once, and hands them to the purchase
   /// step. Pins the new structure and every safeguard it must keep: the owner check first, the offer
   /// comparison, the identity check that may repair only on a deliberate purchase, the hand-over

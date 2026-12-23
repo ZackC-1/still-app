@@ -36,6 +36,54 @@ final class AppleLifetimeOfferingTests: XCTestCase {
     XCTAssertNil(ApplePlanOffering.parse(raw))
   }
 
+  @MainActor
+  func testDelayedLifetimeHandoffIsSingleUseAndBoundToTheOriginalAccount() async {
+    let second: UInt64 = 1_000_000_000
+    let handoff = AppleLifetimeManagementHandoff()
+    let purchase = ApplePurchaseActionResult(.purchased, receipt: .entitled, productId: "still_pro_v3")
+    handoff.begin(account: "buyer")
+    XCTAssertFalse(handoff.consume(account: "buyer", nowNs: 10 * second))
+    handoff.finish(purchase, nowNs: 100 * second)
+    XCTAssertTrue(handoff.consume(account: "buyer", nowNs: 219 * second))
+    handoff.finish(purchase, nowNs: 220 * second)
+    XCTAssertFalse(handoff.consume(account: "buyer", nowNs: 221 * second))
+
+    handoff.begin(account: "buyer")
+    handoff.invalidate() // sign-out while the purchase is still running
+    handoff.finish(purchase, nowNs: 300 * second)
+    XCTAssertFalse(handoff.consume(account: "other", nowNs: 301 * second))
+    XCTAssertFalse(handoff.consume(account: "buyer", nowNs: 302 * second))
+
+    handoff.begin(account: "buyer")
+    handoff.finish(purchase, nowNs: 400 * second)
+    XCTAssertFalse(handoff.consume(account: "other", nowNs: 401 * second))
+    XCTAssertFalse(handoff.consume(account: "buyer", nowNs: 402 * second))
+
+    handoff.begin(account: nil)
+    handoff.finish(purchase, nowNs: 500 * second)
+    handoff.finish(purchase, nowNs: 600 * second) // a repeated reply cannot extend the window
+    XCTAssertFalse(handoff.consume(account: nil, nowNs: 621 * second))
+    handoff.begin(account: nil)
+    handoff.finish(purchase, nowNs: 700 * second)
+    XCTAssertTrue(handoff.consume(account: nil, nowNs: 701 * second))
+  }
+
+  @MainActor
+  func testRestoreSubscriptionAndUnconfirmedPurchasesCannotOpenTheLifetimeHandoff() async {
+    let second: UInt64 = 1_000_000_000
+    let handoff = AppleLifetimeManagementHandoff()
+    for result in [
+      ApplePurchaseActionResult.proRestore(.restored, receipt: .entitled, productId: "still_pro_v3"),
+      ApplePurchaseActionResult(.purchased, receipt: .entitled, productId: ApplePurchaseCatalog.yearly.productID),
+      ApplePurchaseActionResult(.purchased, receipt: .noSignal, productId: "still_pro_v3"),
+      ApplePurchaseActionResult(.cancelled), ApplePurchaseActionResult(.unsettled)
+    ] {
+      handoff.begin(account: "buyer")
+      handoff.finish(result, nowNs: 10 * second)
+      XCTAssertFalse(handoff.consume(account: "buyer", nowNs: 11 * second))
+    }
+  }
+
   func testPurchaseSuccessRequiresFreshExactProductReceipt() {
     XCTAssertEqual(ApplePurchaseActionResult(.purchased).outcome, .pending)
     XCTAssertEqual(ApplePurchaseActionResult(.purchased, receipt: .entitled, productId: "unknown").outcome, .pending)

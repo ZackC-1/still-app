@@ -169,7 +169,7 @@ final class WebBridgeRouter {
   /// Native arrival-order fence; display state supplies lineage only, never authentication.
   private var accessAccountLineage = 0
   // Only a successful lifetime purchase may continue directly to Apple renewal management.
-  private var lifetimeManagementPermit: (deadline: TimeInterval, account: String?)?
+  private var lifetimeManagement = AppleLifetimeManagementHandoff()
   private var trialPermit: AppleBackupTrialPermit?
   private var transactionListener: Task<Void, Never>?
   var onTransactionsChanged: (() -> Void)?
@@ -477,6 +477,7 @@ final class WebBridgeRouter {
         guard case .rejected(let subject) = check else { return false }
         if subject == accountAtStart, accessAccountLineage == lineage, accountSyncStatus.peek()?.accountId == accountAtStart {
           accessAccountLineage += 1
+          lifetimeManagement = AppleLifetimeManagementHandoff()
           try? entitlement.clearAccessAccount()
         }
         return true
@@ -575,16 +576,11 @@ final class WebBridgeRouter {
       guard frame.isTrusted, Set(dict.keys) == ["kind"], MonetizationConfig.paidTierEnabled else {
         refuse(kind, "invalid app build request", reply); return
       }
-      reply(Self.json(["surface": ProductPolicy.appSurface, "build": Self.marketingVersion]), nil)
+      reply(Self.json(["surface": PurchaseManager.appSurface, "build": Self.marketingVersion]), nil)
 
     case "manageSubscriptionsAfterPurchase":
       guard MonetizationConfig.paidTierEnabled, frame.isTrusted, Set(dict.keys) == ["kind"],
-            let permit = lifetimeManagementPermit else {
-        refuse(kind, "no lifetime purchase to manage", reply); return
-      }
-      lifetimeManagementPermit = nil
-      guard permit.deadline >= ProcessInfo.processInfo.systemUptime,
-            permit.account == accountSyncStatus.peek()?.accountId,
+            lifetimeManagement.consume(account: accountSyncStatus.peek()?.accountId),
             SafariExtensionBridge.appIsActive, accessRevocations.ready else {
         refuse(kind, "expired lifetime purchase handoff", reply); return
       }
@@ -668,10 +664,12 @@ final class WebBridgeRouter {
       guard MonetizationConfig.paidTierEnabled else {
         reply(Self.json(ApplePurchaseActionResult(.unavailable).payload), nil); return
       }
-      if !join { lifetimeManagementPermit = nil }
+      // Keep the original scope even when the account changes before this task starts.
       let purchaseAccount = accountSyncStatus.peek()?.accountId
-      Task {
-        let result = await self.purchases.purchasePro(offer: offer, join: join, onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
+      Task { [lifetimeManagement] in
+        let result = await self.purchases.purchasePro(offer: offer, join: join,
+          lifetimeManagement: lifetimeManagement, purchaseAccount: purchaseAccount,
+          onVerifiedRevocation: { self.commitVerifiedRevocation($0) })
         // An unsettled wait changed nothing on the device; the stamp follows the real outcome.
         if result.outcome != .unsettled { await self.refreshReceiptStamp() }
         // A commit that failed earlier is retried before this reply can be refused for it, as the
@@ -679,10 +677,6 @@ final class WebBridgeRouter {
         // have completed, and the page then verifies the device instead of waiting again.
         self.retryVerifiedRevocations()
         guard self.accessRevocations.ready else { self.refuse(kind, "Apple revocation commit requires verification", reply); return }
-        if result.outcome == .purchased, result.productId == ApplePurchaseCatalog.stillProV3.productID,
-           offer.kind == "lifetime", purchaseAccount == self.accountSyncStatus.peek()?.accountId {
-          self.lifetimeManagementPermit = (ProcessInfo.processInfo.systemUptime + 120, purchaseAccount)
-        }
         Self.bridgeLog.notice("bridge: purchasePro\(join ? " join" : "", privacy: .public) replied \(result.outcome.rawValue, privacy: .public), receipt \(result.receipt.rawValue, privacy: .public)")
         reply(Self.json(result.payload), nil)
       }
@@ -791,6 +785,7 @@ final class WebBridgeRouter {
       }
 
     case "signOut":
+      lifetimeManagement = AppleLifetimeManagementHandoff()
       accessAccountLineage += 1
       // Fence modern account rights before asynchronous identity cleanup. Existing independent
       // Apple/local protected rights and all saved settings survive this scoped teardown.
@@ -857,6 +852,7 @@ final class WebBridgeRouter {
         return
       }
       if accountSyncStatus.peek()?.accountId != priorAccountId {
+        lifetimeManagement = AppleLifetimeManagementHandoff()
         accessAccountLineage += 1
         do { try entitlement.clearAccessAccount() }
         catch { reply(nil, "still: account access lineage requires verification"); return }

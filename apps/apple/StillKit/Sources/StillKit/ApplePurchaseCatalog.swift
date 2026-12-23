@@ -190,6 +190,38 @@ public struct ApplePurchaseActionResult: Sendable {
   }
 }
 
+/// Only the original StoreKit task can allow a direct trip to subscription
+/// management. Waiting again for its result must not renew or transfer that permission.
+@MainActor
+public final class AppleLifetimeManagementHandoff {
+  private enum State {
+    case idle
+    case buying(String?)
+    case ready(String?, purchasedAtNs: UInt64)
+  }
+  private var state = State.idle
+
+  public init() {}
+
+  public func begin(account: String?) { state = .buying(account) }
+  public func invalidate() { state = .idle }
+
+  public func finish(_ result: ApplePurchaseActionResult, nowNs: UInt64 = PurchaseClock.nowNs()) {
+    guard case .buying(let account) = state else { return }
+    guard result.outcome == .purchased, result.productId == ApplePurchaseCatalog.stillProV3.productID else {
+      invalidate()
+      return
+    }
+    state = .ready(account, purchasedAtNs: nowNs)
+  }
+
+  public func consume(account: String?, nowNs: UInt64 = PurchaseClock.nowNs()) -> Bool {
+    guard case .ready(let original, let purchasedAtNs) = state else { return false }
+    invalidate()
+    return original == account && nowNs >= purchasedAtNs && nowNs - purchasedAtNs <= 120_000_000_000
+  }
+}
+
 /// Facts only from the actual SDK completion plus locally verified StoreKit reads.
 public enum AppleNewPurchaseProvenance {
   public static func eligible(preflightKnown: Bool, preflightID: String?, sdkID: String,

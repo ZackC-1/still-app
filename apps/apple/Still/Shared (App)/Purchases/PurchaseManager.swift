@@ -84,6 +84,7 @@ struct ReceiptRead: Sendable, Equatable {
 @MainActor
 final class PurchaseManager {
   static let shared = PurchaseManager()
+  static let appSurface = ProductPolicy.appSurface
 
   /// Older clients use the lifetime package. The modern path always names a plan.
   static let productID = ApplePurchaseCatalog.stillProV3.productID
@@ -627,6 +628,7 @@ final class PurchaseManager {
   /// purchase: it never starts a charge, and with nothing in flight it hands over the result that
   /// settled meanwhile, or cancelled when there is none.
   func purchasePro(offer: ApplePlanOffering, join: Bool = false,
+    lifetimeManagement: AppleLifetimeManagementHandoff, purchaseAccount: String?,
     onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> ApplePurchaseActionResult {
     guard !backupInFlight else { return ApplePurchaseActionResult(.unavailable) }
     if let modernPurchaseInFlight {
@@ -644,6 +646,11 @@ final class PurchaseManager {
       let settled = unclaimedPurchaseResult ?? ApplePurchaseActionResult(.cancelled)
       Self.purchaseLog.notice("purchase: join found nothing in flight, answering \(settled.outcome.rawValue, privacy: .public)")
       return settled
+    }
+    if offer.kind == "lifetime" {
+      lifetimeManagement.begin(account: purchaseAccount)
+    } else {
+      lifetimeManagement.invalidate()
     }
     activeOffer = offer
     unclaimedPurchaseResult = nil
@@ -712,6 +719,7 @@ final class PurchaseManager {
       case .failed: mapped = .failed
       }
       let result = ApplePurchaseActionResult(mapped, receipt: read.status, productId: read.productID, newPurchaseEvidence: newPurchaseEvidence)
+      lifetimeManagement.finish(result)
       Self.purchaseLog.notice("purchase: store outcome \(mapped.rawValue, privacy: .public), receipt \(read.status.rawValue, privacy: .public), reply \(result.outcome.rawValue, privacy: .public)")
       return result
     }
@@ -1104,7 +1112,7 @@ final class PurchaseManager {
       let origin = info["StillAccessSupabaseURL"] as? String,
       let build = info["CFBundleShortVersionString"] as? String else { return nil }
     return ProductPolicyRuntime(supabaseURL: origin, environment: profile.environment,
-      surface: ProductPolicy.appSurface, build: build, routeProfile: profile, store: revisions)
+      surface: Self.appSurface, build: build, routeProfile: profile, store: revisions)
   }
 
   /// Restore purchases (the visible restore affordance, R4) — works signed out. Pre-flights the
