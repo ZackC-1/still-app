@@ -3031,6 +3031,45 @@ describe("Apple trial and plan controls", () => {
       h.host.stop();
     },
   );
+  it.each([false, true])("keeps the trial started on the verified code revision (resumed: %s)", async resumed => {
+    const h = await setup();
+    if (!resumed) h.host.setupTrial();
+    h.setAccount(user); // Entering the session publishes the account before code verification finishes.
+    await h.host.refresh();
+    // The controller advances the revision and calls the trial continuation before Svelte's effect.
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, revision: 2 });
+    h.host.trialVerified(user.id, resumed);
+    h.host.accountChanged();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("ignores a stale trial refusal on a later sign-in revision of the same account", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    h.setAccount({ ...user, revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
+  it("drops a late trial refusal when the holder changes before the account effect", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.accountChanged();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    h.host.stop();
+  });
   it("ignores a late trial refusal after changing accounts without an intervening sign-out", async () => {
     const h = await setup();
     let finish!: () => void;

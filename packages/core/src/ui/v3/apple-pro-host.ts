@@ -167,7 +167,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let deviceSubscription: AccountOfferFacts["subscription"] = null;
   let trial: "busy" | "failed" | "idle" = "idle";
   let trialRequest: ReturnType<ApplePlanActions["prepare"]> | undefined;
-  let trialAttempt = 0;
+  let trialAttempt: AppleProAccount | undefined;
   let trialRefusal: "already_used" | "not_eligible" | undefined;
   let assignmentEpoch = 0;
   let emphasisRequested = false;
@@ -360,12 +360,17 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     const request = trialRequest;
     if (!request || stopped || trial === "busy" || busy || pendingKind || !deps.plans) return;
     trialRequest = undefined;
-    const attempt = ++trialAttempt;
+    const account = deps.account();
+    if (!account || account.id !== holder) return;
+    const attempt = { ...account };
+    trialAttempt = attempt;
     trial = "busy";
     changed();
     const result = await request(holder).catch(() => ({ status: "failed", reason: "not_available" } as const));
     if (stopped || trialAttempt !== attempt) return;
+    trialAttempt = undefined;
     trial = "idle";
+    if (!sameHolder(attempt)) return;
     if (result.status === "active") dismissOffer = undefined;
     if (result.status === "failed") {
       if (result.reason === "already_used" || result.reason === "not_eligible") trialRefusal = result.reason;
@@ -1364,9 +1369,10 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         assignmentEpoch++;
         emphasisRequested = emphasisExposed = false;
         variant = "control";
-        // Preserve a signed-out tap through its first sign-in, never across account changes.
-        if (signedOut() || previousAccount !== null) {
-          ++trialAttempt;
+        // Code verification can start a trial before Svelte observes that same revision.
+        // Keep a signed-out tap through first sign-in and an active request only for its session.
+        if (signedOut() || (trialAttempt ? !sameHolder(trialAttempt) : previousAccount !== null)) {
+          trialAttempt = undefined;
           trial = "idle";
           trialRequest = undefined;
         }
