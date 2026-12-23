@@ -334,6 +334,11 @@ describe("paid-tier browser Still Pro card", () => {
     expect(f.actions().indexOf("assign")).toBeLessThan(f.actions().indexOf("expose"));
     expect(screen.getByRole("button", { name: "Try Still Pro free" }).classList.contains("link")).toBe(true);
     expect(screen.getByRole("button", { name: /Get lifetime/ }).classList.contains("primary")).toBe(true);
+    visibility("hidden");
+    await flush();
+    visibility("visible");
+    await flush();
+    expect(f.actions().filter(action => action === "assign")).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "Back to Still settings" }));
     await screen.findByRole("region", { name: "Still Pro" });
     expect(f.actions().filter(action => action === "expose")).toHaveLength(1);

@@ -53,7 +53,7 @@ export interface BrowserProPageOptions {
 }
 
 export interface BrowserProPage {
-  /** Starts the page's flow, price step, port and two effects on the first call; later calls do
+  /** Starts the page's flow, price step, port and effects on the first call; later calls do
    * nothing. The card calls it during its component setup. */
   attach(): void;
   /** Reactive. Before the first attach() it is computed as if the page had no flow. */
@@ -94,13 +94,14 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
   let stopEffects: (() => void) | undefined;
   let stopped = false;
 
-  // The committed access observation is the only authority for what the card shows (ADR 0003).
+  // The commitment of the binding, never the offer or checkout, decides access (ADR 0003).
   const ownership = $derived(browserProOwnership(proAccessVerdict(access)));
   const modern = typeof options.flow?.checkout.createPlanCheckout === "function";
   let route = $state<Trigger | "unattributed" | null>(null);
   let lockedFeature: FeatureId | undefined;
   let visible = $state(false);
   let reported = false;
+  let exposed = false;
   let selected = $state<WebPlanTerm>();
   let prices = $state.raw<WebPlanPrices>();
   let variant = $state<"control" | "lifetime_first">("control");
@@ -127,8 +128,8 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     (proAccessVerdict(access) === "known_missing" || proAccessVerdict(access) === "purchased") &&
     offer.state !== "unknown" && offer.state !== "owned_lifetime");
   const loadCatalog = $derived((route !== null || controller.priceStepFor !== null) &&
-    flowState.channel === "ready" && offer.state !== "owned_lifetime");
-  const priced = $derived(actionable && flowState.channel === "ready" && prices !== undefined);
+    flowState.channel === "ready" && offer.state !== "owned_lifetime" && offer.state !== "unknown");
+  const priced = $derived(actionable && loadCatalog && prices !== undefined && flowState.restore?.state !== "failed");
 
   const track: NonNullable<BrowserProDeps["analytics"]>["track"] = (name, props) => {
     try { options.flow?.analytics?.track(name, props); } catch { /* Optional measurement. */ }
@@ -136,7 +137,9 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
   const placement = $derived(offer.state === "trial_ending" || offer.state === "trial_ended"
     ? offer.state : "settings");
   function tapped(action: AnalyticsEventProps<"offer_tapped">["action"]) {
-    track("offer_tapped", { action, where: "options", placement });
+    const source = route === "locked_switch" ? "locked_control" :
+      route === "popup_card" ? "popup" : route === "setup_card" ? "setup" : placement;
+    track("offer_tapped", { action, where: "options", placement: source });
   }
   function openPlans(trigger?: Trigger, feature?: FeatureId) {
     if (stopped || !modern || route) return;
@@ -149,6 +152,7 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     prices = undefined;
     visible = false;
     reported = false;
+    exposed = false;
     selected = undefined;
     variant = "control";
   }
@@ -249,7 +253,10 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
       channel: flowState.channel === "ready" ? "ready" : "unavailable",
       checkout: { verified: flowState.channel === "ready" },
       restorePort: { verified: true, onRequest: actions.restore },
-      onSignIn: actions.restore,
+      onSignIn: purpose => {
+        if (purpose === "restore") actions.restore();
+        else if (priced) controller.openSignIn("purchase");
+      },
       purchase: { state: pending ? "pending" : flowState.purchase === "failed" ? "failed" : "idle" },
       restore: restore && restore.state !== "permission" && restore.state !== "restored"
         ? { ...restore, verified: true, conclusive: restore.state === "nothing" } : undefined,
@@ -326,6 +333,8 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
           return () => {
             if (id !== null || revision === controller.accountRevision) selected = undefined;
             if (!controller.userId || id !== null) trial = "idle";
+            variant = "control";
+            exposed = false;
             refusedFor = undefined;
             managementFailed = false;
           };
@@ -345,7 +354,8 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
           return () => { live = false; };
         });
         $effect(() => {
-          if (!route || !visible || !eligible || !priced || controller.signInOpen || controller.priceStep) return;
+          if (!route || !visible || !eligible || !priced || controller.signInOpen || controller.priceStep ||
+              flowState.restore?.state === "failed" || exposed) return;
           let live = true;
           const account = controller.userId;
           const revision = controller.accountRevision;
@@ -354,7 +364,9 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
             if (!same()) return;
             variant = assignment.variant === "lifetime_first" ? "lifetime_first" : "control";
             await tick();
-            if (same() && visible && priced && eligible) await assignment.exposed();
+            if (!same() || !visible || !priced || !eligible || exposed) return;
+            exposed = true;
+            await assignment.exposed();
           });
           return () => { live = false; };
         });
