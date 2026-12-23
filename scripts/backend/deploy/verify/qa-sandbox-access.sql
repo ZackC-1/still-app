@@ -46,18 +46,41 @@ with installed as (
 ), expected as (
  select b.signature,b.owner,b.definer,
   case when i.terms and b.signature='private.commit_access_observation_core(uuid,text,uuid,jsonb)' then 'a10127fde75d73961f5750b2c670c7e9'
-       when i.terms and b.signature='private.read_linked_apple_transactions_core(uuid,text)' then '0206dc58cb62820b10956d16c5cbe52d'
+       when i.terms and b.signature='private.read_linked_apple_transactions_core(uuid,text)' then '734cdef01992ffd62c1b8f7f741432ed'
+       when i.terms and b.signature='public.qa_sandbox_prepare_checkout_operation(uuid,uuid,text)' then '232cf1a958605b020ae223bf71811109'
+       when i.terms and b.signature='public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)' then '772026ffc5e1d7c7895ccdc7a90af879'
+       when i.terms and b.signature='public.qa_sandbox_bind_checkout_session(uuid,uuid,text,text)' then '0ccf44d1822cf0b76159ba18520492b5'
+       when i.terms and b.signature='public.qa_sandbox_read_checkout_operation(uuid,uuid)' then 'fc803345abc8490a3770ab7e457b8fad'
+       when i.terms and b.signature='public.qa_sandbox_record_checkout_status(uuid,text,text)' then 'fc6e25760a49fd555e802d3749c7800c'
+       when i.terms and b.signature='private.begin_apple_access_observation_core(text,text,text,text,text)' then '43b2451598bc860269b0bd0b0ea45ba2'
+       when i.terms and b.signature='private.commit_apple_access_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid)' then 'cbf910855b0c1b2e0bfb2f090398ccf2'
+       when i.terms and b.signature='private.confirm_apple_access_observation_core(text,text,uuid,uuid,uuid,bigint,bigint)' then '861fa37704c076bfac225889d64711a0'
        else b.body_md5 end as body_md5,b.execute_role
  from baseline b cross join installed i
  union all select extra.* from installed i cross join (values
  ('private.protect_access_right_term()','postgres',false,'0d82fcc718065367b168ee99582497fd','postgres'),
  ('private.account_has_right_history(uuid,text)','postgres',false,'2895c365778f11d8b55344a95cd402bc','still_qa_sandbox_owner'),
  ('private.read_account_rights_core(uuid,text)','postgres',false,'40d448a4b4ff75a7768a6de7130ea2c1','still_qa_sandbox_owner'),
- ('private.start_account_trial_core(uuid,text)','postgres',false,'aa1eadbb10a0a474f630b7caebe25b67','still_qa_sandbox_owner'),
+ ('private.start_account_trial_core(uuid,text)','postgres',false,'0b7c45dbab80286a9c00814683fa1b3f','still_qa_sandbox_owner'),
  ('public.start_account_trial(uuid,text)','postgres',true,'38ce55cfed2db99a3e6e2d4681634958','still_entitlement_writer'),
  ('public.read_account_rights(uuid,text)','postgres',true,'e0d371a4bbb7f119951e5bb300302cf7','still_entitlement_writer'),
  ('public.qa_sandbox_start_account_trial(uuid)','still_qa_sandbox_owner',true,'1db9403594ecfc78caf2fcdb358b6dfe','still_qa_sandbox_writer'),
- ('public.qa_sandbox_read_account_rights(uuid)','still_qa_sandbox_owner',true,'dbb4a783489a7a1ed22d4f002b7ddcce','still_qa_sandbox_writer')
+ ('public.qa_sandbox_read_account_rights(uuid)','still_qa_sandbox_owner',true,'dbb4a783489a7a1ed22d4f002b7ddcce','still_qa_sandbox_writer'),
+ ('private.require_subscription_eligibility(uuid,text)','postgres',false,'18a82e55979b0f2c5390895c597e02b3','still_qa_sandbox_owner'),
+ ('private.begin_web_subscription(text,text)','postgres',false,'2e0b83714caaea01fa8fd2f6ad90e73d','still_qa_sandbox_owner'),
+ ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'03d4ff2a5582d7bdb63c5b9b7f46d276','still_qa_sandbox_owner'),
+ ('private.checkout_receipt(jsonb)','postgres',false,'c8af6c181c07ad21c76aa361d440b5e2','still_qa_sandbox_owner'),
+ ('public.qa_sandbox_begin_web_subscription(text)','still_qa_sandbox_owner',true,'3ac3b78262400886ed430f0a7a44f0b0','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_find_web_subscription(text)','still_qa_sandbox_owner',true,'113d7c4f18c1459b12e1777f987f5d06','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,'da1dac9c1f5ce1c8e79a58c5cd7dc1f7','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_confirm_subscription_cancellation(text,boolean)','still_qa_sandbox_owner',true,'fd72adbfcf6b2afeeb8b35439399c000','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_prepare_term_checkout(uuid,uuid,text,text)','still_qa_sandbox_owner',true,'1c7533d0ef3292cdb17246876e15c61d','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_start_apple_backup_trial(uuid,text)','still_qa_sandbox_owner',true,'ca44b240a4cdbce82c3a4d11035b75a5','still_qa_sandbox_writer'),
+ ('private.valid_apple_period(jsonb,boolean,bigint)','postgres',false,'7fbbf7488e4df5c3f3c7d1bf913d6dd5','still_qa_sandbox_owner'),
+ ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'649f23087e6d6e4c0a1918c3550ef53a','still_qa_sandbox_owner'),
+ ('public.qa_sandbox_commit_apple_subscription(text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','still_qa_sandbox_owner',true,'05ccd6ab3c8b1c54374742da9d875aae','still_qa_sandbox_writer')
  ) extra where i.terms
 ), routines as (
  select e.*,p.oid,p.proowner,p.prosecdef,p.proconfig,p.prosrc,p.proacl
@@ -89,8 +112,9 @@ with installed as (
   where (select count(*) from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid=p.polrelid join pg_catalog.pg_namespace n on n.oid=c.relnamespace where n.nspname='private' and c.relname=t.name)<>1
  union all select 'QA_shared_trigger:'||c.relname from pg_catalog.pg_trigger tr join pg_catalog.pg_class c on c.oid=tr.tgrelid join pg_catalog.pg_namespace n on n.oid=c.relnamespace
   where n.nspname='private' and c.relname in ('access_observations','access_rights','access_revocations','access_transfer_operations','apple_access_observations','apple_access_link_operations') and not tr.tgisinternal
-   and not ((select terms from installed) and c.relname='access_rights' and tr.tgname='protect_access_right_term'
-    and tr.tgfoid=to_regprocedure('private.protect_access_right_term()') and tr.tgtype=23 and tr.tgenabled='O'
+   and not ((select terms from installed) and c.relname='access_rights' and
+    ((tr.tgname='protect_access_right_term' and tr.tgfoid=to_regprocedure('private.protect_access_right_term()') and tr.tgtype=23)
+     or (tr.tgname='record_paid_activation' and tr.tgfoid=to_regprocedure('private.record_paid_activation()') and tr.tgtype=21)) and tr.tgenabled='O'
     and tr.tgqual is null and tr.tgnargs=0 and tr.tgattr=''::int2vector)
  union all select 'QA_shared_trigger:access_rights' where (select terms from installed) and not exists(
   select from pg_catalog.pg_trigger where tgrelid=to_regclass('private.access_rights') and tgname='protect_access_right_term' and not tgisinternal)

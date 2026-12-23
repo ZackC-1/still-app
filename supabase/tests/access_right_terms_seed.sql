@@ -21,4 +21,8 @@ insert into private.access_rights(environment,provider_key,provider_product,hold
  ('production',repeat('35',32),'still_sync',null,false,105,'revenuecat');
 insert into private.apple_access_link_operations(operation_id,environment,provider_key,target_holder,expected_revision,resulting_revision,status)
  values(gen_random_uuid(),'production',repeat('36',32),'00310000-0000-4000-8000-000000000004',0,1,'linked');
+insert into private.production_purchase_operations(operation_id,holder,configuration_hash)
+ values('00310000-0000-4000-8000-000000000011','00310000-0000-4000-8000-000000000001',repeat('11',32));
+insert into private.qa_sandbox_purchase_operations(operation_id,holder,configuration_hash)
+ values('00310000-0000-4000-8000-000000000012','00310000-0000-4000-8000-000000000002',repeat('12',32));
 commit;

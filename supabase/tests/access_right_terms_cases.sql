@@ -14,6 +14,10 @@ begin
    (repeat('31',32),repeat('32',32),repeat('33',32),repeat('34',32),repeat('35',32)))<>5 then
   raise exception 'historical right lost or reclassified';
  end if;
+ result:=public.production_read_checkout_operation('00310000-0000-4000-8000-000000000011','00310000-0000-4000-8000-000000000001');
+ if (select array_agg(k order by k) from jsonb_object_keys(result) k) is distinct from
+   array['configuration_hash','created_at','creation_started_at','environment','holder','operation_id','paid_at','status','stripe_session_id','updated_at']
+ then raise exception 'shipped lifetime checkout response changed'; end if;
  begin
   update private.access_rights set term='subscription' where provider_key=repeat('31',32);
   raise exception 'lifetime downgrade allowed';
@@ -82,13 +86,15 @@ begin
  insert into private.access_rights(environment,provider_key,provider_product,provider_source,holder,active,verified_at,term,expires_at,auto_renew,billing_retry)
  values ('production',repeat('3b',32),'still_pro_yearly','apple',h,true,started,'subscription',started+1000000,true,false);
  result:=public.read_account_rights(h,'production');
- if jsonb_array_length(result->'rights')<>3 or result#>>'{rights,1,provider_product}' is distinct from 'still_pro_yearly'
+ if jsonb_array_length(result->'rights')<>2 or result#>>'{rights,1,provider_product}' is distinct from 'still_pro_yearly'
    or result#>>'{rights,1,auto_renew}' is distinct from 'true' or result#>>'{rights,1,billing_retry}' is distinct from 'false' then
   raise exception 'subscription terms missing';
  end if;
  if (select count(*) from private.access_lifecycle_events where kind='trial_started')<>1 then raise exception 'missing trial start'; end if;
  insert into private.access_lifecycle_events select * from private.access_lifecycle_events on conflict do nothing;
- if (select count(*) from private.access_lifecycle_events)<>1 then raise exception 'duplicate lifecycle event'; end if;
+ if (select count(*) from private.access_lifecycle_events where kind='trial_converted')<>1
+   or not exists(select from private.access_lifecycle_events where kind='trial_converted' and channel='apple' and term='yearly'
+    and event_key=encode(sha256(uuid_send(trial)),'hex')) then raise exception 'missing or duplicate trial conversion'; end if;
  if exists(select from information_schema.columns where table_schema='private'
   and table_name in ('access_lifecycle_events','pending_subscription_cancellations')
   and column_name in ('holder','user_id','email','provider_key')) then raise exception 'identity in ledger'; end if;
@@ -101,3 +107,226 @@ begin
  end if;
 end;
 $$;
+
+-- Only the configured and verified review account may reset a trial.
+do $$
+declare
+ h uuid:='00310000-0000-4000-8000-000000000091';
+ other_user uuid:='00310000-0000-4000-8000-000000000092';
+ mail text:='review-terms@example.invalid';
+ digest text:=encode(sha256(convert_to(mail,'UTF8')),'hex');
+ original jsonb;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,mail,now()),(other_user,'other-terms@example.invalid',now());
+ perform public.start_account_trial(h,'production');
+ perform public.start_account_trial(other_user,'production');
+ begin
+  perform public.reset_review_account_trial(other_user,digest);
+  raise exception 'review mismatch permitted';
+ exception when sqlstate '42501' then null;
+ end;
+ perform public.reset_review_account_trial(h,digest);
+ if public.read_account_rights(h,'production')->>'trial'<>'never'
+  or public.read_account_rights(other_user,'production')->>'trial'<>'running' then
+  raise exception 'incorrect review reset scope';
+ end if;
+ perform public.start_account_trial(h,'production');
+ if exists(select from private.access_lifecycle_events e join private.access_rights r
+   on e.event_key=encode(sha256(uuid_send(r.right_id)),'hex') where r.holder=h and r.term='trial') then
+  raise exception 'review trials counted as real starts';
+ end if;
+ insert into private.access_rights(environment,provider_key,provider_product,provider_source,holder,active,verified_at)
+  values('production',repeat('9a',32),'still_sync','revenuecat',h,true,101);
+ select to_jsonb(r) into strict original from private.access_rights r where provider_key=repeat('9a',32);
+ perform public.reset_review_account_trial(h,digest);
+ if (select to_jsonb(r) from private.access_rights r where provider_key=repeat('9a',32)) is distinct from original
+  or exists(select from private.access_rights where holder=h and term='trial' and environment='production') then
+  raise exception 'review reset changed a paid right or kept the trial';
+ end if;
+end;
+$$;
+-- A subscription is its own right. The first observation binds the exact checkout,
+-- and stale or duplicate deliveries cannot change the current period twice.
+do $$
+declare
+ h uuid:=gen_random_uuid();
+ op uuid:=gen_random_uuid();
+ other uuid:=gen_random_uuid();
+ sid text:='sub_SyntheticTerms';
+ cs text:='cs_live_SyntheticTerms';
+ v_start bigint:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
+ v_end bigint:=v_start+2592000000;
+ token uuid;
+ stale uuid;
+ v_key text;
+ paid uuid;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'terms-processor@example.invalid',now());
+ perform public.start_account_trial(h,'production');
+ select encode(sha256(uuid_send(right_id)),'hex') into strict v_key from private.access_rights where holder=h and term='trial';
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,term,status,paid_at,creation_started_at)
+ values(op,h,repeat('a',64),cs,'monthly','paid_verified',now(),now());
+ begin
+  insert into private.production_purchase_operations(operation_id,holder,configuration_hash,term)
+  values(other,h,repeat('a',64),'yearly');
+  raise exception 'second concurrent subscription checkout';
+ exception when unique_violation then null;
+ end;
+ if public.production_read_checkout_operation(op,h)->>'term' is distinct from 'monthly'
+    or public.production_read_checkout_operation(op,h) ? 'subscription_ended'
+ then raise exception 'recurring checkout receipt changed'; end if;
+ stale:=public.production_begin_web_subscription(sid);
+ token:=public.production_begin_web_subscription(sid);
+ if public.production_commit_web_subscription(stale,op,cs,sid,'cus_SyntheticTerms','monthly',v_start,v_end,true,false,true,false) then
+  raise exception 'stale write accepted';
+ end if;
+ begin
+  perform public.production_commit_web_subscription(token,op,cs,sid,'cus_SyntheticTerms','yearly',v_start,v_end,true,false,true,false);
+  raise exception 'checkout changed its term';
+ exception when sqlstate 'PT409' then null;
+ end;
+ for n in 1..2 loop
+  token:=public.production_begin_web_subscription(sid);
+  if not public.production_commit_web_subscription(token,op,cs,sid,'cus_SyntheticTerms','monthly',v_start,v_end,true,false,true,false) then
+   raise exception 'no purchase';
+  end if;
+ end loop;
+ if (select count(*) from private.access_lifecycle_events where kind='purchase' and channel='web' and term='monthly')<>1
+  or not exists(select from private.access_lifecycle_events where event_key=v_key and kind='trial_converted')
+  or exists(select from private.access_rights where holder=h and term='trial' and active)
+  or public.production_read_web_subscription(h)->>'subscription_id' is distinct from sid
+  or public.production_find_web_subscription(sid)->>'operation_id' is distinct from op::text then
+  raise exception 'subscription did not convert exactly once';
+ end if;
+ for n in 1..2 loop
+  token:=public.production_begin_web_subscription(sid);
+  perform public.production_commit_web_subscription(token,op,cs,sid,'cus_SyntheticTerms','monthly',v_end,v_end+2592000000,true,false,true,false);
+ end loop;
+ if (select count(*) from private.access_lifecycle_events where kind='renewal' and channel='web' and term='monthly')<>1 then
+  raise exception 'duplicate or missing renewal';
+ end if;
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash) values(other,h,repeat('b',64));
+ insert into private.access_rights(environment,provider_key,provider_product,provider_source,holder,active,verified_at)
+ values('production',repeat('61',32),'still_pro_v3','apple',h,true,v_start) returning right_id into paid;
+ if not exists(select from private.pending_subscription_cancellations where subscription_id=sid and not immediate) then
+  raise exception 'missing end-of-period cancellation after upgrade';
+ end if;
+ if public.production_confirm_subscription_cancellation(sid,true) then raise exception 'wrong cancellation acknowledged'; end if;
+ delete from auth.users where id=h;
+ if not exists(select from private.pending_subscription_cancellations where subscription_id=sid and immediate)
+  or public.production_confirm_subscription_cancellation(sid,false)
+  or not public.production_confirm_subscription_cancellation(sid,true)
+  or not exists(select from private.access_rights where right_id=paid and term='lifetime' and holder is null) then
+  raise exception 'deletion failed to escalate safely';
+ end if;
+end;
+$$;
+-- Disposable 0031 rehearsal only. Include inside the rollback transaction.
+do $$
+declare
+ h uuid:='00310000-0000-4000-8000-000000000093';
+ other_user uuid:='00310000-0000-4000-8000-000000000094';
+ result jsonb;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'export-terms@example.invalid',now()),
+  (other_user,'other-export-terms@example.invalid',now());
+ if public.export_account_rights(h)->'rights' is distinct from '[]'::jsonb then raise exception 'nonempty rights'; end if;
+ insert into private.access_rights(environment,provider_key,provider_source,provider_product,holder,term,
+  verified_at,expires_at,active,auto_renew,billing_retry) values
+  ('production',repeat('a1',32),'still','still_pro_v3',h,'trial',1000,2592001000,true,null,null),
+  ('production',repeat('a2',32),'revenuecat','still_sync',h,'lifetime',2000,null,true,null,null),
+  ('production',repeat('a3',32),'revenuecat','still_pro_yearly',h,'subscription',3000,4102444800000,true,false,false),
+  ('sandbox',repeat('a4',32),'revenuecat','still_pro_v3',h,'lifetime',4000,null,false,null,null),
+  ('production',repeat('a5',32),'revenuecat','still_pro_v3',other_user,'lifetime',5000,null,true,null,null);
+ result:=public.export_account_rights(h);
+ if result->>'holder' is distinct from h::text or jsonb_array_length(result->'rights')<>4
+   or not (result->'rights' @> '[{"term":"trial","expires_at":2592001000,"active":false},
+    {"term":"lifetime","provider_product":"still_sync","expires_at":null,"active":true},
+    {"term":"subscription","provider_product":"still_pro_yearly","expires_at":4102444800000},
+    {"term":"lifetime","environment":"sandbox","active":false}]'::jsonb)
+   or exists(select from jsonb_array_elements(result->'rights') r where r ?| array['holder','provider_key','right_id']) then
+  raise exception 'incomplete or mis-scoped rights export';
+ end if;
+ update auth.users set banned_until=now()+interval '1 day' where id=h;
+ begin
+  perform public.export_account_rights(h);
+  raise exception 'inactive export allowed';
+ exception when sqlstate '42501' then null;
+ end;
+end;
+$$;
+
+-- Synthetic transactions only. Run after 0031 in the disposable rehearsal.
+begin;
+do $$
+declare
+ a uuid:=gen_random_uuid(); b uuid:=gen_random_uuid(); token uuid; response jsonb; rid uuid;
+ k text:=repeat('a7',32); life text:=repeat('a8',32); trial text:=repeat('a9',32);
+ t bigint:=floor(extract(epoch from clock_timestamp())*1000)::bigint; obs jsonb;
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(a,'apple-1@example.invalid',now()),(b,'apple-2@example.invalid',now());
+ response:=public.start_apple_backup_trial(a,trial);
+ if response->>'trial' is distinct from 'running' then raise exception 'backup missing'; end if;
+ begin
+  perform public.start_apple_backup_trial(b,trial);
+  raise exception 'backup transaction replayed';
+ exception when sqlstate 'PT409' then null; end;
+ token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_monthly','101');
+ obs:=jsonb_build_object('product','still_pro_monthly','transaction','101','purchasedAt',t-1000,'expiresAt',t+300000,
+   'signedAt',t,'autoRenew',true,'billingRetry',false,'refunded',false,'renewal',false);
+ response:=public.commit_apple_subscription_observation(k,token,true,a,gen_random_uuid(),0,null,obs);
+ if response->>'status' is distinct from 'linked' then raise exception 'subscription not linked'; end if;
+ if (select count(*) from private.access_lifecycle_events s join private.access_lifecycle_events c
+     using(environment,event_key) where s.kind='trial_started' and c.kind='trial_converted'
+     and c.channel='apple' and c.term='monthly' and c.environment='production')<>1
+ then raise exception 'Apple backup trial conversion missing or duplicated'; end if;
+ rid:=(response#>>'{right,right}')::uuid;
+ if not exists(select from private.access_rights where right_id=rid and term='subscription' and active and expires_at=t+300000)
+ then raise exception 'period missing'; end if;
+ obs:=obs||jsonb_build_object('product','still_pro_yearly','transaction','102','purchasedAt',t-500,'signedAt',t+1,'expiresAt',t+700000,'renewal',true);
+ for i in 1..2 loop
+  token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_yearly','101');
+  response:=public.commit_apple_subscription_observation(k,token,true,null,null,null,null,obs);
+  if (response#>>'{right,right}')::uuid is distinct from rid then raise exception 'upgrade changed right'; end if;
+ end loop;
+ if (select count(*) from private.access_lifecycle_events where kind='renewal' and channel='apple' and term='yearly'
+    and occurred_at=to_timestamp((t-500)/1000.0)) <> 1 then raise exception 'renewal duplicate or missing'; end if;
+ -- Reactivating auto-renew on this period is not a second renewal.
+ for i in 1..2 loop
+  obs:=obs||jsonb_build_object('signedAt',t+1+i,'autoRenew',i=2);
+  token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_yearly','101');
+  perform public.commit_apple_subscription_observation(k,token,true,null,null,null,null,obs);
+ end loop;
+ if (select count(*) from private.access_lifecycle_events where kind='renewal' and channel='apple' and term='yearly')<>1
+   or (select count(*) from private.access_lifecycle_events where kind='cancellation' and channel='apple' and term='yearly')<>1
+ then raise exception 'auto-renew switch inflated Apple totals'; end if;
+ token:=public.begin_apple_access_observation(life,'production','com.example.still','still_pro_v3','501');
+ response:=public.commit_apple_access_observation(life,'production',token,true,a,gen_random_uuid(),0,null);
+ if response->>'status' is distinct from 'linked' then raise exception 'lifetime missing'; end if;
+ obs:=obs||jsonb_build_object('signedAt',t+4,'refunded',true);
+ token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_monthly','101');
+ response:=public.commit_apple_subscription_observation(k,token,false,null,null,null,null,obs);
+ if response->>'status' is distinct from 'revoked' or exists(select from private.access_rights where right_id=rid and active)
+  or not exists(select from private.access_rights where holder=a and active and term='lifetime') then raise exception 'refund isolation'; end if;
+ obs:=obs||jsonb_build_object('signedAt',t+5,'refunded',false);
+ token:=public.begin_apple_access_observation(k,'production','com.example.still','still_pro_yearly','101');
+ response:=public.commit_apple_subscription_observation(k,token,true,null,null,null,null,obs);
+ if response->>'status' is distinct from 'stale' then raise exception 'refunded period resurrected'; end if;
+ obs:=obs||jsonb_build_object('signedAt',t+6,'purchasedAt',t,'transaction','103');
+ response:=public.commit_apple_subscription_observation(k,token,true,null,null,null,null,obs);
+ if response->>'status' is distinct from 'verified' then raise exception 'later renewal failed'; end if;
+ token:=public.begin_apple_sandbox_review_observation(k,'com.example.still','still_pro_yearly','101');
+ response:=public.commit_apple_sandbox_review_subscription(k,token,true,obs);
+ if response->>'status' is distinct from 'verified' or (response#>>'{right,right}')::uuid=rid then raise exception 'review leaked'; end if;
+ if exists(select from private.access_rights where environment='sandbox' and provider_key=k) then raise exception 'review wrote QA ledger'; end if;
+ begin
+  perform public.start_account_trial(a,'production');
+  raise exception 'paid account got another trial';
+ exception when sqlstate 'PT409' then null; end;
+end;
+$$;
+rollback;
+
+-- Authorize the synthetic QA login for the separate writer check.
+insert into auth.users(id,email,email_confirmed_at) values('cccccccc-cccc-cccc-cccc-cccccccccccc','qa-apple@example.invalid',now());
+insert into private.qa_sandbox_subjects(holder,enabled) values('cccccccc-cccc-cccc-cccc-cccccccccccc',true);

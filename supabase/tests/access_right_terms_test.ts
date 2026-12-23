@@ -40,6 +40,7 @@ Deno.test({
       await admin.unsafe(await readSql("access_right_terms_cases.sql"));
       await admin`alter role still_entitlement_writer login password 'u3-synthetic-settings-only'`;
       await admin`alter role still_qa_sandbox_writer login password 'u3-synthetic-settings-only'`;
+      await qa.unsafe(await readSql("access_right_terms_qa_cases.sql"));
       const holder = crypto.randomUUID();
       await admin`insert into auth.users(id,email,email_confirmed_at) values(${holder}::uuid,'terms-race@example.invalid',now())`;
       const start = () =>
