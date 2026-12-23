@@ -539,7 +539,10 @@ production session-pooler URL in `STILL_LIFECYCLE_READONLY_DB_URL` in `posthog-c
 and assumes `still_lifecycle_reader`. Keep QA and migration credentials out of this environment.
 
 Run **Lifecycle totals** manually with `apply` off after the first covered UTC day closes. A missing
-day fails validation. The 02:37 UTC schedule publishes yesterday's data and reconciles earlier
+day fails validation. After the preview passes and the totals match the ledger, set the repository
+variable `STILL_LIFECYCLE_REPORTING_ENABLED` to `true`. Leave it unset or set it to `false` to pause
+scheduled imports. Manual runs still require an explicit `apply` to publish.
+The 02:37 UTC schedule publishes yesterday's data and reconciles earlier
 covered days for gaps or corrections. It sends `still_lifecycle_daily` by day and channel and
 `still_trial_cohort` by start day, using one fixed aggregate identity with person processing off.
 A changed total replaces the full event with the same UUID, name, identity and UTC date.

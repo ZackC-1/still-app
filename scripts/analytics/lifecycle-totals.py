@@ -108,11 +108,16 @@ def events(data, day):
     result = []
     remaining = {((day - timedelta(days=i)).isoformat(), channel)
                  for i in range(len(cohorts)) for channel in ("still", "apple", "web")}
+    still_days = {}
     for row in daily:
         require(isinstance(row, dict) and set(row) == {"day", "channel", *DAILY}
                 and (row["day"], row["channel"]) in remaining
                 and all(count(row[key]) for key in DAILY))
         remaining.remove((row["day"], row["channel"]))
+        if row["channel"] == "still":
+            still_days[row["day"]] = row
+        else:
+            require(row["trials_started"] == row["trials_ended_unconverted"] == 0)
         result.append(event("still_lifecycle_daily", row["day"], row, row["channel"]))
     # These are current cohorts by start day, not frozen snapshots. Re-read old
     # cohorts so a late purchase updates the same row without restating its deadline.
@@ -126,6 +131,12 @@ def events(data, day):
                 and row["trials_converted_late"] == sum(row["late_" + term] for term in ("monthly", "yearly", "lifetime"))
                 and row["trials_converted_late"] <= row["trials_ended_unconverted"]
                 and not (row["cohort_complete"] and row["trials_active"]))
+        # The same ledger snapshot supplies both views. Only reconcile closed
+        # days. Today's purchases can already appear in earlier cohorts.
+        require(still_days[row["start_day"]]["trials_started"] == row["trials_started"])
+        if row["cohort_complete"]:
+            end_day = (start + timedelta(days=30)).isoformat()
+            require(still_days[end_day]["trials_ended_unconverted"] == row["trials_ended_unconverted"])
         result.append(event("still_trial_cohort", start, row))
     return result
 

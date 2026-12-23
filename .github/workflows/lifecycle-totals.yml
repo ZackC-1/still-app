@@ -19,7 +19,9 @@ concurrency:
 jobs:
   report:
     name: Validate yesterday's UTC totals and refresh trial cohorts
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.STILL_LIFECYCLE_REPORTING_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: posthog-config

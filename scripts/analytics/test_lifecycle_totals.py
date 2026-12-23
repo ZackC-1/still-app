@@ -2,10 +2,12 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import hashlib
 import ssl
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -32,11 +34,18 @@ def totals(days=1):
     }
 
 
+def daily_row(data, days_ago, channel="still"):
+    day = (DAY - timedelta(days=days_ago)).isoformat()
+    return next(row for row in data["daily"] if row["day"] == day and row["channel"] == channel)
+
+
 class ImportTests(TestCase):
     def test_closed_days_recover_gaps_and_late_buyers_update_their_original_cohort(self):
         data = totals(31)
         cohort = data["cohorts"][0]
         cohort.update(trials_started=1, trials_ended_unconverted=1)
+        daily_row(data, 30).update(trials_started=1)
+        daily_row(data, 0).update(trials_ended_unconverted=1)
         first = m.events(data, DAY)
         self.assertEqual(len(first), 31 * 4)
         cohort.update(trials_converted_late=1, late_lifetime=1)
@@ -54,6 +63,61 @@ class ImportTests(TestCase):
             with self.assertRaises(ValueError):
                 m.events(broken, DAY)
 
+    def test_inconsistent_trial_counts_block_publication_before_the_first_page(self):
+        # Both views can balance internally and still disagree on the day or channel.
+        for channel, field in [("still", "trials_started"), ("still", "trials_ended_unconverted"),
+                               ("apple", "trials_started"), ("web", "trials_ended_unconverted")]:
+            with self.subTest(channel=channel, field=field):
+                data = totals(31)
+                days_ago = 30 if field == "trials_started" else 0
+                daily_row(data, days_ago, channel)[field] = 1
+                with mock.patch.object(m, "read_database", return_value=data), \
+                        mock.patch.object(m, "publish") as publish, contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(m.main(["apply"], datetime(2026, 12, 22, tzinfo=timezone.utc)), 1)
+                    publish.assert_not_called()
+
+    def test_partial_capture_replays_only_missing_aggregates_through_the_importer(self):
+        # A trial may convert today before today's daily totals are closed. No device
+        # event or consent record is needed to include that purchase in its cohort.
+        data = totals()
+        daily_row(data, 0).update(trials_started=2)
+        data["cohorts"][0].update(trials_started=2, trials_active=1, trials_converted=1, converted_yearly=1)
+        db = mock.Mock(return_value=mock.Mock(stdout=json.dumps(data)))
+        stored, batches = {}, []
+
+        def reply():
+            _, path, raw = client.request.call_args.args
+            body = json.loads(raw)
+            if path == m.urlsplit(m.QUERY).path:
+                result = [[uid, row["properties"]["aggregate_revision"]] for uid, row in stored.items()]
+            else:
+                self.assertEqual(path, m.urlsplit(m.CAPTURE).path)
+                batch = body["batch"]
+                batches.append(batch)
+                if len(batches) == 1:
+                    stored[batch[0]["uuid"]] = batch[0]
+                    raise TimeoutError("synthetic lost response")
+                stored.update((row["uuid"], row) for row in batch)
+                result = {row["uuid"]: {"result": "ok"} for row in batch}
+            return mock.Mock(status=200, read=mock.Mock(return_value=json.dumps({"results": result}).encode()))
+
+        now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(output), mock.patch.object(m.http.client, "HTTPSConnection") as connect, \
+                mock.patch.object(m, "read_database", partial(m.read_database, run=db)):
+            client = connect.return_value
+            client.getresponse.side_effect = reply
+            self.assertEqual(m.main(["apply"], now), 1)
+            self.assertEqual(m.main(["apply"], now), 0)
+            self.assertEqual(m.main(["apply"], now), 0)
+        self.assertEqual([len(batch) for batch in batches], [4, 3])
+        self.assertEqual(len(stored), 4)
+        self.assertNotIn(batches[0][0]["uuid"], {e["uuid"] for e in batches[1]})
+        cohort = next(row for row in stored.values() if row["event"] == "still_trial_cohort")
+        self.assertEqual(cohort["properties"]["converted_yearly"], 1)
+        self.assertEqual(cohort["properties"]["trials_active"], 1)
+        self.assertNotRegex(output.getvalue(), "synthetic|trials_started|converted_yearly")
 
     def test_zeros_are_real_and_missing_duplicate_or_extra_person_fields_are_rejected(self):
         self.assertEqual(len(m.events(totals(), DAY)), 4)

@@ -144,12 +144,13 @@ function protectedReader(job, env) {
 
 const TOTALS = {
   ...common,
-  "only the scheduled job or an explicit apply publishes yesterday's totals": (_t, w) => {
+  "only an enabled schedule or an explicit apply publishes yesterday's totals": (_t, w) => {
     assert.deepEqual(Object.keys(w.on), ["schedule", "workflow_dispatch"]);
     assert.deepEqual(w.on.schedule, [{ cron: "37 2 * * *" }]);
     assert.equal(w.on.workflow_dispatch.inputs.apply.default, "false");
     assert.deepEqual(Object.keys(w.jobs), ["report"]);
     const job = w.jobs.report;
+    assert.equal(job.if, "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.STILL_LIFECYCLE_REPORTING_ENABLED == 'true')");
     assert.equal(job.env.APPLY, "${{ github.event_name == 'schedule' || inputs.apply }}");
     const step = protectedReader(job, { ...reporter, POSTHOG_AGENT_KEY: "${{ secrets.POSTHOG_AGENT_KEY }}",
       POSTHOG_PROJECT_KEY: "${{ vars.VITE_POSTHOG_KEY }}" });
@@ -238,8 +239,9 @@ const GATE_BREAKS = [
   ["inputs reach scripts only through environment variables", (t) => t.replace('set -- --surface "$GATE_SURFACE"', "set -- --surface ${{ inputs.surface }}")],
 ];
 const TOTALS_BREAKS = [
-  ["only the scheduled job or an explicit apply publishes yesterday's totals", (t) => t.replace("default: false", "default: true")],
-  ["only the scheduled job or an explicit apply publishes yesterday's totals", (t) => t.replace("secrets.STILL_LIFECYCLE_READONLY_DB_URL", "secrets.SUPABASE_PRODUCTION_DB_URL")],
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("vars.STILL_LIFECYCLE_REPORTING_ENABLED == 'true'", "true")],
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("default: false", "default: true")],
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("secrets.STILL_LIFECYCLE_READONLY_DB_URL", "secrets.SUPABASE_PRODUCTION_DB_URL")],
 ];
 const WATCH_BREAKS = [
   ["the isolated reader passes only a closed alarm decision to the issue writer", (t) => t.replace("alarm|clear", "*")],
