@@ -4,7 +4,7 @@
 import { describe, it, expect } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { DEFAULT_SETTINGS } from "@still/shared-types";
+import { DEFAULT_SETTINGS, PAID_TIER_ENABLED } from "@still/shared-types";
 import App from "../App.svelte";
 import { UiController, type UiAuth } from "../controller.svelte.js";
 import type { EmailConsent } from "../email-consent.js";
@@ -188,8 +188,13 @@ describe("settings-sync sign-in keeps its own copy", () => {
 });
 
 describe("trial sign-in", () => {
-  it.each(["disclosure", "opt-in", "none"] as const)("shows the trial terms and requires an account on %s", async (consent) => {
+  it.each(["disclosure", "opt-in", "none"] as const)("opens the trial terms only when enabled on %s", async (consent) => {
     const c = controller(consent);
+    if (!PAID_TIER_ENABLED) {
+      c.openSignIn("trial");
+      expect(c.signInOpen).toBe(false);
+      return;
+    }
     const sheet = within(await open(c, "trial"));
     expect(sheet.getByRole("heading", { name: "Sign In to try Still Pro for free" })).toBeTruthy();
     expect(sheet.getByText(`Enter your email to get a 6${NBH}digit code. No account yet? This creates one.`)).toBeTruthy();
@@ -206,9 +211,11 @@ describe("trial sign-in", () => {
     const grants: string[] = [];
     c.onTrialVerified = holder => { grants.push(holder); };
     c.rehydrateCodeEntry({ email: "fixture@still.test", requestedAt: Date.now(), purpose: "trial", purchaseIntent: true });
-    expect(c.signInPurpose).toBe("trial");
+    expect(c.signInOpen).toBe(PAID_TIER_ENABLED);
+    if (PAID_TIER_ENABLED) expect(c.signInPurpose).toBe("trial");
     await Promise.all([c.verifyCode("123456"), c.verifyCode("123456")]);
-    expect(grants).toEqual(["u"]);
+    expect(grants).toEqual(PAID_TIER_ENABLED ? ["u"] : []);
+    expect(c.userId).toBe(PAID_TIER_ENABLED ? "u" : null);
     expect(c.signInOpen).toBe(false);
     expect(c.purchaseIntent).toBe(false);
     expect(c.priceStep).toBeNull();
