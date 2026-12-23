@@ -645,6 +645,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
         const page = await openPage(browser, path, width, 900);
         const where = `${path} ${width}px wide`;
         const expanders = page.locator(".still-ui button.expander");
+        await expect(expanders.first(), where).toBeVisible({ timeout: 15_000 });
         let measured = 0;
         for (let index = 0; index < (await expanders.count()); index++) {
           const expander = expanders.nth(index);
@@ -712,6 +713,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
           await expect.poll(() => textScale(page)).toBe(fontSize === 24 ? "1.5" : "2");
           const where = `popup ${width}px wide at ${fontSize}px`;
           const expanders = page.locator(".still-ui button.expander");
+          await expect(expanders.first(), where).toBeVisible({ timeout: 15_000 });
           let locked = 0;
           for (let index = 0; index < (await expanders.count()); index++) {
             const expander = expanders.nth(index);
