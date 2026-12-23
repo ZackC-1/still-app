@@ -1,4 +1,5 @@
 import {
+  OFFER_ANALYTICS_ENABLED,
   isDeviceClass,
   isVersion,
   storeForSurface,
@@ -516,13 +517,13 @@ export class AnalyticsClient {
   /** The trial host supplies its verified start reply and the observation from before the request.
    * A successful reread returns started=false and must never count as a second grant. */
   async trackTrialStarted(reply: unknown, where: AnalyticsWhere, observation: AnalyticsObservation | null): Promise<void> {
-    if (!observation || !newProductionTrial(reply) || this.deps.envelope?.build_channel === "test") return;
+    if (!OFFER_ANALYTICS_ENABLED || !observation || !newProductionTrial(reply) || this.deps.envelope?.build_channel === "test") return;
     await this.trackMarked("trial_started", null, "trial_started", { where }, { observation });
   }
 
   /** Read only the requested flag. No network wait holds the queue or the account switch. */
   async assignedVariant(experiment: Experiment): Promise<Assignment> {
-    if (!this.configured || !this.confirmed || this.deps.envelope?.build_channel === "test" ||
+    if (!OFFER_ANALYTICS_ENABLED || !this.configured || !this.confirmed || this.deps.envelope?.build_channel === "test" ||
         !Object.hasOwn(FLAG_KEYS, experiment)) return CONTROL;
     const observation = await this.captureObservation();
     if (!observation) return CONTROL;
@@ -1892,7 +1893,7 @@ export class AnalyticsClient {
           timestamp: event.timestamp,
           // PostHog reads a custom exposure's arm from $feature/<flag>. Derive it only
           // after the closed event has passed validation, never from a producer key.
-          properties: event.event === "experiment_exposed"
+          properties: OFFER_ANALYTICS_ENABLED && event.event === "experiment_exposed"
             ? { ...props, [`$feature/${FLAG_KEYS[specific.experiment as Experiment]}`]: specific.variant }
             : props,
         },

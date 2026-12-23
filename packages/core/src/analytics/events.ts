@@ -1,4 +1,7 @@
-import { SERVICE_IDS } from "@still/shared-types";
+import { PAID_TIER_ENABLED, SERVICE_IDS } from "@still/shared-types";
+
+// Use the existing shared-types dependency so the worker adds no new package initializer.
+export const OFFER_ANALYTICS_ENABLED = PAID_TIER_ENABLED;
 
 // The complete list of product-analytics events Still may send, and the only properties each one
 // may carry. Nothing outside this file can widen it: the client validates every event against the
