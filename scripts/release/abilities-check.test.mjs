@@ -15,6 +15,7 @@ const KEYS = {
   STRIPE_LIVE_PRODUCT_ID: "prod_fixture",
   REVENUECAT_CATALOG_KEY: key("sk", "revenuecatfixture"),
   PROD_STRIPE_SECRET_API_KEY: key("rk", "live", "serverfixture"),
+  QA_STAGE_STRIPE_SECRET_API_KEY: key("rk", "test", "serverfixture"),
   SUPABASE_PRODUCTION_ACCESS_TOKEN: key("sbp", "deployfixture"),
   SUPABASE_QA_SECRETS_ACCESS_TOKEN: key("sbp", "secretsfixture"),
   SUPABASE_PRODUCTION_DB_URL: "postgresql://fixture.invalid/postgres",
@@ -29,7 +30,7 @@ const REVENUECAT = ["read apps", "read products", "read entitlements", "read off
 const of = (name, permissions) => permissions.map((p) => `${name}: ${p}`);
 const PERMISSIONS = {
   payments: [...of("STRIPE_CATALOG_KEY", STRIPE_CATALOG), ...of("REVENUECAT_CATALOG_KEY", REVENUECAT)],
-  server: [...of("PROD_STRIPE_SECRET_API_KEY", STRIPE_SERVER), ...of("SUPABASE_PRODUCTION_ACCESS_TOKEN", ["read the server functions", "read the secret names"]), ...of("SUPABASE_QA_SECRETS_ACCESS_TOKEN", ["read the secret names"])],
+  server: [...of("PROD_STRIPE_SECRET_API_KEY", STRIPE_SERVER), ...of("QA_STAGE_STRIPE_SECRET_API_KEY", [...STRIPE_SERVER, ...STRIPE_CATALOG.filter((p) => p.startsWith("change"))]), ...of("SUPABASE_PRODUCTION_ACCESS_TOKEN", ["read the server functions", "read the secret names"]), ...of("SUPABASE_QA_SECRETS_ACCESS_TOKEN", ["read the secret names"])],
   posthog: of("POSTHOG_CONFIG_KEY", ["feature_flag:write", "experiment:write", "dashboard:write", "insight:write", "query:read"]),
 };
 
@@ -40,7 +41,7 @@ function providers({ refuse = () => null, projects = ["projfixture"] } = {}) {
     const url = new URL(String(input));
     const { method } = init;
     const bearer = init.headers.Authorization;
-    calls.push({ method, host: url.host, path: url.pathname, body: init.body });
+    calls.push({ method, host: url.host, path: url.pathname, body: init.body, bearer });
     const reply = (status, body) => new Response(JSON.stringify(body), { status });
     const refusal = refuse({ method, host: url.host, path: url.pathname });
     // Providers quote the key back in their refusals.
@@ -98,7 +99,7 @@ for (const [part, permissions] of Object.entries(PERMISSIONS)) {
 test("each missing value is named with the owner's step, and the check fails", async () => {
   const names = {
     payments: ["STRIPE_CATALOG_KEY", "REVENUECAT_CATALOG_KEY", "STRIPE_LIVE_PRICE_ID", "STRIPE_LIVE_PRODUCT_ID"],
-    server: ["PROD_STRIPE_SECRET_API_KEY", "SUPABASE_PRODUCTION_ACCESS_TOKEN", "SUPABASE_QA_SECRETS_ACCESS_TOKEN", "SUPABASE_PRODUCTION_DB_URL", "SUPABASE_PRODUCTION_PROJECT_REF"],
+    server: ["PROD_STRIPE_SECRET_API_KEY", "QA_STAGE_STRIPE_SECRET_API_KEY", "SUPABASE_PRODUCTION_ACCESS_TOKEN", "SUPABASE_QA_SECRETS_ACCESS_TOKEN", "SUPABASE_PRODUCTION_DB_URL", "SUPABASE_PRODUCTION_PROJECT_REF"],
     posthog: ["POSTHOG_CONFIG_KEY"],
   };
   for (const [part, values] of Object.entries(names))
@@ -112,12 +113,19 @@ test("each missing value is named with the owner's step, and the check fails", a
   assert.ok(!wrong.calls.some((c) => c.host === "api.supabase.com"), "no token is sent to a wrong address");
 });
 
-test("a test-mode Stripe key is a gap, and is never used", async () => {
-  for (const [part, name] of [["payments", "STRIPE_CATALOG_KEY"], ["server", "PROD_STRIPE_SECRET_API_KEY"]]) {
-    const { names, calls } = await check(part, { env: { [name]: key("rk", "test", "fixture") } });
+test("a Stripe key of the other mode is a gap, and is never used", async () => {
+  for (const [part, name, mode] of [["payments", "STRIPE_CATALOG_KEY", "test"], ["server", "PROD_STRIPE_SECRET_API_KEY", "test"], ["server", "QA_STAGE_STRIPE_SECRET_API_KEY", "live"]]) {
+    const wrong = key("rk", mode, "otherfixture");
+    const { names, calls } = await check(part, { env: { [name]: wrong } });
     assert.deepEqual(names, [name]);
-    assert.ok(!calls.some((c) => c.host === "api.stripe.com"));
+    assert.ok(!calls.some((c) => c.bearer === `Bearer ${wrong}`));
   }
+});
+
+test("each Stripe key asks only about its own mode's checkouts", async () => {
+  const { calls } = await check("server");
+  const asked = calls.filter((c) => c.path.includes("/checkout/sessions/")).map((c) => [c.bearer, c.path.split("/")[4]]);
+  assert.deepEqual(asked, [["PROD", "live"], ["QA_STAGE", "test"]].map(([name, mode]) => [`Bearer ${KEYS[`${name}_STRIPE_SECRET_API_KEY`]}`, `cs_${mode}_${ABSENT}`]));
 });
 
 test("a key that may read but not write is named with the permission to add", async () => {
