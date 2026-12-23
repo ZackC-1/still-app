@@ -1,6 +1,5 @@
 import { readOffer } from "./account-offer.js";
 import type { AccountOfferFacts } from "@still/shared-types";
-import type { TrialStarterDeps } from "./start-trial.js";
 import { isVerifiedAccessProof, isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 
@@ -12,6 +11,10 @@ export type AccountAccessResult = {
   readonly issuerTime: number;
 } | { readonly status: "unavailable" }
   | { readonly status: "unavailable"; readonly proofs: readonly []; readonly revocations: readonly { readonly right: string; readonly revision: number }[]; readonly issuerTime: number };
+
+export type VerifiedTrial = Extract<AccountAccessResult, { offer?: unknown }> & { status: "verified" };
+export type InstallTrial = (session: { readonly userId: string; readonly sessionId: string },
+  result: VerifiedTrial, current: () => boolean) => Promise<"committed" | "stale" | "unavailable">;
 
 /** Consume only the authenticated reconciliation transport, never checkout query parameters or
  * the retained broad Boolean. Persistence/session fences remain the existing writer's job. */
@@ -94,7 +97,7 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
   let absence: { epoch: number; request: number; session: { userId: string; sessionId: string }; observedWall: number } | null = null;
   // The start response is already signed. Serialize it through the same authority as ordinary
   // reconciliation and retire any earlier no-right evidence before a storage write can race it.
-  const installTrial: TrialStarterDeps["install"] = async (session, result, requestCurrent) => {
+  const installTrial: InstallTrial = async (session, result, requestCurrent) => {
     const proof = result.proofs[0];
     if (!requestCurrent()) return "stale";
     if (!proof || !isVerifiedAccessProof(proof) || proof.claims.kind !== "trial_account" ||

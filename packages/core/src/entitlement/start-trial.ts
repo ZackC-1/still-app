@@ -2,7 +2,8 @@ import type { AnalyticsClient, AnalyticsObservation } from "../analytics/client.
 import type { AnalyticsEventProps, AnalyticsWhere } from "../analytics/events.js";
 import { backendRouteEnvironmentMatches, backendRoutes, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 import { isAccessUUID, type AccessTrust } from "./access-proof.js";
-import { verifyAccountAccessResponse, type AccountAccessResult } from "./account-access-transport.js";
+import { verifyAccountAccessResponse, type InstallTrial } from "./account-access-transport.js";
+export type { VerifiedTrial } from "./account-access-transport.js";
 
 type TrialFailure = AnalyticsEventProps<"trial_start_failed">["reason"];
 export type TrialOutcome = { status: "active" } | { status: "stale" } | { status: "failed"; reason: TrialFailure };
@@ -19,7 +20,6 @@ export interface TrialRequest {
 type Session = { readonly userId: string; readonly sessionId: string };
 type TrialSurface = "chrome_desktop" | "firefox_desktop" | "apple_mobile_host" | "apple_macos_host";
 type TrialBody = { access_schema: 2; surface: TrialSurface; build: string; apple_transaction?: unknown };
-export type VerifiedTrial = Extract<AccountAccessResult, { offer?: unknown }> & { status: "verified" };
 export interface TrialStarterDeps {
   readonly trust: AccessTrust;
   readonly routeProfile: BackendRouteProfile;
@@ -30,8 +30,7 @@ export interface TrialStarterDeps {
   readonly readSession: () => Promise<(Session & { accessToken: string }) | null>;
   readonly invoke: (name: string, options: { body: TrialBody; headers: { Authorization: string }; signal: AbortSignal }) =>
     Promise<{ data: unknown; error: unknown }>;
-  readonly install: (session: Session, result: VerifiedTrial, current: () => boolean) =>
-    Promise<"committed" | "stale" | "unavailable">;
+  readonly install: InstallTrial;
 }
 
 async function failureReason(error: unknown): Promise<TrialFailure> {

@@ -5,10 +5,9 @@ import {
   type SignedRuleSet,
   type SignedRuleSetV2,
 } from "@still/shared-types";
-import {
-  EntitlementCache,
-  ChromeEntitlementAdapter,
-} from "../entitlement/index.js";
+// Keep trial and analytics dependencies outside the content-script import graph.
+import { EntitlementCache } from "../entitlement/cache.js";
+import { ChromeEntitlementAdapter } from "../entitlement/chrome-adapter.js";
 import { initialAccessSnapshot, packagedAccessContext, type AccessHost, type AccessPlatform } from "../entitlement/access-policy.js";
 import {
   resolveRuleSetForLoad,
