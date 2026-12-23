@@ -105,6 +105,14 @@ purchases follow Apple's refund process). One qualifying purchase covers support
 through the approved Restore flow. Free blocking and sync never require Pro. Full contract:
 [V3 release record](release/history/v3/README.md).
 
+Trial and plans (approved 21 Dec 2026, not yet built): Still Pro gains a 30-day free trial of the
+extras and monthly and yearly subscriptions beside lifetime, which the offer recommends. Prices
+come from each store, never from app code. When a trial or subscription ends, the Pro extras turn
+off and free blocking and sync keep working. Past buyers keep lifetime access to every Pro feature
+and are never offered a subscription. Behavior per surface, server changes and rollout:
+[the Still Pro offer plan](plans/2026-12-21-002-feat-still-pro-trial-and-plans-plan.md). This
+section becomes the shipped description only when those builds are released.
+
 Apple purchase and sign-in (V3, [ADR 0005](adr/0005-apple-still-pro-purchase-starts-with-sign-in.md)):
 signed out, Get Still Pro in the iPhone and Mac apps opens the email-code sign-in first ("Sign In
 to get Still Pro"), with a "Buy without an account" link that goes straight to Apple's sheet; the
