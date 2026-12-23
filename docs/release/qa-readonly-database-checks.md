@@ -228,7 +228,7 @@ and replace the secret. Even a leaked credential can only read the QA-scoped vie
 | DB-06 | `settings-isolation` | account, account_b | Document fingerprints and distinct count. |
 | DB-07, DB-10, DB-38 | `checkout-started` | account | Operations (test-mode session shown as yes/no) and open count. |
 | DB-08 | `checkout-cancelled` | account | Operations and rights count. |
-| DB-09, DB-12, DB-21 | `web-purchase` | account | Operations, rights, legacy entitlements. Keep DB-21's right reference for DB-30. |
+| DB-09, DB-12, DB-21 | `web-purchase` | account | Operations, rights, legacy entitlements and sandbox trial history. Keep DB-21's right reference for DB-30. |
 | DB-11 | `account-switch` | buyer, fresh | First label is the buyer. |
 | DB-13, DB-14 | `apple-accountless` | none | Apple sandbox rights verified in the last 30 minutes; run soon after the purchase. |
 | DB-15 | `no-purchase` | account | Rights and operations counts. |
@@ -254,6 +254,29 @@ Differences from the programme's draft SQL: account ids come from the registry i
 digest typed per run; right ids are compared by keyed reference instead of being passed in; Stripe
 session ids are reported only as "test mode yes/no"; production is compared, never printed;
 free-text values are withheld unless they match the declared shape.
+
+## Reading the sandbox trial check
+
+Use DB-09 with one of the seven registered payment-test labels. Sandbox admission alone does
+not add a label to the read-only registry. For other testers, check the app and the payment
+sandbox and leave individual database verification open. Do not substitute another label.
+
+The encrypted report shows one row per sandbox right. An account with no rights still has a
+row with no plan. If the sandbox section says `(no rows)`, eligibility is unverified. Recheck
+the label and account status before continuing.
+
+- Look for `sandbox_enabled = yes` and `right_history = clear` before testing. The server still
+  checks the build, policy and provider history. A closed unpaid checkout alone does not use a trial.
+  An Apple backup trial produces the same Still trial right. A previously used Apple receipt
+  can be refused even when the account history is clear. The reader cannot verify receipt reuse.
+- `used` means a right, a revocation or an Apple link in either direction prevents a new trial.
+  A running trial can still be reopened. `unknown` means the reader cannot rule out a transfer
+  because it sees only the sandbox-wide transfer count. Leave eligibility unconfirmed.
+- Compare `trial_ends` across devices. The database fixes the deadline at 720 hours after
+  the original trial verification. An inactive or expired trial shows `trial_running = no`.
+  The reader distinguishes monthly, yearly and lifetime plans even when the older rights table
+  withholds a provider or product label. Verify subscription expiry separately in the signed
+  access response and provider sandbox. The reader cannot see that date.
 
 ## PROD-01: production sales and cutoff summary
 
