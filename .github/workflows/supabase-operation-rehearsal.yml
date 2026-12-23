@@ -62,7 +62,7 @@ jobs:
             expected_revision: "1"
           - operation: qa-sandbox-admit-builds
             policy_mode: none
-            expected_revision: "21"
+            expected_revision: "22"
           - operation: production-sales-policy
             policy_mode: "off"
             expected_revision: "0"

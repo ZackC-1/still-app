@@ -174,14 +174,14 @@ a new sandbox sales revision.
 
 ### Still Pro QA build admission after the production cutoff
 
-For the QA branch based on `1d05e662`, pin `VITE_QA_BUILD_SEQUENCE=1528`. Chrome desktop,
-Firefox desktop and Firefox Android must present `3.1.2.1528`. Both Apple hosts must present
+For the QA branch based on `24f49c1c`, pin `VITE_QA_BUILD_SEQUENCE=1529`. Chrome desktop,
+Firefox desktop and Firefox Android must present `3.1.2.1529`. Both Apple hosts must present
 `3.1.0`. Apple admission covers all sandbox builds with that marketing version.
 
 Use [the protected QA operation](../../scripts/backend/README.md#qa-sandbox-sales-switch-and-test-accounts-owner-approved-operations)
-`qa-sandbox-admit-builds` with `policy_mode=none` and `policy_expected_revision=21`. Verify that
-revision 22 retains all 22 existing entries in order, including 3.1.2.1524 and both Apple hosts at
-3.1.0. Only the three browser entries for 3.1.2.1528 may be appended. The old QA sales
+`qa-sandbox-admit-builds` with `policy_mode=none` and `policy_expected_revision=22`. Verify that
+revision 23 retains all 25 existing entries in order, including 3.1.2.1528 and both Apple hosts at
+3.1.0. Only the three browser entries for 3.1.2.1529 may be appended. The old QA sales
 switches remain blocked. Never increment the sequence or change the expected revision to get
 past a refusal.
 
