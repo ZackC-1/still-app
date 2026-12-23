@@ -2,13 +2,13 @@
   import { onDestroy } from "svelte";
   import type { AppleOnboardingProps } from "./apple-onboarding-presentation.js";
   import type { OperationStatus } from "./extension-settings-presentation.js";
-  import SharingCard from "./SharingCard.svelte";
+  import TrialStatusCard from "./TrialStatusCard.svelte";
+  import ServiceIcon from "../components/ServiceIcon.svelte";
   import Glyph from "./Glyph.svelte";
   import "./design/styles.css";
   import "./apple-onboarding-layout.css";
   let {
     step,
-    progress,
     platform,
     onBack,
     onContinue,
@@ -16,7 +16,8 @@
     detection,
     onAssertEnabled,
     onDoLater,
-    consent,
+    offer,
+    onSetupShown,
     onOpenSafari,
     onGoToSettings,
     completion,
@@ -31,9 +32,14 @@
       detection?.verified === true &&
       detection.state === "waiting",
   );
-  let canChoose = $derived(
-    consent.status === "unasked" || consent.status === "failed",
-  );
+  $effect(() => {
+    if (step === 3) onSetupShown?.();
+  });
+
+  const services = { YouTube: "youtube", Instagram: "instagram", Facebook: "facebook", TikTok: "tiktok" } as const;
+  function serviceFor(word: string) {
+    return Object.hasOwn(services, word) ? services[word as keyof typeof services] : undefined;
+  }
   let mounted = true;
   onDestroy(() => {
     mounted = false;
@@ -42,13 +48,7 @@
     if (mounted && step > 1) onBack?.();
   }
   function continueStep() {
-    if (
-      mounted &&
-      (step === 1 ||
-        (step === 2 && macOn) ||
-        (step === 3 && consent.status === "saved"))
-    )
-      onContinue?.();
+    if (mounted && (step === 1 || (step === 2 && macOn))) onContinue?.();
   }
   function openSetup() {
     if (mounted && step === 2 && !macOn) setup?.onOpen?.();
@@ -60,31 +60,22 @@
     if (mounted && step === 2 && platform === "mac" && !macOn) onDoLater?.();
   }
   function openSafari() {
-    if (mounted && step === 4) onOpenSafari?.();
+    if (mounted && step === 3) onOpenSafari?.();
   }
   function goToSettings() {
-    if (mounted && step === 4) onGoToSettings?.();
-  }
-  function share() {
-    if (
-      mounted &&
-      step === 3 &&
-      canChoose &&
-      consent.purposesVerified &&
-      consent.purposes?.length
-    )
-      consent.onShare?.();
-  }
-  function decline() {
-    if (mounted && step === 3 && canChoose) consent.onDecline?.();
-  }
-  function operationAction() {
-    if (mounted && step === 3) consent.operation?.onAction?.();
+    if (mounted && step === 3) onGoToSettings?.();
   }
   function completionAction() {
-    if (mounted && step === 4) completion?.onAction?.();
+    if (mounted && step === 3) completion?.onAction?.();
   }
 </script>
+
+{#snippet instruction(line: string)}
+  {#each line.split(/\b(YouTube|Instagram|Facebook|TikTok|Settings|Safari|Apps|Extensions|Still)\b/) as word, index (index)}
+    {@const service = serviceFor(word)}
+    {#if service}<strong class="ob-service"><ServiceIcon {service} size={15} />{word}</strong>{:else if index % 2}<strong>{word}</strong>{:else}{word}{/if}
+  {/each}
+{/snippet}
 
 {#snippet mark()}
   <div
@@ -141,25 +132,22 @@
           disabled={!onBack}
           onclick={back}>Back</button
         >{:else}<span></span>{/if}
-      <span>Step {progress?.current ?? step} of {progress?.total ?? 4}</span>
+      <span>Step {step} of 3</span>
     </div>
     <div class="ob-main">
       {#if step === 1}
         {@render mark()}
         <h1>Welcome to Still</h1>
-        <p class="lede">
-          Still removes Shorts, Reels and the TikTok website when you browse in
-          Safari. It doesn’t work inside the Instagram, Facebook, YouTube or
-          TikTok apps.
-        </p>
+        <p class="lede">{@render instruction("Still removes distractions like YouTube Shorts, Instagram + Facebook Reels and TikTok from Safari.")}</p>
+        <p class="lede">{@render instruction("Still does not function inside your YouTube, Instagram, Facebook or TikTok apps.")}</p>
         <p class="caption">Free. No account needed.</p>
       {:else if step === 2}
         <h1>Turn on Still in Safari</h1>
-        <p class="lede">Turn on the Still extension in Safari.</p>
+        <p class="lede">To use Still in <strong>Safari</strong>:</p>
         {#if setup}<section class="card card-stack">
             <ol class="onboarding-steps">
-              {#each setup.steps as instruction, index (index)}<li>
-                  {instruction}
+              {#each setup.steps as line, index (index)}<li>
+                  {@render instruction(line)}
                 </li>{/each}
             </ol>
           </section>{/if}
@@ -181,85 +169,61 @@
             </div>
           </div>
         {/if}
-      {:else if step === 3}
-        <h1>Help improve Still?</h1>
-        {#if consent.status === "saved"}
-          <div class="status-line" data-tone="info" role="status">
-            <div class="status-body">
-              <span>Saved. Change this any time in Settings.</span>
-            </div>
-          </div>
-        {:else}
-          <SharingCard
-            state="unasked"
-            purposes={consent.purposes}
-            purposesVerified={consent.purposesVerified}
-            onShare={canChoose && consent.onShare ? share : undefined}
-            onDecline={canChoose && consent.onDecline ? decline : undefined}
-          />
-        {/if}
-        {#if consent.operation}{@render operationLine(
-            consent.operation,
-            operationAction,
-          )}{/if}
       {:else}
         {@render mark()}
-        <h1>You’re set</h1>
-        <p class="lede">
-          Open Safari and visit Instagram, Facebook, YouTube or TikTok. You can
-          change anything in Settings.
-        </p>
-        <p class="caption">
-          Settings sync is free and optional. Sign in from Settings any time.
-        </p>
+        <h1>Distractions are now cleared away</h1>
+        {#if offer}
+          <section class="card card-stack">
+            <TrialStatusCard placement="setup" host="apple" disabled={offer.disabled}
+              model={{ offer: { state: "trial_available_signed_out" }, onTrial: offer.onTryFree, onPlans: offer.onSeePlans }} />
+          </section>
+        {/if}
         {#if completion}{@render operationLine(
             completion,
             completionAction,
           )}{/if}
       {/if}
     </div>
-    {#if step !== 3 || consent.status === "saved"}
-      <div class="ob-actions">
-        {#if step === 1 || step === 3 || (step === 2 && macOn)}
-          <button
+    <div class="ob-actions">
+      {#if step === 1 || (step === 2 && macOn)}
+        <button
+          type="button"
+          class="primary block"
+          disabled={!onContinue}
+          onclick={continueStep}>Continue</button
+        >
+      {:else if step === 2}
+        {#if setup}<button
             type="button"
             class="primary block"
-            disabled={!onContinue}
-            onclick={continueStep}>Continue</button
-          >
-        {:else if step === 2}
-          {#if setup}<button
-              type="button"
-              class="primary block"
-              disabled={!setup.onOpen}
-              onclick={openSetup}>{setup.actionLabel}</button
-            >{/if}
-          {#if platform === "mac"}<button
-              type="button"
-              class="link"
-              disabled={!onDoLater}
-              onclick={doLater}>Do this later</button
-            >{:else}<button
-              type="button"
-              class="link"
-              disabled={!onAssertEnabled}
-              onclick={assertEnabled}>I’ve turned it on</button
-            >{/if}
-        {:else}
-          <button
-            type="button"
-            class="primary block"
-            disabled={!onOpenSafari}
-            onclick={openSafari}>Open Safari</button
-          >
-          <button
+            disabled={!setup.onOpen}
+            onclick={openSetup}>{setup.actionLabel}</button
+          >{/if}
+        {#if platform === "mac"}<button
             type="button"
             class="link"
-            disabled={!onGoToSettings}
-            onclick={goToSettings}>Go to Settings</button
-          >
-        {/if}
-      </div>
-    {/if}
+            disabled={!onDoLater}
+            onclick={doLater}>Do this later</button
+          >{:else}<button
+            type="button"
+            class="link"
+            disabled={!onAssertEnabled}
+            onclick={assertEnabled}>I’ve turned it on</button
+          >{/if}
+      {:else}
+        <button
+          type="button"
+          class="primary block"
+          disabled={!onOpenSafari}
+          onclick={openSafari}>Open Safari</button
+        >
+        <button
+          type="button"
+          class="link"
+          disabled={!onGoToSettings}
+          onclick={goToSettings}>Go to Settings</button
+        >
+      {/if}
+    </div>
   </div>
 </main>

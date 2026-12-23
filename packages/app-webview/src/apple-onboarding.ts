@@ -1,6 +1,6 @@
 import { mount, unmount } from "svelte";
 import { openNativeDestination, type NativeBridge } from "@still/core/native";
-import { runAppleOnboardingFirst } from "@still/core/ui/v3/apple-onboarding-host";
+import { runAppleOnboardingFirst, type AppleSetupOffer } from "@still/core/ui/v3/apple-onboarding-host";
 import AppleOnboardingHost from "./AppleOnboardingHost.svelte";
 
 // D12 onboarding wiring for the Apple app's web view. Reached only through main.ts's D04 branch,
@@ -18,9 +18,7 @@ import AppleOnboardingHost from "./AppleOnboardingHost.svelte";
 //     way to open Safari itself, so the button stays disabled there and the person finishes with
 //     "Go to Settings".
 //
-// What this build deliberately does not wire: consent. No committer and no approved purposes are
-// passed, so the D12 consent question is skipped (three steps) until a real permission producer
-// exists. Nothing is ever shared from here.
+// The host owns sign-in and plans. Setup only forwards a deliberate tap.
 
 /** Present in a web bundle only when this module is. The native presenter switch hands onboarding
  * to the web view only when the bundled web UI contains it (OnboardingGate.webD12Marker), so an
@@ -30,6 +28,7 @@ export const D12_WEB_ONBOARDING_MARKER = "still-onboarding-presenter:web-d12";
 export interface AppleOnboardingWiring {
   readonly bridge: Pick<NativeBridge, "onboardingState" | "completeOnboarding" | "observeSafariSetup">;
   readonly target: HTMLElement;
+  readonly offer?: AppleSetupOffer;
   /** Mounts the settings screen into the same target. Called at most once. */
   readonly showSettings: () => void;
   /** Opens a fixed native destination (default: the real `openDestination` message). */
@@ -49,7 +48,7 @@ export function showAppleOnboardingFirst(
         completeOnboarding: () => bridge.completeOnboarding(),
         observeSafariSetup: () => bridge.observeSafariSetup(),
       },
-      consent: { purposesVerified: false },
+      offer: wiring.offer,
       openSetup: (location) => void open(location).then((ok) => warnIfNotOpened(location, ok)),
       openSafari: () => void open("safari").then((ok) => warnIfNotOpened("safari", ok)),
       destinations: (platform) => (platform === "mac" ? ["safari", "settings"] : ["settings"]),

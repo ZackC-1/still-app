@@ -1,12 +1,4 @@
-import type {
-  AppleOnboardingProps,
-  OnboardingConsent,
-} from "./apple-onboarding-presentation.js";
-import type { SharingCardProps } from "./extension-settings-presentation.js";
-import {
-  APPLE_CONSENT_CONFIRM_DEADLINE_MS,
-  type AppleConsentCommitter,
-} from "../../analytics/apple-consent.js";
+import type { AppleOnboardingProps } from "./apple-onboarding-presentation.js";
 import {
   boundedNativeRead,
   NATIVE_READ_DEADLINE_MS,
@@ -27,11 +19,19 @@ import {
 //   • Leaving the app goes only through caller-supplied ports: the setup button opens this
 //     platform's enable location from the tap, and "Open Safari" opens Safari only after the gate
 //     confirmed completion. A destination the caller cannot reach stays disabled.
-//   • Consent changes only from the user's Share / Don't share gesture; nothing here ever turns
-//     sharing on by itself. The choice goes through the shared Apple consent committer
-//     (analytics/apple-consent.ts), which is "Saved" only when native confirmed it as an explicit
-//     answer, never from the on-by-default value. Without a committer or verified purposes the
-//     question is skipped (three steps), so finishing never requires declining.
+//   • Setup never asks for usage sharing. A consented E1 assignment can hide the offer, but
+//     missing flags or an unavailable consent check leave the default setup intact.
+
+export type SetupOfferVariant = "control" | "holdout";
+
+export interface AppleSetupOffer {
+  readonly onTryFree: () => void;
+  readonly onSeePlans: () => void;
+  /** An absent assignment is the default experience and never counts as an exposure. */
+  readonly variant?: SetupOfferVariant;
+  readonly usageAllowed?: () => boolean;
+  readonly onExposed?: (variant: SetupOfferVariant) => void;
+}
 
 export interface AppleOnboardingHostBridge {
   onboardingState(): Promise<OnboardingStateReply | null>;
@@ -50,18 +50,10 @@ export interface AppleOnboardingHostDeps {
   /** Opens Safari, called synchronously once the native gate confirmed an "Open Safari"
    * completion and before `onDone`. Only meaningful where "safari" is a reachable destination. */
   readonly openSafari?: () => void;
-  readonly consent: {
-    /** Approved combined purposes, supplied by the caller. Share needs them verified. */
-    readonly purposes?: SharingCardProps["purposes"];
-    readonly purposesVerified: boolean;
-    /** How this host records the choice: the shared `createAppleConsentCommitter`. Absent when
-     * the build cannot record one: the consent step is then skipped, never shown as saved. */
-    readonly sharing?: Pick<AppleConsentCommitter, "commit"> &
-      Partial<Pick<AppleConsentCommitter, "warm">>;
-  };
+  readonly offer?: AppleSetupOffer;
   /** Called once, only after the native gate confirmed completion. */
   readonly onDone: (destination: AppleOnboardingDestination) => void;
-  /** The step-4 destinations this host can actually reach (default: both), fixed or per platform
+  /** The final destinations this host can actually reach (default: both), fixed or per platform
    * (known once the native gate answered). A destination left out renders its button disabled and
    * can never complete, so no button promises a place that nothing opens. */
   readonly destinations?:
@@ -70,9 +62,6 @@ export interface AppleOnboardingHostDeps {
   readonly onChange?: (view: AppleOnboardingHostView) => void;
   /** Native read/complete deadline. */
   readonly deadlineMs?: number;
-  /** Outer bound on a consent commit (the committer bounds its own steps; this only guarantees
-   * the step can never hang on a misbehaving port). */
-  readonly consentDeadlineMs?: number;
 }
 
 export type AppleOnboardingCompletion = "idle" | "saving" | "failed";
@@ -89,7 +78,7 @@ export interface AppleOnboardingHost {
   readonly view: AppleOnboardingHostView;
   /** Ask the native gate once whether to show onboarding. */
   start(): Promise<void>;
-  /** Re-read Safari setup (e.g. when the app returns to the foreground). No-op off step 2. */
+  /** Re-read Safari setup (e.g. when the app returns to the foreground). Also rechecks consent for a holdout. */
   refreshSetup(): Promise<void>;
   /** Stop applying late results and ignore further gestures. */
   dispose(): void;
@@ -97,7 +86,7 @@ export interface AppleOnboardingHost {
 
 type Platform = AppleOnboardingProps["platform"];
 
-/** The owner-approved step-2 wording (2026-10-05). iOS 18 moved Safari's settings under Apps. */
+/** Shared with the Settings Help sheet. iOS 18 moved Safari's settings under Apps. */
 export function setupSteps(
   platform: Platform,
   osMajorVersion: number,
@@ -106,14 +95,14 @@ export function setupSteps(
     return [
       "Open Safari, then Settings, then Extensions.",
       "Turn on Still.",
-      "Allow it on every website.",
+      "Allow it on YouTube, Instagram, Facebook and TikTok.",
     ];
   return [
     "Open the Settings app.",
     osMajorVersion >= 18
       ? "Go to Apps, then Safari, then Extensions."
       : "Go to Safari, then Extensions.",
-    "Turn on Still and allow it on every website.",
+    "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
   ];
 }
 
@@ -137,23 +126,13 @@ export function setupDetection(
   return undefined;
 }
 
-/** Owner-approved failure lines (2026-10-05). */
-export const CONSENT_FAILED_TEXT =
-  "We couldn’t save your choice. Still works either way.";
 export const COMPLETION_FAILED_TEXT = "We couldn’t finish setup.";
 export const RETRY_LABEL = "Try again";
-
-type ConsentState =
-  | { status: "unasked" }
-  | { status: "saving" | "saved" | "failed"; choice: "on" | "off" };
 
 export function createAppleOnboardingHost(
   deps: AppleOnboardingHostDeps,
 ): AppleOnboardingHost {
   const deadline = deps.deadlineMs ?? NATIVE_READ_DEADLINE_MS;
-  const consentDeadline =
-    deps.consentDeadlineMs ??
-    NATIVE_READ_DEADLINE_MS + APPLE_CONSENT_CONFIRM_DEADLINE_MS + 1_000;
   let started = false;
   let disposed = false;
   let visible = false;
@@ -164,18 +143,9 @@ export function createAppleOnboardingHost(
   let observation: SafariSetupObservation | null = null;
   let setupOpened = false;
   let setupGeneration = 0;
-  let consent: ConsentState = { status: "unasked" };
-  let consentGeneration = 0;
+  let exposed = false;
   let completion: AppleOnboardingCompletion = "idle";
   let lastDestination: AppleOnboardingDestination = "safari";
-  const sharing = deps.consent.sharing;
-  /** The consent step is shown only when Share can really be offered: a way to record the choice
-   * AND verified purposes. Otherwise it is skipped, so finishing never requires declining. */
-  const asksConsent =
-    !!sharing &&
-    deps.consent.purposesVerified === true &&
-    !!deps.consent.purposes?.length;
-  const afterSetup: AppleOnboardingProps["step"] = asksConsent ? 3 : 4;
   const destinations = deps.destinations ?? ["safari", "settings"];
   /** The one reachability rule: props expose a destination's port, and complete() accepts it,
    * only through this. */
@@ -209,7 +179,9 @@ export function createAppleOnboardingHost(
   };
 
   async function readSetup(): Promise<void> {
-    if (!active() || step !== 2) return;
+    if (!active()) return;
+    if (step === 3 && assignment === "holdout") emit();
+    if (step !== 2) return;
     const generation = ++setupGeneration;
     const result = await boundedNativeRead(
       () => deps.bridge.observeSafariSetup(),
@@ -223,14 +195,13 @@ export function createAppleOnboardingHost(
 
   function back(): void {
     if (!active() || busy() || step === 1) return;
-    goTo(step === 4 && !asksConsent ? 2 : ((step - 1) as AppleOnboardingProps["step"]));
+    goTo(step === 3 ? 2 : 1);
   }
 
   function continueStep(): void {
     if (!active() || busy()) return;
     if (step === 1) goTo(2);
-    else if (step === 2 && macOn()) goTo(afterSetup);
-    else if (step === 3 && consent.status === "saved") goTo(4);
+    else if (step === 2 && macOn()) goTo(3);
   }
 
   function openSetup(): void {
@@ -241,40 +212,11 @@ export function createAppleOnboardingHost(
   }
 
   function leaveSetup(): void {
-    if (active() && step === 2) goTo(afterSetup);
-  }
-
-  function choose(choice: "on" | "off"): void {
-    if (!active() || step !== 3 || !sharing || !asksConsent) return;
-    if (consent.status === "saving" || consent.status === "saved") return;
-    if (choice === "on" && !shareOffered()) return;
-    const generation = ++consentGeneration;
-    consent = { status: "saving", choice };
-    emit();
-    const settle = (saved: boolean): void => {
-      if (disposed || generation !== consentGeneration) return;
-      consent = { status: saved ? "saved" : "failed", choice };
-      emit();
-    };
-    let pending: Promise<boolean>;
-    try {
-      // Called synchronously from the tap.
-      pending = sharing.commit(choice === "on");
-    } catch {
-      settle(false);
-      return;
-    }
-    void boundedNativeRead(() => pending, false, consentDeadline).then((ok) =>
-      settle(ok === true),
-    );
-  }
-
-  function shareOffered(): boolean {
-    return asksConsent;
+    if (active() && step === 2) goTo(3);
   }
 
   function complete(destination: AppleOnboardingDestination): void {
-    if (!active() || step !== 4 || busy() || !reachable(destination)) return;
+    if (!active() || step !== 3 || busy() || !reachable(destination)) return;
     lastDestination = destination;
     completion = "saving";
     emit();
@@ -298,28 +240,37 @@ export function createAppleOnboardingHost(
     });
   }
 
-  function consentProps(): OnboardingConsent {
-    const base = {
-      purposes: deps.consent.purposes,
-      purposesVerified: deps.consent.purposesVerified,
-      onShare: shareOffered() ? () => choose("on") : undefined,
-      onDecline: asksConsent ? () => choose("off") : undefined,
+  // Keep the assignment stable across retries, foreground changes and Back. Read it only
+  // once the final screen is reached. A revoked consent always restores the normal card.
+  let assignment: SetupOfferVariant | null | undefined;
+  function setupOffer(): Pick<AppleOnboardingProps, "offer" | "onSetupShown"> {
+    const offer = deps.offer;
+    if (!offer || step !== 3) return {};
+    try {
+      if (!offer.usageAllowed?.()) assignment = null;
+      else if (assignment === undefined) {
+        const variant = offer.variant;
+        assignment = variant === "holdout" || variant === "control" ? variant : null;
+      }
+    } catch {
+      assignment = null;
+    }
+    const variant = assignment;
+    const onSetupShown = () => {
+      if (!active() || step !== 3 || exposed || !variant) return;
+      exposed = true;
+      try {
+        if (offer.usageAllowed?.()) offer.onExposed?.(variant);
+      } catch { /* Measuring a placement must never interrupt setup. */ }
     };
-    if (consent.status === "saved")
-      return { ...base, status: "saved", choice: consent.choice };
-    if (consent.status === "unasked") return { ...base, status: "unasked" };
-    const choice = consent.choice;
-    if (consent.status === "saving")
-      return { ...base, status: "saving", choice };
+    if (variant === "holdout") return { onSetupShown };
+    const canAct = () => active() && step === 3 && !busy();
     return {
-      ...base,
-      status: "failed",
-      choice,
-      operation: {
-        tone: "failed",
-        text: CONSENT_FAILED_TEXT,
-        actionLabel: RETRY_LABEL,
-        onAction: () => choose(choice),
+      onSetupShown,
+      offer: {
+        disabled: busy(),
+        onTryFree: () => { if (canAct()) offer.onTryFree(); },
+        onSeePlans: () => { if (canAct()) offer.onSeePlans(); },
       },
     };
   }
@@ -328,9 +279,7 @@ export function createAppleOnboardingHost(
     const idle = !busy();
     return {
       step,
-      progress: asksConsent
-        ? { current: step, total: 4 }
-        : { current: step === 4 ? 3 : step, total: 3 },
+      ...setupOffer(),
       platform,
       onBack: step > 1 && idle ? back : undefined,
       onContinue: idle ? continueStep : undefined,
@@ -342,7 +291,6 @@ export function createAppleOnboardingHost(
       detection: setupDetection(platform, observation, setupOpened),
       onAssertEnabled: platform === "ios" ? leaveSetup : undefined,
       onDoLater: platform === "mac" ? leaveSetup : undefined,
-      consent: consentProps(),
       onOpenSafari:
         idle && reachable("safari") ? () => complete("safari") : undefined,
       onGoToSettings:
@@ -381,7 +329,6 @@ export function createAppleOnboardingHost(
       visible = true;
       step = 1;
       emit();
-      if (asksConsent) sharing?.warm?.(); // a first launch's context read can be slow; start it early
     },
     refreshSetup: readSetup,
     dispose() {
@@ -406,7 +353,7 @@ export interface AppleOnboardingScreens {
 /** The app entry's order: onboarding first, and only when the one native gate hands it to the web
  * view (`shouldShow === true`); settings otherwise, or after the gate confirmed completion. A
  * hidden reply, a timeout or no native host goes straight to settings and leaves the gate
- * untouched, so the presenter the native side chose (SwiftUI in every shipped build) stays the
+ * untouched, so the presenter the native side chose stays the
  * only one. Settings mount in place, never through a reload, so finishing cannot loop. */
 export async function runAppleOnboardingFirst(
   deps: Omit<AppleOnboardingHostDeps, "onDone" | "onChange">,

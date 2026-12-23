@@ -8,8 +8,8 @@
 //  shared ViewController, which calls presentIfNeeded(from:) from viewDidAppear.
 //
 //  One gate, one presenter: `selected` is read once per launch from the Info.plist key
-//  `StillOnboardingPresenter` (OnboardingGate.presenterInfoKey). No key (every shipped build) keeps
-//  this SwiftUI flow; the exact string "web" hands the same OnboardingGate to the V3 D12 screens in
+//  `StillOnboardingPresenter` (OnboardingGate.presenterInfoKey). A missing key keeps
+//  the SwiftUI flow. The exact string "web" hands the same OnboardingGate to the V3 D12 screens in
 //  the web view (WebBridgeRouter `onboardingState` / `completeOnboarding`) and this presenter never
 //  presents, not even through the DEBUG screenshot hook. "web" takes effect only when the bundled
 //  web UI contains the D12 onboarding (OnboardingGate.webD12Marker); with a legacy web build the

@@ -8,7 +8,13 @@
   line-height: 1.4;
   color: var(--ink);
 }
-.onboarding-steps b {
+.ob-service {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24em;
+  --service-icon-size: 0.95em;
+}
+.ob-main strong {
   font-weight: 600;
 }
 .ob {
