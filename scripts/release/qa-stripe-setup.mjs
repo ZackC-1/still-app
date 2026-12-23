@@ -35,8 +35,10 @@ export function validateSetup(env) {
       .every(name => env["DEPLOY_" + name] === ""), "operation-invalid");
   check(/^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && env.DEPLOY_SHA === env.GITHUB_SHA &&
     env.SUPABASE_PRODUCTION_PROJECT_REF === PRODUCTION_SUPABASE_REF, "target-invalid");
-  if (env.DEPLOY_MODE === "plan-only" && env.QA_STRIPE_SETUP === "preview") return "plan";
-  check(env.DEPLOY_MODE === "apply" && digest.test(env.QA_STRIPE_SETUP), "approval-invalid");
+  const [approval, candidate, ...extra] = (env.QA_STRIPE_SETUP ?? "").split(".");
+  check(!extra.length && digest.test(candidate), "approval-invalid");
+  if (env.DEPLOY_MODE === "plan-only" && approval === "preview") return "plan";
+  check(env.DEPLOY_MODE === "apply" && digest.test(approval), "approval-invalid");
   return "apply";
 }
 
@@ -100,7 +102,9 @@ export async function setup({ env, plan, platform = process.platform, fetcher = 
   const mainSha = await requireMain();
   const api = managementApi({ projectRef: plan.projectRef, token: env[QA_SECRETS_TOKEN_ENV], fetchImpl: fetcher });
   const before = await api.list();
-  const trustSha256 = verifyBaseline(env, before);
+  // Compare inside the protected job. Log masking can truncate public fingerprints.
+  const [approval, candidate] = env.QA_STRIPE_SETUP.split(".");
+  check(verifyBaseline(env, before) === candidate, "candidate-trust-mismatch");
   const expected = new Map(before.map(({ name, digest }) => [name, digest]));
   const ensureUnchanged = async () => {
     check(canonical(await api.list()) === canonical(before), "baseline-changed");
@@ -115,8 +119,8 @@ export async function setup({ env, plan, platform = process.platform, fetcher = 
     }
     return fetcher(url, options);
   };
-  const report = await runQaStripePrices({ env, mode, digest: env.QA_STRIPE_SETUP, mainSha, fetcher: stripe });
-  const receipt = { mode, digest: report.digest, actions: report.actions, trustSha256 };
+  const report = await runQaStripePrices({ env, mode, digest: approval, mainSha, fetcher: stripe });
+  const receipt = { mode, digest: report.digest, actions: report.actions, candidateTrustMatched: true };
   if (mode === "plan") return receipt;
 
   check(report.verified && Object.keys(report.staged).length === PRICES.length, "prices-incomplete");

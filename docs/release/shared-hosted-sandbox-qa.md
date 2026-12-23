@@ -104,11 +104,13 @@ protected `main` with CI green, its row is blocked.
 Use the protected Supabase deployment workflow on the current `main` commit. This path assumes
 the QA database roles and credentials already exist. It cannot provision or rotate them.
 
-1. Select `qa-sandbox-secrets` with `mode=plan-only` and `qa_stripe_setup=preview`. Leave all
+1. Select `qa-sandbox-secrets` with `mode=plan-only` and `qa_stripe_setup=preview.TRUST`. Leave all
    other operation inputs at their defaults. This preview uses protected credentials for reads.
    Check the test account, product, $9.99 lifetime price and the proposed monthly and yearly
-   actions. Compare `trustSha256` with the candidate's sandbox trust fingerprint. Stop on a mismatch.
-2. On the same commit, set `mode=apply` and supply the preview digest as `qa_stripe_setup`.
+   actions. Replace `TRUST` with the exact `trust.publicTrustSha256` from the verified build
+   receipts. Require `candidateTrustMatched=true`. A masked log value cannot establish a match.
+2. On the same commit, set `mode=apply` and supply `qa_stripe_setup=DIGEST.TRUST`.
+   Use the full preview digest and the same candidate fingerprint.
    This can add $0.99 monthly and $5.99 yearly Stripe test prices. It verifies the mapping,
    writes only the five sandbox price fields and two sandbox trial switches, and checks the
    resulting secret inventory. The account trial is on and the Apple backup is off in QA.

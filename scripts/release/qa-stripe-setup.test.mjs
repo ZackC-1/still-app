@@ -25,6 +25,7 @@ const lifetime = {
 };
 const reply = value => ({ ok: true, json: async () => structuredClone(value) });
 
+const candidate = sha256(JSON.stringify([{ kid: "qa-test", publicKeyHex: "12".repeat(32), environment: "sandbox", purpose: "access" }]));
 function fixture() {
   const env = {
     GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted", GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -34,7 +35,7 @@ function fixture() {
     DEPLOY_OPERATION: "qa-sandbox-secrets", DEPLOY_MODE: "plan-only", DEPLOY_SHA: sha, DEPLOY_POLICY_MODE: "none",
     DEPLOY_MIGRATIONS: "", DEPLOY_FUNCTIONS: "", DEPLOY_POLICY_EXPECTED_REVISION: "", DEPLOY_BASELINE_SHA256: "", DEPLOY_SUBJECTS_SHA256: "",
     SUPABASE_PRODUCTION_PROJECT_REF: PRODUCTION_SUPABASE_REF, SUPABASE_QA_SECRETS_ACCESS_TOKEN: "fixture-management",
-    QA_STRIPE_SETUP: "preview", QA_STAGE_STRIPE_SECRET_API_KEY: ["rk", "test", "fixture"].join("_"),
+    QA_STRIPE_SETUP: "preview." + candidate, QA_STAGE_STRIPE_SECRET_API_KEY: ["rk", "test", "fixture"].join("_"),
     QA_STAGE_STRIPE_ACCOUNT_ID: "acct_Test", QA_STAGE_STRIPE_PRODUCT_ID: lifetime.product,
     QA_STAGE_STRIPE_PRICE_ID: lifetime.id, QA_STAGE_STRIPE_API_VERSION: serverStripeVersion(),
     QA_STAGE_ACCESS_PROOF_KEY_ID: "qa-test", QA_STAGE_ACCESS_PROOF_PUBLIC_KEY_HEX: "12".repeat(32),
@@ -97,8 +98,8 @@ function fixture() {
       return [{ name: "checkout-bindings", pass: !state.reject }];
     } });
   };
-  const run = async (approval, overrides = {}) => {
-    env.QA_STRIPE_SETUP = approval ?? "preview";
+  const run = async (approval, overrides = {}, trust = candidate) => {
+    env.QA_STRIPE_SETUP = (approval ?? "preview") + "." + trust;
     env.DEPLOY_MODE = approval ? "apply" : "plan-only";
     const manifest = { mode: env.DEPLOY_MODE, operation: "qa-sandbox-secrets", environment: "supabase-production",
       kind: "supabase-qa-secrets", revision: sha, workflowRevision: sha, projectRef: PRODUCTION_SUPABASE_REF };
@@ -120,12 +121,25 @@ test("the optional input cannot modify the meaning of any ordinary deployment or
   assert.throws(() => validateSetup({ ...env, DEPLOY_MODE: "plan-only", QA_STRIPE_SETUP: "a".repeat(64) }), /approval-invalid/);
 });
 
-test("protected preview is read-only and returns the single-row Apple candidate fingerprint without keys", async () => {
+test("missing, partial and different candidate trust cannot inspect Stripe or write settings", async () => {
+  const f = fixture();
+  for (const input of ["preview", "preview.", "preview." + candidate.slice(1), "preview." + candidate + ".extra"]) {
+    assert.throws(() => validateSetup({ ...f.env, QA_STRIPE_SETUP: input }), /approval-invalid/);
+  }
+  const { digest } = await f.run();
+  for (const approval of [undefined, digest]) {
+    await assert.rejects(f.run(approval, {}, "f".repeat(64)), /candidate-trust-mismatch/);
+    assert.deepEqual([f.rows.length, f.writes.length, f.gates], [0, 0, 0]);
+  }
+});
+
+test("protected preview checks the full candidate fingerprint without logging keys or fingerprints", async () => {
   const f = fixture();
   const plan = await f.run();
   assert.deepEqual(plan.actions, ["create-monthly", "create-yearly"]);
-  assert.equal(plan.trustSha256, sha256(JSON.stringify([{ kid: "qa-test", publicKeyHex: "12".repeat(32), environment: "sandbox", purpose: "access" }])));
-  assert.deepEqual(Object.keys(plan), ["mode", "digest", "actions", "trustSha256"]);
+  assert.equal(plan.candidateTrustMatched, true);
+  assert.deepEqual(Object.keys(plan), ["mode", "digest", "actions", "candidateTrustMatched"]);
+  assert.ok(!JSON.stringify(plan).includes(candidate));
   assert.doesNotMatch(JSON.stringify(plan), /price_|prod_|acct_|fixture|qa-test/);
   assert.deepEqual([f.rows.length, f.writes.length, f.gates], [0, 0, 0]);
 });
