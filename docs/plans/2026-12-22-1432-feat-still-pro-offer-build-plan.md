@@ -41,6 +41,12 @@ Browser and Apple clients now stop offering retries after an authoritative trial
 
 The plan picker now wraps long localized prices at large text sizes. An isolated 330-case WebKit and Chromium layout comparison at phone and tablet widths found four split-word failures before the change and none after. Standard-size snapshots at 375 and 768 pixels matched. Both feature profiles passed 469 focused tests each after correcting the assertions on the optional sync label and the locked control. The full disabled browser byte comparison remains open.
 
+The post-1529 browser fixture suite passed 409 cases with 49 skipped. The separate modern sign-in run passed 43 with 10 skipped. With paid features enabled, 96 browser cases passed with one skipped, followed by six passing layout checks. The sign-in regression now checks both flag states, including rejection of stale trial entry when a user downgrades. A simulated settings outage recovered after 7.4 seconds. Both disabled workers still match the baseline. The desktop UI comparison remains open.
+
+Offline signed Apple renewals and restores passed the Deno verifier. A disposable PostgreSQL replay rejected a different account, retained access after cancellation, expired a retry without grace and accepted a newer grace period. A repeated restore produced no duplicate renewal. Device Restore and Apple sandbox delivery remain open. The simulator requires 8 GB free and the host reported 3.5 GiB.
+
+The offline analytics rehearsal recorded one start across concurrent taps and a restart, one refusal for an already used trial and no client events with usage sharing off. A synthetic repeat purchase counted once. Conversion included a purchase one millisecond before the 30-day deadline and excluded one at the deadline. Replaying the aggregate import held the same 120 daily rows and 40 cohorts. The rehearsal used local query equivalents and synthetic identities. Hosted ingestion and identity matching require separate verification.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
