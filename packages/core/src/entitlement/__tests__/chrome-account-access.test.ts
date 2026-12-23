@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import vectors from "../../../../../tests/access-proof/vectors.json";
 import { ChromeEntitlementAdapter } from "../chrome-adapter.js";
@@ -100,6 +101,29 @@ describe("atomic browser account proof batch", () => {
       (s.store["still:entitlement"] as { updatedAt: number }).updatedAt,
     ).toBe(99);
   });
+  it.each(["trial-account-12-days", "subscription-account"])(
+    "keeps %s scoped to an enabled build and the verified account session",
+    async (name) => {
+      const s = chromeStore();
+      const writer = new ChromeEntitlementAdapter(() => vectors.verifiedAt, { authority: true, trust });
+      const envelope = vectors.vectors.find((v) => v.name === name)!.envelope;
+      const verified = await verifyAccessProof(envelope, trust);
+      if (!PAID_TIER_ENABLED) {
+        expect(verified.status).toBe("invalid");
+        expect(s.writes).toHaveLength(0);
+        return;
+      }
+      if (verified.status !== "verified") throw Error("Invalid synthetic proof");
+      const result = { status: "verified" as const, proofs: [verified.proof], revocations: [], issuerTime: vectors.verifiedAt };
+      const other = { ...session, userId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+      await expect(writer.commitAccountAccess(other, result, () => true)).rejects.toThrow("Invalid account proof scope");
+      expect(s.writes).toHaveLength(0);
+      expect(await writer.commitAccountAccess(session, result, () => true)).toBe("committed");
+      expect(s.record().rights[0]?.accountGeneration).toBe(s.record().generation);
+      await writer.mutateAccess({ kind: "session", session: other });
+      expect(s.record().rights).toHaveLength(0);
+    },
+  );
   it("unavailable and stale admission never write or renew clocks", async () => {
     const s = chromeStore();
     const writer = new ChromeEntitlementAdapter(() => vectors.verifiedAt, {
