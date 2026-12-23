@@ -107,8 +107,33 @@ operations): a broken live body must never block its own repair or an unrelated 
 
 ### `access-mappings`
 
-The customer-protection coverage check (`customer-protection.mjs coverage`): every product the server
-and apps recognise is in `config/protected-purchases.json`. With proposed values it also dry-runs the
+Run `node scripts/release/customer-protection.mjs coverage` whenever a product or access mapping
+changes. Register each new product, price and entitlement in `config/protected-purchases.json` in
+the same pull request as the code that recognises it. The scan checks Apple verification, the
+Swift catalog and StoreKit file, RevenueCat mappings, web checkout and product-list templates.
+For Stripe, record the logical name and the production secret name. Keep live IDs out of Git.
+
+Registry schema 2 puts `term` on every item. The benefit defines which features the buyer gets.
+Use `still_pro_v3` for the Pro extras and select the term by product.
+
+| Product | Term |
+|---|---|
+| Every historical 1.x and Still Pro purchase, including retired Stripe prices | `lifetime` |
+| `still_pro_monthly`, `still_pro_yearly` | `subscription` |
+| `still_pro_trial_30d` (Apple backup only) | `trial` |
+
+The backup trial can only start the account trial. Keep it out of Restore and RevenueCat grants.
+Use a separate RevenueCat entitlement for subscriptions. Keep the lifetime entitlement and the
+`still_sync` restoration path intact. Schema 1 files remain readable with lifetime benefits only.
+
+The validator checks the ten original lifetime entries independently of the proposed registry.
+If it names a missing or changed entry, restore the original identifier, term, benefit, stores
+and secret bindings. Append new entries separately. For any future lifetime item, extend
+`lifetimeItems` in `scripts/release/customer-protection.mjs` in the same change. Run
+`node --test scripts/release/customer-protection.test.mjs` to check every lifetime entry and
+verify that past buyers still get every Pro feature.
+
+With proposed values the gate also dry-runs the
 production server's own parsers under Deno through `scripts/release/purchase-gate-parsers.ts`:
 `checkAccessProductMappings` (the list itself, at most 64 entries), `parseAppleProducts`,
 `readAccessProductMappings` (the list bound to the active price `STRIPE_PRICE_ID` and the retired

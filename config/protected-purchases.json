@@ -2,25 +2,24 @@
   "$comment": [
     "Customer-protection registry. Every product, price, entitlement and store identifier that any customer has bought.",
     "Owner rule, 21 Dec 2026: existing customers keep everything they bought for its full term; a lifetime purchase is for life, whatever new pricing models are added.",
+    "Terms belong to items. Keep the same benefit for lifetime, subscription and trial access. Preserve every lifetime item and its original mappings.",
     "No job may delete, archive, rename, remap or unmap anything listed here, or revoke an access right. New plans map onto an existing benefit and are appended here in the same change.",
     "Identifiers only. This repository is public: never add prices, counts, revenue, customer data or secrets.",
     "Checked by scripts/release/customer-protection.mjs (see its header for the plan shape).",
     "Owner rule, 21 Dec 2026 (restated): everyone who has already bought keeps lifetime access to all of the Still Pro features. pro_features lists every Pro feature; none may ever be removed from what a past buyer gets.",
     "Owner, 21 Dec 2026: past buyers also get every Pro feature added in the future. Add each new Pro feature to pro_features and to STILL_PRO_V3_BENEFITS (see the compatibility note in packages/shared-types/src/access.ts)."
   ],
-  "schema_version": 1,
+  "schema_version": 2,
   "benefits": [
     {
       "id": "still_sync",
-      "term": "lifetime",
       "description": "The 1.x paid tier (Pro, one-time), removed from sale. Signed-in past buyers get Still Pro, for life.",
       "server_access_product": "still_sync",
       "restored_as": "still_pro_v3"
     },
     {
       "id": "still_pro_v3",
-      "term": "lifetime",
-      "description": "Still Pro, the 3.0 one-time lifetime purchase.",
+      "description": "Still Pro extras. Each product specifies how long it grants access.",
       "server_access_product": "still_pro_v3",
       "granted_package": "still-pro-v3",
       "pro_features": [
@@ -45,6 +44,7 @@
       "kind": "product",
       "identifier": "still_sync",
       "benefit": "still_sync",
+      "term": "lifetime",
       "note": "Historical Apple in-app purchase (App Store and Mac App Store). Never sold, renamed or repriced again."
     },
     {
@@ -52,19 +52,22 @@
       "kind": "product",
       "identifier": "still_pro_v3",
       "benefit": "still_pro_v3",
+      "term": "lifetime",
       "note": "Still Pro Apple in-app purchase (iPhone, iPad and Mac)."
     },
     {
       "provider": "revenuecat",
       "kind": "entitlement",
       "identifier": "still_sync",
-      "benefit": "still_sync"
+      "benefit": "still_sync",
+      "term": "lifetime"
     },
     {
       "provider": "revenuecat",
       "kind": "entitlement",
       "identifier": "still_pro_v3",
-      "benefit": "still_pro_v3"
+      "benefit": "still_pro_v3",
+      "term": "lifetime"
     },
     {
       "provider": "revenuecat",
@@ -73,7 +76,8 @@
       "stores": [
         "app_store"
       ],
-      "benefit": "still_sync"
+      "benefit": "still_sync",
+      "term": "lifetime"
     },
     {
       "provider": "revenuecat",
@@ -83,6 +87,7 @@
         "rc_billing"
       ],
       "benefit": "still_sync",
+      "term": "lifetime",
       "note": "Historical RevenueCat Web Billing product."
     },
     {
@@ -92,7 +97,8 @@
       "stores": [
         "app_store"
       ],
-      "benefit": "still_pro_v3"
+      "benefit": "still_pro_v3",
+      "term": "lifetime"
     },
     {
       "provider": "revenuecat",
@@ -106,6 +112,7 @@
         "stripe"
       ],
       "benefit": "still_pro_v3",
+      "term": "lifetime",
       "note": "RevenueCat names an imported Stripe product by its Stripe price ID. Retired price IDs live in the named secret, never in this file."
     },
     {
@@ -116,6 +123,7 @@
       "live_id_secret": "PROD_STRIPE_PRODUCT_ID",
       "retired_live_ids": [],
       "benefit": "still_pro_v3",
+      "term": "lifetime",
       "note": "The live ID is not committed; a job reads it from the named secret at run time."
     },
     {
@@ -127,6 +135,7 @@
       "retired_ids_secret": "PROD_STRIPE_RETIRED_PRICE_IDS",
       "retired_live_ids": [],
       "benefit": "still_pro_v3",
+      "term": "lifetime",
       "note": "Before the active price changes, append the outgoing price ID to the PROD_STRIPE_RETIRED_PRICE_IDS secret (never to this file), so its buyers stay protected and recognised."
     }
   ]
