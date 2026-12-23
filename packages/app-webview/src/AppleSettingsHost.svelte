@@ -451,7 +451,8 @@
 
 {#if purchaseOpen && purchaseProps}
   <div bind:this={purchaseScreen}>
-    <PurchaseView {...purchaseProps} onBack={platform === "mac" ? closePurchase : purchaseProps.onBack} phone={platformKnown && platform === "ios"} />
+    <PurchaseView {...purchaseProps} onPlansVisibility={c.signInOpen ? undefined : purchaseProps.onPlansVisibility}
+      onBack={platform === "mac" ? closePurchase : purchaseProps.onBack} phone={platformKnown && platform === "ios"} />
   </div>
   {#if canLink && c.userId !== null}<div class="still-ui app" data-host="apple" data-platform={platform}>
       <button

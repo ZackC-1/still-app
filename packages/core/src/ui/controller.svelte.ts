@@ -272,6 +272,8 @@ const ANALYTICS_FORGET_LIMIT_MS = 5_000;
  * the host owns the client, its consent and where it runs. Fire and forget: a failing analytics
  * call must never touch the UI, so every method returns nothing. */
 export interface UiAnalytics {
+  /** Report a visible plans screen. Its close callback retains the original identity and permission. */
+  paywallViewed?(props: AnalyticsEventProps<"paywall_dismissed">): () => void;
   track<E extends AnalyticsEventName>(name: E, props: AnalyticsEventProps<E>): void;
   /** Attribute this install to the signed-in account. */
   identify(userId: string): void;

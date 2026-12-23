@@ -162,7 +162,9 @@ type PageRequest =
       readonly name: string;
       readonly props?: unknown;
       readonly expectedPermissionOrigin?: string;
+      readonly pairDismissal?: boolean;
     }
+  | { readonly action: "dismissPaywall"; readonly ticket: string }
   | { readonly action: "identify"; readonly userId: string }
   | { readonly action: "reset"; readonly forgetAccount: boolean; readonly account?: string }
   | { readonly action: "sharing" }
@@ -666,12 +668,22 @@ export function createExtensionAnalyticsHost(
   const clearStoppedElsewhere = (): Promise<void> =>
     deps.local.set(STOPPED_ELSEWHERE_KEY, null).catch(() => undefined);
 
+  // The page never receives a consent record or identity. A worker restart safely drops
+  // outstanding dismissals. Bound abandoned visits when a tab closes without using Back.
+  const visits = new Map<string, { props: unknown; observation: NonNullable<Awaited<Observation>> }>();
   const handle = async (
     request: PageRequest,
     observation: ReturnType<AnalyticsClient["captureObservation"]>,
   ): Promise<unknown> => {
     if (stopped) return false;
     switch (request.action) {
+      case "dismissPaywall": {
+        const visit = visits.get(request.ticket);
+        visits.delete(request.ticket);
+        if (!visit || !(await client.observationCurrent(visit.observation))) return false;
+        await client.trackUnchecked("paywall_dismissed", visit.props, { observation: visit.observation });
+        return true;
+      }
       case "track": {
         await waitForStart();
         // A worker this screen woke confirms "signed out" at its start, after the screen's event
@@ -695,6 +707,13 @@ export function createExtensionAnalyticsHost(
         if (await client.observationCurrent(captured)) deps.reportPurchases?.();
         // Also the moment to send or follow up a device erasure (never a background start).
         void deps.erasure?.kick();
+        if (request.pairDismissal) {
+          if (stopped || !(await client.observationCurrent(captured))) return false;
+          const ticket = uuid();
+          if (visits.size >= 32) visits.delete(visits.keys().next().value!);
+          visits.set(ticket, { props: request.props, observation: captured });
+          return ticket;
+        }
         return true;
       }
       case "identify":
@@ -702,6 +721,7 @@ export function createExtensionAnalyticsHost(
         await identify(request.userId);
         return true;
       case "reset": {
+        visits.clear();
         // Who this device reports as, read before the reset lets the account go.
         const reportingAs = request.forgetAccount ? client.signedInAs() : null;
         await client.reset({ forgetAccount: request.forgetAccount });
@@ -938,6 +958,7 @@ export function createExtensionAnalyticsHost(
       startSettled();
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
+      visits.clear();
       void client.clearQueue(false).catch(() => {});
     },
     listener(message, sender, sendResponse, observation) {
@@ -959,6 +980,7 @@ export function createExtensionAnalyticsHost(
         (request.action === "setSharing" && !request.enabled) ||
         (request.action === "accountErasure" && request.op === "start" && accountWide)
       ) {
+        visits.clear();
         client.permissionChanged();
         void client.clearQueue();
       }
@@ -976,7 +998,13 @@ function parsePageRequest(m: Record<string, unknown>): PageRequest | null {
   switch (m.action) {
     case "track": {
       const event = canonicalEvent(m.name, m.props);
-      if (!event || !isAppClientEvent(event.name)) return null;
+      // Only a one-shot ticket can close a page visit, never an independently supplied event.
+      if (!event || event.name === "paywall_dismissed" || !isAppClientEvent(event.name)) return null;
+      if (m.pairDismissal !== undefined) {
+        if (m.pairDismissal !== true || event.name !== "paywall_viewed" || event.props.trigger === "settings_card" ||
+            m.expectedPermissionOrigin !== undefined) return null;
+        return { action: "track", name: event.name, props: event.props, pairDismissal: true };
+      }
       if (m.expectedPermissionOrigin !== undefined) {
         if (event.name !== "checkout_returned" || event.props.outcome !== "unknown" ||
             !isAnalyticsId(m.expectedPermissionOrigin)) return null;
@@ -984,6 +1012,8 @@ function parsePageRequest(m: Record<string, unknown>): PageRequest | null {
       }
       return { action: "track", name: event.name, props: event.props };
     }
+    case "dismissPaywall":
+      return isAnalyticsId(m.ticket) ? { action: "dismissPaywall", ticket: m.ticket } : null;
     case "identify":
       return typeof m.userId === "string"
         ? { action: "identify", userId: m.userId }
@@ -1046,6 +1076,14 @@ export function createPageAnalytics(
     void send(message).catch(() => {});
   };
   const page: UiAnalytics = {
+    paywallViewed(props) {
+      const ticket = send({ action: "track", name: "paywall_viewed", props, pairDismissal: true }).catch(() => null);
+      return () => {
+        void ticket.then(value => {
+          if (isAnalyticsId(value)) fire({ action: "dismissPaywall", ticket: value });
+        }).catch(() => {});
+      };
+    },
     track: (name, props) => fire({ action: "track", name, props }),
     identify: (userId) => fire({ action: "identify", userId }),
     // Resolves once the background has let go of the account (deletion waits for it).

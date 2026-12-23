@@ -63,17 +63,10 @@
       return;
     }
     previouslyShown = true;
-    const report = () => page.reportPlans(document.visibilityState === "visible");
     const heading = hostRoot?.querySelector("h1");
     heading?.setAttribute("tabindex", "-1");
     heading?.focus();
     heading?.scrollIntoView?.({ block: "start" });
-    report();
-    document.addEventListener("visibilitychange", report);
-    return () => {
-      document.removeEventListener("visibilitychange", report);
-      page.reportPlans(false);
-    };
   });
   // Count the inline settings card once per page only when a
   // sellable card actually enters the visible viewport; loading Settings is not an impression.

@@ -861,3 +861,28 @@ describe("Apple trial observation", () => {
     expect(events().some(row => row.event === "trial_started")).toBe(false);
   });
 });
+
+describe("Apple paywall dismissal scope", () => {
+  const props = { trigger: "setup_card", where: "app" } as const;
+  it("preserves view before dismissal even when Back is immediate", async () => {
+    const { app, events } = setup();
+    await app.start();
+    app.ui.paywallViewed!(props)();
+    const pair = () => events().filter(row => row.event.startsWith("paywall_"));
+    await vi.waitFor(() => expect(pair().map(row => row.event)).toEqual(["paywall_viewed", "paywall_dismissed"]));
+    for (const event of pair()) expect(event.properties).toMatchObject(props);
+  });
+  it.each(["identity", "permission", "withdrawal"])("drops a dismissal across a change of %s", async change => {
+    let permission = TEST_PERMISSION;
+    const { app, events } = setup({}, { permission: async () => permission });
+    await app.start();
+    const dismiss = app.ui.paywallViewed!(props);
+    await vi.waitFor(() => expect(events().some(row => row.event === "paywall_viewed")).toBe(true));
+    if (change === "identity") await app.identifyAccount(U1);
+    if (change === "withdrawal") await app.ui.setSharing!(false);
+    if (change === "permission") permission = { ...permission, generation: permission.generation + 1 };
+    dismiss();
+    await app.recheckSetup();
+    expect(events().some(row => row.event === "paywall_dismissed")).toBe(false);
+  });
+});

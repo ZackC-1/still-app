@@ -95,7 +95,7 @@ function eventTarget() {
 
 /** A real controller (as price-step.test.ts builds it), a fake access source and fake flow ports
  * (as browser-pro.test.ts uses). */
-function setup(options: { flow?: boolean } = {}) {
+function setup(options: { flow?: boolean; modern?: boolean } = {}) {
   const initial = { ...DEFAULT_SETTINGS, updatedAt: 1 };
   const cache = new SettingsCache(new InMemoryStorageAdapter(initial), { initial, now: () => Date.now() });
   const analytics: UiAnalytics = { track: vi.fn(), identify: () => {}, reset: () => {} };
@@ -118,6 +118,7 @@ function setup(options: { flow?: boolean } = {}) {
     analytics,
     checkout: {
       createCheckout: vi.fn(async () => ({ kind: "checkout-url" as const, url: "https://checkout.invalid/x" })),
+      ...(options.modern ? { createPlanCheckout: vi.fn(async () => ({ kind: "checkout-url" as const, url: "https://checkout.invalid/x" })) } : {}),
       openCheckoutTab: vi.fn(async () => 7),
     },
     available,
@@ -292,6 +293,50 @@ describe("the page-lived browser Pro flow", () => {
     t.browserPage.reportOfferViewed();
     expect(impressions()).toHaveLength(1);
     t.browserPage.stop();
+  });
+
+  it.each(["setup_card", "popup_card", "trial_ending", "trial_ended", "upgrade_button", "locked_switch"] as const)(
+    "pairs only the visible %s visit with a single explicit Back", trigger => {
+      const t = setup({ modern: true });
+      const page = t.browserPage;
+      page.openPlans(trigger, "youtube.related");
+      page.reportPlans(false);
+      page.purchase?.onBack?.();
+      expect(t.analytics.track).not.toHaveBeenCalled();
+      page.openPlans(trigger, "youtube.related");
+      const back = page.purchase!.onBack!;
+      page.reportPlans(true);
+      page.reportPlans(false);
+      page.reportPlans(true);
+      back();
+      back();
+      const props = { trigger, where: "options", ...(trigger === "locked_switch" ? { switch: "youtube.related", site: "youtube" } : {}) };
+      expect(vi.mocked(t.analytics.track).mock.calls).toEqual([["paywall_viewed", props], ["paywall_dismissed", props]]);
+      page.stop();
+    },
+  );
+
+  it("does not invent visits or dismissals for missing sources, changed accounts or a converted plan", () => {
+    const t = setup({ modern: true });
+    const page = t.browserPage;
+    page.openPlans();
+    page.reportPlans(true);
+    page.purchase?.onBack?.();
+    page.openPlans("locked_switch");
+    page.reportPlans(true);
+    page.purchase?.onBack?.();
+    expect(t.analytics.track).not.toHaveBeenCalled();
+    page.openPlans("setup_card");
+    page.reportPlans(true);
+    t.controller.userId = "another";
+    page.purchase?.onBack?.();
+    t.controller.userId = null;
+    page.openPlans("popup_card");
+    page.reportPlans(true);
+    t.source.set({ ...access("purchased"), term: "lifetime", endsAt: null });
+    page.purchase?.onBack?.();
+    expect(vi.mocked(t.analytics.track).mock.calls.map(([name]) => name)).toEqual(["paywall_viewed", "paywall_viewed"]);
+    page.stop();
   });
 
   it("measures the signed-out and signed-in card taps, but not the price-step continuation", async () => {

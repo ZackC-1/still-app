@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import TrialStatusCard from "./TrialStatusCard.svelte";
   import PlanPicker from "./PlanPicker.svelte";
   import { trialAvailable } from "./offer-presentation.js";
@@ -89,6 +90,19 @@
       !props.purchase.verificationRequired && !signInToRestore && !restoreHeld &&
       (props.host === "apple" || props.purchase.state !== "success"),
   );
+  let visibleOffer = $derived(showPlans && props.purchase.state !== "pending" &&
+    props.plans?.offer.state !== "owned_lifetime" ? props.onPlansVisibility : undefined);
+  $effect(() => {
+    const report = visibleOffer;
+    if (!report) return;
+    const visible = () => untrack(() => report(document.visibilityState === "visible"));
+    visible();
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      document.removeEventListener("visibilitychange", visible);
+      untrack(() => report(false));
+    };
+  });
   let restoreAllowed = $derived(
     props.plans?.trial !== "busy" && props.purchase.state !== "pending" &&
     ((!completed && props.purchase.state !== "success") ||

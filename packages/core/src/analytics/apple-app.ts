@@ -295,6 +295,21 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   }) : undefined;
 
   const ui: UiAnalytics = {
+    paywallViewed(props) {
+      const revision = accountRevision, consent = epoch;
+      const current = () => revision === accountRevision && consent === epoch;
+      const impression = observed().then(async state => {
+        if (!state || !current()) return null;
+        await state.client.track("paywall_viewed", props, { observation: state.observation });
+        return state;
+      }).catch(() => null);
+      return () => {
+        void impression.then(async state => {
+          if (state && current() && await state.client.observationCurrent(state.observation) && current())
+            await state.client.track("paywall_dismissed", props, { observation: state.observation });
+        }).catch(() => {});
+      };
+    },
     track: (name, props) =>
       withReady(async (r) => {
         // Purchase UI is shared by iPhone and Mac. Resolve its unspecified origin from the same

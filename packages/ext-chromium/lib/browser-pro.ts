@@ -227,7 +227,7 @@ export type BrowserProController = Pick<
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
   /** Existing page port: background consent, permission and identity checks still decide delivery. */
-  readonly analytics?: Pick<UiAnalytics, "track">;
+  readonly analytics?: Pick<UiAnalytics, "track" | "paywallViewed">;
   readonly observeCheckoutReturn?: () => Promise<CheckoutReturnObservation | null>;
   /** The existing background-backed checkout seam (lib/purchase-wiring.ts). */
   readonly checkout: Pick<UiCheckout, "createCheckout" | "openCheckoutTab"> & Partial<PlanCheckout>;

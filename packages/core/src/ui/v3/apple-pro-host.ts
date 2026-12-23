@@ -20,7 +20,7 @@ import type { PurchaseViewProps } from "./purchase-presentation.js";
 import { appleProOwnership, proAccessVerdict, proOfferState } from "./pro-access-verdict.js";
 import { STRINGS } from "../strings.js";
 import type { AnalyticsEventProps } from "../../analytics/events.js";
-import { proInterestFeature } from "../pro-interest-analytics.js";
+import { observePaywall, proInterestFeature } from "../pro-interest-analytics.js";
 import type { UiAnalytics } from "../controller.svelte.js";
 
 export interface AppleProAccount {
@@ -39,7 +39,7 @@ export interface ApplePlanActions {
 export interface AppleProHostDeps {
   plans?: ApplePlanActions;
   /** Consent and device identity remain owned by the existing app analytics client. */
-  analytics?: Pick<UiAnalytics, "track">;
+  analytics?: Pick<UiAnalytics, "track" | "paywallViewed">;
   purchaseAnalytics?: Pick<ApplePurchaseAnalytics, "begin">;
   bridge: Pick<
     NativeBridge,
@@ -158,7 +158,9 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let provenanceEpoch = 0;
   let busy = false;
   let opening = false;
-  let measuredOffer: AnalyticsEventProps<"paywall_dismissed"> | undefined;
+  let pendingOffer: AnalyticsEventProps<"paywall_dismissed"> | undefined;
+  let plansVisible = false;
+  let dismissOffer: (() => void) | undefined;
   let offer: NativeLifetimeOffering | null = null;
   let catalog: NativePlanCatalog | null = null;
   let selected: PlanTerm = "lifetime";
@@ -169,6 +171,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   let trialUsed = false;
   let assignmentEpoch = 0;
   let emphasisRequested = false;
+  let emphasisExposed = false;
   let refreshAfterTransaction = false;
   let variant: PlanPresentation["variant"] = "control";
   let managing = false;
@@ -217,6 +220,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   };
   /** The one outcome event of a Buy that reached the store (ISS-0140). */
   const reportOutcome = (outcome: BuyOutcome) => {
+    if (outcome === "completed") dismissOffer = undefined;
     const attempt = { purchase_origin: "unknown", product: "still-pro-v3" } as const;
     if (outcome === "completed") track("purchase_completed", attempt);
     else if (outcome === "cancelled") track("purchase_cancelled", attempt);
@@ -232,14 +236,15 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       busy = false;
       purchase = { state: "idle" };
     }
-    emphasisRequested = false;
+    emphasisRequested = emphasisExposed = false;
+    const dismissed = dismissOffer;
+    dismissOffer = pendingOffer = undefined;
+    plansVisible = false;
+    if (!busy && !pendingKind && purchase.state !== "success" && restore?.state !== "restored" &&
+        trial !== "busy" && (!deps.plans || currentOffer().state !== "owned_lifetime") &&
+        seenAccount === accountKey(deps.account())) dismissed?.();
     if (deps.plans && restore?.state === "restored") restore = undefined;
     if (deps.plans && !busy && !pendingKind && purchase.state === "success") purchase = { state: "idle" };
-    if (measuredOffer) {
-      const dismissed = measuredOffer;
-      measuredOffer = undefined;
-      track("paywall_dismissed", dismissed);
-    }
     opening = false;
     assignmentEpoch++;
     variant = "control";
@@ -305,15 +310,30 @@ export function createAppleProHost(deps: AppleProHostDeps) {
 
   function measurePlans(trigger: "setup_card" | "upgrade_button" | "trial_ending" | "trial_ended" = "upgrade_button") {
     if (opening || stopped) return;
-    track("paywall_viewed", { trigger, where: "app" });
-    if (trigger === "upgrade_button") measuredOffer = { trigger, where: "app" };
+    pendingOffer = { trigger, where: "app" };
     opening = true;
     changed();
+  }
+
+  function reportPlans(shown: boolean) {
+    if (stopped || !opening || !deps.plans) return;
+    plansVisible = shown;
+    if (!shown) {
+      if (emphasisRequested && !emphasisExposed) {
+        assignmentEpoch++;
+        emphasisRequested = false;
+      }
+      return;
+    }
+    if (pendingOffer) {
+      dismissOffer = observePaywall(deps.analytics, pendingOffer);
+      pendingOffer = undefined;
+    }
     assignEmphasis();
   }
 
   function assignEmphasis() {
-    if (emphasisRequested || !deps.plans || !opening || !catalog || signInToRestore() ||
+    if (emphasisRequested || !plansVisible || !dismissOffer || !deps.plans || !opening || !catalog || signInToRestore() ||
         pendingKind || busy || !trialAvailable(currentOffer())) return;
     emphasisRequested = true;
     const visit = ++assignmentEpoch;
@@ -321,6 +341,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
       if (stopped || visit !== assignmentEpoch || !opening || !catalog || !trialAvailable(currentOffer())) return;
       variant = assignment.variant === "lifetime_first" ? "lifetime_first" : "control";
       changed();
+      emphasisExposed = true;
       return assignment.exposed();
     }).catch(() => {});
   }
@@ -335,6 +356,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     const result = await request(holder).catch(() => ({ status: "failed", reason: "not_available" } as const));
     if (stopped || trialAttempt !== attempt) return;
     trial = "idle";
+    if (result.status === "active") dismissOffer = undefined;
     if (result.status === "failed") {
       if (result.reason === "already_used") trialUsed = true;
       else if (result.reason !== "not_eligible") trial = "failed";
@@ -1328,7 +1350,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         trialUsed = false;
         settingsImpressions.clear();
         assignmentEpoch++;
-        emphasisRequested = false;
+        emphasisRequested = emphasisExposed = false;
         variant = "control";
         if (signedOut()) {
           ++trialAttempt;
@@ -1336,7 +1358,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
           trialRequest = undefined;
         }
         // Dismissal must not be attributed to a replacement account that never saw this opening.
-        measuredOffer = undefined;
+        dismissOffer = pendingOffer = undefined;
         // Cancel only checks that have not reached native purchase/Restore. A dispatched
         // purchase still needs its independent signed-rights recovery, never another charge.
         if (preflightGeneration === epoch) {
@@ -1433,6 +1455,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         host: "apple",
         controls,
         plans: presentation(),
+        onPlansVisibility: deps.plans ? reportPlans : undefined,
         access: { state: ownership, verified: access !== null },
         channel: offer && deps.bridge.available ? "ready" : "unavailable",
         ...(offer ? { offer: { price: offer.price, verified: true } } : {}),
@@ -1481,16 +1504,16 @@ export function createAppleProHost(deps: AppleProHostDeps) {
           ...(signInToRestore() ? { onSignInToRestore: openRestoreSignIn } : {}),
           onBuy: (lockedFeature) => {
             if (stopped) return;
-            if (!opening && owner() === "none" && offer && deps.bridge.available) {
+            if (!opening && (deps.plans || (owner() === "none" && offer && deps.bridge.available))) {
               const locked = lockedFeature && proInterestFeature(lockedFeature);
-              measuredOffer = locked
-                ? { trigger: "locked_switch", where: "app", ...locked }
-                : { trigger: "upgrade_button", where: "app" };
-              track("paywall_viewed", measuredOffer);
+              const props = locked
+                ? { trigger: "locked_switch", where: "app", ...locked } as const
+                : { trigger: "upgrade_button", where: "app" } as const;
+              if (deps.plans) pendingOffer = props;
+              else dismissOffer = observePaywall(deps.analytics, props);
             }
             opening = true;
             changed();
-            assignEmphasis();
           },
           onRestore: () => void transact("restore"),
           onRetry: () => {

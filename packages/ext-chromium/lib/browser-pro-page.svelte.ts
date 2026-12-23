@@ -1,4 +1,5 @@
 import { tick } from "svelte";
+import { observePaywall } from "@still/core/ui";
 import type { AnalyticsEventProps } from "@still/core/analytics";
 import type { OfferState } from "@still/core/ui/v3/pro-access-verdict";
 import { FEATURE_REGISTRY, type FeatureId } from "@still/shared-types";
@@ -100,7 +101,7 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
   let route = $state<Trigger | "unattributed" | null>(null);
   let lockedFeature: FeatureId | undefined;
   let visible = $state(false);
-  let reported = false;
+  let visit: { dismiss: () => void; current: () => boolean; converted: () => boolean } | undefined;
   let exposed = false;
   let selected = $state<WebPlanTerm>();
   let prices = $state.raw<WebPlanPrices>();
@@ -147,25 +148,37 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     lockedFeature = feature;
     route = trigger ?? "unattributed";
   }
-  function closePlans() {
+  function closePlans(back = false) {
+    const original = visit;
+    visit = undefined;
+    if (back && original?.current() && !original.converted() && !pending && trial !== "busy")
+      original.dismiss();
     route = null;
     prices = undefined;
     visible = false;
-    reported = false;
     exposed = false;
     selected = undefined;
     variant = "control";
   }
   function reportPlans(shown: boolean) {
+    if (stopped || !route) return;
     visible = shown;
-    if (route && shown && !reported) {
-      reported = true;
-      if (route === "locked_switch") {
-        const row = FEATURE_REGISTRY.find(entry => entry.id === lockedFeature);
-        if (row?.tier === "pro")
-          track("paywall_viewed", { trigger: route, where: "options", switch: row.id, site: row.service });
-      } else if (route !== "unattributed") track("paywall_viewed", { trigger: route, where: "options" });
-    }
+    if (!shown || visit || route === "unattributed" || controller.signInOpen) return;
+    const row = FEATURE_REGISTRY.find(entry => entry.id === lockedFeature);
+    const props = route === "locked_switch"
+      ? row?.tier === "pro" ? { trigger: route, where: "options", switch: row.id, site: row.service } as const : null
+      : { trigger: route, where: "options" } as const;
+    if (!props) return;
+    const dismiss = observePaywall(options.flow?.analytics, props);
+    if (!dismiss) return;
+    const holder = controller.userId, revision = controller.accountRevision;
+    const previous = ownership === "owned" ? access.term : null;
+    visit = {
+      dismiss,
+      current: () => !stopped && holder === controller.userId && revision === controller.accountRevision,
+      converted: () => flowState.restore?.state === "restored" ||
+        (ownership === "owned" && (access.term === "lifetime" || previous !== access.term)),
+    };
   }
   function choose(term: WebPlanTerm) {
     if (stopped || !priced || (offer.state === "subscribed" && term !== "lifetime")) return;
@@ -260,7 +273,8 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
       purchase: { state: pending ? "pending" : flowState.purchase === "failed" ? "failed" : "idle" },
       restore: restore && restore.state !== "permission" && restore.state !== "restored"
         ? { ...restore, verified: true, conclusive: restore.state === "nothing" } : undefined,
-      onBack: closePlans,
+      onPlansVisibility: controller.signInOpen || controller.priceStep ? undefined : reportPlans,
+      onBack: () => closePlans(true),
     };
   }
 
@@ -354,12 +368,14 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
           return () => { live = false; };
         });
         $effect(() => {
-          if (!route || !visible || !eligible || !priced || controller.signInOpen || controller.priceStep ||
+          if (!route || !visible || !visit?.current() || !eligible || !priced || controller.signInOpen || controller.priceStep ||
               flowState.restore?.state === "failed" || exposed) return;
           let live = true;
           const account = controller.userId;
           const revision = controller.accountRevision;
-          const same = () => live && !stopped && account === controller.userId && revision === controller.accountRevision;
+          const original = visit;
+          const same = () => live && visit === original && original.current() &&
+            account === controller.userId && revision === controller.accountRevision;
           void browserOfferExperiment("E2").then(async assignment => {
             if (!same()) return;
             variant = assignment.variant === "lifetime_first" ? "lifetime_first" : "control";
@@ -418,6 +434,7 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     stop() {
       if (stopped) return;
       stopped = true;
+      visit = undefined;
       stopEffects?.();
       stopEffects = undefined;
       unsubscribe();

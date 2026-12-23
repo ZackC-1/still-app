@@ -152,7 +152,8 @@ async function host(options: Fixture = {}) {
       return true;
     }
     if (message.kind === "observeBenefits") return { ok: true, snapshot };
-    if (message.kind === "still:analytics") return undefined;
+    if (message.kind === "still:analytics") return message.pairDismissal === true
+      ? "dddddddd-dddd-4ddd-8ddd-dddddddddddd" : undefined;
     if (message.kind === "still:session") {
       switch (message.action) {
         case "getState": return { userId: accountId, entitled: false, pendingOtp, checkoutPending: pending };
@@ -342,6 +343,9 @@ describe("paid-tier browser Still Pro card", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Back to Still settings" }));
     await screen.findByRole("region", { name: "Still Pro" });
     expect(f.actions().filter(action => action === "expose")).toHaveLength(1);
+    expect(f.messages.filter(message => message.action === "dismissPaywall")).toEqual([
+      { kind: "still:analytics", action: "dismissPaywall", ticket: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
+    ]);
   });
 
   it("starts a signed-in trial once, shows the device dismissal, and preserves the status line", async () => {

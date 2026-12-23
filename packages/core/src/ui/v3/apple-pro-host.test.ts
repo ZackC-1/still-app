@@ -138,7 +138,7 @@ describe("real Apple Pro host composition", () => {
     }
   });
 
-  it("measures a deliberate offer opening once, dismissal, and native start without inventing a sale", async () => {
+  it("measures one opening and native completion without counting the completed purchase as a dismissal", async () => {
     const analytics = { track: vi.fn() };
     const { host, settle } = await harness({ analytics });
     host.settings().pro?.onBuy?.();
@@ -154,7 +154,6 @@ describe("real Apple Pro host composition", () => {
       // (a sandbox or App Review right ends here too); the sale itself is the server-authored
       // purchase_recorded, which the host never invents from a generic accepted local proof.
       ["purchase_completed", { purchase_origin: "unknown", product: "still-pro-v3" }],
-      ["paywall_dismissed", { trigger: "upgrade_button", where: "app" }],
     ]);
     expect(analytics.track.mock.calls.some(([name]) => name === "purchase_recorded")).toBe(false);
   });
@@ -2872,10 +2871,57 @@ describe("Apple trial and plan controls", () => {
     const h = await setup();
     h.host.settings().pro?.plans?.onPlans?.();
     await h.settle();
+    expect(h.track.mock.calls.some(([name]) => name === "paywall_viewed")).toBe(false);
+    expect(h.exposed).not.toHaveBeenCalled();
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
     expect(h.host.props([]).plans?.variant).toBe("lifetime_first");
     expect(h.track).toHaveBeenCalledWith("paywall_viewed", { where: "app", trigger: "upgrade_button" });
     expect(h.exposed).toHaveBeenCalledOnce();
     expect(h.track.mock.invocationCallOrder.at(-1)).toBeLessThan(h.exposed.mock.invocationCallOrder[0]!);
+    h.host.props([]).onPlansVisibility?.(false);
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
+    expect(h.exposed).toHaveBeenCalledOnce();
+    h.host.close();
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name === "paywall_dismissed")).toEqual([
+      ["paywall_dismissed", { where: "app", trigger: "upgrade_button" }],
+    ]);
+    h.host.stop();
+  });
+  it("pairs a visible setup visit, but never a hidden one or an account switch", async () => {
+    const h = await setup();
+    h.host.show();
+    h.host.close();
+    expect(h.track).not.toHaveBeenCalled();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.close();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.setAccount(user);
+    h.host.close();
+    const props = { trigger: "setup_card", where: "app" };
+    expect(h.track.mock.calls).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props], ["paywall_viewed", props],
+    ]);
+    h.host.stop();
+  });
+  it.each(["trial_ending", "trial_ended"] as const)("pairs the original %s offer when closed", async trigger => {
+    const h = await setup(trigger === "trial_ending" ? trial : {
+      ...trial, ...access("verification_required"), term: "trial", endsAt: 1,
+      offer: { ...facts, trial: "used" },
+    });
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.props([]).onBack?.();
+    const props = { trigger, where: "app" };
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props],
+    ]);
     h.host.stop();
   });
   it("allows an upgrade from a trial and does not accept the old trial as a paid purchase", async () => {
@@ -2894,6 +2940,8 @@ describe("Apple trial and plan controls", () => {
     const h = await setup(subscriber);
     h.setAccount(user);
     await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
     h.host.props([]).plans?.onBuyPlan?.("monthly");
     expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
     vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(async () => {
@@ -2904,6 +2952,10 @@ describe("Apple trial and plan controls", () => {
     await vi.waitFor(() => expect(h.manage).toHaveBeenCalledWith("apple", user.id, "lifetime_purchase"));
     expect(h.deps.bridge.purchasePro).toHaveBeenCalledExactlyOnceWith(offer);
     expect(h.host.props([]).purchase.confirmed).toBe(true);
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", { trigger: "upgrade_button", where: "app" }],
+    ]);
     h.host.stop();
   });
   it.each([trial, subscriber])("checks the device for lifetime even with an existing $term", async initial => {

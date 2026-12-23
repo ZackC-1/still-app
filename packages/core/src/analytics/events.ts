@@ -69,6 +69,7 @@ export function isDeviceClass(value: unknown): value is AnalyticsDevice {
  * iPhone has). */
 export const SETUP_STEPS = ["app_opened", "extension_enabled"] as const;
 
+const PAYWALL_TRIGGERS = ["locked_switch", "upgrade_button", "setup_card", "popup_card", "trial_ending", "trial_ended"] as const;
 const OFFER_PLACEMENTS = ["setup", "popup", "settings", "locked_control", "trial_ending", "trial_ended"] as const;
 const PAID_TERMS = ["lifetime", "monthly", "yearly"] as const;
 export type AnalyticsTerm = (typeof PAID_TERMS)[number] | "trial";
@@ -184,11 +185,11 @@ export const EVENT_SCHEMA = {
   },
   experiment_exposed: { experiment: ["E1", "E2"], variant: ["control", "holdout", "lifetime_first"] },
   paywall_viewed: {
-    trigger: ["locked_switch", "upgrade_button", "settings_card", "setup_card", "popup_card", "trial_ending", "trial_ended"],
+    trigger: [...PAYWALL_TRIGGERS, "settings_card"],
     where: ["popup", "options", "app"],
   },
   paywall_dismissed: {
-    trigger: ["locked_switch", "upgrade_button"],
+    trigger: PAYWALL_TRIGGERS,
     where: ["popup", "options", "app"],
   },
   purchase_started: {

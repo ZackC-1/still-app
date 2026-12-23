@@ -712,6 +712,26 @@ describe("Apple plan access on the purchase screen", () => {
     expect(onTrial).not.toHaveBeenCalled();
   });
 
+  it("only reports the rendered plan pane, without recounting a price or variant update", async () => {
+    const onPlansVisibility = vi.fn();
+    const props = apple({
+      onPlansVisibility,
+      plans: { offer: trial, prices },
+      access: { state: "purchased", verified: true },
+    });
+    const view = render(PurchaseView, { props: { ...props, purchase: { state: "pending" } } });
+    expect(onPlansVisibility).not.toHaveBeenCalled();
+    await view.rerender(props);
+    await view.rerender({ ...props, plans: { offer: trial, prices, variant: "lifetime_first" } });
+    expect(onPlansVisibility.mock.calls).toEqual([[true]]);
+    await view.rerender({ ...props, purchase: { state: "idle", verificationRequired: true } });
+    expect(onPlansVisibility.mock.calls).toEqual([[true], [false]]);
+    await view.rerender({ ...props, plans: {
+      offer: { state: "owned_lifetime", renewalReminder: false, subscription: null },
+    } });
+    expect(onPlansVisibility).toHaveBeenCalledTimes(2);
+  });
+
   it("retains the verified trial and its original end after a failed upgrade", async () => {
     const onBuyPlan = vi.fn();
     const props = apple({

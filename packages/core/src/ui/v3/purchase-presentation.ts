@@ -1,6 +1,8 @@
 import type { RestoreStatusCardProps } from "./extension-settings-presentation.js";
 
 interface PurchaseViewCommon {
+  /** Only while the plans themselves are rendered, outside sign-in or verification. */
+  onPlansVisibility?: (visible: boolean) => void;
   plans?: import("./offer-presentation.js").PlanPresentation;
   /** Actual capability-filtered, ordered controls; no production inventory fallback. */
   controls: readonly { site: string; label: string }[];

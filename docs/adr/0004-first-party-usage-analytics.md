@@ -268,7 +268,10 @@ sync, trial eligibility, purchase, restore and access checks work with sharing o
 
 The event catalogue in `packages/core/src/analytics/events.ts` defines the allowed values.
 `sign_in_opened` adds the trial purpose. `paywall_viewed` records a plans screen, while a card
-uses `offer_shown`. A selected term describes a choice. A server-authored `purchase_recorded`
+uses `offer_shown`. Closing that screen without converting can send one `paywall_dismissed` with the
+same entry point and surface. Both events require the original account and sharing permission.
+Legacy `settings_card` impressions have no dismissal. The extension worker keeps the pairing only
+in memory and discards it on restart. A selected term describes a choice. A server-authored `purchase_recorded`
 can carry the verified term. Retain older receipts without a term. The trusted host can include
 the confirmed device `plan` of free, grandfathered, pro, trial, monthly or yearly. Omit it when
 access is uncertain. The trial request, proof, transaction references, sign-in inputs, exact

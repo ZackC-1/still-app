@@ -151,7 +151,8 @@ describe("Still Pro event contracts", () => {
     for (const trigger of ["settings_card", "setup_card", "popup_card", "trial_ending", "trial_ended"]) {
       const props = { trigger, where: "app" };
       expect(validateEvent("paywall_viewed", props)).toEqual(props);
-      expect(validateEvent("paywall_dismissed", props)).toBeNull();
+      expect(validateEvent("paywall_dismissed", props)).toEqual(trigger === "settings_card" ? null : props);
+      expect(validateEvent("paywall_dismissed", { ...props, source: "other" })).toBeNull();
     }
   });
 });
