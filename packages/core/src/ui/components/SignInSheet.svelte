@@ -165,7 +165,7 @@
     // rebuilt Settings card takes the step over).
     if (inPriceStep) {
       untrack(() => {
-        const buy = sheet?.querySelector<HTMLButtonElement>("button.price-buy");
+        const buy = sheet?.querySelector<HTMLButtonElement | HTMLInputElement>("button.price-buy, input[type=radio]:checked");
         if (buy && !buy.disabled) buy.focus();
         else priceHeading?.focus();
       });
@@ -182,7 +182,7 @@
     const previous = lastPriceStatus;
     lastPriceStatus = status;
     if (previous === "checking" && status === "ready" && priceHeading && document.activeElement === priceHeading)
-      sheet?.querySelector<HTMLButtonElement>("button.price-buy")?.focus();
+      sheet?.querySelector<HTMLButtonElement | HTMLInputElement>("button.price-buy, input[type=radio]:checked")?.focus();
   });
 </script>
 
@@ -236,22 +236,29 @@
       <h2 id="still-signin-title" tabindex="-1" bind:this={priceHeading}>
         {STRINGS.priceStep.title}
       </h2>
-      <div class="price-row">
-        {#if priceStep.price}<span class="price-amount">{priceStep.price}</span>{/if}
-        <span class="price-terms">{STRINGS.priceStep.terms}</span>
-      </div>
-      <button
-        type="button"
-        class="primary price-buy"
-        disabled={priceStep.status !== "ready"}
-        aria-busy={priceStep.status !== "ready" || undefined}
-        onclick={buyFromPriceStep}
-      >
-        {priceStep.status === "waiting"
-          ? STRINGS.priceStep.waiting
-          : STRINGS.priceStep.buy}
-      </button>
-      <p class="price-note">{STRINGS.priceStep.note}</p>
+      {#if priceStep.plans && priceStep.picker}
+        <priceStep.picker model={priceStep.plans} host="browser" disabled={priceStep.status !== "ready"} />
+        {#if priceStep.status !== "ready"}
+          <p class="price-note" role="status">{priceStep.status === "waiting" ? STRINGS.priceStep.waiting : "Checking your Still Pro access…"}</p>
+        {/if}
+      {:else}
+        <div class="price-row">
+          {#if priceStep.price}<span class="price-amount">{priceStep.price}</span>{/if}
+          <span class="price-terms">{STRINGS.priceStep.terms}</span>
+        </div>
+        <button
+          type="button"
+          class="primary price-buy"
+          disabled={priceStep.status !== "ready"}
+          aria-busy={priceStep.status !== "ready" || undefined}
+          onclick={buyFromPriceStep}
+        >
+          {priceStep.status === "waiting"
+            ? STRINGS.priceStep.waiting
+            : STRINGS.priceStep.buy}
+        </button>
+        <p class="price-note">{STRINGS.priceStep.note}</p>
+      {/if}
     {:else}
       <!-- The dialog is named by its own heading rather than by a fixed string, because the heading
            changes on the consent step. A screen reader must not announce "sign in" on the one screen

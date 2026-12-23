@@ -15,6 +15,9 @@
 
 <script lang="ts">
   import { tick } from "svelte";
+  import PurchaseView from "@still/core/ui/v3/PurchaseView.svelte";
+  import { proValueBySite, rowsFor } from "@still/core/ui/v3/presentation";
+  import { DATA_PERMISSION_COPY } from "@still/core/ui/data-permission";
   import ExtensionSettings from "@still/core/ui/v3/ExtensionSettings.svelte";
   import type { ExtensionSettingsProps } from "@still/core/ui/v3/extension-settings-presentation";
   import { browserProOwnership, proAccessVerdict } from "@still/core/ui/v3/pro-access-verdict";
@@ -46,10 +49,36 @@
         ).card,
   );
   let hostRoot = $state<HTMLDivElement>();
-  // The inline settings card is itself the browser offer. Count it once per page only when a
+  let purchase = $derived(page?.purchase);
+  let controls = $derived(props.platformKnown === false ? [] : proValueBySite(props.features)
+    .flatMap(({ service, site }) => rowsFor(service)
+      .filter(row => row.tier === "pro" && (!props.features || props.features.includes(row.id)))
+      .map(row => ({ site, label: row.label }))));
+  let showing = $derived(Boolean(purchase));
+  let previouslyShown = false;
+  $effect(() => {
+    if (!showing || !page) {
+      if (previouslyShown) void tick().then(focusAfterPriceStep);
+      previouslyShown = false;
+      return;
+    }
+    previouslyShown = true;
+    const report = () => page.reportPlans(document.visibilityState === "visible");
+    const heading = hostRoot?.querySelector("h1");
+    heading?.setAttribute("tabindex", "-1");
+    heading?.focus();
+    heading?.scrollIntoView?.({ block: "start" });
+    report();
+    document.addEventListener("visibilitychange", report);
+    return () => {
+      document.removeEventListener("visibilitychange", report);
+      page.reportPlans(false);
+    };
+  });
+  // Count the inline settings card once per page only when a
   // sellable card actually enters the visible viewport; loading Settings is not an impression.
   $effect(() => {
-    if (!hostRoot || !page?.measuresOffer || !page.verdict.sellable || typeof IntersectionObserver === "undefined")
+    if (showing || !hostRoot || !page?.measuresOffer || !page.verdict.sellable || typeof IntersectionObserver === "undefined")
       return;
     const card = hostRoot.querySelector('section[aria-label="Still Pro"]');
     if (!card) return;
@@ -95,13 +124,23 @@
   }
 </script>
 
-<!-- Keep the approved compact card; the existing full purchase view owns the inventory. -->
 <div bind:this={hostRoot} style="display: contents">
-<ExtensionSettings
-  {...props}
-  {pro}
-  proReturnGuidance={props.phone ? "To return to Still’s controls, open a website, then choose Firefox’s three-dot menu → Extensions → Still." : undefined}
-  restore={page?.restore}
-  siteAccess={siteAccess.current}
-/>
+  {#if page?.managementFailed}
+    <p role="alert">We couldn’t open your subscription settings. Try again.</p>
+  {/if}
+  {#if purchase}
+    <PurchaseView {...purchase} {controls} />
+    {#if page?.restore?.state === "permission"}
+      <p role="status">{DATA_PERMISSION_COPY.purchase}</p>
+    {/if}
+  {:else}
+    <ExtensionSettings
+      {...props}
+      onOpenLockedPro={page?.modern ? (_opener, feature) => page?.openPlans("locked_switch", feature) : undefined}
+      {pro}
+      proReturnGuidance={props.phone ? "To return to Still’s controls, open a website, then choose Firefox’s three-dot menu → Extensions → Still." : undefined}
+      restore={page?.restore}
+      siteAccess={siteAccess.current}
+    />
+  {/if}
 </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { planTerms, trialAvailable, type PlanPresentation, type PlanTerm } from "./offer-presentation.js";
 
   let { model, host, disabled = false }: {
@@ -9,7 +10,7 @@
   const group = $props.id();
   const names = { monthly: "Monthly", yearly: "Yearly", lifetime: "Lifetime" };
   const suffixes = { monthly: " a month", yearly: " a year", lifetime: "" };
-  let selected = $state<PlanTerm>("lifetime");
+  let selected = $state<PlanTerm>(untrack(() => model.initialTerm ?? "lifetime"));
   let subscriber = $derived(model.offer.state === "subscribed");
   let term = $derived(subscriber ? "lifetime" : selected);
   let ready = $derived(model.prices && planTerms.every(key => model.prices?.[key]?.trim()));

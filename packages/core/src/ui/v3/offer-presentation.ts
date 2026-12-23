@@ -12,12 +12,16 @@ export interface OfferPresentation {
   onDismissEnding?: () => void;
   endingDismissed?: boolean;
   onManage?: () => void;
+  onManageOther?: () => void;
+  managementFailed?: boolean;
   twoRenewals?: boolean;
 }
 
 export interface PlanPresentation extends OfferPresentation {
   /** The host supplies the complete verified price set or omits it. */
   prices?: PlanPrices;
+  /** Only a resumed choice overrides the first visit’s lifetime default. */
+  initialTerm?: PlanTerm;
   onSelect?: (term: PlanTerm) => void;
   onBuyPlan?: (term: PlanTerm) => void;
   variant?: "control" | "lifetime_first";

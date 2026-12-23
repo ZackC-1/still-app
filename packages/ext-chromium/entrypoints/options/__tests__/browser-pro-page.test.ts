@@ -271,7 +271,7 @@ describe("the page-lived browser Pro flow", () => {
     const t = setup();
     bindBrowserProPage(t.browserPage);
     const impressions = () =>
-      (t.analytics.track as ReturnType<typeof vi.fn>).mock.calls.filter(([name]) => name === "paywall_viewed");
+      (t.analytics.track as ReturnType<typeof vi.fn>).mock.calls.filter(([name]) => name === "offer_shown");
     const intersect = () => {
       const observer = observers.filter((item) => item.target).at(-1)!;
       observer.callback([{ target: observer.target, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
@@ -281,7 +281,7 @@ describe("the page-lived browser Pro flow", () => {
     await waitFor(() => expect(observers.some((item) => item.target)).toBe(true));
     intersect();
     await settle();
-    expect(impressions()).toEqual([["paywall_viewed", { trigger: "settings_card", where: "options" }]]);
+    expect(impressions()).toEqual([["offer_shown", { placement: "settings", offer: "plans", where: "options" }]]);
     expect(t.browserPage.measuresOffer).toBe(false);
     first.unmount();
     observers.length = 0;

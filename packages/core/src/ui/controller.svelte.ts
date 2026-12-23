@@ -87,6 +87,9 @@ export type SignInPurpose = "sync" | "purchase" | "restore" | "link" | "trial";
  * `price` is the browser build's formatted configured web price.
  */
 export interface SignInPriceStep {
+  /** The paid browser host supplies the picker only for a purchase continuation. */
+  readonly plans?: import("./v3/offer-presentation.js").PlanPresentation;
+  readonly picker?: typeof import("./v3/PlanPicker.svelte").default;
   /** The amount alone (for example "$9.99"), or undefined when no price is configured. */
   readonly price?: string;
   /** "checking": Still is still checking the account's access or whether sales are open (button
