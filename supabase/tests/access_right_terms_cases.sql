@@ -1,3 +1,4 @@
+begin;
 -- Run before the concurrent writer tests, with only the 0030 seed and the migration applied.
 do $$
 declare
@@ -258,6 +259,8 @@ begin
 end;
 $$;
 
+commit;
+
 -- Synthetic transactions only. Run after 0031 in the disposable rehearsal.
 begin;
 do $$
@@ -328,10 +331,6 @@ begin
 end;
 $$;
 rollback;
-
--- Authorize the synthetic QA login for the separate writer check.
-insert into auth.users(id,email,email_confirmed_at) values('cccccccc-cccc-cccc-cccc-cccccccccccc','qa-apple@example.invalid',now());
-insert into private.qa_sandbox_subjects(holder,enabled) values('cccccccc-cccc-cccc-cccc-cccccccccccc',true);
 
 -- All identifiers and projects are synthetic. Roll back the fixture after the assertions.
 begin;
@@ -432,3 +431,36 @@ begin
 end;
 $$;
 rollback;
+
+-- For the disposable 0031 rehearsal. No scheduler, provider connection or pg_net needed.
+begin;
+do $$
+declare token text:=encode(extensions.gen_random_bytes(32),'hex'); role_name text;
+begin
+ if exists(select from private.cancellation_retry_target) or exists(select from private.cancellation_retry_nonce)
+  then raise exception 'retry should start inactive'; end if;
+ foreach role_name in array array['anon','authenticated','service_role','still_qa_sandbox_writer','still_qa_sandbox_owner','still_entitlement_writer'] loop
+  if has_function_privilege(role_name,'public.consume_cancellation_retry(text)','execute')<>(role_name='still_entitlement_writer')
+     or has_function_privilege(role_name,'private.activate_cancellation_retry(text)','execute')
+     or has_function_privilege(role_name,'private.dispatch_cancellation_retry()','execute')
+     or has_any_column_privilege(role_name,'private.cancellation_retry_target','select,insert,update')
+     or has_any_column_privilege(role_name,'private.cancellation_retry_nonce','select,insert,update')
+  then raise exception 'retry authority escaped'; end if;
+ end loop;
+ insert into private.cancellation_retry_nonce values(true,sha256(convert_to(token,'UTF8')),clock_timestamp()+interval '2 minutes');
+ if public.consume_cancellation_retry(null) or public.consume_cancellation_retry(token||'0')
+  or public.consume_cancellation_retry(repeat('a',64))
+  or not public.consume_cancellation_retry(token) or public.consume_cancellation_retry(token)
+  then raise exception 'retry grant must be spent once'; end if;
+ insert into private.cancellation_retry_nonce values(true,sha256(convert_to(token,'UTF8')),clock_timestamp()-interval '1 second');
+ if public.consume_cancellation_retry(token) then raise exception 'expired retry grant'; end if;
+end $$;
+rollback;
+
+-- A single multi-statement driver request shares an implicit transaction.
+-- Commit membership independently so a rollback above cannot discard it.
+begin;
+-- Authorize the synthetic QA login for the separate writer check.
+insert into auth.users(id,email,email_confirmed_at) values('cccccccc-cccc-cccc-cccc-cccccccccccc','qa-apple@example.invalid',now());
+insert into private.qa_sandbox_subjects(holder,enabled) values('cccccccc-cccc-cccc-cccc-cccccccccccc',true);
+commit;

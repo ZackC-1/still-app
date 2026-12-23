@@ -1575,4 +1575,110 @@ create trigger record_lifetime_checkout after update of status on private.produc
 create trigger record_lifetime_checkout after update of status on private.qa_sandbox_purchase_operations
  for each row execute function private.record_lifetime_checkout();
 
+-- Migration 0031. Installation creates no cron job and binds no target.
+create table private.cancellation_retry_target (
+ singleton boolean primary key check (singleton),
+ project_ref text not null check (project_ref collate "C" ~ '^[a-z]{20}$')
+);
+create table private.cancellation_retry_nonce (
+ singleton boolean primary key check (singleton),
+ token_hash bytea not null check (octet_length(token_hash)=32),
+ expires_at timestamptz not null check (isfinite(expires_at))
+);
+alter table private.cancellation_retry_target enable row level security;
+alter table private.cancellation_retry_nonce enable row level security;
+revoke all on private.cancellation_retry_target,private.cancellation_retry_nonce
+ from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+
+-- The token is compared and spent by one DELETE. Concurrent consumers cannot both win.
+create function public.consume_cancellation_retry(p_token text) returns boolean
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+ if p_token is null or octet_length(p_token)<>64 or p_token collate "C" !~ '^[0-9a-f]{64}$' then return false; end if;
+ delete from private.cancellation_retry_nonce
+ where singleton and expires_at>clock_timestamp() and token_hash=sha256(convert_to(p_token,'UTF8'));
+ return found;
+end $$;
+revoke all on function public.consume_cancellation_retry(text)
+ from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+grant execute on function public.consume_cancellation_retry(text) to still_entitlement_writer;
+
+-- pg_net briefly queues request headers until delivery. Refuse to send if application roles
+-- could see or redirect a queued request, including through a PUBLIC or column-level grant.
+create function private.cancellation_retry_transport_ready() returns boolean
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+declare q oid := to_regclass('net.http_request_queue');
+begin
+ if q is null then return false; end if;
+ return (select count(*)=4 from pg_depend d join pg_extension e on e.oid=d.refobjid
+   where d.refclassid='pg_extension'::regclass and d.deptype='e' and d.objsubid=0 and
+    ((e.extname='pg_net' and
+       ((d.classid='pg_class'::regclass and d.objid=q) or
+        (d.classid='pg_proc'::regclass and d.objid=to_regprocedure('net.http_post(text,jsonb,jsonb,jsonb,integer)'))))
+    or (e.extname='pg_cron' and
+       ((d.classid='pg_class'::regclass and d.objid=to_regclass('cron.job')) or
+        (d.classid='pg_proc'::regclass and d.objid=to_regprocedure('cron.schedule(text,text,text)'))))))
+  and not exists(select from pg_roles r
+    where (r.rolname in ('anon','authenticated','service_role') or left(r.rolname,6)='still_')
+      and (has_any_column_privilege(r.oid,q,'SELECT,INSERT,UPDATE')
+        or has_table_privilege(r.oid,q,'DELETE,TRUNCATE,TRIGGER')
+        or has_schema_privilege(r.oid,'net','CREATE') or has_schema_privilege(r.oid,'cron','CREATE')));
+end $$;
+
+-- Only the protected runner may set the project ref. No hostname, path or query is accepted.
+create function private.cancellation_retry_active(p_project_ref text) returns boolean
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+ if not private.cancellation_retry_transport_ready() then return false; end if;
+ return exists(select from private.cancellation_retry_target where singleton and project_ref=p_project_ref)
+  and (select count(*)=1 and bool_and(active is true and username='postgres' and database=current_database()
+     and schedule='*/15 * * * *' and command='select private.dispatch_cancellation_retry()')
+   from cron.job where jobname='still-retry-web-cancellations');
+end $$;
+
+create function private.activate_cancellation_retry(p_project_ref text) returns boolean
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+ if current_user<>'postgres' or p_project_ref is null or p_project_ref collate "C" !~ '^[a-z]{20}$'
+  or not private.cancellation_retry_transport_ready() then raise exception 'cancellation_retry_not_ready'; end if;
+ insert into private.cancellation_retry_target(singleton,project_ref) values(true,p_project_ref)
+  on conflict(singleton) do nothing;
+ if not exists(select from private.cancellation_retry_target where singleton and project_ref=p_project_ref for update)
+  then raise exception 'cancellation_retry_target_mismatch'; end if;
+ if not exists(select from cron.job where jobname='still-retry-web-cancellations') then
+  perform cron.schedule('still-retry-web-cancellations','*/15 * * * *','select private.dispatch_cancellation_retry()');
+ end if;
+ if not private.cancellation_retry_active(p_project_ref) then raise exception 'cancellation_retry_schedule_mismatch'; end if;
+ return true;
+end $$;
+
+-- A fresh token is generated only for committed pending work. The pg_net enqueue and digest
+-- commit together. Failure rolls both back and the next scheduled invocation can try again.
+create function private.dispatch_cancellation_retry() returns boolean
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+declare target text; token text; request_id bigint;
+begin
+ delete from private.cancellation_retry_nonce where expires_at<=clock_timestamp();
+ if not exists(select from private.pending_subscription_cancellations) then return false; end if;
+ select project_ref into target from private.cancellation_retry_target where singleton for update skip locked;
+ if target is null or target collate "C" !~ '^[a-z]{20}$' or not private.cancellation_retry_active(target)
+    or exists(select from private.cancellation_retry_nonce) then return false; end if;
+ token:=encode(extensions.gen_random_bytes(32),'hex');
+ insert into private.cancellation_retry_nonce(singleton,token_hash,expires_at)
+  values(true,sha256(convert_to(token,'UTF8')),clock_timestamp()+interval '2 minutes');
+ request_id:=net.http_post(
+  url:='https://'||target||'.supabase.co/functions/v1/retry-web-cancellations',
+  body:='{}'::jsonb,params:='{}'::jsonb,
+  headers:=jsonb_build_object('Content-Type','application/json','Authorization','Bearer '||token),
+  timeout_milliseconds:=60000);
+ if request_id is null or request_id<1 then raise exception 'cancellation_retry_enqueue_failed'; end if;
+ return true;
+exception when others then
+ -- Never place an extension error with request metadata into cron.job_run_details.
+ raise exception 'cancellation_retry_dispatch_failed' using errcode='55000';
+end $$;
+revoke all on function private.cancellation_retry_transport_ready(), private.cancellation_retry_active(text),
+ private.activate_cancellation_retry(text), private.dispatch_cancellation_retry()
+ from public,anon,authenticated,service_role,still_entitlement_writer,still_analytics_eraser,still_qa_sandbox_writer,still_qa_sandbox_owner;
+
 commit;

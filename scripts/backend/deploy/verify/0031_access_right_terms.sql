@@ -62,7 +62,12 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('private.analytics_purchase_current(uuid,text,uuid,uuid)','postgres',true,'15456180c16176ab2ed8b793c8b9cb8d','still_analytics_eraser'),
  ('private.apple_analytics_scope(text,uuid,integer)','postgres',true,'87592c925637e557ee18a21b02caf4d5','postgres'),
  ('private.apple_analytics_commit(text,text,uuid,integer,text,jsonb)','postgres',true,'0aa54a13201718ba5a3148d3624417e9','still_analytics_eraser'),
- ('private.record_lifetime_checkout()','postgres',false,'325aa64eab1d929ea059b91bb9c1796c','postgres')
+ ('private.record_lifetime_checkout()','postgres',false,'325aa64eab1d929ea059b91bb9c1796c','postgres'),
+ ('public.consume_cancellation_retry(text)','postgres',true,'529009311f9f0b81e5ed57ecf3a1c9ba','still_entitlement_writer'),
+ ('private.cancellation_retry_transport_ready()','postgres',false,'f99a27fd148f353976fd9cd5bf20f90a','postgres'),
+ ('private.cancellation_retry_active(text)','postgres',false,'693b8c4291bbfc88013504b3a4b120c1','postgres'),
+ ('private.activate_cancellation_retry(text)','postgres',false,'2d830e9723a3d9abb7e0cde481f9558b','postgres'),
+ ('private.dispatch_cancellation_retry()','postgres',false,'d8e15509e94878ad87a9368a2fc1a627','postgres')
 ), routines as (
  select e.*,p.* from expected e left join pg_catalog.pg_proc p on p.oid=to_regprocedure(e.signature)
 ), tables(name,columns) as (values
@@ -97,6 +102,7 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
     when signature='private.analytics_purchase_current(uuid,text,uuid,uuid)' then 'boolean'::regtype
     when signature='private.apple_analytics_scope(text,uuid,integer)' then 'uuid'::regtype
     when signature='private.record_lifetime_checkout()' then 'trigger'::regtype
+    when signature in ('public.consume_cancellation_retry(text)','private.cancellation_retry_transport_ready()','private.cancellation_retry_active(text)','private.activate_cancellation_retry(text)','private.dispatch_cancellation_retry()') then 'boolean'::regtype
     else 'jsonb'::regtype end
  union all select 'unexpected_routine_grant' from routines r
    cross join lateral aclexplode(coalesce(r.proacl,acldefault('f',r.proowner))) a
@@ -201,5 +207,23 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
    and not exists(select from pg_attribute where attrelid=c.oid and attnum>0 and not attisdropped and attacl is not null)
    and exists(select from pg_constraint x where x.conrelid=c.oid and x.conname='apple_sandbox_review_access_product_id_check'
      and x.convalidated and pg_get_constraintdef(x.oid)='CHECK ((product_id = ANY (ARRAY[''still_pro_v3''::text, ''still_pro_monthly''::text, ''still_pro_yearly''::text])))'))
+ union all select 'cancellation_retry_storage' from (values
+  ('private.cancellation_retry_target',array['project_ref:text','singleton:boolean'],
+   array['CHECK (((project_ref COLLATE "C") ~ ''^[a-z]{20}$''::text))','CHECK (singleton)','PRIMARY KEY (singleton)']),
+  ('private.cancellation_retry_nonce',array['expires_at:timestamp with time zone','singleton:boolean','token_hash:bytea'],
+   array['CHECK ((octet_length(token_hash) = 32))','CHECK (isfinite(expires_at))','CHECK (singleton)','PRIMARY KEY (singleton)'])
+ ) e(rel,columns,checks) where not exists(select from pg_class c
+  where c.oid=to_regclass(e.rel) and c.relkind='r' and c.relrowsecurity and not c.relforcerowsecurity
+   and c.relowner=(select oid from pg_roles where rolname='postgres' and not rolsuper)
+   and not exists(select from pg_policy where polrelid=c.oid)
+   and not exists(select from pg_trigger where tgrelid=c.oid and not tgisinternal)
+   and not exists(select from aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a where a.grantee<>c.relowner)
+   and (select array_agg(attname::text||':'||atttypid::regtype::text order by attname)
+      from pg_attribute where attrelid=c.oid and attnum>0 and not attisdropped and attnotnull
+        and attacl is null and not atthasdef)=e.columns
+   and (select count(*) from pg_attribute where attrelid=c.oid and attnum>0 and not attisdropped)=cardinality(e.columns)
+   and (select count(*) from pg_constraint where conrelid=c.oid and contype in ('c','p'))=cardinality(e.checks)
+   and (select array_agg(pg_get_constraintdef(oid)) from pg_constraint where conrelid=c.oid and convalidated
+        and contype in ('c','p')) @> e.checks)
 )
 select coalesce(json_agg(distinct code order by code),'[]'::json) as issues from issues;
