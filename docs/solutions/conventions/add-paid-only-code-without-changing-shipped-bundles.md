@@ -66,6 +66,22 @@ enabled build rejects a proof for a different account and drops an installed tri
 when the account changes. The signed vectors in `chrome-account-access.test.ts` cover both cases.
 The disabled build must reject both proof kinds without writing to storage.
 
+## Svelte branches that leave template anchors
+
+A constant condition around an optional Svelte snippet can leave an empty template anchor in
+the disabled build. Even an unused setup loader can reorder shared chunks. The first-run loader
+changed the preload helper and the pages that import it after the visible UI already matched.
+
+For browser UI, use ordinary flag checks first. Where a strict comparison still shows extra
+anchors, bindings or imports, the disabled WXT build runs `paid-markup.ts` before Svelte.
+Mark a whole optional attribute on its own line with `{/* @still-paid */ value}`. For a block,
+put `<!-- @still-paid -->` before it and `<!-- @still-fallback -->` after it. Text inside the
+fallback comment following the marker becomes the disabled replacement. Script markers apply
+only to the explicitly listed entry files. Keep markers separate and never nest them.
+Validate before discarding a branch so a malformed script marker cannot hide inside an HTML
+block. The plugin tests cover all three marker forms. Verify the paid builds separately because
+they use the ordinary Svelte source without this transform.
+
 ## The unreferenced paid chunk
 
 When `PAID_TIER_ENABLED` is the only thing that removes an `import()` (the build-time env check

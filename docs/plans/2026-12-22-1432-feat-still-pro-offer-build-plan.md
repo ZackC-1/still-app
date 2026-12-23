@@ -51,6 +51,10 @@ The [QA reader change](https://github.com/ZackC-1/still-app/pull/677) merged aft
 
 The browser [account guard](../solutions/conventions/add-paid-only-code-without-changing-shipped-bundles.md#account-checks-in-shared-browser-chunks) preserved all 112 enabled browser files and all 62 checked Apple files. Both disabled browser builds now match 30 of 41 files, including worker, session and proof code. Eight JavaScript chunks and three HTML files still differ in each browser. Workspace type checking, focused lint and 469 entitlement tests passed.
 
+The [cancellation retry update](https://github.com/ZackC-1/still-app/pull/676) passed all 39 checks. The [rehearsal](https://github.com/ZackC-1/still-app/actions/runs/51387551555) and [protected deployment](https://github.com/ZackC-1/still-app/actions/runs/51388061812) had identical plan digests. Only migration 0034 ran. The reviewed migration, invariant and verification hashes matched, and the closing record confirmed successful readback. Scheduling remains off. The integrated deployment suite passed 312 cases with five skipped.
+
+The [disabled browser transform](../solutions/conventions/add-paid-only-code-without-changing-shipped-bundles.md#svelte-branches-that-leave-template-anchors) resolved the remaining UI differences. The unchanged checker matched all 82 disabled browser files against the five approved exceptions, all 112 enabled files against the pre-transform client and all 62 Apple web files across both profiles. The combined browser suite passed 1,325 tests and the core UI suite passed 2,266. Three additional malformed-marker cases failed before validation was tightened, then all 14 transform tests passed. All nine annotated source files produced the same compiler input after that validation change. A fresh disabled browser comparison at `cf28b52e` confirmed all 82 files again.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
