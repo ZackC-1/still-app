@@ -174,16 +174,26 @@ a new sandbox sales revision.
 
 ### Still Pro QA build admission after the production cutoff
 
-For the QA branch based on `24f49c1c`, pin `VITE_QA_BUILD_SEQUENCE=1529`. Chrome desktop,
-Firefox desktop and Firefox Android must present `3.1.2.1529`. Both Apple hosts must present
-`3.1.0`. Apple admission covers all sandbox builds with that marketing version.
+Sandbox revision 23 added the three browser entries for `3.1.2.1529` from the QA branch
+based on `24f49c1c`. It retained all 25 entries from revision 22.
 
-Use [the protected QA operation](../../scripts/backend/README.md#qa-sandbox-sales-switch-and-test-accounts-owner-approved-operations)
-`qa-sandbox-admit-builds` with `policy_mode=none` and `policy_expected_revision=22`. Verify that
-revision 23 retains all 25 existing entries in order, including 3.1.2.1528 and both Apple hosts at
-3.1.0. Only the three browser entries for 3.1.2.1529 may be appended. The old QA sales
-switches remain blocked. Never increment the sequence or change the expected revision to get
-past a refusal.
+The next candidate is integration commit `88df7bca` based on `a34714ca`. Its Chrome and
+Firefox manifests both report `3.1.2.1532`. Verify the packaged manifests against that
+commit before admission. Both Apple hosts already use the admitted marketing version
+`3.1.0`, which covers every sandbox build with that marketing version.
+
+1. Run [the protected QA operation](../../scripts/backend/README.md#qa-sandbox-sales-switch-and-test-accounts-owner-approved-operations)
+   `qa-sandbox-admit-builds` in `plan-only` mode on the reviewed main commit with
+   `policy_mode=none` and `policy_expected_revision=23`.
+2. Check the prior digest and the proposed revision 24. It must retain all 28 entries in
+   order and append only `chrome_desktop`, `firefox_desktop` and `firefox_android` for
+   `3.1.2.1532`. That leaves one of the 32 slots free.
+3. After review, run `apply` with the same inputs and verify the published sandbox policy
+   before distributing the package. Record the verified revision on the package card.
+   Both cutoffs and production policy must remain unchanged.
+
+The old QA sales switches remain blocked. Stop on any mismatch. Never increment the
+sequence or change the expected revision to get past a refusal.
 
 ### Building the test-account list
 
