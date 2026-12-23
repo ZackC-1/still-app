@@ -133,9 +133,9 @@ const loginSwitch = ({
 /** Kind of an operation that publishes a pinned SANDBOX sales body (one transaction, compare-and-set). */
 export const QA_SALES_POLICY = "qa-sales-policy";
 const QA_ADMISSION = "qa-sandbox-admit-builds";
-const QA_PRIOR_REVISION = 21;
-const QA_PRIOR_HASH = "8082aa1a996a142c687e40ea111f76704f380fbc9e31bafa786e8d010cf3d94e";
-const QA_ADMITTED_HASH = "9fa64b6c24bd6bfeb2aa5f556d88654e7f4739da9cd054e62c8a14d0877e7a40";
+const QA_PRIOR_REVISION = 22;
+const QA_PRIOR_HASH = "9fa64b6c24bd6bfeb2aa5f556d88654e7f4739da9cd054e62c8a14d0877e7a40";
+const QA_ADMITTED_HASH = "b11454934d860b28db5ca0afb0d1086b3d1e21c2d004af598c127ff2623eda20";
 export const PRODUCTION_SALES_POLICY = "production-sales-policy";
 /** Kind of an operation that enables or disables QA sandbox memberships (one transaction, never deletes). */
 export const QA_SUBJECTS = "qa-subjects";
@@ -146,7 +146,7 @@ export const PROTECTED_OPERATOR_SUBJECT =
 
 /**
  * Keep the existing sandbox admissions. The Still Pro integration package is based on
- * 1d05e662 (main first-parent count 528 plus 1000). The Apple QA apps keep the source
+ * 24f49c1c (main first-parent count 529 plus 1000). The Apple QA apps keep the source
  * marketing version. The sandbox policy admits at most 32 surface and build pairs.
  * Extensions present their manifest version
  * (`browser.runtime.getManifest().version` = package.json version + `.` + VITE_QA_BUILD_SEQUENCE);
@@ -181,6 +181,9 @@ export const QA_SANDBOX_SALES_BUILDS = Object.freeze(
     ["chrome_desktop", "3.1.2.1528"],
     ["firefox_desktop", "3.1.2.1528"],
     ["firefox_android", "3.1.2.1528"],
+    ["chrome_desktop", "3.1.2.1529"],
+    ["firefox_desktop", "3.1.2.1529"],
+    ["firefox_android", "3.1.2.1529"],
   ].map(([surface, build]) => Object.freeze({ surface, build })),
 );
 
@@ -417,7 +420,7 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-off.sql`,
       sha256:
-        "b2dd273f66314b096489d55ec10e6819edff41d5630c0491f57ceb1ace225dec",
+        "e4b8868dc1c2622c3caee99f76e610dff7d09ab6689dc3c2381d0d1673af406e",
     },
     verification: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-off.verify.sql`,
@@ -429,7 +432,7 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-on.sql`,
       sha256:
-        "02c8068226359bfd4f15e9172d1f9c85f489f792e7cc7a71e56eb381652d738e",
+        "44e175a251eb7cf5087a3217af3db67114c8fcc94316ea671528157ab21694b1",
     },
     verification: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-on.verify.sql`,
@@ -445,17 +448,17 @@ export const OPERATIONS = Object.freeze({
     requiresMigration: "0016_product_policy.sql",
     sql: Object.freeze({
       path: `${OPERATIONS_DIR}/qa-sandbox-admit-builds.sql`,
-      sha256: "0e9ecd16a29318b497a8b6f939437add16d2474284a7ed84c5c52c495731957c",
+      sha256: "e130f514368b60d9a1371ba62e90850b0994b903c89cc8e2089a7beb12efc5a6",
     }),
     verification: Object.freeze({
       path: `${OPERATIONS_DIR}/qa-sandbox-admit-builds.verify.sql`,
-      sha256: "958066d8b87eb3d44768982a779456da2016bd643ec38a868dd6375d2c338664",
+      sha256: "a5be72b434fc4972ec68f7dff24e5e457398bc8ceb73aed37f65508f5073f9ba",
     }),
     template: QA_SANDBOX_SALES_TEMPLATES.on,
     cutoff: null,
     provisional: Object.freeze([]),
     noChange: "already-admitted",
-    effect: "append three reviewed QA browser builds to active sandbox sales revision 21, preserving both cutoffs and every existing policy",
+    effect: "append three reviewed QA browser builds to active sandbox sales revision 22, preserving both cutoffs and every existing policy",
     lane: "QA build admission",
     counterpart: "pause-qa-sandbox",
     lastResort: "pause QA purchases with pause-qa-sandbox",
@@ -802,7 +805,7 @@ function salesPolicyKind(environment, templates, cutoff) {
 const sandboxSales = salesPolicyKind("sandbox", QA_SANDBOX_SALES_TEMPLATES, QA_SANDBOX_CUTOFF);
 const priorQaTemplate = Object.freeze({
   ...QA_SANDBOX_SALES_TEMPLATES.on,
-  builds: Object.freeze(QA_SANDBOX_SALES_BUILDS.slice(0, 22)),
+  builds: Object.freeze(QA_SANDBOX_SALES_BUILDS.slice(0, 25)),
 });
 
 // Separate workflow choice and kind. Share only the transaction, rendering and
@@ -821,7 +824,7 @@ const qaAdmission = Object.freeze({
   inputs(op, inputs) {
     const fields = sandboxSales.inputs(op, inputs);
     if (fields.expectedRevision !== QA_PRIOR_REVISION)
-      throw new Refusal("operation-input-invalid", "QA build admission requires policy_expected_revision 21");
+      throw new Refusal("operation-input-invalid", "QA build admission requires policy_expected_revision 22");
     return { ...fields, priorBodySha256: QA_PRIOR_HASH };
   },
   pinned: (plan, op) => sandboxSales.pinned(plan, op) &&
@@ -1314,7 +1317,7 @@ export async function createOperationPlan({
     effect: op.effect,
     recovery:
       op.kind === QA_ADMISSION
-        ? "Repeat to verify revision 22. Admission is append-only. To stop QA purchases run pause-qa-sandbox."
+        ? "Repeat to verify revision 23. Admission is append-only. To stop QA purchases run pause-qa-sandbox."
         : op.kind !== ROLE_LOGIN
         ? `safe to repeat (once the end state holds it reports no change and writes nothing); to undo, run ${op.counterpart}${op.cutoff ? " (the sandbox paid cutoff stays: it is write-once)" : ""}`
         : op.login
@@ -2317,7 +2320,7 @@ async function replaySalesPolicy({
       ["old entry changed", plan.body.replace("2.1.1.351", "2.1.1.352")],
       ["prior browser build changed", plan.body.replace("3.1.2.1524", "3.1.2.1525")],
       ["Apple build changed", plan.body.replace("3.1.0", "3.1.1")],
-      ["unreviewed build", plan.body.replace("3.1.2.1528", "3.1.2.1529")],
+      ["unreviewed build", plan.body.replace("3.1.2.1529", "3.1.2.1530")],
     ]) {
       const result = await direct(String(e), body);
       prove(`refused ${reason}`, result.refusal === "QP003");
@@ -2836,7 +2839,7 @@ function renderPlanInputs(plan) {
     );
   }
   if (plan.operationKind === QA_ADMISSION)
-    lines.push(`- Required active revision 21 SHA-256 \`${plan.priorBodySha256}\`. Preserve both cutoffs, every existing build, and all production policies.`);
+    lines.push(`- Required active revision 22 SHA-256 \`${plan.priorBodySha256}\`. Preserve both cutoffs, every existing build, and all production policies.`);
   if (plan.operationKind === QA_SUBJECTS)
     lines.push(
       plan.policyMode === "enable"
