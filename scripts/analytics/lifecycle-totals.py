@@ -27,7 +27,7 @@ import http.client
 import json
 import os
 import re
-import ssl
+from pathlib import Path
 import subprocess
 import sys
 import uuid
@@ -73,7 +73,7 @@ def read_database(env, watch, run=subprocess.run):
     # No URI in argv and no ambient PGOPTIONS, PostHog credentials, or GitHub token.
     pg = {"PGHOST": url.hostname, "PGPORT": "5432", "PGUSER": url.username, "PGPASSWORD": unquote(url.password),
           "PGDATABASE": "postgres", "PGCONNECT_TIMEOUT": "10", "PGSSLMODE": "verify-full",
-          "PGSSLROOTCERT": ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt",
+          "PGSSLROOTCERT": str(Path(__file__).resolve().parents[1] / "backend/certs/supabase-root-2021.crt"),
           "PATH": os.defpath}
     query = "begin read only; set local role still_lifecycle_reader; set local search_path=pg_catalog;\n"
     query += (WATCH if watch else TOTALS) + "\nrollback;\n"

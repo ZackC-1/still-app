@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import hashlib
+import ssl
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import TestCase, mock
@@ -124,6 +126,9 @@ class ImportTests(TestCase):
         self.assertIn("still_lifecycle.cancellation_watch", params["input"])
         self.assertNotIn("private.", params["input"])
         self.assertEqual(params["env"]["PGSSLMODE"], "verify-full")
+        certificate = Path(params["env"]["PGSSLROOTCERT"]).read_text()
+        self.assertEqual(hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest(),
+                         "807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa")
         self.assertNotIn("POSTHOG_AGENT_KEY", params["env"])
         for source, target in [("still_lifecycle_reporter", "postgres"), (REF, "b"*20), (".supabase.com", ".untrusted.com"),
                                ("/postgres", "/postgres?options=anything"), (":5432", ":6123")]:
