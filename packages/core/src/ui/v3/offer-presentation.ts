@@ -17,6 +17,11 @@ export interface OfferPresentation {
   twoRenewals?: boolean;
 }
 
+/** V3 hosts supply the card with the offer. The shared popup and settings also run in 2.x. */
+export interface CardPresentation extends OfferPresentation {
+  card: typeof import("./TrialStatusCard.svelte").default;
+}
+
 export interface PlanPresentation extends OfferPresentation {
   /** The host supplies the complete verified price set or omits it. */
   prices?: PlanPrices;

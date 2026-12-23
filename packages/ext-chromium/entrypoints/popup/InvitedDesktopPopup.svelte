@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TrialStatusCard from "@still/core/ui/v3/TrialStatusCard.svelte";
   import type { FeatureId } from "@still/shared-types";
   import { onMount } from "svelte";
   import DesktopPopup from "@still/core/ui/v3/DesktopPopup.svelte";
@@ -87,7 +88,7 @@
   {...props}
   {invitation}
   proOfferReady={ready}
-  plans={offer?.plans ?? props.plans}
+  plans={offer ? { ...offer.plans, card: TrialStatusCard } : props.plans}
   onOfferShown={offer?.onOfferShown ?? props.onOfferShown}
   onSeePro={props.onSeePro ? locked : undefined}
   invitationVariant="d28"

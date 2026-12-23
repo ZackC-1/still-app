@@ -1,10 +1,10 @@
-import { FEATURE_REGISTRY, type BenefitAccessSnapshot } from "@still/shared-types";
+import { FEATURE_REGISTRY, PAID_TIER_ENABLED, type BenefitAccessSnapshot } from "@still/shared-types";
 import type { OfferPresentation } from "./offer-presentation.js";
 
 /** Presentation only. An expired trial can explain an otherwise unresolved Pro row.
  * Never write this projection back to the command binding or to saved settings. */
 export function popupOfferAccess(access: BenefitAccessSnapshot, plans?: OfferPresentation): BenefitAccessSnapshot {
-  if (plans?.offer.state !== "trial_ended" || access.term !== "trial" ||
+  if (!PAID_TIER_ENABLED || plans?.offer.state !== "trial_ended" || access.term !== "trial" ||
       access.endsAt !== plans.offer.endsAt || access.endsAt > Date.now()) return access;
   const states = { ...access.states };
   for (const row of FEATURE_REGISTRY) {
@@ -15,7 +15,7 @@ export function popupOfferAccess(access: BenefitAccessSnapshot, plans?: OfferPre
 
 /** A dated status remains useful when the app is offline and sync shows an error. */
 export function popupOfferVisible(plans: OfferPresentation | undefined, locked: boolean, clear: boolean) {
-  if (!plans) return locked && clear;
+  if (!PAID_TIER_ENABLED || !plans) return locked && clear;
   switch (plans.offer.state) {
     case "unknown":
     case "owned_lifetime":
@@ -31,6 +31,7 @@ export function popupOfferVisible(plans: OfferPresentation | undefined, locked: 
 
 /** Observe the actual card inside the scrolling popup, including after a hidden tab returns. */
 export function observePopupOffer(root: HTMLElement | undefined, shown: (() => void) | undefined) {
+  if (!PAID_TIER_ENABLED) return;
   const card = root?.querySelector(".pro-entry");
   if (!card || !shown || typeof IntersectionObserver === "undefined") return;
   let live = true;

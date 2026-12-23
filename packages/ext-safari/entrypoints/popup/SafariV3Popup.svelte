@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TrialStatusCard from "@still/core/ui/v3/TrialStatusCard.svelte";
   import { untrack } from "svelte";
   // Safari V3 popup host: prop plumbing only. DesktopPopup on macOS, MobilePopup on iOS and
   // iPadOS, both over the one committed binding (lib/safari-v3-runtime). Reached only through a
@@ -162,7 +163,7 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
-      plans={plans?.model}
+      plans={plans ? { ...plans.model, card: TrialStatusCard } : undefined}
       onOfferShown={plans?.onShown}
       {proInterest}
       {onSignIn}
@@ -183,7 +184,7 @@
       onFeatureChange={ready.commands.feature}
       {onSettings}
       {onSeePro}
-      plans={plans?.model}
+      plans={plans ? { ...plans.model, card: TrialStatusCard } : undefined}
       onOfferShown={plans?.onShown}
       {proInterest}
       {onSignIn}

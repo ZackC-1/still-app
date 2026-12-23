@@ -129,7 +129,7 @@ export function rowsFor(service: ServiceId) {
 export interface DesktopPopupProps {
   proInterest?: ProInterestReporter;
   /** Optional term-aware host. The popup itself never starts a purchase. */
-  plans?: import("./offer-presentation.js").OfferPresentation;
+  plans?: import("./offer-presentation.js").CardPresentation;
   onOfferShown?: () => void;
   settings: SettingsV2;
   access: BenefitAccessSnapshot;

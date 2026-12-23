@@ -5,7 +5,7 @@ import { createTrialDismissal } from "@still/core/ui/v3/trial-dismissal";
 import { dataPermission } from "./data-permission.js";
 import { manageBrowserSubscription, prepareBrowserTrial, startBrowserTrial } from "./trial-start.js";
 
-type Plans = NonNullable<DesktopPopupProps["plans"]>;
+type Plans = Omit<NonNullable<DesktopPopupProps["plans"]>, "card">;
 type Controller = Pick<UiController, "userId" | "openSignIn" | "onTrialVerified">;
 const dismissalKey = "still:trial-ending-dismissed";
 

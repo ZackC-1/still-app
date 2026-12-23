@@ -1,3 +1,4 @@
+import TrialStatusCard from "@still/core/ui/v3/TrialStatusCard.svelte";
 import { tick } from "svelte";
 import { observePaywall } from "@still/core/ui";
 import type { AnalyticsEventProps } from "@still/core/analytics";
@@ -409,7 +410,7 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     get managementFailed() { return managementFailed; },
     get verdict() {
       if (!modern || !verdict.card) return verdict;
-      const card = { ...verdict.card, plans, offer: undefined, onBuy: undefined, onSignIn: undefined };
+      const card = { ...verdict.card, plans: { ...plans, card: TrialStatusCard }, offer: undefined, onBuy: undefined, onSignIn: undefined };
       return { ...verdict, card, sellable: actionable && card.state !== "failed" &&
         card.channel !== "offline" && card.ownership !== "checking" };
     },

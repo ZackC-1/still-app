@@ -1,5 +1,4 @@
 <script lang="ts">
-  import TrialStatusCard from "./TrialStatusCard.svelte";
   import type { ProOfferCardProps } from "./extension-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
   import StaticProControlList from "./StaticProControlList.svelte";
@@ -75,7 +74,7 @@
 <section class="card card-stack" aria-label="Still Pro">
   {#if plans && plans.offer.state !== "unknown" && !restoreHeld && state === "idle" &&
       (ownership === "owned" || ownership === "none") && !accessHeld && !accessChecking && !accessVerify && (ownership === "owned" || knownMissing) && channel !== "offline"}
-    <TrialStatusCard model={plans} placement="settings" host="browser" />
+    <plans.card model={plans} placement="settings" host="browser" />
     {#if ownership === "none" && onRestore}
       <button type="button" class="link" disabled={plans.trial === "busy"} onclick={onRestore}>Restore purchase</button>
     {/if}

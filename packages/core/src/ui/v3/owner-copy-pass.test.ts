@@ -178,7 +178,7 @@ describe("approved Still Pro offer and plan copy", () => {
     expect(screen.queryByRole("button", { name: /Get lifetime/ })).toBeNull();
   });
   it("shows the Settings action above the benefit and the link, and retries without opening sign-in again", async () => {
-    const model = plans();
+    const model = { ...plans(), card: TrialStatusCard };
     const props = { ownership: "none", channel: "ready", knownMissing: true, confirmedAccount: true, onSignIn: vi.fn(), plans: model } as const;
     const view = render(ProOfferCard, { props });
     const action = screen.getByText("Try Still Pro free");
@@ -210,7 +210,7 @@ describe("approved Still Pro offer and plan copy", () => {
   });
   it("shows browser recovery for an ended trial and no second trial", () => {
     render(ProOfferCard, { props: { ownership: "none", channel: "ready", knownMissing: true, confirmedAccount: true,
-      onRestore: vi.fn(), plans: plans({ offer: { state: "trial_ended", endsAt: 1 } }) } });
+      onRestore: vi.fn(), plans: { ...plans({ offer: { state: "trial_ended", endsAt: 1 } }), card: TrialStatusCard } } });
     for (const copy of ["Your free trial has ended.", freeLine, "Get Still Pro", "See plans", "Restore purchase"]) {
       expect(screen.getByText(copy)).toBeVisible();
     }

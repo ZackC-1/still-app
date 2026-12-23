@@ -1,5 +1,4 @@
 <script lang="ts">
-  import TrialStatusCard from "./TrialStatusCard.svelte";
   // The popup's compact Still Pro card (ISS-0032, owner-approved design, 12 Oct 2026): one line of
   // value and Get Still Pro, under the site list and above Settings sync. The popup renders it only
   // while access is conclusively locked and the host supplied a real destination. It never starts a
@@ -14,7 +13,7 @@
     appHandoff = false,
     checking = false,
   }: {
-    plans?: import("./offer-presentation.js").OfferPresentation;
+    plans?: import("./offer-presentation.js").CardPresentation;
     onOpen?: () => void;
     /** Still is still finding out: a muted line in the card's place, no button. */
     checking?: boolean;
@@ -40,7 +39,7 @@
 {:else if plans}
   {#if plans.offer.state !== "owned_lifetime" && plans.offer.state !== "unknown"}
     <section class="card card-stack pro-entry" aria-label="Still Pro">
-      <TrialStatusCard model={plans} placement="popup" host={appHandoff ? "safari" : "browser"} />
+      <plans.card model={plans} placement="popup" host={appHandoff ? "safari" : "browser"} />
     </section>
   {/if}
 {:else}
