@@ -381,6 +381,16 @@ allow_dynamic_registration = false
 # verify_jwt=false is deliberate: gated by REVENUECAT_WEBHOOK_TOKEN constant-time compare, not JWT.
 verify_jwt = false
 
+[functions.manage-web-subscription]
+verify_jwt = true
+
+[functions.retry-web-cancellations]
+verify_jwt = false
+
+[functions.start-trial]
+verify_jwt = true
+
+
 [functions.reconcile-entitlement]
 # verify_jwt=true: subject UUID is taken ONLY from the verified JWT (auth.uid()), never the body.
 verify_jwt = true
@@ -500,6 +510,14 @@ import_map = "./functions/qa-sandbox-verify-apple-access/deno.json"
 # Explicit account link/transfer additionally requires live Auth and enabled QA subjects.
 verify_jwt = true
 import_map = "./functions/qa-sandbox-link-apple-access/deno.json"
+
+[functions.qa-sandbox-manage-web-subscription]
+verify_jwt = true
+import_map = "./functions/qa-sandbox-manage-web-subscription/deno.json"
+
+[functions.qa-sandbox-start-trial]
+verify_jwt = true
+import_map = "./functions/qa-sandbox-start-trial/deno.json"
 
 [functions.qa-sandbox-reconcile-entitlement]
 # Sandbox account rights only; fixed QA SQL never bridges the legacy Boolean entitlement lane.

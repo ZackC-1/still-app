@@ -2,6 +2,8 @@ import type { AccessEnvironment } from "@still/shared-types";
 import type { ProviderRight } from "./access-issuer.ts";
 
 export type ProviderAccess = { readonly status: "verified"; readonly rights: readonly ProviderRight[]; readonly complete?: boolean;
+  /** Separate trial eligibility evidence. An unmatched purchase cannot grant, or prove no history. */
+  readonly purchaseHistory?: "none" | "paid" | "uncertain";
   /** RevenueCat has no customer for this holder yet (first-page 404). Absence for the access check;
    * not proof that a refund has been recorded, so the refund webhook keeps retrying. */
   readonly customerMissing?: true }
@@ -212,7 +214,7 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
     const path = `/v2/projects/${this.project}/customers/${encodeURIComponent(holder)}/purchases`;
     let next = `${path}?environment=${environment}&limit=100`;
     const rights: ProviderRight[] = [];
-    let complete = true;
+    let complete = true, sawPurchase = false;
     const visited = new Set<string>();
     // One deadline covers every page; incomplete pagination is never authoritative absence.
     const signal = AbortSignal.timeout(8_000);
@@ -278,7 +280,7 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
         // is created. Every other non-OK answer — another 404 type, an empty or malformed body, a
         // retryable error, 403/429/5xx, or a 404 on a later page — stays unavailable.
         if (!response.ok) {
-          if (page === 0 && await customerNotFound(response)) return { status: "verified", rights: [], complete: true, customerMissing: true };
+          if (page === 0 && await customerNotFound(response)) return { status: "verified", rights: [], complete: true, customerMissing: true, purchaseHistory: "none" };
           return unavailable;
         }
         const list: unknown = await response.json();
@@ -287,6 +289,7 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
         for (const purchase of list.items) {
           if (!object(purchase) || purchase.object !== "purchase" || purchase.customer_id !== holder ||
               purchase.environment !== environment || typeof purchase.product_id !== "string") return unavailable;
+          sawPurchase = true;
           const mapping = this.mappings.find(candidate => candidate.product_id === purchase.product_id);
           if (!mapping) continue;
           // The provider store identity is not the benefit written to Still's rights ledger.
@@ -294,7 +297,7 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
           // Current Apple Pro has ONE canonical original-transaction ledger and explicit account link.
           // RevenueCat purchase.id is a second provider identifier, not proof of Apple's original ID.
           // Keep legacy purchased still_sync/web rights; do not mint duplicate current Apple rights.
-          if (mapping.store_identifier === "still_pro_v3" &&
+          if (mapping.store_identifier !== "still_sync" &&
               (mapping.store === "app_store" || mapping.store === "mac_app_store")) continue;
           if (purchase.store !== mapping.store || typeof purchase.id !== "string" || !ID.test(purchase.id)) return unavailable;
           const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["revenuecat", this.project, environment, purchase.id])));
@@ -331,7 +334,8 @@ export class HttpRevenueCatAccessClient implements RevenueCatAccessClient {
         }
         if (list.next_page === null) {
           if (rights.length > 16 || new Set(rights.map(right => right.key)).size !== rights.length) return unavailable;
-          return { status: "verified", rights, complete };
+          return { status: "verified", rights, complete,
+            purchaseHistory: rights.length ? "paid" : sawPurchase ? "uncertain" : "none" };
         }
         // Provider pagination cannot redirect the secret to another host, project or account.
         const url = new URL(list.next_page as string, "https://api.revenuecat.com");

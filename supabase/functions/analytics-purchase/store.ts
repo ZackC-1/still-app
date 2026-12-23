@@ -2,6 +2,7 @@ import type postgres from "postgres";
 import { isUuid } from "../_shared/types.ts";
 
 export interface PurchaseAnalyticsClaim {
+  readonly term: "lifetime" | "monthly" | "yearly";
   readonly operation: string;
   readonly token: string;
   readonly subject: string;
@@ -40,8 +41,11 @@ export function readPurchaseAnalyticsClaim(
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid purchase analytics claim");
   const v = value as Record<string, unknown>;
+  // A claim issued by the pre-subscription ledger has no term and can only be lifetime.
+  const hasTerm = Object.hasOwn(v, "term");
   if (
-    Object.keys(v).length !== keys.length ||
+    Object.keys(v).length !== keys.length + Number(hasTerm) ||
+    (hasTerm && v.term !== "lifetime" && v.term !== "monthly" && v.term !== "yearly") ||
     !keys.every((k) => Object.hasOwn(v, k)) ||
     ![v.operation, v.token, v.subject, v.id].every(
       (id) => typeof id === "string" && isUuid(id),
@@ -57,6 +61,7 @@ export function readPurchaseAnalyticsClaim(
   }
   return {
     ...v,
+    term: hasTerm ? v.term : "lifetime",
     at: new Date(v.at).toISOString(),
   } as unknown as PurchaseAnalyticsClaim;
 }

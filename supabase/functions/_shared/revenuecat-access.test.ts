@@ -84,18 +84,18 @@ Deno.test("canonical positive purchased lifetime yields stable transaction key, 
   assertEquals(await read([purchase()]), first);
 });
 Deno.test("complete absence remains distinct from an explicit current transaction refund", async () => {
-  assertEquals(await read([]), { status: "verified", rights: [], complete: true });
+  assertEquals(await read([]), { status: "verified", rights: [], purchaseHistory: "none", complete: true });
   const positive = await read([purchase()]);
   if (positive.status !== "verified") throw new Error("Expected verified fixture");
   assertEquals(await read([{ ...purchase(), status: "refunded", revenue_in_usd: null }]),
-    { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], complete: true });
+    { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], purchaseHistory: "paid", complete: true });
 });
 Deno.test("wrong customer/environment/store, zero or unknown payment, pending and malformed records fail closed", async () => {
   for (const patch of [{ customer_id: "other" }, { environment: "production" }, { store: "promotional" },
     { revenue_in_usd: { currency: "USD", gross: 0 } }, { revenue_in_usd: null }, { status: "pending" },
     { ownership: "family_shared" }, { entitlements: {} }, { purchased_at: NaN }]) {
     assertEquals(await read([{ ...purchase(), ...patch }]), "customer_id" in patch || "environment" in patch || "store" in patch
-      ? { status: "unavailable" } : { status: "verified", rights: [], complete: false });
+      ? { status: "unavailable" } : { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
 });
 Deno.test("wrong app, subscription/consumable product and wrong entitlement/project never grant", async () => {
@@ -104,13 +104,13 @@ Deno.test("wrong app, subscription/consumable product and wrong entitlement/proj
     (c: Catalog) => { proProduct(c).type = "subscription"; },
     (c: Catalog) => { proProduct(c).one_time = { is_consumable: true }; },
   ]) {
-    const c = catalog(); mutate(c); assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], complete: false });
+    const c = catalog(); mutate(c); assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
   for (const mutate of [
     (p: ReturnType<typeof purchase>) => { p.entitlements.items[0]!.project_id = "proj-other"; },
     (p: ReturnType<typeof purchase>) => { p.entitlements.items[0]!.lookup_key = "anything"; },
   ]) {
-    const p = purchase(); mutate(p); assertEquals(await read([p]), { status: "verified", rights: [], complete: false });
+    const p = purchase(); mutate(p); assertEquals(await read([p]), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
 });
 Deno.test("RevenueCat's non_consumable product type grants only with an explicit non-consumable flag", async () => {
@@ -131,12 +131,12 @@ Deno.test("RevenueCat's non_consumable product type grants only with an explicit
   ]) {
     for (const type of ["non_consumable", "one_time"]) {
       const c = catalog(); proProduct(c).type = type; mutate(c);
-      assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], complete: false }, type);
+      assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false }, type);
     }
   }
   for (const type of ["consumable", "non_renewing_subscription", "subscription"]) {
     const c = catalog(); proProduct(c).type = type;
-    assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], complete: false }, type);
+    assertEquals(await read([purchase()], {}, [MAPPING], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false }, type);
   }
 });
 Deno.test("duplicate transaction or incomplete/hostile pagination cannot produce verified absence", async () => {
@@ -166,7 +166,7 @@ Deno.test("RevenueCat 404 resource_missing (customer never created) is a complet
   for (const body of [RC_CUSTOMER_MISSING, { ...RC_CUSTOMER_MISSING, param: "customer_id" },
     { ...RC_CUSTOMER_MISSING, param: null }]) {
     const { access, urls } = await readError(404, JSON.stringify(body));
-    assertEquals(access, { status: "verified", rights: [], complete: true, customerMissing: true }, JSON.stringify(body));
+    assertEquals(access, { status: "verified", rights: [], purchaseHistory: "none", complete: true, customerMissing: true }, JSON.stringify(body));
     // The absence is read only from this project's purchases list for the authenticated holder.
     assertEquals(urls, [`https://api.revenuecat.com/v2/projects/proj-still/customers/${HOLDER}/purchases?environment=sandbox&limit=100`]);
   }
@@ -224,7 +224,7 @@ Deno.test("current Apple Pro cannot mint a second right through RevenueCat purch
     for (const store of ["app_store", "mac_app_store"] as const) {
       globalThis.fetch = (() => Promise.resolve(new Response(JSON.stringify({ object: "list", items: [{ ...purchase(), store }], next_page: null })))) as typeof fetch;
       const client = new HttpRevenueCatAccessClient("synthetic-secret", "proj-still", [{ ...MAPPING, store }]);
-      assertEquals(await client.getRights(HOLDER, "sandbox"), { status: "verified", rights: [], complete: true });
+      assertEquals(await client.getRights(HOLDER, "sandbox"), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: true });
     }
   } finally { globalThis.fetch = real; }
 });
@@ -234,7 +234,7 @@ Deno.test("ambiguous historic payment cannot mask a separately verified refund o
   if (positive.status !== "verified") throw new Error("Expected verified fixture");
   for (const items of [[{ ...purchase(), status: "refunded" }, { ...purchase(), id: "unknown-historical", revenue_in_usd: null }],
     [{ ...purchase(), id: "unknown-historical", revenue_in_usd: null }, { ...purchase(), status: "refunded" }]]) {
-    assertEquals(await read(items), { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], complete: false });
+    assertEquals(await read(items), { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], purchaseHistory: "paid", complete: false });
   }
 });
 
@@ -291,11 +291,11 @@ Deno.test("Stripe one_time with RevenueCat's unknown consumable flag grants; con
     (c: Catalog) => { stripeProduct(c).type = "subscription"; },
   ]) {
     const c = catalog(); mutate(c);
-    assertEquals(await read([stripePurchase()], {}, mappings, c), { status: "verified", rights: [], complete: false });
+    assertEquals(await read([stripePurchase()], {}, mappings, c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
   // The relaxation is Stripe-only: an App Store or RevenueCat Billing product with an unknown flag never grants.
   const legacy = catalog(); proProduct(legacy).one_time = { is_consumable: null };
-  assertEquals(await read([purchase()], {}, [MAPPING], legacy), { status: "verified", rights: [], complete: false });
+  assertEquals(await read([purchase()], {}, [MAPPING], legacy), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
 });
 Deno.test("QA Stripe mapping cannot classify production purchases or refunds", async () => {
   const real = globalThis.fetch;
@@ -323,7 +323,7 @@ Deno.test("explicit production Stripe binding cannot read sandbox and keeps cano
   assert(positive.status === "verified" && positive.rights.length === 1);
   const negative = await withFetch(fakeRevenueCat(list({ ...active,status:"refunded",revenue_in_usd:null }),served(catalog())),
     () => client.getRights(HOLDER,"production"));
-  assertEquals(negative,{ status:"verified",rights:[{ ...positive.rights[0]!,state:"revoked" }],complete:true });
+  assertEquals(negative,{ status:"verified",rights:[{ ...positive.rights[0]!,state:"revoked" }],purchaseHistory: "paid", complete:true });
   assertEquals(await withFetch(fakeRevenueCat(list(stripePurchase()),served(catalog())), () => client.getRights(HOLDER,"production")),{ status:"unavailable" });
 });
 Deno.test("Stripe mapping rejects wrong product/app/store/entitlement and unknown or zero payment", async () => {
@@ -333,11 +333,11 @@ Deno.test("Stripe mapping rejects wrong product/app/store/entitlement and unknow
     assertEquals(await read([{ ...stripePurchase(), ...patch }], {}, mappings), { status: "unavailable" });
   }
   assertEquals(await read([{ ...stripePurchase(), product_id: "unmapped-product" }], {}, mappings),
-    { status: "verified", rights: [], complete: true });
+    { status: "verified", rights: [], purchaseHistory: "uncertain", complete: true });
   for (const patch of [{ revenue_in_usd: null }, { revenue_in_usd: { currency: "USD", gross: 0 } },
     { revenue_in_usd: { currency: "USD", gross: -1 } }, { revenue_in_usd: { currency: "EUR", gross: 9.99 } },
     { revenue_in_usd: { currency: "USD", gross: "9.99" } }, { ownership: "family_shared" }]) {
-    assertEquals(await read([{ ...stripePurchase(), ...patch }], {}, mappings), { status: "verified", rights: [], complete: false });
+    assertEquals(await read([{ ...stripePurchase(), ...patch }], {}, mappings), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
   for (const mutate of [
     (c: Catalog) => { stripeProduct(c).app_id = "different-app"; },
@@ -349,7 +349,7 @@ Deno.test("Stripe mapping rejects wrong product/app/store/entitlement and unknow
     (c: Catalog) => { stripeProduct(c).one_time = { is_consumable: true }; },
   ]) {
     const c = catalog(); mutate(c);
-    assertEquals(await read([stripePurchase()], {}, mappings, c), { status: "verified", rights: [], complete: false });
+    assertEquals(await read([stripePurchase()], {}, mappings, c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
   for (const mutate of [
     (p: ReturnType<typeof stripePurchase>) => { p.entitlements.items[0]!.lookup_key = "still_sync"; },
@@ -358,7 +358,7 @@ Deno.test("Stripe mapping rejects wrong product/app/store/entitlement and unknow
     (p: ReturnType<typeof stripePurchase>) => { p.entitlements.items[0]!.object = "product"; },
   ]) {
     const p = stripePurchase(); mutate(p);
-    assertEquals(await read([p], {}, mappings), { status: "verified", rights: [], complete: false });
+    assertEquals(await read([p], {}, mappings), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
 });
 Deno.test("Stripe refunds revoke canonical benefit even after entitlement and revenue disappear", async () => {
@@ -368,11 +368,11 @@ Deno.test("Stripe refunds revoke canonical benefit even after entitlement and re
   if (positive.status !== "verified") throw new Error("Expected verified Stripe fixture");
   const refunded = { ...stripePurchase(), status: "refunded", entitlements: undefined, revenue_in_usd: null };
   assertEquals(await read([refunded], {}, mappings),
-    { status: "verified", rights: [{ ...positive.rights[0]!, product: "still_pro_v3", state: "revoked" }], complete: true });
+    { status: "verified", rights: [{ ...positive.rights[0]!, product: "still_pro_v3", state: "revoked" }], purchaseHistory: "paid", complete: true });
   assertEquals(await read([{ ...refunded, store: "rc_billing" }], {}, mappings), { status: "unavailable" });
   assertEquals(await read([{ ...refunded, environment: "production" }], {}, mappings), { status: "unavailable" });
   assertEquals(await read([{ ...refunded, product_id: "unmapped-product" }], {}, mappings),
-    { status: "verified", rights: [], complete: true });
+    { status: "verified", rights: [], purchaseHistory: "uncertain", complete: true });
 });
 Deno.test("mixed legacy and Stripe mappings preserve historical rights and cannot cross-classify", async () => {
   const historical = { ...MAPPING, product_id: "historic-product", store_identifier: "still_sync", entitlement_lookup_key: "still_sync" } as const;
@@ -407,7 +407,7 @@ Deno.test("legacy still_sync remains paid and revocable on all retained stores",
     assertEquals(positive.rights.length, 1);
     assertEquals(positive.rights[0]?.product, "still_sync");
     assertEquals(await read([{ ...historic, status: "refunded", entitlements: undefined, revenue_in_usd: null }], {}, [legacy]),
-      { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], complete: true });
+      { status: "verified", rights: [{ ...positive.rights[0]!, state: "revoked" }], purchaseHistory: "paid", complete: true });
   }
 });
 
@@ -421,7 +421,7 @@ Deno.test("historical web alias cannot grant V3, name an Apple SKU, or substitut
   const historic = { ...p, entitlements: { ...p.entitlements, items: [entitlementRef(ENT_SYNC, "still_sync")] } };
   const c = catalog();
   c[ENT_SYNC]!.products.items = [product(MAPPING.product_id, MAPPING.app_id, "still_sync")];
-  assertEquals(await read([historic], {}, [legacy], c), { status: "verified", rights: [], complete: false });
+  assertEquals(await read([historic], {}, [legacy], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
 });
 
 Deno.test("Stripe mappings bind to the exact configured price; other stores are unaffected", () => {
@@ -459,12 +459,12 @@ Deno.test("an entitlement id outside the provider ID grammar is never requested 
   for (const id of ["../customers/other", "entl/x", "entl?x=1", "", "x".repeat(97)]) {
     const p = stripePurchase(); p.entitlements.items[0]!.id = id;
     const calls: Call[] = [];
-    assertEquals(await read([p], {}, [STRIPE_MAPPING], catalog(), calls), { status: "verified", rights: [], complete: false }, id);
+    assertEquals(await read([p], {}, [STRIPE_MAPPING], catalog(), calls), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false }, id);
     assertEquals(calls.map(call => call.url), [PURCHASES_URL], id);
   }
   const missing = stripePurchase() as Record<string, unknown> & ReturnType<typeof stripePurchase>;
   delete (missing.entitlements.items[0] as Partial<ReturnType<typeof entitlementRef>>).id;
-  assertEquals(await read([missing], {}, [STRIPE_MAPPING]), { status: "verified", rights: [], complete: false });
+  assertEquals(await read([missing], {}, [STRIPE_MAPPING]), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
 });
 Deno.test("a failed, malformed or mismatched entitlement read is transient, never absence or a grant", async () => {
   const good = () => catalog()[ENT_PRO]!;
@@ -541,14 +541,14 @@ Deno.test("a product missing from the entitlement's product list never grants", 
     (c: Catalog) => { c[ENT_PRO]!.products.items = [c[ENT_SYNC]!.products.items[0]!]; },
   ]) {
     const c = catalog(); mutate(c);
-    assertEquals(await read([stripePurchase()], {}, [STRIPE_MAPPING], c), { status: "verified", rights: [], complete: false });
+    assertEquals(await read([stripePurchase()], {}, [STRIPE_MAPPING], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
   }
 });
 Deno.test("products embedded in a purchase item are ignored; the entitlement read is the only source", async () => {
   const embedded = stripePurchase();
   Object.assign(embedded.entitlements.items[0]!, { products: catalog()[ENT_PRO]!.products });
   const c = catalog(); c[ENT_PRO]!.products.items = [proProduct(c)];
-  assertEquals(await read([embedded], {}, [STRIPE_MAPPING], c), { status: "verified", rights: [], complete: false });
+  assertEquals(await read([embedded], {}, [STRIPE_MAPPING], c), { status: "verified", rights: [], purchaseHistory: "uncertain", complete: false });
 });
 Deno.test("purchases sharing an entitlement read it once; more than four distinct entitlements is unavailable", async () => {
   const calls: Call[] = [];
@@ -649,4 +649,11 @@ Deno.test("a buyer of a retired Stripe price keeps the Still Pro right after the
   // Without the retired entry the old buyer's purchase is simply not Still's (and the config is refused).
   const withoutRetired = await read([old], {}, [MAPPING, NEW_STRIPE], c);
   assertEquals(withoutRetired.status === "verified" && withoutRetired.rights.length, 0);
+});
+
+Deno.test("unknown Apple and subscription purchases block trial eligibility without minting a lifetime right", async () => {
+  for (const store of ["app_store", "mac_app_store", "stripe"]) {
+    const result = await read([{ ...purchase(), store, product_id: "unknown-monthly" }]);
+    assertEquals(result, { status: "verified", rights: [], complete: true, purchaseHistory: "uncertain" });
+  }
 });

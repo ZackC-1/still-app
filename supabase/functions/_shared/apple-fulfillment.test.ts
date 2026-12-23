@@ -1,6 +1,7 @@
 // deno-lint-ignore-file require-await
 // Async test ports deliberately match production contracts.
 import { assertEquals } from "@std/assert";
+import { acceptsAppleProduct } from "./apple-products.ts";
 import { handleLinkAppleAccess, handleVerifyAppleAccess, HttpConfirmedAppleAccounts, type AppleFulfillmentDeps } from "./apple-fulfillment.ts";
 import { signHs256 } from "./jwt.ts";
 import { authenticatedClaims } from "./jwt.ts";
@@ -278,4 +279,71 @@ Deno.test("Apple schema 2 opt-in versions proofs independently of the existing n
   const linked = await (await handleLinkAppleAccess(request({ ...body(), access_schema: 2 }, await token()), deps)).json();
   assertEquals([linked.accountProof,linked.localProof], ["account:lifetime","apple_local:lifetime"]);
   assertEquals((await handleVerifyAppleAccess(request({ schema: 1, access_schema: 3, transaction: evidence }), deps)).status,400);
+});
+
+Deno.test("only schema 2 signs an Apple subscription and its local proof stops at the verified period", async () => {
+  const monthly = { ...tx, productId: "still_pro_monthly" as const, subscriptionGroupId: "901", purchasedAt: 800,
+    subscription: { autoRenew: true, billingRetry: false, signedAt: 900, expiresAt: 5000, refunded: false, renewal: false } };
+  const s = setup(monthly);
+  const base = s.deps.access!;
+  const access = { ...base, signer: { ...base.signer, signV2: async (r: unknown) => JSON.stringify(r) } };
+  const transaction = { ...evidence, productId: monthly.productId };
+  const deps: AppleFulfillmentDeps = { ...s.deps, access };
+  const old = await (await handleVerifyAppleAccess(request({ schema: 1, transaction }), deps)).json();
+  assertEquals(old.status, "unavailable");
+  assertEquals(s.calls.includes("commit"), false);
+  for (const path of ["qa", "production", "review"]) {
+    const review = path === "review";
+    const signer = { ...access.signer, environment: "production" as const };
+    const production = setup({ ...monthly, environment: "production" });
+    const prod = { ...production.deps, access: { ...production.deps.access!, signer }, reviewAccess: { ...access, signer } };
+    const current = await (await handleVerifyAppleAccess(request({ schema: 1, access_schema: 2,
+      transaction: review ? { ...transaction, signedTransaction: "eyJhbGciOiJFUzI1NiJ9.eyJlbnZpcm9ubWVudCI6IlNhbmRib3gifQ.sig" } : transaction }), path === "qa" ? deps : prod)).json();
+    assertEquals(current.status, "verified");
+    assertEquals(production.calls.includes("commit"), path === "production");
+    const binding = JSON.parse(current.nativeBinding);
+    assertEquals(binding.environment, path === "qa" ? "sandbox" : "production");
+    assertEquals([binding.productId, binding.expiresAt, binding.transactionEnvironment], [monthly.productId, 5000, review ? "sandbox" : undefined]);
+    assertEquals(JSON.parse(current.proofs[0]).term, "subscription");
+  }
+  const linked = await (await handleLinkAppleAccess(request({ ...body(), access_schema: 2, evidence: transaction }, await token()), deps)).json();
+  assertEquals([linked.status, JSON.parse(linked.accountProof).holder, JSON.parse(linked.localProof).holder], ["linked", A, RIGHT]);
+});
+
+Deno.test("a backup purchase never reaches either Apple proof route", async () => {
+  const s = setup({ ...tx, productId: "still_pro_trial_30d" });
+  const trial = { ...evidence, productId: "still_pro_trial_30d" };
+  await handleVerifyAppleAccess(request({ schema: 1, access_schema: 2, transaction: trial }), s.deps);
+  await handleLinkAppleAccess(request({ ...body(), access_schema: 2, evidence: trial }, await token()), s.deps);
+  assertEquals(s.calls.includes("begin"), false);
+});
+
+Deno.test("new lifetime links retry queued web cancellations before the final account fence", async () => {
+  const s = setup();
+  const deps: AppleFulfillmentDeps = { ...s.deps, retryPendingCancellations: async () => {
+    s.calls.push("retry"); throw new Error("temporary checkout failure");
+  } };
+  await handleVerifyAppleAccess(request({ schema: 1, transaction: evidence }), deps);
+  assertEquals(s.calls.includes("retry"), false);
+  const linked = await (await handleLinkAppleAccess(request(body(), await token()), deps)).json();
+  assertEquals(linked.status, "linked");
+  assertEquals(s.calls.filter(c => c === "retry").length, 1);
+  assertEquals(s.calls.indexOf("retry") < s.calls.lastIndexOf("confirm"), true);
+  s.controls.commitStatus = "owned_elsewhere";
+  await handleLinkAppleAccess(request(body(), await token()), deps);
+  assertEquals(s.calls.filter(c => c === "retry").length, 1);
+});
+
+Deno.test("App Review allows subscriptions only with schema 2 and keeps trial receipts off the device route", () => {
+  for (const product of ["still_pro_monthly", "still_pro_yearly"]) {
+    assertEquals(acceptsAppleProduct(product, 1, "device"), false);
+    assertEquals(acceptsAppleProduct(product, 2, "device"), true);
+    assertEquals(acceptsAppleProduct(product, 2, "backup"), false);
+  }
+  assertEquals(acceptsAppleProduct("still_pro_v3", 1, "device"), true);
+  assertEquals(acceptsAppleProduct("still_pro_v3", 2, "device"), true);
+  assertEquals(acceptsAppleProduct("still_pro_trial_30d", 2, "device"), false);
+  assertEquals(acceptsAppleProduct("still_pro_trial_30d", 1, "backup"), false);
+  assertEquals(acceptsAppleProduct("still_pro_trial_30d", 2, "backup"), true);
+  assertEquals(acceptsAppleProduct("unregistered", 2, "device"), false);
 });

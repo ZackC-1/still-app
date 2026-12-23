@@ -4,12 +4,14 @@ import {
   isAppleEvidence,
   type VerifiedAppleTransaction,
 } from "../_shared/apple-access.ts";
+import { acceptsAppleProduct, isAppleSubscription } from "../_shared/apple-products.ts";
 import { readBoundedBody } from "../_shared/request-body.ts";
 import {
   clientIp,
   limiterAddress,
   type RateLimiter,
 } from "../_shared/rate-limit.ts";
+import { isUuid } from "../_shared/types.ts";
 import { jsonResponse, optionsResponse } from "../_shared/store.ts";
 import {
   type AppleAnalyticsScope,
@@ -49,7 +51,7 @@ function sameTransaction(
     a.bundleId === b.bundleId && a.productId === b.productId &&
     a.environment === b.environment && a.localOnly === b.localOnly;
 }
-function descriptors(state: AppleAnalyticsState) {
+function descriptors(state: AppleAnalyticsState, term: "lifetime" | "monthly" | "yearly" | null) {
   const properties = {
     product: "still-pro-v3",
     purchase_origin: state.surface === "app-ios"
@@ -61,7 +63,7 @@ function descriptors(state: AppleAnalyticsState) {
       uuid: state.saleId,
       event: "purchase_recorded",
       timestamp: new Date(state.purchasedAt).toISOString(),
-      properties,
+      properties: term ? { ...properties, term } : properties,
     }]),
     ...(state.refundedAt === null ? [] : [{
       uuid: state.refundId,
@@ -123,7 +125,12 @@ export async function handleApplePurchaseAnalytics(
       : body.action === "commit"
       ? "action,capability,originProof,projectKeySha256,scope,transaction"
       : "action,capability,originProof,projectKeySha256,scope";
-    if (Object.keys(body).sort().join(",") !== expected) return unavailable();
+    // Shipped receipt parsers require exactly two properties, including for retries.
+    const schema = body.access_schema === 2 ? 2 : 1;
+    if (Object.hasOwn(body, "access_schema") && (body.action === "prepare" || body.access_schema !== schema))
+      return unavailable();
+    if (Object.keys(body).filter(k => k !== "access_schema").sort().join(",") !== expected)
+      return unavailable();
     const b = body;
     const work = async (holder: string | null): Promise<Response> => {
       const scope: AppleAnalyticsScope = {
@@ -161,9 +168,12 @@ export async function handleApplePurchaseAnalytics(
       if (b.action === "commit") {
         if (!isAppleEvidence(b.transaction)) return unavailable();
         transaction = await deps.verifier!.authenticate(b.transaction);
+        if (transaction?.productId !== b.transaction.productId || transaction?.bundleId !== b.transaction.bundleId)
+          return unavailable();
       } else transaction = original.transaction;
       if (
         !transaction || transaction.environment !== "production" ||
+        !acceptsAppleProduct(transaction.productId, schema, "device") ||
         transaction.localOnly || req.signal.aborted
       ) return unavailable();
       const fresh = await deps.verifier!.refresh(transaction);
@@ -171,13 +181,22 @@ export async function handleApplePurchaseAnalytics(
         !fresh || !sameTransaction(transaction, fresh) || fresh.localOnly ||
         !Number.isSafeInteger(fresh.purchasedAt) || req.signal.aborted
       ) return unavailable();
+      // Renewal observations belong only to the aggregate lifecycle ledger. A newer
+      // period or plan change cannot reuse a preparation for the original purchase.
+      if (isAppleSubscription(fresh.productId) &&
+          (fresh.subscription?.renewal !== false || fresh.transactionId !== fresh.originalTransactionId))
+        return unavailable();
+      const term = fresh.productId === "still_pro_monthly" ? "monthly"
+        : fresh.productId === "still_pro_yearly" ? "yearly" : "lifetime";
       const state = await deps.store!.commit(hash, scope, fresh);
-      if (!state || req.signal.aborted) return unavailable();
+      if (!state?.transaction || !sameTransaction(state.transaction, fresh) ||
+          state.purchasedAt !== fresh.purchasedAt || !isUuid(state.saleId) || !isUuid(state.refundId) ||
+          state.saleId === state.refundId || req.signal.aborted) return unavailable();
       // SQL commit rechecks the original scope and erasure AFTER Apple/provider latency.
       return jsonResponse(200, {
-        schema: 1,
+        schema,
         status: "canonical",
-        events: descriptors(state),
+        events: descriptors(state, schema === 2 ? term : null),
       });
     };
     return anonymous

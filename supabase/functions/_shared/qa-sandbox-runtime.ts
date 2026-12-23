@@ -1,3 +1,4 @@
+import { readWebSubscriptionRefresher, type WebSubscriptionRefresher } from "./web-subscriptions.ts";
 import type postgres from "postgres";
 import { authenticatedClaims } from "./jwt.ts";
 import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
@@ -30,6 +31,7 @@ export interface QaSandboxRuntimePorts {
   readonly provider?: RevenueCatAccessClient;
   readonly trialEnabled?: boolean;
   readonly appleBackupTrialEnabled?: boolean;
+  readonly web?: WebSubscriptionRefresher;
 }
 
 /** Preserve existing Apple fulfillment and fixed QA RPCs; local verification requires no account. */
@@ -45,7 +47,7 @@ export async function createQaSandboxRuntime(config: QaSandboxAppleConfig, ports
   return { apple: { ...apple, access }, reconcile: {
     jwtSecret: config.auth.jwtSecret, jwksUrl: `${config.auth.supabaseUrl}/auth/v1/.well-known/jwks.json`,
     expected: authenticatedClaims(config.auth.supabaseUrl), limiter, accounts, membership: new PgQaSandboxMembership(ports.sql),
-    access: signer && verifier ? { signer, trialEnabled: ports.trialEnabled === true, appleBackupTrialEnabled: ports.appleBackupTrialEnabled === true, provider: ports.provider ?? { getRights: () => Promise.resolve({ status: "unavailable" as const }) },
+    access: signer && verifier ? { signer, web: ports.web, trialEnabled: ports.trialEnabled === true, appleBackupTrialEnabled: ports.appleBackupTrialEnabled === true, provider: ports.provider ?? { getRights: () => Promise.resolve({ status: "unavailable" as const }) },
       rights: new QaSandboxAccessRightStore(ports.sql), apple: new VerifiedAppleAccountRefresher(store, verifier) } : undefined,
   } };
 }
@@ -61,7 +63,8 @@ export async function readQaSandboxRuntime(read: (name: string) => string | unde
   const secret = read("STILL_QA_SANDBOX_REVENUECAT_ACCESS_SECRET_API_KEY") ?? "";
   const provider = products && /^[A-Za-z0-9_-]{1,96}$/.test(project) && secret
     ? new HttpRevenueCatAccessClient(secret, project, products) : undefined;
-  return await createQaSandboxRuntime(config, { sql: createSql(config.writerDbUrl), provider, trialEnabled: read("STILL_QA_SANDBOX_TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED") === "true" });
+  const sql = createSql(config.writerDbUrl);
+  return await createQaSandboxRuntime(config, { sql, web: readWebSubscriptionRefresher(sql, "sandbox", read), provider, trialEnabled: read("STILL_QA_SANDBOX_TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED") === "true" });
 }
 
 /** Live Auth remains separate from membership: disabled subjects can process known refunds. */

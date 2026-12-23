@@ -122,18 +122,22 @@ Deno.test("Apple API transport uses native WebCrypto bearer and fixed fenced rea
   const original = globalThis.fetch; let calls = 0;
   const publicKey = await importSPKI(await exportSPKI(keys.publicKey), "ES256");
   globalThis.fetch = async (input, init) => {
-    calls++; assertEquals(String(input), "https://api.storekit-sandbox.apple.com/inApps/v1/transactions/900719925474099312345");
+    calls++;
+    const endpoint = calls === 1 ? "transactions" : "subscriptions";
+    assertEquals(String(input), `https://api.storekit-sandbox.apple.com/inApps/v1/${endpoint}/900719925474099312345`);
     assertEquals(init?.redirect, "error"); assertEquals(init?.method, "GET");
     const jwt = new Headers(init?.headers).get("authorization")!.slice(7);
     const { jwtVerify } = await import("jose");
     const claims = await jwtVerify(jwt, publicKey, { issuer: "synthetic-issuer", audience: "appstoreconnect-v1", algorithms: ["ES256"] });
     assertEquals(claims.payload.bid, bundle);
-    return Response.json({ signedTransactionInfo: "synthetic-provider-jws" });
+    return Response.json(calls === 1 ? { signedTransactionInfo: "synthetic-provider-jws" } : { data: [] });
   };
   try {
     const api = new EdgeAppleTransactionClient({ privateKey: await exportPKCS8(keys.privateKey), keyId: "SYNTHETIC1", issuerId: "synthetic-issuer", bundleId: bundle, environment: Environment.SANDBOX });
     assertEquals((await api.getTransactionInfo("900719925474099312345")).signedTransactionInfo, "synthetic-provider-jws");
     await assertRejects(() => api.getTransactionInfo("../escape")); assertEquals(calls, 1);
+    assertEquals((await api.getAllSubscriptionStatuses("900719925474099312345")).data, []);
+    await assertRejects(() => api.getAllSubscriptionStatuses("../escape")); assertEquals(calls, 2);
   } finally { globalThis.fetch = original; }
 });
 
@@ -255,4 +259,11 @@ Deno.test("Apple's root OCSP responder (P-384 root, SHA-256 signature) verifies 
       await assertRejects(async () => await verifyAppleOcsp(await response(intermediate, root, { signer: stranger }), intermediate.cert, root.cert, root.cert));
     });
   } finally { restore(); }
+});
+
+Deno.test("the Edge verifier authenticates signed renewal info without a bundle field, and refuses other products", async () => {
+  const c = await chain();
+  const signed = (productId: string) => transaction(c, { productId, bundleId: undefined, type: undefined, autoRenewStatus: 1 });
+  assertEquals((await verifier(c).verifyAndDecodeRenewalInfo(await signed("still_pro_yearly"))).productId, "still_pro_yearly");
+  await assertRejects(async () => await verifier(c).verifyAndDecodeRenewalInfo(await signed("still_pro_v3")));
 });

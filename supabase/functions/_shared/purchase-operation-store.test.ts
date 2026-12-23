@@ -143,3 +143,28 @@ Deno.test("closing a claim that never created a Session uses one fixed productio
   await assertRejects(() => qa.closeUnstarted(OP, HOLDER, HASH));
   assertEquals(calls, []);
 });
+
+Deno.test("subscription checkout selects by exact stored term, and keeps QA and production RPCs separate", async () => {
+  const yearly = { ...base, term: "yearly" };
+  const f = fixture({ operation: yearly, price: null });
+  assertEquals((await f.store.prepare(OP, HOLDER, HASH, [HASH, LEGACY], "yearly")).term, "yearly");
+  assertEquals(f.calls[0]?.text.split("(")[0], "select public.production_prepare_term_checkout");
+  assertEquals(f.calls[0]?.values, [OP, HOLDER, HASH, HASH + "," + LEGACY, "chrome_desktop", "3.0.0.1", "yearly"]);
+  await assertRejects(() => f.store.prepare(OP, HOLDER, HASH, undefined, "monthly"));
+  await assertRejects(() => f.store.prepare(OP, HOLDER, HASH));
+  await assertRejects(() => fixture({ operation: { ...yearly, term: "trial" }, price: null }).store.read(OP, HOLDER));
+  const qa = fixture({ ...yearly, environment: "sandbox" });
+  assertEquals((await new PgPurchaseOperationStore(qa.sql, "sandbox").prepare(OP, HOLDER, HASH, undefined, "yearly")).term, "yearly");
+  assertEquals(qa.calls[0]?.text.split("(")[0], "select public.qa_sandbox_prepare_term_checkout");
+  assertEquals(qa.calls[0]?.values, [OP, HOLDER, HASH, "yearly"]);
+});
+
+Deno.test("subscription admission conflict remains detectable without forwarding database details", async () => {
+  const sql = (() => { throw Object.assign(new Error("private"), { code: "PT409" }); }) as unknown as Sql;
+  const store = new PgPurchaseOperationStore(sql, "production");
+  for (const action of [() => store.prepare(OP, HOLDER, HASH, undefined, "monthly"), () => store.claimCreation(OP, HOLDER, HASH, PRICE)]) {
+    const error = await assertRejects(action);
+    assertEquals((error as Error & { code: string }).code, "PT409");
+    assertEquals(String(error).includes("private"), false);
+  }
+});

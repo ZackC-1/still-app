@@ -318,3 +318,21 @@ Deno.test("a Session for a checkout closed as never started is never acknowledge
   const bound=setup(); Object.assign(bound.state.row,{ status:"closed_unpaid",paid_at:null });
   assertEquals((await handleProductionStripeWebhook(await request(event("checkout.session.expired")),bound.deps)).status,200);
 });
+
+Deno.test("verified subscription and invoice events only trigger a canonical read and retry pending cancellations", async () => {
+  const f = setup(), ids: string[] = [];
+  let retries = 0;
+  const deps: ManagedStripeWebhookDeps = { ...f.deps, checkout: { ...f.deps.checkout, subscriptions: {
+    environment: "production", refresh: id => { ids.push(id); return Promise.resolve(); },
+    retryCancellations: () => { retries++; return Promise.resolve(false); },
+    syncCheckout: () => { throw Error("new checkout"); }, portal: () => { throw Error("new portal"); },
+  } } };
+  const renewal = event("invoice.paid", { data: { object: { object: "invoice", id: "in_Member", livemode: true,
+    parent: { type: "subscription_details", subscription_details: { subscription: "sub_Bound" } } } } });
+  const old = event("customer.subscription.deleted", { data: { object: { object: "subscription", livemode: true, id: "sub_Bound", status: "canceled" } } });
+  assertEquals((await handleProductionStripeWebhook(await request(renewal,{ secret: "whsec_Bad" }), deps)).status,400);
+  for (const value of [renewal, old, old, renewal]) assertEquals((await handleProductionStripeWebhook(await request(value), deps)).status,200);
+  assertEquals(ids, Array(4).fill("sub_Bound"));
+  assertEquals(retries, 4);
+  assertEquals([f.state.reads, f.state.imports, f.state.commits], [0,0,0]);
+});

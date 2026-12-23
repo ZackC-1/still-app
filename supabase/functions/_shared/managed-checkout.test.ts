@@ -9,7 +9,7 @@ const CONFIG: ManagedCheckoutConfig = {
   successUrl: "https://stillapp.fit/checkout/success", cancelUrl: "https://stillapp.fit/checkout/cancel",
 };
 type Payload = Record<string, unknown>;
-function fixture(options: { paid?: boolean; refund?: boolean; patch?: (kind: string, value: Payload) => Payload } = {}) {
+function fixture(options: { recurringPrices?: ManagedCheckoutConfig["recurringPrices"]; paid?: boolean; refund?: boolean; patch?: (kind: string, value: Payload) => Payload } = {}) {
   const calls: { url: string; init: RequestInit }[] = [];
   const started = Date.now();
   const session = { object: "checkout.session", id: ID, livemode: true, mode: "payment", managed_payments: { enabled: true },
@@ -32,7 +32,7 @@ function fixture(options: { paid?: boolean; refund?: boolean; patch?: (kind: str
       target.includes("revenuecat.com") ? {} : apply("session", session);
     return Promise.resolve(new Response(JSON.stringify(payload)));
   }) as typeof fetch;
-  return { client: new ManagedCheckout(CONFIG, fetcher), calls, started };
+  return { client: new ManagedCheckout({ ...CONFIG, recurringPrices: options.recurringPrices }, fetcher), calls, started };
 }
 
 Deno.test("production creates the fixed managed offer and keeps a separate idempotency namespace", async () => {
@@ -421,4 +421,26 @@ Deno.test("discovery declares a claim absent only from a complete list without i
   // The wrong account is never listed, so never absent.
   const wrong = new ManagedCheckout({ ...CONFIG, stripeAccountId: "acct_Other" }, (() => Promise.resolve(new Response(JSON.stringify({ object: "account", id: "acct_Fixture" })))) as typeof fetch);
   assertEquals(await wrong.recoverUnknownCheckout(OP, hourAgo), { status: "unknown" });
+});
+
+Deno.test("a yearly subscription selects the configured recurring price and never resumes as lifetime", async () => {
+  const recurringPrices = {
+    monthly: { priceId: "price_Month", amountMinor: 123, currency: "usd" as const },
+    yearly: { priceId: "price_Year", amountMinor: 999, currency: "usd" as const },
+  };
+  const f = fixture({ recurringPrices, patch(kind, value) {
+    if (kind === "session") return { ...value, mode: "subscription" };
+    if (kind === "price") return { ...value, id: "price_Year", type: "recurring", recurring: { interval: "year", interval_count: 1 } };
+    return value;
+  } });
+  assertEquals((await f.client.createCheckout({ ...OP, term: "yearly" }, Date.now())).status,"created");
+  const body = f.calls.find(c => c.init.method === "POST")!.init.body as URLSearchParams;
+  assertEquals(body.get("mode"), "subscription");
+  assertEquals(body.get("subscription_data[metadata][operation_id]"), OP.operationId);
+  assertEquals(body.get("line_items[0][price]"), "price_Year");
+  assertEquals((await f.client.recoverCheckout(OP, ID)).status, "unknown");
+  assertEquals((await f.client.recoverCheckout({ ...OP, term: "yearly" }, ID)).status, "created");
+  assertEquals((await f.client.recoverCheckout({ ...OP, term: "monthly" }, ID)).status, "unknown");
+  assertThrows(() => new ManagedCheckout({ ...CONFIG, recurringPrices: { ...recurringPrices, yearly: recurringPrices.monthly } }));
+  assertEquals((await fixture().client.createCheckout({ ...OP, term: "yearly" }, Date.now())).status, "unavailable");
 });

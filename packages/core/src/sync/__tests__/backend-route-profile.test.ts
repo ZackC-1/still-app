@@ -6,18 +6,19 @@ describe("compiled backend route profile", () => {
     expect(readBackendRouteProfile(undefined)).toBe("production");
     expect(readBackendRouteProfile("production")).toBe("production");
     expect(backendRoutes("production")).toEqual({
-      policy: "product-policy", settings: "sync-settings", reconcile: "reconcile-entitlement",
+      policy: "product-policy", settings: "sync-settings", reconcile: "reconcile-entitlement", startTrial: "start-trial",
+      manageWebSubscription: "manage-web-subscription",
       verifyApple: "verify-apple-access", linkApple: "link-apple-access",
       createCheckout: "create-web-checkout", completeCheckout: "complete-web-checkout",
     });
   });
-  it("resolves the complete immutable seven-route QA namespace", () => {
+  it("resolves the complete immutable nine-route QA namespace", () => {
     const profile = readBackendRouteProfile("shared-hosted-sandbox");
     expect(profile).toBe("shared-hosted-sandbox");
     const routes = backendRoutes(profile!);
     expect(Object.values(routes)).toEqual([
-      "qa-sandbox-product-policy", "qa-sandbox-sync-settings", "qa-sandbox-reconcile-entitlement",
-      "qa-sandbox-verify-apple-access", "qa-sandbox-link-apple-access",
+      "qa-sandbox-product-policy", "qa-sandbox-sync-settings", "qa-sandbox-reconcile-entitlement", "qa-sandbox-start-trial",
+      "qa-sandbox-manage-web-subscription", "qa-sandbox-verify-apple-access", "qa-sandbox-link-apple-access",
       "qa-sandbox-create-web-checkout", "qa-sandbox-complete-web-checkout",
     ]);
     expect(Object.isFrozen(routes)).toBe(true);

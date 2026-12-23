@@ -1,3 +1,4 @@
+import type { WebSubscriptionRefresher } from "../_shared/web-subscriptions.ts";
 import { accountRightsSnapshot, proofDeadline, signedAccountRights } from "../_shared/account-rights.ts";
 import { type AccountFence, type AuthDeps, tokenOnlyFence, withAuthenticatedUser } from "../_shared/auth.ts";
 import { enforceRateLimit, type RateLimiter, type RateLimitPolicy } from "../_shared/rate-limit.ts";
@@ -87,6 +88,7 @@ export interface ScopedReconcileAccess {
   readonly rights: AccessRightStore;
   readonly provider: RevenueCatAccessClient;
   readonly apple?: AppleAccountAccessRefresher;
+  readonly web?: WebSubscriptionRefresher;
   readonly trialEnabled?: boolean;
   readonly appleBackupTrialEnabled?: boolean;
 }
@@ -115,9 +117,16 @@ export async function reconcileScopedAccess(userId: string, access: ScopedReconc
   try {
     // Sources settle independently. A thrown lookup must not return before a
     // different linked transaction has persisted its cryptographically verified refund.
-    const [provider, apple] = await Promise.all([
+    const refreshWeb = async () => {
+      if (schema !== 2 || checkoutTerm || !access.web) return true;
+      if (access.web.environment !== access.signer.environment || !await fence.grantReusing()) return false;
+      await access.web.refreshForHolder(userId);
+      return true;
+    };
+    const [provider, apple, webReady] = await Promise.all([
       access.provider.getRights(userId, access.signer.environment).catch(() => ({ status: "unavailable" as const })),
       access.apple ? access.apple.refresh(userId, access.signer.environment).catch(() => ({ ready: false, rights: [] })) : Promise.resolve(true),
+      refreshWeb().catch(() => false),
     ]);
     // An RC refresh cannot renew Apple rows. Only the canonical Apple API can advance that clock.
     const appleReady = typeof apple === "boolean" ? apple : apple.ready;
@@ -140,7 +149,7 @@ export async function reconcileScopedAccess(userId: string, access: ScopedReconc
       const snapshot = accountRightsSnapshot(await read(userId, environment), userId, environment);
       const { proofs, offer } = await signedAccountRights(snapshot, access.signer, access.trialEnabled === true, checkoutTerm, access.appleBackupTrialEnabled === true);
       // A provider outage cannot establish absence. An expired offline window cannot renew itself.
-      if (!proofs.length && (snapshot.rights.some(r => !checkoutTerm || r.term === checkoutTerm) || result.rights.length || !appleReady ||
+      if (!proofs.length && (snapshot.rights.some(r => !checkoutTerm || r.term === checkoutTerm) || result.rights.length || !appleReady || !webReady ||
           provider.status !== "verified" || provider.complete === false)) return unavailable();
       if (!await authorized() || !await access.rights.confirm(userId, environment, token)) return unavailable();
       // The schema-1 observation fence only covers lifetime rows. Re-read dated rows after signing

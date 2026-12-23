@@ -22,7 +22,7 @@ class GoTrueReviewAdmin implements ReviewAdmin {
    * that re-resolves the freshly-created row. */
   private cachedUserId: string | null = null;
 
-  constructor(url: string, serviceRoleKey: string) {
+  constructor(private readonly url: string, private readonly serviceRoleKey: string) {
     this.client = createClient(url, serviceRoleKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
@@ -80,15 +80,29 @@ class GoTrueReviewAdmin implements ReviewAdmin {
   }
 
   async verifyMagicLinkTokenHash(tokenHash: string): Promise<ReviewSession> {
-    const { data, error } = await this.client.auth.verifyOtp({ type: "email", token_hash: tokenHash });
+    // A successful verify changes the client's bearer. Isolate it from concurrent admin
+    // calls and from the separate service-role RPC that rechecks the review account.
+    const sessionClient = createClient(this.url, this.serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data, error } = await sessionClient.auth.verifyOtp({ type: "email", token_hash: tokenHash });
     if (error) throw error;
     const userId = data.user?.id ?? data.session?.user.id;
-    if (!data.session || !userId) throw new Error("verifyOtp returned no session");
+    if (!data.session || !userId || data.session.user.id !== userId) throw new Error("verifyOtp returned no session");
     return {
       access_token: data.session.access_token,
       refresh_token: data.session.refresh_token,
       user_id: userId,
     };
+  }
+
+  async resetReviewTrial(holder: string, reviewEmail: string): Promise<void> {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(reviewEmail));
+    const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+    const { data, error } = await this.client.rpc("reset_review_account_trial", {
+      p_holder: holder, p_review_email_sha256: digest,
+    });
+    if (error || data !== true) throw new Error("Review reset unavailable");
   }
 }
 

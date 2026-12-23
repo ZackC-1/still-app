@@ -19,6 +19,8 @@
 // Import contract: https://www.revenuecat.com/docs/web/integrations/stripe/track-external-purchases
 // Session managed_payments.enabled: official stripe-java Session at
 // ce9777b6af496ae8b7251c04597bd89209fbb140. Version: https://docs.stripe.com/changelog/endive
+import { StripeSubscriptions, subscriptionId, customerId, type WebBinding } from "./stripe-subscriptions.ts";
+
 export const STRIPE_API_VERSION = "2026-09-30.endive";
 const STRIPE = "https://api.stripe.com/v1/checkout/sessions";
 const RECEIPTS = "https://api.revenuecat.com/v1/receipts";
@@ -54,7 +56,10 @@ export interface CheckoutPrice {
   readonly amountMinor: number;
   readonly currency: "usd";
 }
+export type CheckoutTerm = "lifetime" | "monthly" | "yearly";
+export type RecurringTerm = Exclude<CheckoutTerm, "lifetime">;
 export interface ManagedCheckoutConfig {
+  readonly recurringPrices?: Readonly<Record<RecurringTerm, CheckoutPrice>>;
   readonly environment: CheckoutEnvironment;
   readonly stripeSecretKey: string;
   /** The active Price: every NEW checkout uses it. */
@@ -72,6 +77,7 @@ export interface ManagedCheckoutConfig {
   readonly cancelUrl: string;
 }
 export interface CheckoutOperation {
+  readonly term?: CheckoutTerm;
   readonly operationId: string;
   readonly holderId: string;
   /** The Price recorded on the operation when its Session was created. Null for an operation created
@@ -94,7 +100,7 @@ export type CheckoutRecovery = CheckoutCreated | CheckoutRecovered | CheckoutUnk
 type SessionRecovery = CheckoutCreated | CheckoutRecovered | CheckoutUnknown;
 // "foreign": canonically readable and provably not a Still purchase. The live account is shared with
 // another product, so its Charges reach this endpoint too and must be acknowledged, never retried.
-export type ChargeRefund = { readonly status: "unknown" } | { readonly status: "foreign" } | {
+export type ChargeRefund = { readonly status: "subscription"; readonly subscriptionId: string } | { readonly status: "unknown" } | { readonly status: "foreign" } | {
   readonly status: "full_refund" | "partial_refund" | "not_refunded";
   readonly operationId: string; readonly holderId: string; readonly sessionId: string;
   readonly paymentIntentId: string; readonly createdAtMs: number;
@@ -120,14 +126,15 @@ function returnUrl(value: string): boolean {
 }
 function binding(operation: CheckoutOperation): boolean {
   const price = operation.price;
-  return UUID.test(operation.operationId) && UUID.test(operation.holderId) && (price === undefined || price === null ||
+  return (operation.term === undefined || operation.term === "lifetime" || operation.term === "monthly" || operation.term === "yearly") &&
+    UUID.test(operation.operationId) && UUID.test(operation.holderId) && (price === undefined || price === null ||
     (typeof price.priceId === "string" && /^price_[A-Za-z0-9]{1,200}$/.test(price.priceId) && price.currency === "usd" &&
       Number.isSafeInteger(price.amountMinor) && price.amountMinor > 0 && price.amountMinor <= MAX_PRICE_AMOUNT_MINOR));
 }
 // Copy before awaiting: the caller cannot mutate an identity or Price binding mid-request.
 function freeze(operation: CheckoutOperation): CheckoutOperation {
   const price = operation.price ? Object.freeze({ priceId: operation.price.priceId, amountMinor: operation.price.amountMinor, currency: operation.price.currency }) : null;
-  return Object.freeze({ operationId: operation.operationId, holderId: operation.holderId, price });
+  return Object.freeze({ term: operation.term, operationId: operation.operationId, holderId: operation.holderId, price });
 }
 function freshCreationClaim(timestamp: number): boolean {
   const age = Date.now() - timestamp;
@@ -143,7 +150,7 @@ function boundSession(value: unknown, operation: CheckoutOperation, mode: Checko
   const row = object(value);
   const metadata = object(row?.metadata);
   if (!row || typeof row.id !== "string" || !mode.sessionId.test(row.id) || (id !== undefined && row.id !== id) ||
-    row.object !== "checkout.session" || row.livemode !== mode.live || row.mode !== "payment" ||
+    row.object !== "checkout.session" || row.livemode !== mode.live || row.mode !== (operation.term && operation.term !== "lifetime" ? "subscription" : "payment") ||
     object(row.managed_payments)?.enabled !== true || row.client_reference_id !== operation.holderId ||
     metadata?.operation_id !== operation.operationId || row.currency !== "usd" ||
     !positiveAmount(row.amount_subtotal) || !positiveAmount(row.amount_total)) return null;
@@ -166,7 +173,13 @@ const accepted = (config: Readonly<ManagedCheckoutConfig>, priceId: unknown) =>
 /** Exactly one line of Still's product at a Price this server accepts. With a recorded Price the line
  * must carry exactly that Price and amount; without one (an operation from before prices were recorded)
  * the active or a retired Price at its own unit amount. The subtotal always equals that unit amount. */
-function lineItems(value: unknown, config: Readonly<ManagedCheckoutConfig>, row: JsonObject, expected: CheckoutPrice | null | undefined): JsonObject | null {
+function priceType(price: JsonObject, term: CheckoutTerm): boolean {
+  if (term === "lifetime") return price.type === "one_time" && price.recurring === null;
+  const recurring = object(price.recurring);
+  return price.type === "recurring" && recurring?.interval_count === 1 &&
+    recurring.interval === (term === "yearly" ? "year" : "month");
+}
+function lineItems(value: unknown, config: Readonly<ManagedCheckoutConfig>, row: JsonObject, expected: CheckoutPrice | null | undefined, term: CheckoutTerm = "lifetime"): JsonObject | null {
   const list = object(value);
   if (list?.object !== "list" || list.has_more !== false || !Array.isArray(list.data) || list.data.length !== 1) return null;
   const line = object(list.data[0]);
@@ -174,8 +187,10 @@ function lineItems(value: unknown, config: Readonly<ManagedCheckoutConfig>, row:
   const product = object(price?.product);
   const valid = line?.object === "item" && line.quantity === 1 && line.currency === "usd" &&
     line.amount_subtotal === row.amount_subtotal && line.amount_total === row.amount_total &&
-    price?.object === "price" && accepted(config, price.id) && price.currency === "usd" && price.livemode === MODES[config.environment].live &&
-    price.type === "one_time" && price.recurring === null && positiveAmount(price.unit_amount) && price.unit_amount === row.amount_subtotal &&
+    price?.object === "price" && (term === "lifetime" ? accepted(config, price.id) :
+      !!config.recurringPrices && config.recurringPrices[term].priceId === price.id &&
+      config.recurringPrices[term].amountMinor === price.unit_amount) && price.currency === "usd" && price.livemode === MODES[config.environment].live &&
+    priceType(price, term) && positiveAmount(price.unit_amount) && price.unit_amount === row.amount_subtotal &&
     (!expected || (price.id === expected.priceId && price.unit_amount === expected.amountMinor && expected.currency === "usd")) &&
     product?.object === "product" && product.id === config.productId && product.livemode === MODES[config.environment].live;
   return valid ? price : null;
@@ -199,10 +214,11 @@ function ownership(value: unknown, config: Readonly<ManagedCheckoutConfig>): Ses
 
 export class ManagedCheckout {
   private readonly config: Readonly<ManagedCheckoutConfig>;
+  readonly subscriptions: StripeSubscriptions;
   private readonly timeoutMs: number;
   private readonly mode: CheckoutMode;
   private accountConfirmedUntil = Number.NEGATIVE_INFINITY;
-  private priceConfirmedUntil = Number.NEGATIVE_INFINITY;
+  private readonly priceConfirmedUntil = new Map<CheckoutTerm, number>();
 
   constructor(config: ManagedCheckoutConfig, private readonly fetcher: typeof fetch = fetch, timeoutMs = 8000,
     private readonly clock: () => number = () => performance.now()) {
@@ -219,9 +235,20 @@ export class ManagedCheckout {
       /^(?:appl_|goog_|amzn_|sk_|rk_|pk_)/.test(config.revenueCatStripePublicKey) ||
       !returnUrl(config.successUrl) || !returnUrl(config.cancelUrl) ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 8000) throw new Error(config.environment === "sandbox" ? "qa_checkout_unconfigured" : "checkout_unconfigured");
-    this.config = Object.freeze({ ...config, retiredPriceIds: Object.freeze([...config.retiredPriceIds]) });
+    const prices = config.recurringPrices;
+    if (prices && ([prices.monthly, prices.yearly].some(price => !price || typeof price.priceId !== "string" ||
+      !/^price_[A-Za-z0-9]{1,200}$/.test(price.priceId) || accepted(config, price.priceId) || price.currency !== "usd" ||
+      !positiveAmount(price.amountMinor) || price.amountMinor > MAX_PRICE_AMOUNT_MINOR) ||
+      prices.monthly.priceId === prices.yearly.priceId)) throw new Error("Invalid subscription price");
+    this.config = Object.freeze({ ...config, ...(prices ? { recurringPrices: Object.freeze({
+      monthly: Object.freeze({ ...prices.monthly }), yearly: Object.freeze({ ...prices.yearly }),
+    }) } : {}), retiredPriceIds: Object.freeze([...config.retiredPriceIds]) });
     this.timeoutMs = timeoutMs;
     this.mode = MODES[this.config.environment];
+    this.subscriptions = new StripeSubscriptions(this.config, async (path, method, body) => {
+      if (!await this.accountMatches()) return null;
+      return this.request("https://api.stripe.com/v1/" + path, { headers: this.stripeHeaders(), method, body });
+    });
   }
 
   private async request(url: string, init: RequestInit, acknowledge = false, deadline?: number): Promise<unknown> {
@@ -277,6 +304,11 @@ export class ManagedCheckout {
     return Object.freeze({ priceId: this.config.priceId, amountMinor: this.config.priceAmountMinor, currency: "usd" });
   }
 
+  get environment(): CheckoutEnvironment { return this.config.environment; }
+  priceForTerm(term: CheckoutTerm): CheckoutPrice | undefined {
+    return term === "lifetime" ? this.activePrice : this.config.recurringPrices?.[term];
+  }
+
   private stripeHeaders(): Record<string, string> {
     return { Authorization: `Bearer ${this.config.stripeSecretKey}`, "Stripe-Version": STRIPE_API_VERSION };
   }
@@ -300,7 +332,7 @@ export class ManagedCheckout {
     if (!bound) return none;
     const row = session(bound, operation, this.mode, id);
     const list = items !== undefined ? items : await this.lineItems(id, deadline);
-    const price = row && lineItems(list, this.config, row, operation.price);
+    const price = row && lineItems(list, this.config, row, operation.price, operation.term);
     if (row && price) return { read: { row, price }, mismatched: null };
     // A wrong recorded amount is visible on the Session itself; a wrong line only on a readable list.
     return { read: null, mismatched: !row || readableLines(list) ? bound : null };
@@ -339,15 +371,17 @@ export class ManagedCheckout {
    * and the browser label is checked against the same configured amount. A match is reused for ten
    * minutes like the account check (a Stripe Price's amount never changes); a failure never is.
    */
-  async verifyActivePrice(deadline?: number): Promise<boolean> {
-    if (this.clock() < this.priceConfirmedUntil) return true;
-    const price = object(await this.request(`https://api.stripe.com/v1/prices/${this.config.priceId}`, { headers: this.stripeHeaders() }, false, deadline));
+  async verifyActivePrice(deadline?: number, term: CheckoutTerm = "lifetime"): Promise<boolean> {
+    const expected = this.priceForTerm(term);
+    if (!expected) return false;
+    if (this.clock() < (this.priceConfirmedUntil.get(term) ?? -Infinity)) return true;
+    const price = object(await this.request(`https://api.stripe.com/v1/prices/${expected.priceId}`, { headers: this.stripeHeaders() }, false, deadline));
     const product = typeof price?.product === "string" ? price.product : object(price?.product)?.id;
-    const failed = !price || price.object !== "price" || price.id !== this.config.priceId ? "unreadable" :
+    const failed = !price || price.object !== "price" || price.id !== expected.priceId ? "unreadable" :
       price.active !== true ? "inactive" : price.livemode !== this.mode.live ? "livemode" :
-      price.type !== "one_time" || price.recurring !== null ? "not_one_time" : price.currency !== "usd" ? "currency" :
-      product !== this.config.productId ? "product" : price.unit_amount !== this.config.priceAmountMinor ? "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR" : null;
-    if (failed === null) { this.priceConfirmedUntil = this.clock() + ACCOUNT_CHECK_REUSE_MS; return true; }
+      !priceType(price, term) ? (term === "lifetime" ? "not_one_time" : "interval") : price.currency !== "usd" ? "currency" :
+      product !== this.config.productId ? "product" : price.unit_amount !== expected.amountMinor ? "amount_differs_from_STRIPE_PRICE_AMOUNT_MINOR" : null;
+    if (failed === null) { this.priceConfirmedUntil.set(term, this.clock() + ACCOUNT_CHECK_REUSE_MS); return true; }
     // A fixed reason only: no Price ID, amount, status or provider body. "unreadable" covers a missing
     // Price (404), a refused key and a Stripe outage alike: the reply is not read for a reason.
     if (failed === "unreadable") console.error("checkout refused: the active Stripe Price could not be read", { reason: failed });
@@ -448,7 +482,14 @@ export class ManagedCheckout {
     const query = new URLSearchParams({ payment_intent: charge.payment_intent, limit: "2" });
     const list = object(await this.request(`${STRIPE}?${query}`, { headers: this.stripeHeaders() }, false, deadline));
     if (list?.object !== "list" || list.url !== "/v1/checkout/sessions" || list.has_more !== false || !Array.isArray(list.data)) return unknown;
-    if (list.data.length === 0) return foreign;
+    if (list.data.length === 0) {
+      // A renewal invoice has a PaymentIntent but no payment-mode Checkout Session.
+      if (!this.config.recurringPrices) return foreign;
+      try {
+        const sub = await this.subscriptions.subscriptionForPayment(charge.payment_intent);
+        return sub ? { status: "subscription", subscriptionId: sub } : foreign;
+      } catch { return unknown; }
+    }
     if (list.data.length !== 1) return unknown;
     const hint = object(list.data[0]);
     if (typeof hint?.id !== "string" || !this.mode.sessionId.test(hint.id) || hint.object !== "checkout.session" || hint.livemode !== this.mode.live ||
@@ -479,7 +520,8 @@ export class ManagedCheckout {
     if (!binding(operation)) return { status: "unavailable" };
     // A new Session always uses the active Price. The claim recorded that Price on the operation; a
     // different recorded Price (impossible unless the caller is wrong) is refused before any POST.
-    const price = this.activePrice;
+    const price = this.priceForTerm(operation.term ?? "lifetime");
+    if (!price) return { status: "unavailable" };
     if (operation.price && (operation.price.priceId !== price.priceId || operation.price.amountMinor !== price.amountMinor)) return { status: "unavailable" };
     if (!freshCreationClaim(creationStartedAtMs)) return { status: "unknown" };
     // Copy before awaiting: the caller cannot mutate an identity binding mid-request.
@@ -487,7 +529,7 @@ export class ManagedCheckout {
     if (!await this.accountMatches()) return { status: "unavailable" };
     if (!freshCreationClaim(creationStartedAtMs)) return { status: "unknown" };
     const body = new URLSearchParams({
-      mode: "payment", "line_items[0][price]": price.priceId, "line_items[0][quantity]": "1",
+      mode: frozen.term && frozen.term !== "lifetime" ? "subscription" : "payment", "line_items[0][price]": price.priceId, "line_items[0][quantity]": "1",
       "managed_payments[enabled]": "true", client_reference_id: frozen.holderId,
       "metadata[operation_id]": frozen.operationId,
       success_url: this.config.successUrl, cancel_url: this.config.cancelUrl,
@@ -495,6 +537,7 @@ export class ManagedCheckout {
     // The create reply carries the Session's line items with their Price and product, so the new
     // Session is verified from this one reply instead of two read-backs (#612). Recovery of an
     // existing Session still reads it back (readSession).
+    if (frozen.term && frozen.term !== "lifetime") body.set("subscription_data[metadata][operation_id]", frozen.operationId);
     body.append("expand[]", "line_items");
     body.append("expand[]", "line_items.data.price.product");
     const reply = boundSession(await this.request(STRIPE, { method: "POST", headers: {
@@ -508,7 +551,7 @@ export class ManagedCheckout {
     // Same strict line-item check as a read-back: exactly Still's one product at the active Price and
     // its configured amount. Only a reply that omits the expanded list falls back to one line-item read.
     const items = object(reply.line_items) ? reply.line_items : await this.lineItems(reply.id as string);
-    if (created && lineItems(items, this.config, created, price)) return this.recovery(created);
+    if (created && lineItems(items, this.config, created, price, frozen.term)) return this.recovery(created);
     // A Session at another amount than configured (the pre-claim Price check normally prevents this) is
     // never handed to the customer: it is expired and the operation closes unpaid. Otherwise retain the
     // verified provider ID after a lost POST acknowledgement; recovery never authorizes access,
@@ -517,10 +560,29 @@ export class ManagedCheckout {
     return { status: "unknown", sessionId: reply.id as string };
   }
 
+  async paidSubscription(operation: CheckoutOperation, sessionId: string): Promise<WebBinding> {
+    if (!binding(operation) || !this.mode.sessionId.test(sessionId) || !operation.term || operation.term === "lifetime") {
+      throw new Error("Invalid subscription checkout");
+    }
+    const frozen = freeze(operation), term = operation.term;
+    const row = (await this.readSession(frozen, sessionId, false, performance.now() + this.timeoutMs))?.row;
+    if (!row || row.status !== "complete" || row.payment_status !== "paid") throw new Error("Subscription payment unavailable");
+    return { operation_id: frozen.operationId, stripe_session_id: sessionId, term,
+      subscription_id: subscriptionId(row.subscription), customer_id: customerId(row.customer) };
+  }
+
+  async trackSubscription(holder: string, subscription: string): Promise<boolean> {
+    if (!UUID.test(holder)) return false;
+    return await this.request(RECEIPTS, { method: "POST", headers: {
+      "Content-Type": "application/json", "X-Platform": "stripe",
+      Authorization: `Bearer ${this.config.revenueCatStripePublicKey}`,
+    }, body: JSON.stringify({ fetch_token: subscriptionId(subscription), app_user_id: holder }) }, true) === true;
+  }
+
   // A successful import is only a tracking acknowledgement. The caller must independently
   // reconcile RevenueCat's canonical purchase in this environment before issuing any access proof.
   async trackCompletedPurchase(operation: CheckoutOperation, sessionId: string): Promise<{ readonly status: "tracked" } | Unavailable> {
-    if (!binding(operation) || !this.mode.sessionId.test(sessionId)) return { status: "unavailable" };
+    if (!binding(operation) || (operation.term && operation.term !== "lifetime") || !this.mode.sessionId.test(sessionId)) return { status: "unavailable" };
     const frozen = freeze(operation);
     const deadline = performance.now() + this.timeoutMs;
     const row = (await this.readSession(frozen, sessionId, false, deadline))?.row;

@@ -56,6 +56,14 @@ export function accountRightsSnapshot(value: unknown, holder: string, environmen
   return { holder, environment, issuer_time: value.issuer_time, trial: value.trial, rights };
 }
 
+/** Only a committed, non-review production grant can produce an opt-in trial event. */
+export function trialGrant(value: unknown, holder: string, environment: AccessEnvironment) {
+  if (!object(value)) throw new Error("Invalid trial grant");
+  const { counted, ...facts } = value;
+  if (typeof counted !== "boolean" || (counted && environment !== "production")) throw new Error("Invalid trial count");
+  return { snapshot: accountRightsSnapshot(facts, holder, environment), counted };
+}
+
 /** Renewal can cross the period boundary offline. Retry and cancelled renewals cannot. */
 export function proofDeadline(right: ServerAccountRight): number {
   const window = right.verified_at + PAID_ACCESS_WINDOW_MS;

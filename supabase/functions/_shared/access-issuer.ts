@@ -4,6 +4,7 @@ import {
   type AccessClaims, type AccessClaimsV2, type AccessEnvironment,
 } from "@still/shared-types";
 
+import { type AppleSubscriptionId, isAppleSubscription } from "./apple-products.ts";
 import { type AccountRightsSnapshot, proofDeadline, type ServerAccountRight, validServerRight } from "./account-rights.ts";
 
 export interface ProviderRight {
@@ -46,7 +47,7 @@ export interface AccessRightStore {
   commit(holder: string, environment: AccessEnvironment, token: string, rights: readonly ProviderRight[]): Promise<CommittedAccess>;
   confirm(holder: string, environment: AccessEnvironment, token: string): Promise<boolean>;
   readAccountRights?(holder: string, environment: AccessEnvironment): Promise<AccountRightsSnapshot>;
-  startAccountTrial?(holder: string, environment: AccessEnvironment): Promise<AccountRightsSnapshot>;
+  startAccountTrial?(holder: string, environment: AccessEnvironment, verifiedAppleKey?: string): Promise<{ snapshot: AccountRightsSnapshot; counted: boolean }>;
   /** Optional for older deployments; absence yields plain unavailable, never inferred removal. */
   removals?(holder: string, environment: AccessEnvironment, token: string): Promise<AccountAccessRemovals | null>;
 }
@@ -59,7 +60,7 @@ export interface AccessSigner {
 
 export type AppleRightBinding = {
   readonly environment: AccessEnvironment; readonly appBundleId: string;
-  readonly productId: "still_pro_v3"; readonly originalTransactionId: string; readonly right: string;
+  readonly productId: "still_pro_v3" | AppleSubscriptionId; readonly originalTransactionId: string; readonly right: string;
   readonly ownershipRevision: number; readonly verifiedAt: number; readonly expiresAt: number;
 } & ({ readonly schema: 1 } | { readonly schema: 2; readonly transactionEnvironment: "sandbox" });
 export function canonicalAppleRightBinding(binding: AppleRightBinding): string {
@@ -117,16 +118,18 @@ export async function createAccessSigner(config: {
         return await envelope({ schema: 2, issuer: "still-access", environment, audience: "still-app",
           kind, term: right.term, provenance: right.term === "trial" ? "server_trial" : "provider_verified",
           right: right.right, holder: right.holder, product: "still-pro-v3", benefits: STILL_PRO_V3_BENEFITS,
-          ownership_revision: right.revision, verified_at: right.verified_at, expires_at: proofDeadline(right) });
+          ownership_revision: right.revision, verified_at: right.verified_at, expires_at: local && right.term === "subscription"
+            ? Math.min(proofDeadline(right), right.expires_at) : proofDeadline(right) });
       },
       async signAppleBinding(binding) {
         if ((binding.schema !== 1 && binding.schema !== 2) ||
           (binding.schema === 2 && (environment !== "production" || binding.transactionEnvironment !== "sandbox")) ||
           binding.environment !== environment || !UUID.test(binding.right) ||
           !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(binding.appBundleId) || binding.appBundleId.length > 160 ||
-          binding.productId !== "still_pro_v3" || !/^[1-9][0-9]{0,39}$/.test(binding.originalTransactionId) ||
+          (binding.productId !== "still_pro_v3" && !isAppleSubscription(binding.productId)) || !/^[1-9][0-9]{0,39}$/.test(binding.originalTransactionId) ||
           !safe(binding.ownershipRevision) || !safe(binding.verifiedAt) || !safe(binding.expiresAt) ||
-          binding.expiresAt !== binding.verifiedAt + PAID_ACCESS_WINDOW_MS) throw new Error("Invalid Apple binding");
+          binding.expiresAt <= binding.verifiedAt || binding.expiresAt > binding.verifiedAt + PAID_ACCESS_WINDOW_MS ||
+          (binding.productId === "still_pro_v3" && binding.expiresAt !== binding.verifiedAt + PAID_ACCESS_WINDOW_MS)) throw new Error("Invalid Apple binding");
         const payload = canonicalAppleRightBinding(binding);
         const bytes = new TextEncoder().encode(`still-apple-right-binding-v${binding.schema}\n` + payload);
         const signature = await crypto.subtle.sign("Ed25519", privateKey, bytes);

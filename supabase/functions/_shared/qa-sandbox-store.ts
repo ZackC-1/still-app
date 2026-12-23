@@ -1,4 +1,6 @@
-import { accountRightsSnapshot } from "./account-rights.ts";
+import { applePeriod } from "./apple-access-store.ts";
+import { isAppleSubscription } from "./apple-products.ts";
+import { accountRightsSnapshot, trialGrant } from "./account-rights.ts";
 import type postgres from "postgres";
 import type { AccessEnvironment } from "@still/shared-types";
 import {
@@ -21,7 +23,7 @@ function scope(environment: AccessEnvironment, ...ids: string[]): void {
   if (environment !== "sandbox" || ids.some(id => !uuid(id))) throw new Error("Invalid QA sandbox scope");
 }
 function transaction(tx: VerifiedAppleTransaction): void {
-  if (tx.environment !== "sandbox" || !key(tx.key) || tx.productId !== "still_pro_v3" ||
+  if (tx.environment !== "sandbox" || !key(tx.key) || (tx.productId !== "still_pro_v3" && !isAppleSubscription(tx.productId)) ||
       typeof tx.bundleId !== "string" || tx.bundleId.length > 160 || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(tx.bundleId) ||
       typeof tx.originalTransactionId !== "string" || !/^[1-9][0-9]{0,39}$/.test(tx.originalTransactionId) ||
       typeof tx.transactionId !== "string" || !/^[1-9][0-9]{0,39}$/.test(tx.transactionId) ||
@@ -67,7 +69,12 @@ export class QaSandboxAppleAccessStore implements AppleAccountAccessStore {
       if (tx.localOnly || !safe(positiveLink.expectedRevision) || positiveLink.expectedRevision >= Number.MAX_SAFE_INTEGER ||
           positiveLink.sourceHolder === positiveLink.holder) throw new Error("Invalid QA Apple link");
     }
-    const rows = positiveLink
+    const rows = isAppleSubscription(tx.productId)
+      ? await admitted(this.sql<{ result: unknown }[]>`select public.qa_sandbox_commit_apple_subscription(
+        ${tx.key}, ${token}::uuid, ${tx.active}, ${positiveLink?.holder ?? null}::uuid,
+        ${positiveLink?.operation ?? null}::uuid, ${positiveLink?.expectedRevision ?? null}::bigint,
+        ${positiveLink?.sourceHolder ?? null}::uuid, ${this.sql.json(applePeriod(tx))}::jsonb) as result`)
+      : positiveLink
       ? await admitted(this.sql<{ result: unknown }[]>`select public.qa_sandbox_commit_apple_link(
         ${tx.key}, ${token}::uuid, ${tx.active}, ${positiveLink.holder}::uuid,
         ${positiveLink.operation}::uuid, ${positiveLink.expectedRevision}::bigint,
@@ -119,11 +126,14 @@ export class QaSandboxAccessRightStore implements AccessRightStore {
     if (rows.length !== 1) throw new Error("Account rights unavailable");
     return accountRightsSnapshot(rows[0]?.result, holder, environment);
   }
-  async startAccountTrial(holder: string, environment: AccessEnvironment) {
+  async startAccountTrial(holder: string, environment: AccessEnvironment, verifiedAppleKey?: string) {
     scope(environment, holder);
-    const rows = await this.sql<{ result: unknown }[]>`select public.qa_sandbox_start_account_trial(${holder}::uuid) as result`;
+    if (verifiedAppleKey !== undefined && !/^[a-f0-9]{64}$/.test(verifiedAppleKey)) throw new Error("Invalid trial evidence");
+    const rows = verifiedAppleKey === undefined
+      ? await this.sql<{ result: unknown }[]>`select public.qa_sandbox_start_account_trial(${holder}::uuid) as result`
+      : await this.sql<{ result: unknown }[]>`select public.qa_sandbox_start_apple_backup_trial(${holder}::uuid, ${verifiedAppleKey}) as result`;
     if (rows.length !== 1) throw new Error("Account rights unavailable");
-    return accountRightsSnapshot(rows[0]?.result, holder, environment);
+    return trialGrant(rows[0]?.result, holder, environment);
   }
   async begin(holder: string, environment: AccessEnvironment): Promise<string> {
     scope(environment, holder);

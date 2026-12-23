@@ -1,3 +1,4 @@
+import { retryPendingSubscriptionCancellations } from "./web-subscriptions.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { jsonResponse } from "./store.ts";
 import { refusingFence } from "./auth.ts";
@@ -98,6 +99,12 @@ async function deletedAccountRefund(canonical: Extract<ChargeRefund, { operation
 }
 async function refund(event: { readonly id: string; readonly type: string }, chargeId: string, deps: ManagedStripeWebhookDeps): Promise<Response> {
   const canonical: ChargeRefund = await deps.refunds.readChargeRefund(chargeId);
+  if (canonical.status === "subscription") {
+    const subscriptions = deps.checkout.subscriptions;
+    if (subscriptions?.environment !== deps.checkout.environment) return reply(502);
+    await subscriptions.refresh(canonical.subscriptionId);
+    return reply(200);
+  }
   if (canonical.status === "foreign") return ignored(event);
   if (canonical.status === "unknown") return reply(502);
   if (canonical.status !== "full_refund") return reply(200);
@@ -149,6 +156,26 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     if (!object(event) || event.object !== "event" || typeof event.id !== "string" || !/^evt_[A-Za-z0-9]{1,200}$/.test(event.id) ||
       event.livemode !== live || typeof event.type !== "string" || event.type.length > 160 || !object(event.data) || !object(event.data.object)) return reply(400);
     const hint = event.data.object;
+    const subscriptions = deps.checkout.subscriptions;
+    if (subscriptions && subscriptions.environment !== deps.checkout.environment) return reply(502);
+    if (subscriptions) await retryPendingSubscriptionCancellations(subscriptions);
+    if (event.type.startsWith("customer.subscription.") || event.type.startsWith("invoice.")) {
+      if (hint.livemode !== live) return reply(400);
+      let sub: unknown;
+      if (event.type.startsWith("customer.subscription.")) {
+        if (hint.object !== "subscription") return reply(400);
+        sub = hint.id;
+      } else {
+        if (hint.object !== "invoice" || typeof hint.id !== "string" || !/^in_[A-Za-z0-9]{1,200}$/.test(hint.id)) return reply(400);
+        const details = object(hint.parent) ? hint.parent.subscription_details : null;
+        sub = object(details) ? details.subscription : hint.subscription;
+        if (sub == null) return reply(200);
+      }
+      if (typeof sub !== "string" || !/^sub_[A-Za-z0-9]{1,200}$/.test(sub)) return reply(400);
+      if (!subscriptions) return reply(502);
+      await subscriptions.refresh(sub);
+      return reply(200);
+    }
     if (event.type === "charge.refunded") {
       if (hint.object !== "charge" || hint.livemode !== live || typeof hint.id !== "string" || !/^ch_[A-Za-z0-9]{1,200}$/.test(hint.id)) return reply(400);
       return await refund({ id: event.id, type: event.type }, hint.id, deps);

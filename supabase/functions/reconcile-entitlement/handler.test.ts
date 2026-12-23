@@ -587,3 +587,32 @@ Deno.test("an outage never extends a subscription verification window or establi
     assertEquals((await res.json()).access, { status: "unavailable" });
   }
 });
+
+Deno.test("periodic web refresh runs only for authenticated schema 2, preserves outage clocks and never blocks a server trial", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const scenario of ["annual", "expired", "trial", "none", "legacy", "bad_token"]) {
+    const { access } = scopedAccess({ none: true });
+    let verified = 1000;
+    const reads: string[] = [];
+    const res = await handleReconcile(req(scenario === "bad_token" ? "invalid" : jwt, { access_schema: scenario === "legacy" ? 1 : 2 }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, web: { environment: "sandbox", refreshForHolder: holder => {
+        reads.push(holder);
+        if (scenario !== "annual") return Promise.reject(new Error("offline"));
+        verified = 3_000_000_000;
+        return Promise.resolve();
+      } }, signer: { ...access.signer, signV2: r => Promise.resolve(r.term + ":" + r.verified_at) },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: scenario === "trial" ? 2000 : 3_000_000_001, trial: scenario === "trial" ? "running" : "used",
+          rights: scenario === "trial" ? [trialRight] : scenario === "none" ? [] : [{ ...trialRight, term: "subscription",
+            provider_product: "still_pro_yearly", provider_source: "revenuecat", verified_at: verified, expires_at: 5_000_000_000,
+            billing_retry: false, auto_renew: true }] }) } },
+    });
+    assertEquals(reads, ["legacy","bad_token"].includes(scenario) ? [] : [A]);
+    if (scenario === "bad_token") { assertEquals(res.status,401); continue; }
+    const result = (await res.json()).access;
+    if (scenario === "annual") assertEquals(result.proofs, ["subscription:3000000000"]);
+    else if (scenario === "trial") assertEquals(result.proofs, ["trial:1000"]);
+    else assertEquals(result.status, scenario === "legacy" ? "none" : "unavailable");
+  }
+});

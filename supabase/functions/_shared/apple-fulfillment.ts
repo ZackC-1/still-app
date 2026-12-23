@@ -3,13 +3,15 @@ import { type AccountFence, accountFence, type AuthDeps, type ConfirmedAccountPo
 import { isUuid } from "./types.ts";
 import { clientIp, limiterAddress, tooManyRequests, type RateLimiter } from "./rate-limit.ts";
 import { jsonResponse, optionsResponse } from "./store.ts";
-import { isAppleEvidence, type AppleAccessVerifier, type AppleEvidence } from "./apple-access.ts";
+import { acceptsAppleProduct, isAppleSubscription } from "./apple-products.ts";
+import { isAppleEvidence, sameAppleRight, sandboxHint, type AppleAccessVerifier, type AppleEvidence } from "./apple-access.ts";
 import type { AppleAccessStore, AppleAccessLink } from "./apple-access-store.ts";
 import type { AccessSigner } from "./access-issuer.ts";
 import { hasErrorCode } from "./coded-error.ts";
 
 export interface AppleFulfillmentDeps extends AuthDeps {
   readonly limiter: RateLimiter;
+  readonly retryPendingCancellations?: () => Promise<void>;
   readonly accounts?: ConfirmedAccountPort;
   readonly access?: { readonly verifier: AppleAccessVerifier; readonly store: AppleAccessStore; readonly signer: AccessSigner };
   /** Separately composed production review store. Never available to account linking. */
@@ -61,17 +63,15 @@ async function limited(req: Request, deps: AppleFulfillmentDeps, holder?: string
 }
 async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link: AppleAccessLink | undefined, fence: AccountFence, review = false, schema: 1 | 2 = 1): Promise<Response> {
   const access = review ? deps.reviewAccess : deps.access;
-  if (!access || !access.signer.signAppleBinding) return unavailable();
+  if (!access || !access.signer.signAppleBinding || !acceptsAppleProduct(evidence.productId, schema, "device")) return unavailable();
   if (review && (link || access.signer.environment !== "production")) return unavailable();
   const tx = await deadline(access.verifier.authenticate(evidence));
-  if (!tx || tx.environment !== (review ? "sandbox" : access.signer.environment)) return unavailable();
+  if (!tx || tx.productId !== evidence.productId || tx.bundleId !== evidence.bundleId ||
+    tx.environment !== (review ? "sandbox" : access.signer.environment)) return unavailable();
   if (link && tx.localOnly) return unavailable();
   const token = await access.store.begin(tx);
   const current = await deadline(access.verifier.refresh(tx));
-  if (!current || current.key !== tx.key || current.environment !== tx.environment ||
-    current.bundleId !== tx.bundleId || current.productId !== tx.productId ||
-    current.originalTransactionId !== tx.originalTransactionId || current.transactionId !== tx.transactionId ||
-    current.localOnly !== tx.localOnly || (link && current.localOnly)) return unavailable();
+  if (!current || !sameAppleRight(tx, current) || (link && current.localOnly)) return unavailable();
   // Canonical negative evidence removes access even when a link can no longer be authorized.
   // It must never carry the failed link intent or produce either proof.
   if (!current.active) {
@@ -86,21 +86,30 @@ async function fulfill(evidence: AppleEvidence, deps: AppleFulfillmentDeps, link
   const right = result.right;
   if (right.holder !== (link?.holder ?? right.right) || result.issuer_time !== right.verified_at ||
     (link && result.status === "verified") || (!link && result.status !== "verified")) return unavailable();
+  const period = current.subscription;
+  const productId = current.productId;
+  if (productId === "still_pro_trial_30d" || (period && (schema !== 2 || period.expiresAt <= right.verified_at))) return unavailable();
+  const facts = isAppleSubscription(productId) && period
+    ? { term: "subscription", provider_source: "apple", provider_product: productId, expires_at: period.expiresAt,
+        auto_renew: period.autoRenew, billing_retry: period.billingRetry } as const
+    : productId === "still_pro_v3" && !period ? { term: "lifetime", provider_source: "apple", provider_product: productId,
+        expires_at: null, auto_renew: null, billing_retry: null } as const : null;
+  if (!facts || ("term" in right && right.term !== facts.term)) return unavailable();
+  if (link && result.status === "linked" && facts.term === "lifetime" && deps.retryPendingCancellations) {
+    // The committed queue survives a failed or slow attempt. Recheck account authority before returning proofs.
+    try { await deadline(deps.retryPendingCancellations()); } catch { /* Retried by webhooks. */ }
+  }
   const local = { ...right, holder: right.right };
-  // This path verifies lifetime only. A subscription requires a separate canonical period.
-  if (current.productId !== "still_pro_v3" || ("term" in right && right.term !== "lifetime")) return unavailable();
-  const lifetime = { term: "lifetime", provider_source: "apple", provider_product: current.productId,
-    expires_at: null, auto_renew: null, billing_retry: null } as const;
-  const localProof = schema === 2 ? await access.signer.signV2?.({ ...local, ...lifetime }, "apple_local")
+  const localProof = schema === 2 ? await access.signer.signV2?.({ ...local, ...facts }, "apple_local")
     : await access.signer.sign(local, "paid_apple_local");
   if (!localProof) return unavailable();
   const nativeBinding = await access.signer.signAppleBinding({
     ...(review ? { schema: 2 as const, transactionEnvironment: "sandbox" as const } : { schema: 1 as const }),
     environment: access.signer.environment,
-    appBundleId: tx.bundleId, productId: tx.productId, originalTransactionId: tx.originalTransactionId,
+    appBundleId: current.bundleId, productId, originalTransactionId: current.originalTransactionId,
     right: right.right, ownershipRevision: right.revision, verifiedAt: right.verified_at,
-    expiresAt: right.verified_at + PAID_ACCESS_WINDOW_MS });
-  const accountProof = link ? schema === 2 ? await access.signer.signV2?.({ ...right, ...lifetime }) : await access.signer.sign(right) : null;
+    expiresAt: Math.min(right.verified_at + PAID_ACCESS_WINDOW_MS, period?.expiresAt ?? Infinity) });
+  const accountProof = link ? schema === 2 ? await access.signer.signV2?.({ ...right, ...facts }) : await access.signer.sign(right) : null;
   if (link && !accountProof) return unavailable();
   // Signing is async: live account authority may disappear before the final SQL fence.
   if (!await fence.confirm() || !await access.store.confirm(current, token, right) || !fence.current()) return jsonResponse(200, { status: "stale" });
@@ -122,12 +131,7 @@ export async function handleVerifyAppleAccess(req: Request, deps: AppleFulfillme
     // Untrusted hint selects one verifier, never grants authority. That verifier must authenticate
     // Apple's signature, bundle/product, environment and canonical current transaction in full.
     // No fallback after failed verification, and the account-link route never uses this selection.
-    let sandboxHint = false;
-    try {
-      const payload = body.transaction.signedTransaction.split(".")[1];
-      sandboxHint = JSON.parse(atob(payload.replaceAll("-", "+").replaceAll("_", "/"))).environment === "Sandbox";
-    } catch { /* The normal verifier returns unavailable for malformed evidence. */ }
-    const review = deps.access?.signer.environment === "production" && sandboxHint;
+    const review = deps.access?.signer.environment === "production" && sandboxHint(body.transaction);
     return await fulfill(body.transaction, deps, undefined, refusingFence, review, body.access_schema);
   } catch { return unavailable(); }
 }
