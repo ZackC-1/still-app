@@ -39,7 +39,10 @@
   </section>
 {:else if PAID_TIER_ENABLED && plans}
   {#if plans.offer.state !== "owned_lifetime" && plans.offer.state !== "unknown"}
-    <section class="card card-stack pro-entry" aria-label="Still Pro">
+    <!-- Keep the full trial offer and footer inside the 600px desktop popup at 1×. -->
+    <section class="card card-stack pro-entry" aria-label="Still Pro"
+      style:--sync-gap={appHandoff ? undefined : "var(--space-1)"}
+      style:padding-block={appHandoff ? undefined : "var(--space-2)"}>
       <plans.card model={plans} placement="popup" host={appHandoff ? "safari" : "browser"} />
     </section>
   {/if}

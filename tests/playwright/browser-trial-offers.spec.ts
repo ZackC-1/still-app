@@ -1,12 +1,42 @@
+import type { BrowserContext } from "@playwright/test";
 import { test, expect } from "./_extension.js";
 
-// The modern-sync lane supplies a synthetic auth host. No account, checkout or network is needed.
+// Only the modern-sync lane supplies the synthetic auth host. All other origins are blocked.
 test.skip(process.env.STILL_EXPECT_MODERN_SIGN_IN !== "1", "Requires the modern sign-in fixture");
 test.use({ settingsProfile: "modern" });
 
+const email = "trial@still.test";
+
+async function trialBackend(context: BrowserContext) {
+  const user = { id: "00000000-0000-4000-8000-0000000000a1", email, aud: "authenticated", role: "authenticated",
+    app_metadata: {}, user_metadata: {}, created_at: "2026-01-01T00:00:00Z" };
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const token = [encode({ alg: "HS256", typ: "JWT" }), encode({
+    sub: user.id, email, aud: user.aud, role: user.role, session_id: "00000000-0000-4000-8000-0000000000b2",
+    iat: now, exp: now + 3600,
+  }), "test-signature"].join(".");
+  const requests: string[] = [];
+  await context.route(/^https?:/, (route, request) => {
+    const url = new URL(request.url());
+    if (url.origin !== "https://still-audit.invalid") return route.abort();
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers: {
+      "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*",
+    } });
+    requests.push(url.pathname);
+    if (url.pathname === "/auth/v1/otp") return route.fulfill({ json: {} });
+    if (url.pathname === "/auth/v1/verify") return route.fulfill({ json: {
+      access_token: token, token_type: "bearer", expires_in: 3600, expires_at: now + 3600, refresh_token: "test-refresh", user,
+    } });
+    if (url.pathname === "/auth/v1/user") return route.fulfill({ json: user });
+    return route.fulfill({ status: 503, json: { error: "unavailable" } });
+  });
+  return { token, requests };
+}
+
 for (const variant of ["control", "holdout"] as const) {
   test(`welcome applies E1 ${variant} without gating free setup`, async ({ context, extensionId }) => {
-    await context.route(/^https?:/, route => route.abort());
+    const backend = await trialBackend(context);
     const page = await context.newPage();
     await page.addInitScript(variant => {
       const runtime = chrome.runtime;
@@ -35,8 +65,25 @@ for (const variant of ["control", "holdout"] as const) {
     }
     await expect(page.getByText("No payment required", { exact: true })).toBeVisible();
     await trial.click();
-    await expect(page.getByRole("dialog")).toBeVisible();
-    await expect(page.getByRole("dialog").getByRole("textbox")).toBeVisible();
+    const dialog = page.getByRole("dialog", { name: "Sign In to try Still Pro for free" });
+    await dialog.getByRole("textbox").fill(email);
+    await dialog.getByRole("button", { name: "Send code" }).click();
+    await dialog.getByLabel("6‑digit code").fill("123456");
+    expect(backend.requests).toContain("/auth/v1/otp");
+    expect(backend.requests).not.toContain("/functions/v1/start-trial");
+    const start = context.waitForEvent("request", request => request.method() === "POST" &&
+      request.url() === "https://still-audit.invalid/functions/v1/start-trial");
+    await dialog.getByRole("button", { name: "Verify code" }).click();
+    const request = await start;
+    expect(request.headers().authorization).toBe(`Bearer ${backend.token}`);
+    expect(request.postDataJSON()).toMatchObject({ access_schema: 2, surface: "chrome_desktop" });
+    // Refusing the trial and reconciliation leaves the free signed-in setup usable.
+    expect((await request.response())?.status()).toBe(503);
+    await expect(page.getByText(`Signed in as ${email}.`, { exact: false })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Open Still settings" })).toBeEnabled();
+    expect(backend.requests.filter(path => /otp|verify|start-trial|checkout/.test(path))).toEqual([
+      "/auth/v1/otp", "/auth/v1/verify", "/functions/v1/start-trial",
+    ]);
   });
 }
 
