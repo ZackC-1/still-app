@@ -4,7 +4,7 @@
 # on a simulator the script itself created, seeds app states through the DEBUG-only QA hooks
 # (Still/Shared (App)/QA/QAHooks.swift), sets appearance and text size, and captures screenshots
 # and layout position dumps. Nothing here downloads a simulator runtime or touches a store or the
-# Apple Developer account: simulator builds are unsigned, and `build macos` signs only with the
+# Apple Developer account: iOS simulator runs use ad hoc signing. `build macos` uses the
 # development identity and profiles already on this Mac (it fails rather than create any; see
 # QA_ALLOW_PROVISIONING). The QA web screens are never written into packages/*/dist, the folders
 # Xcode copies into shipping builds; they live in this run's own folder and are placed only into
@@ -14,7 +14,7 @@
 #
 #   doctor                         installed runtimes, QA devices, free disk
 #   build [ios|macos]              DEBUG build into the run folder with the $QA_WEB_SCREENS web
-#                                  screens (iOS: unsigned; macOS: existing local signing only)
+#                                  screens (iOS simulator uses ad hoc signing, Mac uses local signing)
 #   verify-release                 build Release for the simulator and prove the QA hooks are absent
 #                                  (and present in the Debug build: the positive control)
 #   create <label> <device type> [runtime id]
@@ -27,7 +27,7 @@
 #   install <udid>                 install the DEBUG build from $QA_DERIVED
 #   refresh-web <udid>             rebuild only the web bundle ($QA_WEB_SCREENS) and replace the
 #                                  WebUI folder of the app installed on that simulator (no Xcode
-#                                  build; simulator builds are unsigned, so nothing is re-signed)
+#                                  build or developer certificate needed)
 #   appearance <udid> light|dark
 #   text-size <udid> <category>    e.g. large (default), extra-extra-extra-large,
 #                                  accessibility-extra-extra-extra-large
@@ -192,8 +192,10 @@ cmd_build() {
   ensure_shipping_bundles
   case "$target" in
     ios)
+      # The simulator needs the app group entitlement to open the shared settings store.
+      # The dash selects local ad hoc signing without a developer certificate or provisioning.
       xcode build -scheme "Still (iOS)" -configuration Debug -sdk iphonesimulator \
-        -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+        -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
       install_qa_web_into "$(app_path Debug iphonesimulator)" ;;
     macos)
       # The Mac app needs its App Group entitlement to run, so it is signed for local runs with the
@@ -352,6 +354,9 @@ const [file, state] = process.argv.slice(2);
 const dump = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
 const problems = [];
 if (!dump.boxes.length) problems.push("no visible landmark elements (blank page?)");
+if (dump.boxes.some(box => box.role === "status" && box.name === "Settings are unavailable.")) {
+  problems.push("Settings failed to load. Check the simulator app group entitlement.");
+}
 for (const error of dump.document.errors ?? []) problems.push(`page error: ${error}`);
 for (const tap of dump.taps ?? []) if (!tap.found) problems.push(`button "${tap.label}" not found`);
 if (problems.length) {
