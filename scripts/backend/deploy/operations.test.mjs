@@ -2008,6 +2008,9 @@ test("the sales bodies, cutoff and builds are pinned identically in JS and SQL, 
         ["firefox_android", "3.1.2.1524"],
         ["apple_mobile_host", "3.1.0"],
         ["apple_macos_host", "3.1.0"],
+        ["chrome_desktop", "3.1.2.1528"],
+        ["firefox_desktop", "3.1.2.1528"],
+        ["firefox_android", "3.1.2.1528"],
       ],
     );
     assert.doesNotMatch(sql, /qa-provisional/);
@@ -2912,20 +2915,21 @@ test("production stop-sales runs through the same fixed transaction and repeats 
   assert.equal(again.writeAttempted, false);
 });
 
-test("QA admission plans exactly the five reviewed additions at revision 20 without switch inputs", async (t) => {
+test("QA admission plans exactly the three reviewed browser additions at revision 21 without switch inputs", async (t) => {
   const { root, head } = await repo(t);
   const op = OPERATIONS[ADMIT];
-  const approved = await plan(root, head, ADMIT, { policyMode: "none", expectedRevision: "20" });
+  const approved = await plan(root, head, ADMIT, { policyMode: "none", expectedRevision: "21" });
   assertPlanPinned(approved);
   assert.equal(approved.operationKind, ADMIT);
-  assert.equal(approved.policyRevision, 21);
+  assert.equal(approved.policyRevision, 22);
   assert.equal(approved.cutoff, undefined);
-  const before = renderSalesBody({ ...QA_SANDBOX_SALES_TEMPLATES.on, builds: QA_SANDBOX_SALES_BUILDS.slice(0, 17) }, 20);
+  const before = renderSalesBody({ ...QA_SANDBOX_SALES_TEMPLATES.on, builds: QA_SANDBOX_SALES_BUILDS.slice(0, 22) }, 21);
+  assert.equal(approved.priorBodySha256, "8082aa1a996a142c687e40ea111f76704f380fbc9e31bafa786e8d010cf3d94e");
   assert.equal(approved.priorBodySha256, sha256(before));
-  const additions = ["chrome_desktop", "firefox_desktop", "firefox_android", "apple_mobile_host", "apple_macos_host"]
-    .map((surface) => ({ surface, build: surface.startsWith("apple_") ? "3.1.0" : "3.1.2.1524" }));
+  const additions = ["chrome_desktop", "firefox_desktop", "firefox_android"]
+    .map((surface) => ({ surface, build: "3.1.2.1528" }));
   assert.deepEqual(JSON.parse(approved.body), {
-    ...JSON.parse(before), revision: 21, builds: [...JSON.parse(before).builds, ...additions],
+    ...JSON.parse(before), revision: 22, builds: [...JSON.parse(before).builds, ...additions],
   });
   const sql = await real(op.sql.path);
   const check = await real(op.verification.path);
@@ -2937,27 +2941,29 @@ test("QA admission plans exactly the five reviewed additions at revision 20 with
     assert.ok(text.includes(approved.bodySha256));
   }
   assert.ok(sql.includes(JSON.stringify(additions)));
+  assert.match(sql, /v_expected constant bigint := 21;/);
+  assert.match(check, /o.expected_revision=21 and o.applied_revision=22/);
   assert.doesNotMatch(stripComments(sql), /production|insert into private.paid_cutoff|update |delete /);
   assert.match(sql, /lock table private.product_policy_operations, private.product_policy_revisions, private.paid_cutoff/);
-  assert.match(renderOperationPlan(approved), /Required active revision 20/);
+  assert.match(renderOperationPlan(approved), /Required active revision 21/);
   for (const policyMode of ["off", "on", "enable", "disable"]) {
     throwsCategory(() => resolveOperation(ADMIT, policyMode), "operation-input-invalid");
   }
-  for (const expectedRevision of ["", "0", "19", "21", "020", "20.0"]) {
+  for (const expectedRevision of ["", "0", "20", "22", "021", "21.0"]) {
     await assert.rejects(plan(root, head, ADMIT, { expectedRevision }), { category: "operation-input-invalid" });
   }
   for (const edit of [
-    { priorBodySha256: ZERO }, { policyRevision: 22 }, { policyMode: "on" }, { expectedRevision: 19 },
+    { priorBodySha256: ZERO }, { policyRevision: 23 }, { policyMode: "on" }, { expectedRevision: 20 },
     { cutoff: QA_SANDBOX_CUTOFF }, { workflowOperation: "qa-sandbox-sales-policy" },
-    ...["2.1.1.351", "3.1.2.1524", "3.1.0"].map(version => {
-      const body = approved.body.replace(version, "9.9.9");
-      return { body, bodySha256: sha256(body) };
-    }),
+    ...[
+      approved.body.replace("sandbox", "production"),
+      ...["2.1.1.351", "3.1.2.1524", "3.1.0", "3.1.2.1528"].map(version => approved.body.replace(version, "9.9.9")),
+    ].map(body => ({ body, bodySha256: sha256(body) })),
   ]) throwsCategory(() => assertPlanPinned({ ...approved, ...edit }), "operation-sql-unpinned");
 });
 
 test("QA admission closes only an exact pending append and both legacy switches still refuse", async (t) => {
-  const fx = await txFixture(t, ADMIT, { expectedRevision: "20" });
+  const fx = await txFixture(t, ADMIT, { expectedRevision: "21" });
   for (const issue of ["qa_cutoffs_unverified", "qa_prior_policy_unverified", "qa_unexpected_revision",
     "qa_append_target_unverified", "sandbox_sales_policy_missing", "sandbox_sales_policy_differs"]) {
     const db = fakeTxDb({ issues: () => ["qa_append_pending", issue] });
@@ -2966,7 +2972,7 @@ test("QA admission closes only an exact pending append and both legacy switches 
     assert.equal(receipt.writeAttempted, false);
   }
   for (const mode of ["off", "on"]) {
-    const legacy = await txFixture(t, "qa-sandbox-sales-policy", { policyMode: mode, expectedRevision: "20" });
+    const legacy = await txFixture(t, "qa-sandbox-sales-policy", { policyMode: mode, expectedRevision: "21" });
     const db = fakeTxDb({ issues: () => ["production_cutoff_present"] });
     assert.match(await real(legacy.p.verification.path), /production_cutoff_present/);
     assert.equal((await runTx(legacy, db)).writeAttempted, false);
@@ -2974,9 +2980,9 @@ test("QA admission closes only an exact pending append and both legacy switches 
   const db = fakeTxDb({
     issues: state => state.applied ? [] : ["qa_append_pending"],
     apply: env => {
-      assert.equal(env.STILL_OPERATION_EXPECTED_REVISION, "20");
+      assert.equal(env.STILL_OPERATION_EXPECTED_REVISION, "21");
       assert.equal(env.STILL_OPERATION_POLICY_BODY, fx.p.body);
-      return { revision: 21, cutoff: "unchanged" };
+      return { revision: 22, cutoff: "unchanged" };
     },
   });
   assert.equal((await runTx(fx, db)).status, "verified");
