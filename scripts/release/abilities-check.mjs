@@ -66,8 +66,12 @@ const ABSENT_CODES = ["resource_missing", "not_found"];
 export function writeOutcome(name, reply, step, { missingParameter } = {}) {
   if (refused(reply.status)) return ability(name, "missing", `the key may not write (HTTP ${reply.status})`, step);
   const code = reply.body?.error?.code ?? reply.body?.code ?? reply.body?.type;
-  const absent = reply.status === 404 && ABSENT_CODES.includes(code);
-  const incomplete = missingParameter && reply.status === 400 && code === "parameter_missing" && reply.body.error.param === missingParameter;
+  const absent = !missingParameter && reply.status === 404 && ABSENT_CODES.includes(code);
+  // Stripe omits param when either customer identifier would satisfy the portal request.
+  const error = reply.body?.error;
+  const incomplete = missingParameter && reply.status === 400 && error?.code === "parameter_missing" &&
+    (error.param === missingParameter ||
+      (missingParameter === "customer" && error.param == null && error.message === "Must provide customer or customer_account."));
   if (absent || incomplete) return ability(name, "ok", "write allowed; nothing was changed");
   return ability(name, "unknown", reply.status ? `HTTP ${reply.status}` : "no answer", RETRY);
 }
