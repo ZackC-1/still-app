@@ -503,7 +503,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
   assert.doesNotMatch(plan.if, /operation/);
   assert.equal(
     apply.if,
-    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && ((inputs.mode == 'plan-only' && inputs.operation == 'qa-sandbox-secrets' && inputs.qa_stripe_setup == 'preview') || inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && ((inputs.mode == 'plan-only' && inputs.operation == 'qa-sandbox-secrets' && startsWith(inputs.qa_stripe_setup, 'preview.')) || inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
   );
   for (const [jobName, job] of Object.entries({ plan, apply })) {
     const conditionals = job.steps.filter((step) =>
@@ -579,7 +579,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
     assert.equal(job.env.QA_STRIPE_SETUP, "${{ inputs.qa_stripe_setup }}");
   }
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.qa_stripe_setup, {
-    description: "qa-sandbox-secrets only. Use preview with plan-only or the approved preview digest with apply. Sets sandbox trial on, Apple backup off. Leave empty for ordinary operations.",
+    description: "qa-sandbox-secrets only. Use preview.TRUST with plan-only or DIGEST.TRUST with apply. TRUST is the candidate publicTrustSha256. Sets sandbox trial on, Apple backup off. Leave empty for ordinary operations.",
     required: "false", default: "", type: "string",
   });
   const bind = plan.steps.find(s => s.id === "plan").run;
