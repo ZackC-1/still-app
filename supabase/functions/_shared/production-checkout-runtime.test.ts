@@ -54,7 +54,7 @@ function setup() {
     recordDeletedAccountRefund: () => { throw new Error("not a refund route"); },
   };
   const recovery = () => state.paid ? { status:"recovered" as const,sessionId:SESSION,paymentState:"paid" as const } :
-    { status:"created" as const,sessionId:SESSION,checkoutUrl:`https://checkout.stripe.com/c/pay/${SESSION}` };
+    { status:"created" as const,sessionId:SESSION,subtotalMinor: state.row?.price?.amountMinor ?? 999, checkoutUrl:`https://checkout.stripe.com/c/pay/${SESSION}` };
   const deps: ManagedCheckoutRequestDeps = { jwtSecret:SECRET,expected:authenticatedClaims(URL),environment:"production",configurationHash:HASH,
     limiter:{ consume:() => Promise.resolve(0) },accounts:{ confirmed:() => Promise.resolve(state.confirmed) },
     operationStore: admission => { assertEquals(admission,ADMISSION); return operations; },canGrant:() => Promise.resolve(true),admissionError:"sales_unavailable",
@@ -1068,6 +1068,9 @@ Deno.test("schema 2 subscription admission refuses lifetime and both stores, and
     assertEquals(state.creates, source === "none" ? 1 : 0);
     assertEquals(claims, source === "none" ? [yearly, undefined] : []);
     if (source === "none") {
+      // A generic lifetime retry cannot silently open this account's subscription Session.
+      assertEquals((await handleProductionCheckout(await request({ access_schema: 2, operation_id: OP, ...ADMISSION }),runtime,false)).status,400);
+      assertEquals((await handleProductionCheckout(await request({ access_schema: 2, operation_id: OP, ...ADMISSION }),runtime,true)).status,200);
       assertEquals((await handleProductionCheckout(await request({ access_schema: 1, operation_id: OP, ...ADMISSION }),runtime,true)).status,400);
       assertEquals((await handleProductionCheckout(await request({ access_schema: 2, operation_id: OP, term: "monthly", ...ADMISSION }),runtime,true)).status,400);
     }
@@ -1098,6 +1101,11 @@ Deno.test("displayed amount can veto but never choose or replace the configured 
   assertEquals((await create(1299, "lifetime", OP)).status, 200);
   assertEquals((await create(999, "lifetime", OP)).status, 502);
   assert(state.row);
+  // The QA exception for unpriced operations must never apply to production.
+  state.row = { ...state.row, price: null };
+  assertEquals((await create(1299, "lifetime", OP)).status, 502);
+  state.row = { ...state.row, price: undefined };
+  assertEquals((await create(1299, "lifetime", OP)).status, 502);
   state.row = { ...state.row, price: { ...activePrice, amountMinor: 1499 } };
   assertEquals((await create(1299, "lifetime", OP)).status, 502);
   assertEquals(state.creates, 1);

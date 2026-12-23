@@ -84,7 +84,13 @@ export interface CheckoutOperation {
    * before prices were recorded: its Session must then carry the active or a retired Price. */
   readonly price?: CheckoutPrice | null;
 }
-export type CheckoutCreated = { readonly status: "created"; readonly sessionId: string; readonly checkoutUrl: string };
+export type CheckoutCreated = {
+  readonly status: "created";
+  readonly sessionId: string;
+  readonly checkoutUrl: string;
+  /** Verified USD subtotal of the single Price line. Excludes any tax the provider adds. */
+  readonly subtotalMinor: number;
+};
 export type CheckoutRecovered = {
   readonly status: "recovered";
   readonly sessionId: string;
@@ -408,7 +414,7 @@ export class ManagedCheckout {
 
   private recovery(row: JsonObject): SessionRecovery {
     if (row.status === "open" && row.payment_status === "unpaid" && checkoutUrl(row.url, row.id as string)) {
-      return { status: "created", sessionId: row.id as string, checkoutUrl: row.url };
+      return { status: "created", sessionId: row.id as string, checkoutUrl: row.url, subtotalMinor: row.amount_subtotal as number };
     }
     const paymentState = row.status === "complete" && row.payment_status === "paid" ? "paid" :
       row.status === "expired" && row.payment_status === "unpaid" ? "expired_unpaid" :

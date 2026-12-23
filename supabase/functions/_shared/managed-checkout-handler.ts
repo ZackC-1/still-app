@@ -145,7 +145,10 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         if (selected?.currency !== "usd" || selected.amountMinor !== input.displayedAmount ||
             !deps.billing.verifyActivePrice) return unavailable();
       }
+      // Production records the immutable Price at claim. QA RPCs return unpriced receipts,
+      // so their open Session must prove the subtotal before any checkout URL is released.
       const matchesDisplay = (row: PurchaseOperation) => input.displayedAmount === undefined ||
+        (deps.environment === "sandbox" && row.price === undefined) ||
         (row.price?.currency === "usd" && row.price.amountMinor === input.displayedAmount);
       let operation = input.operation ? await deps.operations.read(input.operation,holder) : null;
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
@@ -157,7 +160,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
       const term = operation.term ?? "lifetime";
       const recurring = term !== "lifetime";
       if ((recurring && input.schema !== 2) || (input.term !== undefined && input.term !== term) ||
-        (!input.operation && (input.term ?? "lifetime") !== term)) return jsonResponse(400,{ error: "invalid_checkout_request" });
+        (!complete && (input.term ?? "lifetime") !== term)) return jsonResponse(400,{ error: "invalid_checkout_request" });
       if (recurring && (!deps.access || deps.subscriptions?.environment !== deps.environment)) return unavailable();
       if (["refunded","closed_unpaid"].includes(operation.status)) return await confirmedStatus(fence, operation);
       if ((operation.stripe_session_id || operation.creation_started_at) && !matchesDisplay(operation)) return unavailable();
@@ -206,6 +209,8 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
         else recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at!));
       }
+      if (input.displayedAmount !== undefined && recovery.status === "created" &&
+        recovery.subtotalMinor !== input.displayedAmount) return unavailable();
       return processManagedCheckout(operation,recovery,deps,fence,scheduleCancellationRetry);
     } catch (error) {
       if (object(error) && error.code === "PT409") return jsonResponse(409, { error: "already_entitled" });
