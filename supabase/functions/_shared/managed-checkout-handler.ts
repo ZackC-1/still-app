@@ -1,4 +1,5 @@
 import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
+import { scheduleCancellationRetry } from "./web-subscriptions.ts";
 import { isUuid } from "./types.ts";
 import { jsonResponse } from "./store.ts";
 import { enforceRateLimit, type RateLimiter } from "./rate-limit.ts";
@@ -15,7 +16,7 @@ export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedChecko
   readonly canGrant: (holder: string) => Promise<boolean>;
   readonly admissionError: "qa_membership_required" | "sales_unavailable";
 }
-const CHECKOUT_RATE = { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 };
+export const CHECKOUT_RATE = { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 };
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
 export async function checkoutJson(req: Request): Promise<unknown> {
@@ -191,7 +192,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
         else recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at!));
       }
-      return processManagedCheckout(operation,recovery,deps,fence);
+      return processManagedCheckout(operation,recovery,deps,fence,scheduleCancellationRetry);
     } catch (error) {
       if (object(error) && error.code === "PT409") return jsonResponse(409, { error: "already_entitled" });
       return unavailable();

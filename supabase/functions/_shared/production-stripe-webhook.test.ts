@@ -336,3 +336,30 @@ Deno.test("verified subscription and invoice events only trigger a canonical rea
   assertEquals(retries, 4);
   assertEquals([f.state.reads, f.state.imports, f.state.commits], [0,0,0]);
 });
+
+Deno.test("a slow cancellation does not delay the webhook or run twice before the purchase commits", async () => {
+  const { deps, state } = setup();
+  state.active = true;
+  const commits: number[] = [];
+  const retry = Promise.withResolvers<boolean>();
+  const checkout: ManagedStripeWebhookDeps["checkout"] = { ...deps.checkout, subscriptions: {
+    environment: "production",
+    retryCancellations: () => { commits.push(state.commits); return retry.promise; },
+    refresh: () => { throw Error("unexpected refresh"); },
+    syncCheckout: () => { throw Error("unexpected subscription"); },
+    portal: () => { throw Error("unexpected portal"); },
+  } };
+  const req = await request();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      handleProductionStripeWebhook(req, { ...deps, checkout }),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
+    ]);
+    assertEquals(result?.status, 200);
+    assertEquals(commits, [1]);
+  } finally {
+    clearTimeout(timer);
+    retry.resolve(false);
+  }
+});

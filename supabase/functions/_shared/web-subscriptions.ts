@@ -132,3 +132,13 @@ export function createWebSubscriptions(sql: ReturnType<typeof postgres>, billing
 export async function retryPendingSubscriptionCancellations(subscriptions: WebSubscriptions): Promise<boolean> {
   try { return await subscriptions.retryCancellations(); } catch { return false; }
 }
+
+declare const EdgeRuntime: { waitUntil(task: Promise<unknown>): void } | undefined;
+
+/** The database owns retries. A slow Stripe response must not delay an unrelated grant. */
+export function scheduleCancellationRetry(subscriptions: WebSubscriptions): void {
+  const task = retryPendingSubscriptionCancellations(subscriptions);
+  if (typeof EdgeRuntime !== "undefined") {
+    try { EdgeRuntime.waitUntil(task); } catch { /* The durable queue remains available. */ }
+  }
+}

@@ -147,7 +147,9 @@ export async function reconcileScopedAccess(userId: string, access: ScopedReconc
       const read = access.rights.readAccountRights?.bind(access.rights);
       if (!read) return unavailable();
       const snapshot = accountRightsSnapshot(await read(userId, environment), userId, environment);
-      const { proofs, offer } = await signedAccountRights(snapshot, access.signer, access.trialEnabled === true, checkoutTerm, access.appleBackupTrialEnabled === true);
+      const { proofs, offer } = await signedAccountRights(snapshot, access.signer, {
+        trialEnabled: access.trialEnabled === true, appleBackupTrialEnabled: access.appleBackupTrialEnabled === true, checkoutTerm,
+      });
       // A provider outage cannot establish absence. An expired offline window cannot renew itself.
       if (!proofs.length && (snapshot.rights.some(r => !checkoutTerm || r.term === checkoutTerm) || result.rights.length || !appleReady || !webReady ||
           provider.status !== "verified" || provider.complete === false)) return unavailable();

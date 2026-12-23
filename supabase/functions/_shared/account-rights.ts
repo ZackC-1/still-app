@@ -71,8 +71,12 @@ export function proofDeadline(right: ServerAccountRight): number {
     ? window : Math.min(window, right.expires_at);
 }
 
-export async function signedAccountRights(snapshot: AccountRightsSnapshot, signer: AccessSigner, trialEnabled: boolean,
-  checkoutTerm?: "lifetime" | "subscription", appleBackupTrialEnabled = false) {
+export async function signedAccountRights(snapshot: AccountRightsSnapshot, signer: AccessSigner, options: {
+  readonly trialEnabled: boolean;
+  readonly appleBackupTrialEnabled: boolean;
+  readonly checkoutTerm?: "lifetime" | "subscription";
+}) {
+  const { trialEnabled, appleBackupTrialEnabled, checkoutTerm } = options;
   const { rights, trial, issuer_time } = accountRightsSnapshot(snapshot, snapshot.holder, signer.environment);
   const subscription = rights.find(r => r.term === "subscription");
   const offer: AccountOfferFacts = {

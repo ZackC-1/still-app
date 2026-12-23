@@ -1,4 +1,4 @@
-import { retryPendingSubscriptionCancellations } from "./web-subscriptions.ts";
+import { scheduleCancellationRetry, type WebSubscriptions } from "./web-subscriptions.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { jsonResponse } from "./store.ts";
 import { refusingFence } from "./auth.ts";
@@ -147,6 +147,7 @@ async function refund(event: { readonly id: string; readonly type: string }, cha
 export async function handleManagedStripeWebhook(req: Request, deps: ManagedStripeWebhookDeps | null): Promise<Response> {
   if (req.method !== "POST") return jsonResponse(405, { error: "method_not_allowed" });
   if (!deps || !validManagedWebhookSecret(deps.secret)) return reply(503);
+  let retryQueue: WebSubscriptions | undefined;
   try {
     const live = deps.checkout.environment === "production";
     const sessionPattern = live ? /^cs_live_[A-Za-z0-9]{1,200}$/ : /^cs_test_[A-Za-z0-9]{1,200}$/;
@@ -158,7 +159,7 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     const hint = event.data.object;
     const subscriptions = deps.checkout.subscriptions;
     if (subscriptions && subscriptions.environment !== deps.checkout.environment) return reply(502);
-    if (subscriptions) await retryPendingSubscriptionCancellations(subscriptions);
+    retryQueue = subscriptions;
     if (event.type.startsWith("customer.subscription.") || event.type.startsWith("invoice.")) {
       if (hint.livemode !== live) return reply(400);
       let sub: unknown;
@@ -213,4 +214,7 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     const result = await response.json();
     return reply(result.status === "recovery_required" || recovery.status === "unknown" ? 502 : 200);
   } catch { return reply(502); }
+  finally {
+    if (retryQueue) scheduleCancellationRetry(retryQueue);
+  }
 }
