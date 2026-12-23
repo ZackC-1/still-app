@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { collectExperimentReport } from "./experiment-report.mjs";
+import { withEvents } from "./experiment-events.fixture.mjs";
 import { runManager, syncStatus, main } from "./experiment-manager.mjs";
 import { planConfig, applyConfig, DASHBOARD } from "./posthog-config.mjs";
 
@@ -282,4 +284,102 @@ test("the real weekly report rejects a worse guardrail, waits on small samples a
   assert.deepEqual(queries, ["HogQLQuery", "ExperimentQuery", "HogQLQuery"]);
   assert.equal((await run(56)).status, "paywall");
   assert.deepEqual(f.actions()[1], ["experiments/10/ship_variant/", {variant_key: "control"}]);
+});
+
+// Exercise the real cohort query, both statistical checks and the weekly plan together.
+// All state is synthetic. Even the fake client rejects any attempted dashboard or flag write.
+async function weeklyFixture(id, run) {
+  const f = await project();
+  const index = id === "E1" ? 0 : 1;
+  if (index) {
+    Object.assign(f.experiments[0], {start_date: date(-56).toISOString(), end_date: date(0).toISOString()});
+    f.flags[0].active = true;
+    for (const v of f.flags[0].filters.multivariate.variants) v.rollout_percentage = v.key === "control" ? 100 : 0;
+  }
+  f.experiments[index].start_date = date(0).toISOString();
+  f.flags[index].active = true;
+  await withEvents(id, date(0).toISOString(), async ({add, erase, aggregate}) => {
+    const week = async (days, expected, evidence) => {
+      let report, rows, queried = 0;
+      const client = (method, path, body) => {
+        if (method === "GET") return f.client(method, path, body);
+        assert.equal(path, "query/");
+        assert.equal(method, "POST");
+        if (body.query.kind === "HogQLQuery") {
+          rows = aggregate(body.query.query);
+          return { results: rows };
+        }
+        queried++;
+        assert.equal(body.query.kind, "ExperimentQuery");
+        assert.equal(body.query.experiment_id, f.experiments[index].id);
+        return evidence;
+      };
+      const result = await runManager(client, { now: date(days), report: async (...args) => {
+        report = await collectExperimentReport(...args);
+        return report;
+      } });
+      assert.deepEqual(rows, expected);
+      assert.equal(queried, evidence ? 1 : 0);
+      assert.deepEqual(f.writes, []);
+      assert.doesNotMatch(JSON.stringify(result), /[0-9]|sample|rate|subject/i);
+      return { status: result.status, action: report.action, variant: report.variant };
+    };
+    await run({add, erase, week});
+  });
+}
+
+test("E1 week two counts unique mature installs and respects erasure at the exact sample boundary", async () => {
+  await weeklyFixture("E1", async ({add, erase, week}) => {
+    function install(device, variant, converted, minute = 0) {
+      // Reverse ingestion order, including repeated grant and exposure delivery.
+      add(device, "active", minute + 7 * 1440);
+      if (converted) for (let i = 0; i < 2; i++) add(device, "trial_started", minute + 5);
+      for (let i = 0; i < 2; i++) add(device, "experiment_exposed", minute + 2, {variant});
+      add(device, "installed", minute);
+    }
+    for (let i = 0; i < 6394; i++) install("control-" + i, "control", i < 640);
+    for (let i = 0; i < 1599; i++) install("holdout-" + i, "holdout", i < 480);
+    const control = ["control", 6394, 640, 6394, 0, 0, 0, 0];
+    const holdout = ["holdout", 1599, 480, 1599, 0, 0, 0, 0];
+    const native = {kind: "ExperimentQuery", baseline: {key: "control", number_of_samples: 6394, sum: 640},
+      variant_results: [{key: "holdout", number_of_samples: 1599, sum: 480, method: "frequentist",
+        significant: true, p_value: 0.000001}]};
+    const winner = {status: "paywall", action: "ship", variant: "holdout"};
+    const wait = {status: "setup", action: "wait", variant: null};
+    assert.deepEqual(await week(7), wait);
+    assert.deepEqual(await week(14, [control, holdout], native), winner);
+    erase("holdout-0");
+    assert.deepEqual(await week(15, [control, ["holdout", 1598, 479, 1598, 0, 0, 0, 0]]), wait);
+    install("fresh", "holdout", true, 10 * 1440);
+    assert.deepEqual(await week(18, [control, ["holdout", 1598, 479, 1598, 0, 0, 0, 0]]), wait);
+    assert.deepEqual(await week(21, [control, holdout], native), winner);
+  });
+});
+
+test("E2 counts verified receipts once and blocks a winner after a guardrail correction", async () => {
+  await weeklyFixture("E2", async ({add, week}) => {
+    for (const [variant, count] of [["control", 256], ["lifetime_first", 768]]) {
+      for (let i = 0; i < 2558; i++) {
+        const d = variant + "-" + i;
+        if (i < count) add(d, i < 2 ? "purchase_started" : "trial_started", 6);
+        add(d, "experiment_exposed", 2, {variant});
+        add(d, "paywall_viewed", 1);
+        if (i < 2) for (let copy = 0; copy < 2; copy++)
+          add(null, "purchase_recorded", 7, {person: d, receipt: d, term: i ? "yearly" : "lifetime"});
+      }
+    }
+    const control = ["control", 2558, 256, 0, 2, 2, 1, 0];
+    const emphasis = ["lifetime_first", 2558, 768, 0, 2, 2, 1, 0];
+    const native = {kind: "ExperimentQuery", baseline: {key: "control", number_of_samples: 2558, sum: 256},
+      variant_results: [{key: "lifetime_first", number_of_samples: 2558, sum: 768, method: "frequentist",
+        significant: true, p_value: 0.000001}]};
+    assert.deepEqual(await week(7, [control, emphasis], native),
+      {status: "complete", action: "ship", variant: "lifetime_first"});
+    // A late checkout for the same account changes purchase mix but cannot change the first visit.
+    add(null, "purchase_recorded", 80, {person: "lifetime_first-0", receipt: "monthly", term: "monthly"});
+    add("lifetime_first-0", "purchase_started", 79);
+    const corrected = [control, ["lifetime_first", 2558, 768, 0, 2, 3, 1, 0]];
+    assert.deepEqual(await week(14, corrected, native), {status: "paywall", action: "wait", variant: null});
+    assert.deepEqual(await week(56, corrected), {status: "complete", action: "keep-control", variant: "control"});
+  });
 });

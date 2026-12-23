@@ -165,7 +165,9 @@ export function decideExperiment({id, startDate, now, rows, posthog}) {
 // Device and person keys exist only inside PostHog. Every result is a count
 // grouped by one of the two reviewed variant labels. Apple receipts carry a device.
 // A web receipt has only a surface and person, so check every observed checkout on
-// that surface before payment, including devices outside the mature cohort.
+// that surface before payment, including attempts before launch. Only post-exposure
+// events can enter the cohort. Reject conflicting copies of one receipt before a
+// checkout join could hide the conflicting evidence.
 function cohortQuery(id, start, cutoff) {
   const definition = spec(id);
   const from = `fromUnixTimestamp64Milli(toInt64(${start.getTime()}))`;
@@ -174,7 +176,7 @@ function cohortQuery(id, start, cutoff) {
   const flagProperty = "`$feature/" + definition.key + "`";
   const enrolled = setup ? `installed_at >= ${from} AND installed_at <= exposure_at
     AND exposure_at < installed_at + INTERVAL 7 DAY
-    AND installed_at + INTERVAL 8 DAY <= ${until} AND returning_install IN ('false','0')` :
+    AND installed_at + INTERVAL 8 DAY <= ${until}` :
     `viewed_at >= ${from} AND viewed_at + INTERVAL 30 MINUTE <= ${until}
     AND (last_dismissal IS NULL OR last_dismissal < viewed_at)
     AND exposure_at >= viewed_at AND exposure_at < viewed_at + INTERVAL 30 MINUTE`;
@@ -191,13 +193,12 @@ function cohortQuery(id, start, cutoff) {
   WHERE properties.$device_id IS NOT NULL AND properties.$device_id != ''
     AND properties.surface IN ('chrome','firefox','safari-ios','safari-macos','app-ios','app-macos')
     AND timestamp < ${until}
-    AND (${setup ? "event = 'installed' OR " : ""}(timestamp >= ${from} AND
+    AND (event = 'purchase_started' OR ${setup ? "event = 'installed' OR " : ""}(timestamp >= ${from} AND
       ((event = 'experiment_exposed' AND properties.experiment = '${id}')
-       OR event IN ('active','trial_started','purchase_started','paywall_viewed','paywall_dismissed'))))
+       OR event IN ('active','trial_started','paywall_viewed','paywall_dismissed'))))
 ), assignments AS (
   SELECT device,
     minIf(timestamp, event = 'installed') AS installed_at,
-    argMinIf(returning_install, timestamp, event = 'installed') AS first_returning,
     minIf(timestamp, event = 'experiment_exposed') AS exposure_at,
     argMinIf(variant, timestamp, event = 'experiment_exposed') AS bucket
   FROM device_events
@@ -207,12 +208,14 @@ function cohortQuery(id, start, cutoff) {
     AND bucket IN ('control','${definition.variants[1].key}')
 ), anchors AS (
   SELECT a.device AS device, a.bucket AS bucket, a.installed_at AS installed_at,
-    a.first_returning AS returning_install, a.exposure_at AS exposure_at,
+    a.exposure_at AS exposure_at,
     maxIf(e.timestamp, e.event = 'paywall_viewed' AND e.timestamp <= a.exposure_at) AS viewed_at,
     maxIf(e.timestamp, e.event = 'paywall_dismissed' AND e.timestamp <= a.exposure_at) AS last_dismissal,
     min(if(e.event IN ('paywall_dismissed','paywall_viewed') AND e.timestamp > a.exposure_at, e.timestamp, NULL)) AS closed_at
   FROM assignments a INNER JOIN device_events e ON e.device = a.device
-  GROUP BY a.device, a.bucket, a.installed_at, a.first_returning, a.exposure_at
+  GROUP BY a.device, a.bucket, a.installed_at, a.exposure_at${setup ? `
+  HAVING countIf(e.event = 'installed' AND e.timestamp = a.installed_at
+    AND (e.returning_install IS NULL OR e.returning_install NOT IN ('false','0'))) = 0` : ""}
 ), eligible AS (
   SELECT * FROM anchors WHERE ${enrolled}
 ), observed AS (
@@ -234,21 +237,27 @@ function cohortQuery(id, start, cutoff) {
     any(o.surface) AS surface, min(o.timestamp) AS checkout_at
   FROM observed o WHERE o.event = 'purchase_started' AND o.subject IS NOT NULL
   GROUP BY o.subject HAVING count(DISTINCT o.device) = 1 AND count(DISTINCT o.bucket) = 1 AND count(DISTINCT o.surface) = 1
-), receipts AS (
+), receipt_facts AS (
   SELECT person_id AS subject, uuid AS receipt, timestamp AS paid_at, properties.term AS term,
     properties.surface AS surface, properties.$device_id AS paid_device
   FROM events WHERE event = 'purchase_recorded' AND timestamp >= ${from} AND timestamp < ${until}
-    AND (properties.surface IN ('chrome','firefox') OR
-      (properties.surface IN ('app-ios','app-macos') AND properties.$device_id IS NOT NULL AND properties.$device_id != ''))
+), receipts AS (
+  SELECT f.receipt AS receipt, any(f.subject) AS subject, any(f.surface) AS surface,
+    any(f.paid_at) AS paid_at, any(f.term) AS term, any(f.paid_device) AS paid_device
+  FROM receipt_facts f
+  GROUP BY f.receipt
+  HAVING countIf(f.subject IS NULL OR f.surface IS NULL OR f.paid_device = '') = 0
+    AND count(DISTINCT f.subject) = 1 AND count(DISTINCT f.surface) = 1 AND count(DISTINCT f.paid_at) = 1
+    AND count(DISTINCT coalesce(f.term, 'unknown')) = 1 AND count(DISTINCT coalesce(f.paid_device, '')) = 1
 ), matched AS (
-  SELECT r.receipt AS receipt, any(r.subject) AS subject, any(r.surface) AS surface,
-    any(r.paid_at) AS paid_at, any(r.term) AS term, any(e.device) AS device
+  SELECT r.receipt AS receipt, r.subject AS subject, r.surface AS surface,
+    r.paid_at AS paid_at, r.term AS term, any(e.device) AS device
   FROM receipts r INNER JOIN device_events e ON e.subject = r.subject AND e.surface = r.surface
   WHERE e.event = 'purchase_started' AND e.timestamp <= r.paid_at
+    AND (r.surface IN ('chrome','firefox') OR
+      (r.surface IN ('app-ios','app-macos') AND r.paid_device IS NOT NULL AND r.paid_device != ''))
     AND (r.paid_device IS NULL OR r.paid_device = e.device)
-  GROUP BY r.receipt HAVING count(DISTINCT e.device) = 1 AND count(DISTINCT r.subject) = 1
-    AND count(DISTINCT r.surface) = 1 AND count(DISTINCT r.paid_at) = 1
-    AND count(DISTINCT coalesce(r.term, 'unknown')) = 1
+  GROUP BY r.receipt, r.subject, r.surface, r.paid_at, r.term HAVING count(DISTINCT e.device) = 1
 ), sales AS (
   SELECT c.bucket AS bucket, count(DISTINCT c.device) AS buyers, count(DISTINCT r.receipt) AS paid,
     count(DISTINCT if(r.term = 'lifetime', r.receipt, NULL)) AS lifetime,

@@ -96,6 +96,59 @@ class ImportTests(TestCase):
             self.assertEqual(captured[-1][key], original[key])
         self.assertEqual(captured[-1]["properties"]["renewals"], 8)
 
+    def test_mature_cohort_keeps_early_and_late_conversion_separate_across_paginated_replays(self):
+        data = totals(31)
+        # Mirror the holder-free six starts in the 0032 view test: three in-window buyers,
+        # two late buyers and one who never bought. No personal data reaches the importer.
+        first_day = data["cohorts"][0]["start_day"]
+        data["cohorts"][0].update(trials_started=6, trials_converted=3, trials_ended_unconverted=3,
+                                  converted_monthly=1, converted_yearly=1, converted_lifetime=1,
+                                  trials_converted_late=1, late_monthly=1)
+        for row in data["daily"]:
+            if row["day"] == first_day:
+                if row["channel"] == "still":
+                    row.update(trials_started=6)
+                elif row["channel"] == "apple":
+                    row.update(trials_converted=1, purchases_yearly=1)
+                else:
+                    row.update(trials_converted=2, purchases_lifetime=1, purchases_monthly=1)
+            if row["day"] == DAY.isoformat():
+                if row["channel"] == "still":
+                    row.update(trials_ended_unconverted=3)
+                elif row["channel"] == "web":
+                    row.update(trials_converted_late=1, purchases_monthly=1)
+
+        published, captures = {}, []
+        def send(url, key, body):
+            if url == m.QUERY:
+                sql = body["query"]["query"]
+                return {"results": [[uid, revision] for uid, revision in reversed(list(published.items())) if uid in sql]}
+            self.assertEqual(url, m.CAPTURE)
+            captures.append(body["batch"])
+            for event in body["batch"]:
+                self.assertEqual(event["distinct_id"], m.AGGREGATE)
+                self.assertFalse(event["options"]["process_person_profile"])
+                published[event["uuid"]] = event["properties"]["aggregate_revision"]
+            return {"results": {row["uuid"]: {"result": "ok"} for row in body["batch"]}}
+
+        m.publish(m.events(data, DAY), ENV, send)
+        self.assertEqual([len(batch) for batch in captures], [100, 24])
+        data["daily"].reverse()
+        m.publish(m.events(data, DAY), ENV, send)
+        self.assertEqual(len(captures), 2)
+        # The second late purchase arrives out of order, changing two prior aggregates.
+        data["cohorts"][0].update(trials_converted_late=2, late_yearly=1)
+        next(row for row in data["daily"] if row["day"] == DAY.isoformat() and row["channel"] == "apple").update(
+            trials_converted_late=1, purchases_yearly=1)
+        m.publish(m.events(data, DAY), ENV, send)
+        m.publish(m.events(data, DAY), ENV, send)
+        self.assertEqual([len(batch) for batch in captures], [100, 24, 1, 1])
+        self.assertEqual(len(published), 124)
+        cohort = captures[2][0]["properties"]
+        self.assertEqual([cohort[k] for k in ("start_day", "trials_converted", "trials_ended_unconverted",
+                                              "trials_converted_late")], [first_day, 3, 3, 2])
+        self.assertEqual(captures[3][0]["properties"]["channel"], "apple")
+
     def test_revision_lookups_are_bounded_to_the_utc_days_in_each_batch(self):
         queries = []
         def send(url, key, body):

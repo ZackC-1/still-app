@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { withEvents } from "./experiment-events.fixture.mjs";
 import { EXPERIMENTS } from "./posthog-config.mjs";
 import { ASSUMPTIONS, collectExperimentReport, decideExperiment, plannedSample } from "./experiment-report.mjs";
 
@@ -227,49 +228,17 @@ test("first week, repeated runs and the 56-day cutoff do not create extra primar
   assert.doesNotMatch(offline.summary,/0\/6394/);
 });
 
-// Execute the generated CTEs on synthetic events. SQLite supplies joins,
-// grouping and NULL semantics. The adapter supplies the ClickHouse functions
-// and converts the handful of interval literals to timestamp milliseconds.
 async function runFixture(id, populate) {
-  const {DatabaseSync} = await import("node:sqlite");
-  const db = new DatabaseSync(":memory:");
-  try {
-    db.exec("CREATE TABLE events (timestamp INTEGER, event TEXT, device TEXT, surface TEXT, variant TEXT, assigned TEXT, experiment TEXT, returning_flag TEXT, person_id TEXT, uuid TEXT, term TEXT)");
-    db.function("fromUnixTimestamp64Milli", ms => ms);
-    db.function("toInt64", ms => ms);
-    db.function("toString",s => String(s));
-    db.aggregate("countIf",{start:0,step:(prev,yes)=>prev + (yes ? 1 : 0)});
-    db.function("if", (condition, yes, no) => condition ? yes : no);
-    for (const [name, select] of [["minIf",Math.min],["maxIf",Math.max]]) {
-      db.aggregate(name,{start: null, step: (prev, v, yes) => !yes ? prev : prev === null ? v : select(prev,v)});
-    }
-    db.aggregate("argMinIf",{
-      start:null, step:(current,v,t,yes)=>yes && (!current || current.t > t) ? {t,v} : current,
-      result:value=>value?.v ?? null,
-    });
-    db.aggregate("any",{start:null,step:(prev,v)=>prev ?? v});
-    const insert = db.prepare("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)");
-    let serial = 0;
-    populate((device, event, minutes, props = {}) => {
-      const chosen = props.variant ?? "control";
-      insert.run(Date.parse(startDate)+minutes*60_000, event, device, props.surface ?? "chrome", chosen,
-        props.assigned ?? chosen, id, props.returning ?? "false", props.person ?? device,
-        props.receipt ?? String(++serial), props.term ?? null);
-    });
-    const f=fixture(id, 21);
+  return withEvents(id, startDate, async ({add, aggregate}) => {
+    populate(add);
+    const f = fixture(id, 21);
     let rows;
-    const client = async (_method,_path,body) => {
-      const sql = body.query.query.replace(/properties\.\x60\$feature\/[^\x60]+\x60/g,"assigned")
-        .replaceAll("properties.$device_id","device").replaceAll("properties.returning","returning_flag")
-        .replaceAll("properties.","").replace(/INTERVAL (\d+) (DAY|MINUTE)/g,(_,n,u)=>String(Number(n)*(u==="DAY"?86_400_000:60_000)));
-      const stmt=db.prepare(sql);
-      stmt.setReturnArrays(true);
-      rows=stmt.all();
-      return {results:rows};
-    };
-    await collectExperimentReport(client,f.state,f.now);
+    await collectExperimentReport(async (_method, _path, body) => {
+      rows = aggregate(body.query.query);
+      return {results: rows};
+    }, f.state, f.now);
     return rows;
-  } finally {db.close();}
+  });
 }
 
 test("E1 excludes a prior install, returning user, immature day 7 and mixed assignment, then respects both deadlines", async () => {
@@ -365,4 +334,46 @@ test("without all required provider fields the report does not infer significanc
   f.posthog.variant_results[0].significant=true;
   f.posthog.variant_results[0].validation_failures={status:"incomplete"};
   assert.equal(decideExperiment(f).action,"wait");
+});
+
+test("E1 ignores conflicting first-install evidence in either ingestion order", async () => {
+  for (const flags of [["false", "true"], ["true", "false"]]) {
+    const rows = await runFixture("E1", add => {
+      for (const returning of flags) add("conflicting", "installed", 0, {returning});
+      add("conflicting", "experiment_exposed", 1);
+      add("conflicting", "trial_started", 2);
+      // Exact duplicate delivery and a later reinstall do not invalidate a known first install.
+      for (let i = 0; i < 2; i++) add("valid", "installed", 0);
+      add("valid", "experiment_exposed", 1);
+      add("valid", "installed", 5, {returning: "true"});
+    });
+    assert.deepEqual(rows, [["control", 1, 0, 0, 0, 0, 0, 0]]);
+  }
+});
+
+test("a pre-launch checkout can make a later receipt ambiguous without joining the primary cohort", async () => {
+  for (const id of ["E1", "E2"]) {
+    const rows = await runFixture(id, add => {
+      add(null, "purchase_recorded", 4, {person: "shared", term: "lifetime"});
+      add("new", "purchase_started", 3, {person: "shared"});
+      add("new", "experiment_exposed", 2);
+      add("new", id === "E1" ? "installed" : "paywall_viewed", 1);
+      add("old", "purchase_started", -5, {person: "shared"});
+    });
+    assert.deepEqual(rows, [["control", 1, id === "E1" ? 0 : 1, 0, 0, 0, 0, 0]]);
+  }
+});
+
+test("conflicting copies of a receipt are rejected before the checkout join can hide one", async () => {
+  for (const conflicting of [{person: "other"}, {surface: "firefox"}, {term: "monthly"}, {device: "other"}, {device: ""}, {minutes: 1}]) {
+    const rows = await runFixture("E2", add => {
+      add("one", "paywall_viewed", 1);
+      add("one", "experiment_exposed", 2);
+      add("one", "purchase_started", 3);
+      const sale = {person: "one", term: "lifetime", receipt: "duplicate"};
+      add(null, "purchase_recorded", 4, sale);
+      add(conflicting.device ?? null, "purchase_recorded", conflicting.minutes ?? 4, {...sale, ...conflicting});
+    });
+    assert.deepEqual(rows, [["control", 1, 1, 0, 0, 0, 0, 0]]);
+  }
 });
