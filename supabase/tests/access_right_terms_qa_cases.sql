@@ -44,3 +44,45 @@ begin
 end;
 $$;
 rollback;
+
+-- A Stripe refund after an Apple lifetime upgrade must revoke only the web subscription.
+begin;
+do $$
+declare
+ a uuid:='cccccccc-cccc-cccc-cccc-cccccccccccc'; token uuid; response jsonb;
+ op uuid:=gen_random_uuid(); cfg text:=repeat('b',64); sid text:='sub_Upgrade'; cs text:='cs_test_Upgrade';
+ k text:=repeat('b7',32); lifetime text;
+ t bigint:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
+begin
+ perform public.qa_sandbox_prepare_term_checkout(op,a,cfg,'yearly');
+ perform public.qa_sandbox_claim_checkout_creation(op,a,cfg);
+ perform public.qa_sandbox_bind_checkout_session(op,a,cs,cfg);
+ perform public.qa_sandbox_record_checkout_status(op,cs,'paid_verified');
+ token:=public.qa_sandbox_begin_web_subscription(sid);
+ if public.qa_sandbox_commit_web_subscription(token,op,cs,sid,'cus_Upgrade','yearly',t-1000,t+300000,true,false,true,false) is not true then
+  raise exception 'web purchase failed';
+ end if;
+ token:=public.qa_sandbox_begin_apple_access_observation(k,'com.example.still','still_pro_v3','501');
+ response:=public.qa_sandbox_commit_apple_link(k,token,true,a,gen_random_uuid(),0,null);
+ lifetime:=response#>>'{right,right}';
+ if lifetime is null or public.qa_sandbox_confirm_subscription_cancellation(sid,false) is not true then
+  raise exception 'lifetime upgrade failed to queue an end-of-period stop';
+ end if;
+ for i in 1..2 loop
+  token:=public.qa_sandbox_begin_web_subscription(sid);
+  if public.qa_sandbox_commit_web_subscription(token,op,cs,sid,'cus_Upgrade','yearly',t-1000,t+300000,false,false,false,true) is not true then
+   raise exception 'web refund or replay failed';
+  end if;
+ end loop;
+ token:=public.qa_sandbox_begin_web_subscription(sid);
+ if public.qa_sandbox_commit_web_subscription(token,op,cs,sid,'cus_Upgrade','yearly',t-1000,t+300000,true,false,true,false) is not false then
+  raise exception 'stale paid observation resurrected a refunded web period';
+ end if;
+ response:=public.qa_sandbox_read_account_rights(a);
+ if jsonb_array_length(response->'rights') is distinct from 1 or response#>>'{rights,0,right}' is distinct from lifetime
+    or response#>>'{rights,0,term}' is distinct from 'lifetime' then
+  raise exception 'web refund did not preserve the original lifetime right';
+ end if;
+end;
+$$;
+rollback;
