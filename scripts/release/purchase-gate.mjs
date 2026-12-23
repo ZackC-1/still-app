@@ -9,7 +9,7 @@
 //       [--sales-source live|proposed] [--sales-mode on|off] [--live-body-advisory]
 //       [--proposed-mappings <file>] [--proposed-mappings-env <PREFIX>]
 //       [--only <check>[,<check>]] [--advisory <check>]... [--fail-skipped] [--receipt <file>] [--offline]
-//   node scripts/release/purchase-gate.mjs protection --environment payments-catalog|apple-release|supabase-production|posthog-config
+//   node scripts/release/purchase-gate.mjs protection --environment payments-catalog|apple-release|supabase-production|posthog-config|cancellation-relay
 //   node scripts/release/purchase-gate.mjs combine --dir <dir> --expect <part>[,<part>] --out <file>
 //
 // --offline makes no network request at all: the live sales list, the live body, the provider
@@ -1233,7 +1233,7 @@ export async function runGate(options, deps = {}) {
 }
 
 /** The environments whose keys the gate and abilities-check.yml read. */
-export const GATE_ENVIRONMENTS = Object.freeze(["payments-catalog", "apple-release", "supabase-production", "posthog-config"]);
+export const GATE_ENVIRONMENTS = Object.freeze(["payments-catalog", "apple-release", "supabase-production", "posthog-config", "cancellation-relay"]);
 
 /**
  * Read-only: `environment` exists, admins cannot bypass it, and only main may use it (a custom

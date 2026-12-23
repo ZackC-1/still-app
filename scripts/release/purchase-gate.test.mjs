@@ -900,7 +900,7 @@ test("protection reads the environment read-only and refuses anything but main-o
   const out = sink();
   assert.equal(await main(["protection", "--environment", "payments-catalog"], { env: {}, fetch: fakeFetch(githubRoute({ bypass: true })), out }), 1);
   assert.match(out.text, /admin-bypass-not-disabled/);
-  for (const environment of ["payments-catalog", "apple-release", "supabase-production", "posthog-config"]) assert.equal(await main(["protection", "--environment", environment], { env: {}, fetch: fakeFetch(githubRoute()), out: sink() }), 0);
+  for (const environment of ["payments-catalog", "apple-release", "supabase-production", "posthog-config", "cancellation-relay"]) assert.equal(await main(["protection", "--environment", environment], { env: {}, fetch: fakeFetch(githubRoute()), out: sink() }), 0);
   assert.equal(await main(["protection"], { out: sink(), err: sink() }), 2);
 });
 

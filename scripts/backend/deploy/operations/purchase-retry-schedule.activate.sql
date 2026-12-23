@@ -3,7 +3,7 @@
 \unset retry_ref
 \getenv retry_ref STILL_OPERATION_RETRY_PROJECT_REF
 \if :{?retry_ref}
-select private.activate_cancellation_retry($1::text) \bind :retry_ref \g
+select private.activate_cancellation_retry_relay($1::text) \bind :retry_ref \g
 \else
 do $$ begin raise exception 'cancellation_retry_target_missing'; end $$;
 \endif

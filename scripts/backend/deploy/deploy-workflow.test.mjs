@@ -776,3 +776,32 @@ test("the purchase function rehearsal compiles the real routes with no environme
     assert.equal(sha, pinned.get(action), `${action} pin differs from production`);
   }
 });
+
+test("manual cancellation checks never redeem a slot and scheduled retries have only the relay login", async () => {
+  const { workflow, text } = await load("cancellation-relay.yml");
+  const job = workflow.jobs.relay;
+  assert.deepEqual(Object.keys(workflow.on).sort(), ["schedule", "workflow_dispatch"]);
+  assert.equal(job.if, "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.STILL_CANCELLATION_RELAY_ENABLED == 'true')");
+  assert.equal(job.environment, "cancellation-relay");
+  assert.deepEqual(job.permissions, { actions: "read", contents: "read" });
+  assert.deepEqual(workflow.permissions, {});
+  assert.equal(job.steps.length, 4);
+  const [checkout, gate, testRelay, run] = job.steps;
+  assert.match(checkout.uses, /^actions\/checkout@[0-9a-f]{40}$/);
+  assert.equal(checkout.with.ref, "${{ github.sha }}");
+  assert.equal(checkout.with["persist-credentials"], "false");
+  assert.equal(gate.run, "node scripts/release/purchase-gate.mjs protection --environment cancellation-relay");
+  assert.equal(gate.if, undefined);
+  assert.equal(gate["continue-on-error"], undefined);
+  assert.equal(testRelay.run, "python3 -B -m unittest scripts/backend/test_cancellation_relay.py");
+  assert.deepEqual(Object.keys(run.env).sort(), ["STILL_CANCELLATION_RELAY_DB_URL", "SUPABASE_PRODUCTION_PROJECT_REF"]);
+  assert.equal(run.env.STILL_CANCELLATION_RELAY_DB_URL, "${{ secrets.STILL_CANCELLATION_RELAY_DB_URL }}");
+  assert.equal(text.split("secrets.").length, 2);
+  assert.equal(run.run.trim(), [
+    'if [ "$GITHUB_EVENT_NAME" = schedule ]; then',
+    "  python3 -B scripts/backend/cancellation-relay.py apply",
+    "else",
+    "  python3 -B scripts/backend/cancellation-relay.py check",
+    "fi",
+  ].join("\n"));
+});

@@ -161,9 +161,9 @@ function database({ history = ["0023", "0024", "0031"], unadopted = 0, swept = t
     const file = args.includes("-f") ? basename(args[args.indexOf("-f") + 1]) : null;
     state.files.push(file);
     const reply = (stdout) => ({ code: 0, stdout: stdout + "\n", stderr: "" });
-    if (file === "0031_access_right_terms.sql") {
+    if (file === "0031_access_right_terms.sql" || file === "0033_cancellation_retry_relay.sql") {
       assert.ok(args.includes("set session characteristics as transaction read only"));
-      return reply(state.gate);
+      return reply(file.startsWith("0033") ? state.relayGate ?? "[]" : state.gate);
     }
     if (file?.startsWith("purchase-retry-schedule.")) {
       assert.ok(!args.join(" ").includes(REF));
@@ -1097,7 +1097,7 @@ test("optional offer inputs default off, preserve omitted live settings and prot
     /purchase-price-switch-unsafe/);
 });
 
-test("retry schedule preflight and activation check the protected route, 0031 and transport without deploying", async (t) => {
+test("retry schedule preflight and activation check the protected route, 0031 and 0033 without deploying", async (t) => {
   const h = await harness(t);
   const { plan: p, sourceDir } = h.made[RETRY_OP];
   assert.match(renderPurchasePlan(p), /every 15 minutes/);
@@ -1126,7 +1126,10 @@ test("retry schedule preflight and activation check the protected route, 0031 an
   state.gate = '["unexpected_routine_grant"]';
   await refused(RETRY_OP, "retry-migration-unverified");
   state.gate = "[]";
-  for (const status of ["pg-cron-missing", "pg-net-missing", "transport-unsafe", "target-mismatch", "schedule-mismatch"]) {
+  state.relayGate = '["reporting_role"]';
+  await refused(RETRY_OP, "retry-migration-unverified");
+  state.relayGate = "[]";
+  for (const status of ["pg-cron-missing", "legacy-bound", "relay-unsafe", "target-mismatch", "schedule-mismatch"]) {
     state.transport = status;
     for (const key of [RETRY_OP, "baseline"]) await refused(key, "retry-" + status);
   }
