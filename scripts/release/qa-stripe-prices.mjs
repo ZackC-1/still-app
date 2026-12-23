@@ -12,6 +12,12 @@ const LIFETIME = 999;
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const field = (plan, suffix) => "QA_STAGE_STRIPE_" + plan.term.toUpperCase() + "_PRICE_" + suffix;
 
+// Public identifiers only, in a fixed order. The two protected environments supply
+// their own values independently. The digest is neither a credential nor an approval.
+export function qaPricesSha256({ stripeAccountId, stripeProductId, lifetimePriceId, monthlyPriceId, yearlyPriceId }) {
+  return hash(["still-qa-prices-v1", stripeAccountId, stripeProductId, lifetimePriceId, monthlyPriceId, yearlyPriceId]);
+}
+
 function check(condition, code) {
   if (!condition) throw new Error("qa-stripe-" + code);
 }

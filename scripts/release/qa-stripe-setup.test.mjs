@@ -135,7 +135,10 @@ test("approved test prices survive empty workflow mappings and the real QA gate,
   const { digest } = await f.run();
   const receipt = await f.run(digest);
   assert.deepEqual([receipt.verified, receipt.changed, f.gates], [true, 7, 1]);
-  assert.doesNotMatch(JSON.stringify(receipt), /price_|acct_|fixture|qa-test/);
+  assert.doesNotMatch(JSON.stringify(receipt), /price_|prod_|acct_|fixture|qa-test/);
+  assert.equal(receipt.qaPricesSha256, sha256(JSON.stringify([
+    "still-qa-prices-v1", "acct_Test", "prod_Test", "price_Test", "price_month", "price_year",
+  ])));
   assert.deepEqual(Object.fromEntries(f.writes[0].map(({ name, value }) => [name, value])), expected);
   assert.equal(f.writes[0].length, 7);
   assert.equal((await f.run(digest)).changed, 0);

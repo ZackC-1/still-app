@@ -13,7 +13,7 @@ import {
 import { PRODUCTION_SUPABASE_REF } from "./access-trust.mjs";
 import { EXPECTED as REPOSITORY } from "./chrome-release.mjs";
 import { parseArgs, runGate } from "./purchase-gate.mjs";
-import { runQaStripePrices } from "./qa-stripe-prices.mjs";
+import { qaPricesSha256, runQaStripePrices } from "./qa-stripe-prices.mjs";
 
 const AMOUNT = "STRIPE_PRICE_AMOUNT_MINOR";
 const PRICES = [AMOUNT, ...RECURRING_PRICE_INPUTS];
@@ -136,7 +136,12 @@ export async function setup({ env, plan, platform = process.platform, fetcher = 
   if (changes.length) await api.write("POST", changes);
   const after = await api.list();
   check(after.length === expected.size && after.every(row => expected.get(row.name) === row.digest), "readback-mismatch");
-  return { ...receipt, verified: true, changed: changes.length };
+  const fingerprint = qaPricesSha256({
+    stripeAccountId: env.QA_STAGE_STRIPE_ACCOUNT_ID, stripeProductId: env.QA_STAGE_STRIPE_PRODUCT_ID,
+    lifetimePriceId: env.QA_STAGE_STRIPE_PRICE_ID, monthlyPriceId: report.staged.QA_STAGE_STRIPE_MONTHLY_PRICE_ID,
+    yearlyPriceId: report.staged.QA_STAGE_STRIPE_YEARLY_PRICE_ID,
+  });
+  return { ...receipt, verified: true, changed: changes.length, qaPricesSha256: fingerprint };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

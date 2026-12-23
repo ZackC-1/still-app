@@ -120,6 +120,21 @@ the QA database roles and credentials already exist. It cannot provision or rota
    designated accounts before testing. Prove a signed grant, expiry, and an actual sandbox
    purchase separately. The public trust comparison alone cannot prove those outcomes.
 
+### Verify RevenueCat tracking for the two test subscriptions
+
+Use the `payments-catalog` environment and the `revenuecat-qa` operation. The QA Stripe
+setup returns `qaPricesSha256` after verified readback. Pin that value as
+`QA_STRIPE_PRICES_SHA256`. Independently verify the Still App project, Still Payments QA app,
+its existing lifetime product and the Stripe test catalog. The protected JSON input
+`QA_REVENUECAT_CATALOG_PINS` contains only `projectId`, `appId`, `lifetimeProductId`,
+`stripeAccountId`, `stripeProductId`, `lifetimePriceId`, `monthlyPriceId` and `yearlyPriceId`.
+Never include an API key or a buyer identifier.
+
+Run `plan` on current main and review both actions. Use `apply` with that exact
+`plan_sha256` on the same commit. After a partial write, obtain a fresh plan. The only permitted
+additions are the two QA Stripe receipt products. Keep offerings, packages and entitlements
+unchanged. Verify receipt delivery and access separately with Stripe test mode.
+
 ### Offline secret bundle check
 
 Before staging any value, run the [offline bundle check](../../scripts/backend/qa-secret-bundle-check.ts)
