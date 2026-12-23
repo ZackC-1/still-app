@@ -78,6 +78,15 @@ begin
   and not exists(select from pg_proc p join pg_namespace n on n.oid=p.pronamespace where p.oid<>redeem
    and (n.oid=api or (n.nspname in ('private','public','still_lifecycle','cron') and
     has_schema_privilege(relay,n.oid,'USAGE') and has_function_privilege(relay,p.oid,'EXECUTE')
+    -- The hosted RLS hook inherits PUBLIC EXECUTE, but PostgreSQL cannot invoke a
+    -- PL/pgSQL event_trigger as a SQL function. Pin its body and active binding.
+    and not (n.nspname='public' and p.proname='rls_auto_enable' and p.pronargs=0
+     and p.prokind='f' and p.prorettype='pg_catalog.event_trigger'::regtype and not p.proretset
+     and p.proowner=owner_id and p.prosecdef and md5(p.prosrc)='99be20677b456ea8d3be47bdd44fb369'
+     and exists(select from pg_language l where l.oid=p.prolang and l.lanname='plpgsql')
+     and exists(select from pg_event_trigger e where e.evtfoid=p.oid and e.evtname='ensure_rls'
+      and e.evtevent='ddl_command_end' and e.evtenabled='O')
+     and not exists(select from aclexplode(p.proacl) x where x.grantee=relay))
     and not exists(select from pg_depend d where d.classid='pg_proc'::regclass and d.objid=p.oid
      and d.deptype='e' and n.nspname='public'))))
   and not exists(select from pg_class c where c.oid in ('private.cancellation_retry_relay'::regclass,

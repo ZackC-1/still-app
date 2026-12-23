@@ -8,7 +8,7 @@ with authority as (
   to_regnamespace('still_retry') as api,
   to_regclass('private.cancellation_retry_relay') as storage
 ), expected(signature,definer,returns,body_md5) as (values
- ('private.cancellation_retry_relay_isolated()',false,'boolean','005dd34276181a245c9bba527ba5caf4'),
+ ('private.cancellation_retry_relay_isolated()',false,'boolean','9acd0ebe631d9e6b420f1b82e7e29805'),
  ('private.cancellation_retry_relay_status(text)',false,'text','53fc78ab08a253caaf0e0faa3609395a'),
  ('private.cancellation_retry_relay_active(text)',false,'boolean','b78c2a98bc116e209fa4ee7dfcce39a8'),
  ('private.activate_cancellation_retry_relay(text)',false,'boolean','1aaaeb771d4c2823ceaeb4f4c0545c2a'),
@@ -61,6 +61,15 @@ with authority as (
   or exists(select from pg_proc p join pg_namespace n on n.oid=p.pronamespace
    where n.nspname in ('private','public','still_lifecycle','cron')
     and has_schema_privilege(a.relay,n.oid,'USAGE') and has_function_privilege(a.relay,p.oid,'EXECUTE')
+    -- The hosted RLS hook inherits PUBLIC EXECUTE, but PostgreSQL cannot invoke a
+    -- PL/pgSQL event_trigger as a SQL function. Pin its body and active binding.
+    and not (n.nspname='public' and p.proname='rls_auto_enable' and p.pronargs=0
+     and p.prokind='f' and p.prorettype='pg_catalog.event_trigger'::regtype and not p.proretset
+     and p.proowner=a.owner_id and p.prosecdef and md5(p.prosrc)='99be20677b456ea8d3be47bdd44fb369'
+     and exists(select from pg_language l where l.oid=p.prolang and l.lanname='plpgsql')
+     and exists(select from pg_event_trigger e where e.evtfoid=p.oid and e.evtname='ensure_rls'
+      and e.evtevent='ddl_command_end' and e.evtenabled='O')
+     and not exists(select from aclexplode(p.proacl) x where x.grantee=a.relay))
     and not exists(select from pg_depend d where d.classid='pg_proc'::regclass and d.objid=p.oid
       and d.deptype='e' and n.nspname='public'))
 )
