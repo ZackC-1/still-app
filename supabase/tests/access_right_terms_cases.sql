@@ -60,7 +60,7 @@ begin
  result:=public.start_account_trial(h,'production');
  trial:=(result#>>'{rights,0,right}')::uuid;
  started:=(result#>>'{rights,0,verified_at}')::bigint;
- if result->>'trial' is distinct from 'running' or trial is null or started is null
+ if result->'counted' is distinct from 'true'::jsonb or result->>'trial' is distinct from 'running' or trial is null or started is null
    or (result#>>'{rights,0,expires_at}')::bigint is distinct from started+2592000000
    or abs(started-floor(extract(epoch from clock_timestamp())*1000))>5000
    or not exists(select from private.access_rights where right_id=trial and provider_source='still'
@@ -130,7 +130,9 @@ begin
   or public.read_account_rights(other_user,'production')->>'trial'<>'running' then
   raise exception 'incorrect review reset scope';
  end if;
- perform public.start_account_trial(h,'production');
+ if public.start_account_trial(h,'production')->'counted' is distinct from 'false'::jsonb then
+  raise exception 'review device was told to emit a start';
+ end if;
  if exists(select from private.access_lifecycle_events e join private.access_rights r
    on e.event_key=encode(sha256(uuid_send(r.right_id)),'hex') where r.holder=h and r.term='trial') then
   raise exception 'review trials counted as real starts';
@@ -330,3 +332,103 @@ rollback;
 -- Authorize the synthetic QA login for the separate writer check.
 insert into auth.users(id,email,email_confirmed_at) values('cccccccc-cccc-cccc-cccc-cccccccccccc','qa-apple@example.invalid',now());
 insert into private.qa_sandbox_subjects(holder,enabled) values('cccccccc-cccc-cccc-cccc-cccccccccccc',true);
+
+-- All identifiers and projects are synthetic. Roll back the fixture after the assertions.
+begin;
+do $$
+declare
+ h uuid:=gen_random_uuid(); s uuid:=gen_random_uuid(); op uuid:=gen_random_uuid();
+ origin text:=repeat('a',64); project text:=repeat('b',64); first_cap text:=repeat('c',64); second_cap text:=repeat('d',64);
+ sale jsonb; retry jsonb; tx jsonb; paid bigint; legacy uuid:=gen_random_uuid();
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'analytics-term@example.invalid',now());
+ insert into private.analytics_subjects(subject_id,user_id,origin_key,epoch,created_at,last_activity_month)
+  values(s,h,private.analytics_origin_key(decode(origin,'hex')),0,now(),current_date);
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,status,creation_started_at,paid_at,term)
+  values(op,h,repeat('1',64),'cs_live_'||replace(op::text,'-',''),'paid_verified',now(),now(),'yearly');
+ if private.analytics_claim_purchase(h,origin) is not null then raise exception 'purchase with no attribution'; end if;
+ insert into private.purchase_analytics_attribution(operation_id,subject_id,surface,app_version)
+  values(op,s,'chrome','3.2.0');
+ if private.analytics_claim_purchase(h,project) is not null then raise exception 'another device claimed'; end if;
+ sale:=private.analytics_claim_purchase(h,origin);
+ if sale->>'term' is distinct from 'yearly' or sale->>'event' is distinct from 'purchase_recorded' then raise exception 'wrong web term'; end if;
+ if private.analytics_claim_purchase(h,origin) is not null then raise exception 'duplicate lease'; end if;
+ if not private.analytics_purchase_current(h,origin,op,(sale->>'token')::uuid) then raise exception 'claim not current'; end if;
+ insert into private.review_trial_subjects values(h);
+ if private.analytics_purchase_current(h,origin,op,(sale->>'token')::uuid) then raise exception 'review dispatched'; end if;
+ perform private.analytics_finish_purchase(op,(sale->>'token')::uuid,false);
+ if private.analytics_claim_purchase(h,origin) is not null then raise exception 'review claimed'; end if;
+ begin
+  perform private.apple_analytics_prepare(first_cap,origin,h,null,project,'app-ios','3.2.0');
+  raise exception 'review prepared';
+ exception when sqlstate '42501' then null; end;
+ delete from private.review_trial_subjects where holder=h;
+ retry:=private.analytics_claim_purchase(h,origin);
+ if (retry-'token') is distinct from (sale-'token') then raise exception 'changed retry identity'; end if;
+ perform private.analytics_finish_purchase(op,(retry->>'token')::uuid,true);
+ if private.analytics_claim_purchase(h,origin) is not null then raise exception 'duplicate sale'; end if;
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,status,creation_started_at,paid_at)
+  values(legacy,h,repeat('2',64),'cs_live_'||replace(legacy::text,'-',''),'paid_verified',now(),now());
+ insert into private.purchase_analytics_attribution(operation_id,subject_id,surface,app_version)
+  values(legacy,s,'firefox','3.1.2');
+ sale:=private.analytics_claim_purchase(h,origin);
+ if sale is null or sale ? 'term' or sale->>'event'<>'purchase_recorded' then raise exception 'legacy web shape changed'; end if;
+ if not private.apple_analytics_prepare(first_cap,origin,h,null,project,'app-ios','3.2.0')
+  or not private.apple_analytics_prepare(second_cap,origin,h,null,project,'app-ios','3.2.0') then raise exception 'prepare failed'; end if;
+ update private.apple_purchase_analytics set prepared_at=now()-interval '1 second' where capability_hash in (first_cap,second_cap);
+ paid:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
+ tx:=jsonb_build_object('key',repeat('f',64),'environment','production','bundleId','example.still',
+   'productId','still_pro_yearly','transactionId','101','originalTransactionId','101','active',true,'purchasedAt',paid);
+ if private.apple_analytics_commit(first_cap,origin,h,null,project,tx||'{"productId":"still_pro_trial_30d"}') is not null
+  or private.apple_analytics_commit(first_cap,origin,h,null,project,tx||'{"environment":"sandbox"}') is not null
+  or private.apple_analytics_commit(first_cap,origin,h,null,project,tx||'{"transactionId":"102"}') is not null
+  or private.apple_analytics_commit(first_cap,origin,h,null,project,tx||'{"localOnly":true}') is not null
+ then raise exception 'invalid Apple purchase claimed'; end if;
+ sale:=private.apple_analytics_commit(first_cap,origin,h,null,project,tx);
+ if sale#>>'{transaction,productId}' is distinct from 'still_pro_yearly' then raise exception 'no Apple sale'; end if;
+ if private.apple_analytics_commit(second_cap,origin,h,null,project,tx) is not null then raise exception 'duplicate Apple receipt'; end if;
+ if private.apple_analytics_commit(first_cap,origin,h,null,project,tx||'{"productId":"still_pro_monthly"}') is not null
+ then raise exception 'Apple term changed'; end if;
+ retry:=private.apple_analytics_commit(first_cap,origin,h,null,project,tx);
+ if retry is distinct from sale then raise exception 'Apple event identity changed'; end if;
+ if private.apple_analytics_commit(second_cap,origin,h,null,project,
+      tx||jsonb_build_object('productId','still_pro_v3','key',repeat('e',64),'transactionId','456','originalTransactionId','456')) is null
+ then raise exception 'legacy Apple lifetime refused'; end if;
+ update private.analytics_subjects set retired_at=clock_timestamp(),retired_reason='device_erasure' where subject_id=s;
+ if private.analytics_claim_purchase(h,origin) is not null then raise exception 'retired claim'; end if;
+ begin
+  perform private.apple_analytics_commit(first_cap,origin,h,null,project,tx);
+  raise exception 'Apple erasure missed';
+ exception when others then if sqlerrm<>'unavailable scope' then raise; end if; end;
+end $$;
+rollback;
+
+-- A purchase, restore and repeated notifications represent one real sale. Refund after
+-- account deletion must still be counted without recreating a customer or linking an event.
+begin;
+do $$
+declare
+ h uuid:=gen_random_uuid();
+ op uuid:=gen_random_uuid();
+ session_id text:='cs_live_LifetimeSynthetic';
+ k text:=encode(sha256(uuid_send(op)),'hex');
+begin
+ insert into auth.users(id,email,email_confirmed_at) values(h,'ledger-case@example.invalid',now());
+ insert into private.production_purchase_operations(operation_id,holder,configuration_hash,stripe_session_id,creation_started_at,status)
+  values(op,h,repeat('b',64),session_id,now(),'session_bound');
+ for i in 1..2 loop
+  perform public.production_record_checkout_status(op,session_id,'paid_verified');
+ end loop;
+ perform public.production_record_checkout_status(op,session_id,'import_pending');
+ perform public.production_record_checkout_status(op,session_id,'imported');
+ perform public.production_record_checkout_status(op,session_id,'access_observed');
+ delete from auth.users where id=h;
+ for i in 1..2 loop
+  perform public.production_record_checkout_status(op,session_id,'refunded');
+ end loop;
+ if (select array_agg(kind order by kind) from private.access_lifecycle_events where event_key=k
+   and channel='web' and term='lifetime' and environment='production') is distinct from array['purchase','refund']
+ then raise exception 'duplicate or missing web lifetime event'; end if;
+end;
+$$;
+rollback;

@@ -15,7 +15,12 @@ Deno.test({
     const gate = await read("../../scripts/backend/deploy/verify/0032_lifecycle_daily_view.sql");
     try {
       assertEquals((await sql.unsafe(gate))[0]!.issues, []);
-      await sql.unsafe(await read("lifecycle_daily_view_cases.sql"));
+      const fixtures = await sql.reserve();
+      try {
+        await fixtures.unsafe(await read("lifecycle_daily_view_cases.sql"));
+      } finally {
+        fixtures.release();
+      }
       await sql`alter role still_lifecycle_reporter login password 'u3-synthetic-settings-only'`;
       const reporter = connection(url, "still_lifecycle_reporter", SYNTHETIC_PASSWORD);
       try {

@@ -3,7 +3,7 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('private.protect_access_right_term()','postgres',false,'0d82fcc718065367b168ee99582497fd','postgres'),
  ('private.account_has_right_history(uuid,text)','postgres',false,'2895c365778f11d8b55344a95cd402bc','still_qa_sandbox_owner'),
  ('private.read_account_rights_core(uuid,text)','postgres',false,'40d448a4b4ff75a7768a6de7130ea2c1','still_qa_sandbox_owner'),
- ('private.start_account_trial_core(uuid,text)','postgres',false,'0b7c45dbab80286a9c00814683fa1b3f','still_qa_sandbox_owner'),
+ ('private.start_account_trial_core(uuid,text)','postgres',false,'1d38ca1352af428c8a688bb1d636458a','still_qa_sandbox_owner'),
  ('public.start_account_trial(uuid,text)','postgres',true,'38ce55cfed2db99a3e6e2d4681634958','still_entitlement_writer'),
  ('public.read_account_rights(uuid,text)','postgres',true,'e0d371a4bbb7f119951e5bb300302cf7','still_entitlement_writer'),
  ('public.qa_sandbox_start_account_trial(uuid)','still_qa_sandbox_owner',true,'1db9403594ecfc78caf2fcdb358b6dfe','still_qa_sandbox_writer'),
@@ -57,7 +57,12 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.qa_sandbox_commit_apple_subscription(text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','still_qa_sandbox_owner',true,'05ccd6ab3c8b1c54374742da9d875aae','still_qa_sandbox_writer'),
  ('public.commit_apple_sandbox_review_subscription(text,uuid,boolean,jsonb)','postgres',true,'ad22f29306507203f22e60261fb78e42','still_entitlement_writer'),
  ('public.commit_apple_sandbox_review_observation(text,uuid,boolean)','postgres',true,'078f2f887150d4c44a4c978e0f3133a7','still_entitlement_writer'),
- ('public.confirm_apple_sandbox_review_observation(text,uuid,uuid,bigint,bigint)','postgres',true,'b4f32fe1f159763b59c99aae7ea14591','still_entitlement_writer')
+ ('public.confirm_apple_sandbox_review_observation(text,uuid,uuid,bigint,bigint)','postgres',true,'b4f32fe1f159763b59c99aae7ea14591','still_entitlement_writer'),
+ ('private.analytics_claim_purchase(uuid,text)','postgres',true,'42e0334268220e65d00f7c3f1f3bfa52','still_analytics_eraser'),
+ ('private.analytics_purchase_current(uuid,text,uuid,uuid)','postgres',true,'15456180c16176ab2ed8b793c8b9cb8d','still_analytics_eraser'),
+ ('private.apple_analytics_scope(text,uuid,integer)','postgres',true,'87592c925637e557ee18a21b02caf4d5','postgres'),
+ ('private.apple_analytics_commit(text,text,uuid,integer,text,jsonb)','postgres',true,'0aa54a13201718ba5a3148d3624417e9','still_analytics_eraser'),
+ ('private.record_lifetime_checkout()','postgres',false,'325aa64eab1d929ea059b91bb9c1796c','postgres')
 ), routines as (
  select e.*,p.* from expected e left join pg_catalog.pg_proc p on p.oid=to_regprocedure(e.signature)
 ), tables(name,columns) as (values
@@ -89,6 +94,9 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
     when signature='public.qa_sandbox_confirm_subscription_cancellation(text,boolean)' then 'boolean'::regtype
  when signature in ('private.valid_apple_period(jsonb,boolean,bigint)', 'private.confirm_apple_access_observation_core(text,text,uuid,uuid,uuid,bigint,bigint)', 'public.confirm_apple_sandbox_review_observation(text,uuid,uuid,bigint,bigint)') then 'boolean'::regtype
  when signature in ('private.begin_apple_access_observation_core(text,text,text,text,text)', 'public.begin_apple_sandbox_review_observation(text,text,text,text)') then 'uuid'::regtype
+    when signature='private.analytics_purchase_current(uuid,text,uuid,uuid)' then 'boolean'::regtype
+    when signature='private.apple_analytics_scope(text,uuid,integer)' then 'uuid'::regtype
+    when signature='private.record_lifetime_checkout()' then 'trigger'::regtype
     else 'jsonb'::regtype end
  union all select 'unexpected_routine_grant' from routines r
    cross join lateral aclexplode(coalesce(r.proacl,acldefault('f',r.proowner))) a
@@ -138,6 +146,12 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
    and indrelid=to_regclass('private.access_rights') and indisunique and indisvalid and indisready
    and pg_get_expr(indpred,indrelid)='(term = ''trial''::text)' and pg_get_indexdef(indexrelid,1,true)='holder'
    and pg_get_indexdef(indexrelid,2,true)='environment' and indnkeyatts=2)
+ union all select 'lifetime_checkout_trigger' from (values ('private.production_purchase_operations'),
+  ('private.qa_sandbox_purchase_operations')) t(rel) where not exists(select from pg_trigger g
+    join pg_attribute a on a.attrelid=g.tgrelid and a.attname='status' and not a.attisdropped
+    where g.tgrelid=to_regclass(t.rel) and tgname='record_lifetime_checkout'
+     and tgfoid=to_regprocedure('private.record_lifetime_checkout()') and tgtype=17 and tgenabled='O'
+     and tgqual is null and tgnargs=0 and tgattr::text=a.attnum::text and not tgisinternal)
  union all select 'term_trigger' where not exists(select from pg_trigger where tgrelid=to_regclass('private.access_rights')
    and tgname='protect_access_right_term' and tgfoid=to_regprocedure('private.protect_access_right_term()')
    and tgtype=23 and tgenabled='O' and tgqual is null and tgnargs=0 and tgattr=''::int2vector and not tgisinternal)

@@ -61,7 +61,7 @@ with installed as (
  ('private.protect_access_right_term()','postgres',false,'0d82fcc718065367b168ee99582497fd','postgres'),
  ('private.account_has_right_history(uuid,text)','postgres',false,'2895c365778f11d8b55344a95cd402bc','still_qa_sandbox_owner'),
  ('private.read_account_rights_core(uuid,text)','postgres',false,'40d448a4b4ff75a7768a6de7130ea2c1','still_qa_sandbox_owner'),
- ('private.start_account_trial_core(uuid,text)','postgres',false,'0b7c45dbab80286a9c00814683fa1b3f','still_qa_sandbox_owner'),
+ ('private.start_account_trial_core(uuid,text)','postgres',false,'1d38ca1352af428c8a688bb1d636458a','still_qa_sandbox_owner'),
  ('public.start_account_trial(uuid,text)','postgres',true,'38ce55cfed2db99a3e6e2d4681634958','still_entitlement_writer'),
  ('public.read_account_rights(uuid,text)','postgres',true,'e0d371a4bbb7f119951e5bb300302cf7','still_entitlement_writer'),
  ('public.qa_sandbox_start_account_trial(uuid)','still_qa_sandbox_owner',true,'1db9403594ecfc78caf2fcdb358b6dfe','still_qa_sandbox_writer'),

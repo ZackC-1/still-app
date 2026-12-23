@@ -37,10 +37,22 @@ Deno.test({
       );
       const qaGate = await readSql(gate + "qa-sandbox-access.sql");
       assertEquals((await admin.unsafe(qaGate))[0]!.coalesce, []);
-      await admin.unsafe(await readSql("access_right_terms_cases.sql"));
+      // The fixture uses explicit transaction boundaries to roll back synthetic
+      // receipts. Keep each script on one connection and leave the pool for races.
+      const fixtures = await admin.reserve();
+      try {
+        await fixtures.unsafe(await readSql("access_right_terms_cases.sql"));
+      } finally {
+        fixtures.release();
+      }
       await admin`alter role still_entitlement_writer login password 'u3-synthetic-settings-only'`;
       await admin`alter role still_qa_sandbox_writer login password 'u3-synthetic-settings-only'`;
-      await qa.unsafe(await readSql("access_right_terms_qa_cases.sql"));
+      const qaFixtures = await qa.reserve();
+      try {
+        await qaFixtures.unsafe(await readSql("access_right_terms_qa_cases.sql"));
+      } finally {
+        qaFixtures.release();
+      }
       const holder = crypto.randomUUID();
       await admin`insert into auth.users(id,email,email_confirmed_at) values(${holder}::uuid,'terms-race@example.invalid',now())`;
       const start = () =>

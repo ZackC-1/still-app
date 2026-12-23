@@ -135,6 +135,7 @@ language plpgsql security invoker set search_path=pg_catalog,pg_temp as $$
 declare
  v_start bigint;
  v_right uuid;
+ v_counted boolean;
  v_key text:=encode(sha256(convert_to('["still-trial","'||p_environment||'","'||p_holder||'"]','UTF8')),'hex');
 begin
  perform pg_advisory_xact_lock(hashtextextended('still-access:'||p_environment||':'||p_holder,0));
@@ -146,11 +147,12 @@ begin
   values(p_environment,v_key,'still','still_pro_v3',p_holder,'trial',v_start,v_start+2592000000,true)
   on conflict do nothing returning right_id into v_right;
  if not found then raise exception 'account trial unavailable' using errcode='PT409'; end if;
- if p_environment='sandbox' or not exists(select from private.review_trial_subjects where holder=p_holder) then
- insert into private.access_lifecycle_events(environment,event_key,occurred_at,channel,term,kind)
-  values(p_environment,encode(sha256(uuid_send(v_right)),'hex'),to_timestamp(v_start/1000.0),'still','trial','trial_started');
+ v_counted:=p_environment='production' and not exists(select from private.review_trial_subjects where holder=p_holder);
+ if p_environment='sandbox' or v_counted then
+  insert into private.access_lifecycle_events(environment,event_key,occurred_at,channel,term,kind)
+   values(p_environment,encode(sha256(uuid_send(v_right)),'hex'),to_timestamp(v_start/1000.0),'still','trial','trial_started');
  end if;
- return private.read_account_rights_core(p_holder,p_environment);
+ return private.read_account_rights_core(p_holder,p_environment)||jsonb_build_object('counted',v_counted);
 end;
 $$;
 
@@ -1425,5 +1427,152 @@ grant execute on function public.qa_sandbox_start_apple_backup_trial(uuid,text),
  public.qa_sandbox_commit_apple_subscription(text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb) to still_qa_sandbox_writer,still_qa_sandbox_owner;
 revoke create on schema public from still_qa_sandbox_owner;
 revoke still_qa_sandbox_owner from postgres;
+
+-- Keep the existing analytics role, scope, erasure, claim lease and random event IDs.
+-- The checkout ledger supplies the term. Legacy lifetime claims keep their original shape.
+-- App Review access never enters optional personal purchase reporting.
+create or replace function private.analytics_claim_purchase(p_holder uuid,p_origin text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare subject uuid; candidate record; kind text; token uuid:=gen_random_uuid();
+begin
+ perform private.purchase_analytics_session();
+ if p_origin is null or p_origin !~ '^[0-9a-f]{64}$' then return null; end if;
+ perform 1 from auth.users where id=p_holder and deleted_at is null and email_confirmed_at is not null
+  and (banned_until is null or banned_until<=clock_timestamp()) for share;
+ if not found then return null; end if;
+ select subject_id into subject from private.analytics_subjects
+  where user_id=p_holder and origin_key=private.analytics_origin_key(decode(p_origin,'hex'))
+   and epoch=0 and retired_at is null for share;
+ if subject is null then return null; end if;
+ select a.*,o.paid_at,o.updated_at,o.status,o.term into candidate
+  from private.purchase_analytics_attribution a join private.production_purchase_operations o using(operation_id)
+  where not exists(select from private.review_trial_subjects where holder=p_holder)
+   and a.subject_id=subject and o.holder=p_holder and o.environment='production'
+   and o.stripe_session_id ~ '^cs_live_[A-Za-z0-9_]{1,240}$' and o.paid_at is not null
+   and (a.claim_until is null or a.claim_until<=clock_timestamp())
+   and (a.sale_reported_at is null or (o.status='refunded' and a.refunded_at is not null and a.refund_reported_at is null))
+  order by o.paid_at,a.operation_id limit 1 for update of a skip locked;
+ if not found then return null; end if;
+ kind:=case when candidate.sale_reported_at is null then 'purchase_recorded' else 'purchase_refunded' end;
+ update private.purchase_analytics_attribution set claim_event=kind,claim_token=token,
+  claim_until=clock_timestamp()+interval '10 seconds' where operation_id=candidate.operation_id;
+ return jsonb_build_object('operation',candidate.operation_id,'token',token,'subject',subject,'event',kind,
+  'id',case kind when 'purchase_recorded' then candidate.sale_id else candidate.refund_id end,
+  'at',case kind when 'purchase_recorded' then candidate.paid_at else candidate.refunded_at end,
+  'surface',candidate.surface,'appVersion',candidate.app_version)
+  ||case when kind='purchase_recorded' and candidate.term<>'lifetime' then jsonb_build_object('term',candidate.term)
+    else '{}'::jsonb end;
+end $$;
+
+create or replace function private.analytics_purchase_current(p_holder uuid,p_origin text,p_operation uuid,p_token uuid) returns boolean
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$ begin
+ perform private.purchase_analytics_session();
+ if p_origin is null or p_origin !~ '^[0-9a-f]{64}$' then return false; end if;
+ return exists(select 1 from private.purchase_analytics_attribution a
+  join private.analytics_subjects s using(subject_id)
+  join private.production_purchase_operations o using(operation_id)
+  join auth.users u on u.id=s.user_id
+  where not exists(select from private.review_trial_subjects where holder=p_holder)
+   and a.operation_id=p_operation and a.claim_token=p_token and a.claim_until>clock_timestamp()
+   and s.user_id=p_holder and s.retired_at is null and s.origin_key=private.analytics_origin_key(decode(p_origin,'hex'))
+   and o.holder=p_holder and o.environment='production' and u.deleted_at is null
+   and u.email_confirmed_at is not null and (u.banned_until is null or u.banned_until<=clock_timestamp()));
+end $$;
+
+create or replace function private.apple_analytics_scope(p_origin text,p_holder uuid,p_index integer) returns uuid
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare k bytea; subject uuid;
+begin
+ perform private.apple_analytics_session();
+ if p_origin is null or p_origin !~ '^[0-9a-f]{64}$' then raise exception 'invalid scope'; end if;
+ k:=private.analytics_origin_key(decode(p_origin,'hex'));
+ perform pg_advisory_xact_lock(hashtextextended(encode(k,'hex'),170017));
+ if exists(select 1 from private.analytics_erasure_jobs where scope='device' and scope_key=k) then
+  raise exception 'retired scope';
+ end if;
+ if p_holder is null then
+  if p_index is null or p_index not between 0 and 255 then raise exception 'invalid scope'; end if;
+  return null;
+ end if;
+ if p_index is not null then raise exception 'invalid scope'; end if;
+ if exists(select from private.review_trial_subjects where holder=p_holder) then
+  raise exception 'unavailable scope' using errcode='42501';
+ end if;
+ perform 1 from auth.users where id=p_holder and deleted_at is null and email_confirmed_at is not null
+  and (banned_until is null or banned_until<=clock_timestamp()) for share;
+ if not found then raise exception 'unavailable scope'; end if;
+ select subject_id into subject from private.analytics_subjects where user_id=p_holder
+  and origin_key=k and epoch=0 and retired_at is null for share;
+ if subject is null then raise exception 'unavailable scope'; end if;
+ return subject;
+end $$;
+
+create or replace function private.apple_analytics_commit(p_hash text,p_origin text,p_holder uuid,p_index integer,p_project text,p_tx jsonb) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare a private.apple_purchase_analytics%rowtype; state jsonb; paid bigint; refund bigint;
+begin
+ state:=private.apple_analytics_read(p_hash,p_origin,p_holder,p_index,p_project);
+ if state is null then return null; end if;
+ select * into a from private.apple_purchase_analytics where capability_hash=p_hash;
+ if jsonb_typeof(p_tx) is distinct from 'object' or not(p_tx ?& array['key','environment','bundleId','productId','originalTransactionId','transactionId','active','purchasedAt'])
+  or p_tx->>'environment' is distinct from 'production' or p_tx->>'productId' is null
+  or p_tx->>'productId' not in ('still_pro_v3','still_pro_monthly','still_pro_yearly')
+  or (p_tx->>'productId'<>'still_pro_v3' and p_tx->>'transactionId'<>p_tx->>'originalTransactionId')
+  or exists(select from jsonb_object_keys(p_tx) k where k not in
+    ('key','environment','bundleId','productId','originalTransactionId','transactionId','active','purchasedAt','fullRefundAt'))
+  or jsonb_typeof(p_tx->'active') is distinct from 'boolean'
+  or p_tx->>'bundleId' is null or p_tx->>'key' is null or p_tx->>'transactionId' is null
+  or p_tx->>'originalTransactionId' is null or p_tx->>'purchasedAt' is null
+  or p_tx ? 'localOnly' or p_tx->>'key' !~ '^[0-9a-f]{64}$'
+  or p_tx->>'transactionId' !~ '^[1-9][0-9]{0,39}$'
+  or p_tx->>'originalTransactionId' !~ '^[1-9][0-9]{0,39}$'
+  or p_tx->>'purchasedAt' !~ '^[0-9]{1,16}$' then return null; end if;
+ paid:=(p_tx->>'purchasedAt')::bigint;
+ if a.transaction_key is null then
+  if p_tx->>'active' is distinct from 'true' or paid<extract(epoch from a.prepared_at)*1000
+   or paid>extract(epoch from a.expires_at)*1000 or paid>extract(epoch from clock_timestamp())*1000 then return null; end if;
+  begin
+   update private.apple_purchase_analytics set transaction_key=p_tx->>'key',transaction=p_tx,purchased_at=paid
+    where capability_hash=p_hash;
+  exception when unique_violation then return null; end;
+ elsif a.transaction_key<>p_tx->>'key' or a.transaction->>'transactionId'<>p_tx->>'transactionId'
+  or a.transaction->>'bundleId'<>p_tx->>'bundleId' or a.transaction->>'productId'<>p_tx->>'productId'
+  or a.transaction->>'originalTransactionId'<>p_tx->>'originalTransactionId' or a.purchased_at<>paid then return null;
+ end if;
+ if p_tx->>'fullRefundAt' ~ '^[0-9]{1,16}$' then
+  refund:=(p_tx->>'fullRefundAt')::bigint;
+  if refund>=paid and refund<=extract(epoch from clock_timestamp())*1000 then
+   update private.apple_purchase_analytics set refunded_at=coalesce(refunded_at,refund) where capability_hash=p_hash;
+  end if;
+ end if;
+ return private.apple_analytics_read(p_hash,p_origin,p_holder,p_index,p_project);
+end $$;
+
+
+-- Only confirmed checkout transitions record web lifetime purchases. Metadata refreshes,
+-- transfers of an existing right and later replays cannot count as new payments.
+create function private.record_lifetime_checkout() returns trigger
+language plpgsql security invoker set search_path=pg_catalog,pg_temp as $$
+declare
+ event_kind text;
+begin
+ if new.term<>'lifetime' or old.status=new.status then return null; end if;
+ if new.environment='production' and exists(select from private.review_trial_subjects where holder=new.holder)
+ then return null; end if;
+ if new.status='refunded' then event_kind:='refund';
+ elsif old.paid_at is null and new.paid_at is not null then event_kind:='purchase';
+ else return null; end if;
+ insert into private.access_lifecycle_events(environment,event_key,occurred_at,channel,term,kind)
+  values(new.environment,encode(sha256(uuid_send(new.operation_id)),'hex'),new.updated_at,'web','lifetime',event_kind)
+  on conflict do nothing;
+ return null;
+end;
+$$;
+revoke all on function private.record_lifetime_checkout() from public,anon,authenticated,service_role,
+ still_entitlement_writer,still_qa_sandbox_owner,still_qa_sandbox_writer;
+create trigger record_lifetime_checkout after update of status on private.production_purchase_operations
+ for each row execute function private.record_lifetime_checkout();
+create trigger record_lifetime_checkout after update of status on private.qa_sandbox_purchase_operations
+ for each row execute function private.record_lifetime_checkout();
 
 commit;

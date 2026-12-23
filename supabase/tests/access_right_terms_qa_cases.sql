@@ -6,7 +6,7 @@ declare
  t bigint:=floor(extract(epoch from clock_timestamp())*1000)::bigint; obs jsonb;
 begin
  response:=public.qa_sandbox_start_apple_backup_trial(a,trial);
- if response->>'trial' is distinct from 'running' then raise exception 'QA backup missing'; end if;
+ if response->'counted' is distinct from 'false'::jsonb or response->>'trial' is distinct from 'running' then raise exception 'QA backup missing'; end if;
  token:=public.qa_sandbox_begin_apple_access_observation(k,'com.example.still','still_pro_monthly','101');
  obs:=jsonb_build_object('product','still_pro_monthly','transaction','101','purchasedAt',t-1000,'expiresAt',t+300000,
    'signedAt',t,'autoRenew',true,'billingRetry',false,'refunded',false,'renewal',false);
