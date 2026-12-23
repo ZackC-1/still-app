@@ -6,7 +6,7 @@ problem_type: maintainability
 module: packages/ext-chromium
 applies_when: Adding behaviour that must exist only in builds compiled with PAID_TIER_ENABLED on
 date: 2026-10-10
-last_updated: 2026-10-10
+last_updated: 2026-12-23
 status: active
 tags: [bundles, paid-tier, rolldown, extensions]
 ---
@@ -67,6 +67,20 @@ chunks to modules that are either theirs alone or already in a chunk shared with
 the paid Settings chunk's two newer modules, the page-lived flow (`browser-pro-page.svelte.ts`) and
 its pure offer verdict (`browser-offer-verdict.ts`). Before treating a difference as shipped
 behaviour, check which files reference a changed chunk.
+
+## Native bridge methods and saved sign-in purposes
+
+A method on a class that the disabled build still instantiates can survive even when the method
+itself checks the flag. Keep the original methods on the base class and put the plan methods on
+a subclass. Choose the constructor at each creation site, including the early availability probe.
+The Apple web view dropped the plan methods only after both sites selected the base class.
+
+When an approved change prevents resuming a saved trial sign-in, include the saved-purpose parser
+in the comparison alongside the controller guards. Without the parser entry, a saved trial loses
+its purpose before the guards run. The dormant-trial test reproduced the unwanted sign-in when
+only that entry was removed. In the Apple web view the same eight bytes appeared in the JavaScript
+and in the HTML that embeds it. Comparing both builds with the purpose preserved gave an exact
+match. Keep the strict comparison and run the paid purchase and restore tests separately.
 
 ## Verification
 

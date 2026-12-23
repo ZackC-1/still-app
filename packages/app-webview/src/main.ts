@@ -1,6 +1,3 @@
-import { createAppleAccountRefresh } from "./apple-account-refresh.js";
-import { createApplePlanActions } from "./apple-plan-actions.js";
-import { createTrialDismissal } from "@still/core/ui/v3/trial-dismissal";
 import { sharedSyncSession } from "./shared-sync-session.js";
 import { mount } from "svelte";
 import { readAppleBackendProfile, createAppleFulfillmentTransport } from "./backend-profile.js";
@@ -28,6 +25,7 @@ import {
 import { SettingsCache, WKWebViewStorageAdapter } from "@still/core/storage";
 import {
   NativeBridge,
+  NativeBridgeBase,
   openNativeDestination,
   presentNativeSafariSetup,
   createApplePurchaseAuthority,
@@ -44,6 +42,9 @@ import {
   type AppleSession,
   type LastSyncedIdentityStore,
 } from "@still/core/sync";
+import { createAppleAccountRefresh } from "./apple-account-refresh.js";
+import { createApplePlanActions } from "./apple-plan-actions.js";
+import { createTrialDismissal } from "@still/core/ui/v3/trial-dismissal";
 
 // D04 settings (committed atomic authority) needs an explicit build opt-in, and the tested core rule
 // then also requires the native port:
@@ -64,7 +65,7 @@ const appleSettingsMode: AppleSettingsMode =
         modernSyncFlag: import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED,
         supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
         supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-        nativePort: new NativeBridge().available,
+        nativePort: new (PAID_TIER_ENABLED ? NativeBridge : NativeBridgeBase)().available,
       })
     : "legacy";
 
@@ -81,7 +82,7 @@ cache.watch();
 if (appleSettingsAdapter) void cache.hydrate().catch(() => {});
 else void cache.hydrate();
 
-const bridge = new NativeBridge();
+const bridge = PAID_TIER_ENABLED ? new NativeBridge() : new NativeBridgeBase();
 
 // Supabase is configured at build time (gitignored packages/app-webview/.env). Absent in CI/dev
 // builds → the screen stays local-only (the U17 behavior), so the build never needs secrets.
@@ -183,7 +184,7 @@ if (supabaseUrl && supabaseAnonKey && backendRouteProfile) {
     undefined,
     reviewEmail ? { email: reviewEmail } : undefined,
   );
-  if (appleSettingsMode !== "legacy" && PAID_TIER_ENABLED && bridge.available) {
+  if (appleSettingsMode !== "legacy" && PAID_TIER_ENABLED && bridge instanceof NativeBridge && bridge.available) {
     if (backendRouteProfile === "production" && import.meta.env.VITE_ACCESS_ENVIRONMENT === "production") {
       appleAnalyticsRequest = async (body, account, signal, current) => {
         const session = await supabase.auth.getSession();

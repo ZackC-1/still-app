@@ -1,7 +1,7 @@
 import type { UiController } from "../ui/controller.svelte.js";
 import type { AppleCredential, PurchaseResult, ReceiptStatusValue, NativeApplePurchaseEvidence } from "../native/bridge.js";
 import { parseNativeAppleAccessCommit, type NativeAppleAccessCommit } from "../native/bridge.js";
-import { isPaidAccountAccess, isPaidAppleLocalAccess, validPaidWindow, isAccessUUID, isSafeAccessInteger, verifyAccessProof,
+import { ACCOUNT_TERMS_ENABLED, isPaidAccountAccess, isPaidAppleLocalAccess, validPaidWindow, isAccessUUID, isSafeAccessInteger, verifyAccessProof,
   type AccessTrust, type VerifiedAccessProof } from "../entitlement/access-proof.js";
 import type { AccountSyncStatus } from "./account-status.js";
 import type { AccountDeletionResult } from "./account-deletion.js";
@@ -107,7 +107,7 @@ export interface ApplePurchaseLinkCommit {
 export interface ApplePurchaseLinkAuthority {
   readonly trust: AccessTrust;
   readVerifiedAccount(): Promise<{ readonly id: string; readonly emailConfirmed: boolean } | null>;
-  fulfill(request: ApplePurchaseLinkIntent & { readonly access_schema: 2; readonly evidence: NativeApplePurchaseEvidence }): Promise<unknown>;
+  fulfill(request: ApplePurchaseLinkIntent & { readonly access_schema?: 2; readonly evidence: NativeApplePurchaseEvidence }): Promise<unknown>;
   /** Must acknowledge the existing scoped native cache commit with the current account fence. */
   commit(proofs: ApplePurchaseLinkCommit): Promise<NativeAppleAccessCommit>;
 }
@@ -395,14 +395,14 @@ export function createAppleSession(deps: AppleSessionDeps): AppleSession {
         const fresh = await authority.readVerifiedAccount();
         if (!current()) return { status: "stale" };
         if (fresh?.id !== identity || !fresh.emailConfirmed) return { status: "unavailable" };
-        const raw = await authority.fulfill({ ...intent, access_schema: 2, evidence });
+        const raw = await authority.fulfill({ ...intent, ...(ACCOUNT_TERMS_ENABLED ? { access_schema: 2 as const } : {}), evidence });
         if (!current()) return { status: "stale" };
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "unavailable" };
         const result = raw as Record<string, unknown>;
         if (["owned_elsewhere", "stale", "unavailable"].includes(result.status as string) &&
           Object.keys(result).length === 1) return { status: result.status as "owned_elsewhere" | "stale" | "unavailable" };
         if ((result.status !== "linked" && result.status !== "already_linked") ||
-          Object.keys(result).sort().join(",") !== (result.schema === 2
+          Object.keys(result).sort().join(",") !== (ACCOUNT_TERMS_ENABLED && result.schema === 2
             ? "accountProof,issuerTime,localProof,nativeBinding,ownershipRevision,schema,status"
             : "accountProof,issuerTime,localProof,nativeBinding,ownershipRevision,status") ||
           !isSafeAccessInteger(result.ownershipRevision) || !isSafeAccessInteger(result.issuerTime) ||
@@ -415,11 +415,13 @@ export function createAppleSession(deps: AppleSessionDeps): AppleSession {
         if (!current()) return { status: "stale" };
         if (local.status !== "verified" || account.status !== "verified") return { status: "unavailable" };
         const lc = local.proof.claims, ac = account.proof.claims;
-        const subscription = evidence.productId === "still_pro_monthly" || evidence.productId === "still_pro_yearly";
-        if (lc.schema !== (result.schema ?? 1) || ac.schema !== lc.schema ||
-          !isPaidAppleLocalAccess(lc) || (lc.kind === "subscription_apple_local") !== subscription ||
+        const subscription = ACCOUNT_TERMS_ENABLED && (evidence.productId === "still_pro_monthly" || evidence.productId === "still_pro_yearly");
+        if ((ACCOUNT_TERMS_ENABLED
+          ? lc.schema !== (result.schema ?? 1) || ac.schema !== lc.schema ||
+            !isPaidAppleLocalAccess(lc) || (lc.kind === "subscription_apple_local") !== subscription
+          : lc.kind !== "paid_apple_local") ||
           lc.provenance !== "provider_verified" || lc.holder !== lc.right ||
-          !isPaidAccountAccess(ac) || (ac.kind === "subscription_account") !== subscription ||
+          (ACCOUNT_TERMS_ENABLED ? !isPaidAccountAccess(ac) || (ac.kind === "subscription_account") !== subscription : ac.kind !== "paid_account") ||
           ac.holder !== identity || ac.right !== lc.right ||
           ac.product !== lc.product || ac.ownership_revision !== result.ownershipRevision ||
           ac.provenance !== "provider_verified" || ac.verified_at !== lc.verified_at ||
@@ -435,7 +437,7 @@ export function createAppleSession(deps: AppleSessionDeps): AppleSession {
           accountProof: account.proof, issuerTime: result.issuerTime, ownershipRevision: result.ownershipRevision,
           nativeBinding: result.nativeBinding }));
         if (!current()) return { status: "stale" };
-        if (committed.schema !== lc.schema || committed.localRight !== lc.right || committed.ownershipRevision !== lc.ownership_revision ||
+        if ((ACCOUNT_TERMS_ENABLED && committed.schema !== lc.schema) || committed.localRight !== lc.right || committed.ownershipRevision !== lc.ownership_revision ||
           committed.verifiedAt !== lc.verified_at || committed.expiresAt !== lc.expires_at ||
           committed.localProofIdentity !== local.proof.identity || committed.accountProofIdentity !== account.proof.identity) return { status: "unavailable" };
         return { status: result.status, ownershipRevision: result.ownershipRevision };

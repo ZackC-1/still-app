@@ -1,6 +1,7 @@
 import { createApplePurchaseAnalytics, type ApplePurchaseAnalytics, type ApplePurchaseAnalyticsRequest } from "./apple-purchase-analytics.js";
 import {
   AnalyticsClient,
+  AnalyticsQueue,
   type AnalyticsConfig,
   type AnalyticsClientDeps,
   type AnalyticsObservation,
@@ -81,7 +82,7 @@ export interface AppAnalytics {
 }
 
 interface Ready {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   readonly context: AnalyticsContextReply;
   /** Confirm and identify the account (fast, local), then run the server attach on its own. */
   readonly identify: (userId: string) => Promise<void>;
@@ -116,10 +117,6 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
   let account: string | null | undefined;
   let accountRevision = 0;
   let identifying: Promise<void> | undefined;
-  function setAccount(next: string | null) {
-    if (OFFER_ANALYTICS_ENABLED && account !== next) accountRevision++;
-    account = next;
-  }
   /** Settles once the client has been given its first account answer (or there is no client to
    * give it to). The launch events wait for it: a first confirmation fences every observation made
    * before it, so a launch observed just before the session check answered was dropped whole
@@ -156,7 +153,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       }
       consent = context.consent && !declinedHere;
       noticeSeen = context.noticeSeen;
-      const client = new AnalyticsClient({
+      const client = new (OFFER_ANALYTICS_ENABLED ? AnalyticsClient : AnalyticsQueue)({
         config: deps.config,
         surface: context.platform === "macos" ? "app-macos" : "app-ios",
         device: context.device ?? (context.platform === "macos" ? "desktop" : undefined),
@@ -223,7 +220,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       permission.version !== deps.privacyPolicy?.permissionVersion
     )
       return; // no client reports under it, so there is nothing to end
-    const client = new AnalyticsClient({
+    const client = new AnalyticsQueue({
       config: deps.config,
       surface: "app-ios", // not stored with the stop; any valid surface
       appVersion: "0.0.0",
@@ -336,7 +333,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       }),
     identify: (userId) => {
       if (account !== undefined && account !== userId) purchases?.clear();
-      setAccount(userId);
+      if (OFFER_ANALYTICS_ENABLED && account !== userId) accountRevision++;
+      account = userId;
       withReady(async (r) => {
         await r.identify(userId); // a completed sign-in confirms the account
         // With per-device subjects the identify was the server request; a failure is retried at
@@ -348,7 +346,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     // device's cached per-device subject for the account.
     reset: (options) => {
       purchases?.clear();
-      setAccount(null);
+      if (OFFER_ANALYTICS_ENABLED && account !== null) accountRevision++;
+      account = null;
       return ready()
         .then(async (r) => {
           if (!r) return;
@@ -446,6 +445,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
               !samePermission(tap.observation.permission, current.observation.permission) ||
               !await current.client.observationCurrent(current.observation) || !allowed()) return null;
           const { client, observation } = current;
+          if (!(client instanceof AnalyticsClient)) return null;
           const pending = identifying;
           if (client.accountConfirmed || !pending) return { client, observation };
           // The grant can beat the identity already being issued for this account.
@@ -469,7 +469,7 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
       },
       async assignedVariant(experiment) {
         const state = await observed();
-        return state ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
+        return state?.client instanceof AnalyticsClient ? state.client.assignedVariant(experiment) : { variant: "control", exposed: async () => {} };
       },
     } : {}),
     async start() {
@@ -536,7 +536,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async identifyAccount(userId) {
       if (account !== undefined && account !== userId) purchases?.clear();
-      setAccount(userId);
+      if (OFFER_ANALYTICS_ENABLED && account !== userId) accountRevision++;
+      account = userId;
       const r = await (async () => {
         try {
           const answered = await ready();
@@ -553,7 +554,8 @@ export function createAppAnalytics(deps: AppAnalyticsDeps): AppAnalytics {
     },
     async accountAbsent() {
       if (account !== undefined && account !== null) purchases?.clear();
-      setAccount(null);
+      if (OFFER_ANALYTICS_ENABLED && account !== null) accountRevision++;
+      account = null;
       try {
         const r = await ready();
         if (!r) return;

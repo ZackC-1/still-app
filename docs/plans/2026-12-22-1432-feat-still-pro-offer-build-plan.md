@@ -25,6 +25,16 @@ After build 1528, the shared analytics classifier began reading the resolved acc
 
 A disposable Chrome profile reproduced an incorrect “Purchased” label on reopening Settings when some controls still awaited verification. The patched card shows the verified term without payment actions in that state. Two browser tests using an existing signed sandbox fixture passed on the combined branch. The first verified one grant, no checkout, the same end date and an enabled Comments switch on reopen. The second rejected a valid trial for a different account. The historical fixture sets the page clock for date labels. The worker still verifies the grant and its expiry. These checks cover client behavior only.
 
+The [sandbox roster preview](https://github.com/ZackC-1/still-app/actions/runs/51375541006) and [protected update](https://github.com/ZackC-1/still-app/actions/runs/51376014338) preserved seven testers and added ten confirmed test accounts. A second read confirmed all 17 were enabled. The ten new accounts had no previous sign-in. The sandbox trial switch was on, the backup trial was off and production trial issuance remained off.
+
+The private candidate at `824ac831` includes the trial display and Apple account-switch fixes. All six build manifests matched the same source, sandbox routing, test analytics and purchase settings. The private package passed 121 checksum comparisons. Chrome and Firefox displayed the three sandbox prices with replayed responses. An offline Chrome test on the packaged build verified a single authenticated sandbox trial request after code verification, continued free access after refusal and no checkout on reopen. This used synthetic authentication. Real sign-in, sandbox purchases, restoration and the owner’s device checks remain open.
+
+An isolated PostgreSQL 17 run covered deletion, export authorization, rollback, retained payment records, Apple access and stale cancellation confirmations. The offline checks passed 290 Deno tests, six relay tests and 414 Apple UI tests. Hosted retry scheduling and real provider recovery still require verification.
+
+A focused set of 207 offer, expiry and access checks passed separately in Los Angeles, London and Kiritimati time zones. The signed-out Chrome package also reached the hosted sandbox prices with no authentication or billing requests.
+
+After packaging 1529, the Apple web view [isolated plan methods](../solutions/conventions/add-paid-only-code-without-changing-shipped-bundles.md#native-bridge-methods-and-saved-sign-in-purposes). The strict comparison passed against 24f49c1c with the five approved changes. Omitting just the saved trial purpose from the reference changed eight bytes in the JavaScript and embedded HTML and reproduced the stale sign-in defect. Core and WebView type checks, lint, 268 focused core tests and 36 host tests passed on the integrated source. This change needs a new build for final device review.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
