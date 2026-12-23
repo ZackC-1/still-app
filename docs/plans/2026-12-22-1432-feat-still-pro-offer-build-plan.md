@@ -47,6 +47,10 @@ Offline signed Apple renewals and restores passed the Deno verifier. A disposabl
 
 The offline analytics rehearsal recorded one start across concurrent taps and a restart, one refusal for an already used trial and no client events with usage sharing off. A synthetic repeat purchase counted once. Conversion included a purchase one millisecond before the 30-day deadline and excluded one at the deadline. Replaying the aggregate import held the same 120 daily rows and 40 cohorts. The rehearsal used local query equivalents and synthetic identities. Hosted ingestion and identity matching require separate verification.
 
+The [QA reader change](https://github.com/ZackC-1/still-app/pull/677) merged after the restricted report rehearsal. Fourteen synthetic account reports verified that purchases on ten additional sandbox accounts left the seven labeled account reports unchanged. The existing membership view counts all 17. Testing individual activity for the additional ten requires the app.
+
+The browser [account guard](../solutions/conventions/add-paid-only-code-without-changing-shipped-bundles.md#account-checks-in-shared-browser-chunks) preserved all 112 enabled browser files and all 62 checked Apple files. Both disabled browser builds now match 30 of 41 files, including worker, session and proof code. Eight JavaScript chunks and three HTML files still differ in each browser. Workspace type checking, focused lint and 469 entitlement tests passed.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule

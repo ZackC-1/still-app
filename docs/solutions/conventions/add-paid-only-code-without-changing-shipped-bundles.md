@@ -52,6 +52,20 @@ Some ways of writing a gate fold away in the minified bundle. Others leave bytes
   therefore uses its own listener (`lib/checkout-availability.ts`). It has the same message kind and
   the same `isExtensionPageSender` rule, and is registered only through the folded factory choice.
 
+## Account checks in shared browser chunks
+
+A conditional that references the shared account predicates can change the proof and session
+chunks even when the paid flag is off. In the browser build, WXT defines
+`import.meta.env.STILL_PAID_ACCOUNT_SCOPE` from the existing `PAID_TIER_ENABLED` source constant.
+The two consumers in `access-record.ts` and `chrome-adapter.ts` test that value locally before
+the ordinary flag so the compiler can discard the unused branch before splitting chunks.
+Outside WXT the extra condition passes and the existing flag still decides which proofs apply.
+
+Compare the full proof and session chunks as well as the workers. Separately check that the
+enabled build rejects a proof for a different account and drops an installed trial or subscription
+when the account changes. The signed vectors in `chrome-account-access.test.ts` cover both cases.
+The disabled build must reject both proof kinds without writing to storage.
+
 ## The unreferenced paid chunk
 
 When `PAID_TIER_ENABLED` is the only thing that removes an `import()` (the build-time env check
