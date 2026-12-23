@@ -56,7 +56,7 @@ function setup() {
       createCheckout: () => { state.creates++; throw Error("must not create"); },
       recoverCheckout: () => { state.recoveries++; return Promise.resolve(state.unknown ? { status: "unknown",sessionId: SESSION } :
         state.paid || state.pending || state.expired ? { status: "recovered",sessionId: SESSION,paymentState: state.expired ? "expired_unpaid" : state.pending ? "payment_pending" : "paid" } :
-        { status: "created",sessionId: SESSION,checkoutUrl: `https://checkout.stripe.com/c/pay/${SESSION}` }); },
+        { status: "created",sessionId: SESSION,subtotalMinor: 999, checkoutUrl: `https://checkout.stripe.com/c/pay/${SESSION}` }); },
       recoverUnknownCheckout: () => deps.checkout.billing.recoverCheckout({ operationId: OP,holderId: HOLDER },SESSION),
       trackCompletedPurchase: () => { state.imports++; return Promise.resolve({ status: state.importFails ? "unavailable" : "tracked" }); },
     }, access: {

@@ -37,7 +37,7 @@ function fixture(options: { recurringPrices?: ManagedCheckoutConfig["recurringPr
 
 Deno.test("production creates the fixed managed offer and keeps a separate idempotency namespace", async () => {
   const { client, calls } = fixture();
-  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
   const create = calls.find(call => call.init.method === "POST")!;
   const body = create.init.body as URLSearchParams;
   assertEquals(body.get("managed_payments[enabled]"), "true");
@@ -113,7 +113,7 @@ Deno.test("Adaptive Pricing: a usd session presented in EUR still recovers by bo
   const bound = fixture({ paid: true, patch: adaptive });
   assertEquals(await bound.client.recoverCheckout(OP, ID), { status: "recovered", sessionId: ID, paymentState: "paid" });
   const open = fixture({ patch: adaptive });
-  assertEquals(await open.client.recoverCheckout(OP, ID), { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+  assertEquals(await open.client.recoverCheckout(OP, ID), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
   const unknown = fixture({ paid: true, patch: adaptive });
   assertEquals(await unknown.client.recoverUnknownCheckout(OP, unknown.started), { status: "recovered", sessionId: ID, paymentState: "paid" });
   assertEquals(unknown.calls.every(call => !call.init.method || call.init.method === "GET"), true);
@@ -246,7 +246,7 @@ Deno.test("a Session must carry exactly the Price and amount recorded on its ope
 
 Deno.test("a new checkout uses the active Price; a create reply at another amount is expired, never handed out, so the claim does not strand", async () => {
   const f = priced(SWITCHED, { price: NEW, amount: 1500 }, false);
-  assertEquals(await f.client.createCheckout(at(NEW, 1500), Date.now()), { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+  assertEquals(await f.client.createCheckout(at(NEW, 1500), Date.now()), { status: "created", sessionId: ID, subtotalMinor: 1500, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
   assertEquals((f.calls.find(call => call.init.method === "POST")!.init.body as URLSearchParams).get("line_items[0][price]"), NEW);
   assertEquals(f.client.activePrice, { priceId: NEW, amountMinor: 1500, currency: "usd" });
   // Configured 1500 but the Stripe Price charges 999 (the pre-claim verifyActivePrice check normally
@@ -322,7 +322,7 @@ Deno.test("an operation whose recorded Price disagrees with its Session resolves
   assertEquals(await closable(SWITCHED, { price: NEW, amount: 999 }, "open", { expireFails: true }).client.recoverCheckout(at(NEW, 1500), ID), { status: "unknown", sessionId: ID });
   // A matching Session is untouched.
   assertEquals(await closable(SWITCHED, { price: NEW, amount: 1500 }).client.recoverCheckout(at(NEW, 1500), ID),
-    { status: "created", sessionId: ID, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
+    { status: "created", sessionId: ID, subtotalMinor: 1500, checkoutUrl: `https://checkout.stripe.com/c/pay/${ID}` });
 });
 
 Deno.test("the active Price is read from Stripe before a claim and must match configuration exactly; a match is reused for ten minutes", async () => {
