@@ -56,7 +56,7 @@ export async function browserOfferExperiment(experiment: Experiment, dispatch: S
     const result = await dispatch({ kind: TRIAL_MESSAGE, action: "assign", experiment }) as { variant?: unknown; ticket?: unknown } | null;
     const variant = result?.variant, ticket = result?.ticket;
     if (typeof ticket !== "string" || (variant !== "control" && variant !== (experiment === "E1" ? "holdout" : "lifetime_first"))) return fallback;
-    return { variant, async exposed() {
+    return { variant: variant as Variant, async exposed() {
       try { await dispatch({ kind: TRIAL_MESSAGE, action: "expose", experiment, ticket }); } catch { /* Optional. */ }
     } };
   } catch { return fallback; }
