@@ -23,7 +23,11 @@ const registry = loadRegistry();
 // Synthetic IDs only: real Stripe IDs are never committed.
 const LIVE_PRICE = "price_SyntheticLive0001";
 const LIVE_PRODUCT = "prod_SyntheticLive0001";
-const live = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT });
+const catalogIds = {
+  PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT,
+  PROD_STRIPE_MONTHLY_PRICE_ID: "price_MonthlyFixture", PROD_STRIPE_YEARLY_PRICE_ID: "price_YearlyFixture",
+};
+const live = resolveRegistry(registry, catalogIds);
 const codes = (result) => result.refusals.map((r) => r.code);
 const one = (action, reg = live) => checkPlan({ actions: [action] }, reg);
 
@@ -40,14 +44,116 @@ test("the registry lists every product, entitlement and store identifier custome
   assert.ok(has("revenuecat", "product", "still_pro_v3"));
   assert.ok(has("stripe", "product", "still_pro_v3_stripe_product"));
   assert.ok(has("stripe", "price", "still_pro_v3_stripe_price"));
-  assert.deepEqual(registry.benefits.map((b) => [b.id, b.term]), [["still_sync", "lifetime"], ["still_pro_v3", "lifetime"]]);
+  assert.ok(has("revenuecat", "product", "still_pro_v3_stripe_price_in_revenuecat"));
+  assert.equal(JSON.parse(readFileSync(join(ROOT, "config", "protected-purchases.json"), "utf8")).schema_version, 2);
+  assert.deepEqual(registry.benefits.map((b) => b.id), ["still_sync", "still_pro_v3"]);
+  assert.ok(registry.benefits.every((b) => !("term" in b)));
+});
+
+const lifetime = registry.items.filter((item) => item.term === "lifetime");
+const yearly = { provider: "apple", kind: "product", identifier: "still_pro_yearly", benefit: "still_pro_v3", term: "subscription" };
+const trial = { ...yearly, identifier: "still_pro_trial_30d", term: "trial" };
+
+test("schema 1 is lifetime only and cannot be used to disguise a term change", () => {
+  const legacy = {
+    schema_version: 1,
+    benefits: registry.benefits.map((b) => ({ ...b, term: "lifetime" })),
+    items: lifetime.map(({ term: _term, ...item }) => item),
+  };
+  assert.deepEqual(validateRegistry(legacy), []);
+  legacy.items[0].term = "trial";
+  assert.ok(validateRegistry(legacy).some((p) => p.includes("still_sync") && p.includes("term")));
+  delete legacy.items[0].term;
+  legacy.benefits[0].term = "subscription";
+  assert.ok(validateRegistry(legacy).some((p) => p.includes("still_sync") && p.includes("lifetime")));
+});
+
+test("each historical lifetime item must remain under its original benefit for life", () => {
+  assert.ok(lifetime.length >= 10);
+  for (const item of lifetime) {
+    const label = [item.provider, item.kind, item.identifier ?? item.logical_name].join(":");
+    const change = (values) => ({ ...registry, items: registry.items.map((i) => i === item ? { ...i, ...values } : i) });
+    for (const term of ["trial", "subscription", undefined]) {
+      assert.ok(validateRegistry(change({ term })).some((p) => p.includes(label) && p.includes("term")), label);
+    }
+    const benefit = item.benefit === "still_sync" ? "still_pro_v3" : "still_sync";
+    assert.ok(validateRegistry(change({ benefit })).some((p) => p.includes(label) && p.includes("benefit")), label);
+    const removed = { ...registry, items: registry.items.filter((i) => i !== item) };
+    assert.ok(validateRegistry(removed).some((p) => p.includes(label) && p.includes("missing")), label);
+  }
+});
+
+test("a lifetime mapping cannot lose a store, price secret, retired price list or restoration path", () => {
+  for (const key of ["stores", "live_id_secret", "retired_ids_secret"]) {
+    const changed = structuredClone(registry);
+    const item = changed.items.find((i) => i[key]);
+    item[key] = key === "stores" ? [] : "PROD_OTHER_ID";
+    assert.ok(validateRegistry(changed).some((p) => p.includes(key)), key);
+  }
+  for (const key of ["restored_as", "granted_package", "server_access_product"]) {
+    const changed = structuredClone(registry);
+    delete changed.benefits.find((b) => b[key])[key];
+    assert.ok(validateRegistry(changed).some((p) => p.includes(key)), key);
+  }
+});
+
+test("subscriptions and trials share the Pro benefit and keep their own protected terms", () => {
+  const added = { ...registry, items: [...lifetime, yearly, trial] };
+  assert.deepEqual(validateRegistry(added), []);
+  for (const item of [yearly, trial]) {
+    assert.equal(one({ ...item, action: "add_product" }, added).ok, true);
+    assert.deepEqual(codes(one({ ...item, action: "add_product", term: "lifetime" }, added)), [CODE]);
+    assert.deepEqual(codes(one({ ...item, action: "add_to_access_mapping", term: "lifetime" }, added)), [CODE]);
+    assert.deepEqual(codes(one({ ...item, action: "delete" }, added)), [CODE]);
+    assert.deepEqual(codes(one({ ...item, action: "revoke_access" }, added)), [CODE]);
+  }
+  for (const term of [undefined, "monthly", "lifetime", "trial"]) {
+    assert.ok(validateRegistry({ ...registry, items: [...lifetime, { ...yearly, term }] }).some((p) => p.includes("term")));
+  }
+  assert.deepEqual(codes(one({ action: "add_product", ...lifetime[0], term: "subscription" })), [CODE]);
+});
+
+test("literal product IDs require registration with their provider, even outside a type declaration", () => {
+  const files = {
+    "supabase/functions/_shared/apple-access.ts": "const plans = ['still_pro_yearly', 'still_pro_trial_30d', 'still_pro_future'];",
+    "supabase/functions/_shared/revenuecat-access.ts": 'const sku = "still_pro_yearly";',
+    "supabase/functions/_shared/managed-checkout.ts": 'const sku = "still_pro_monthly";',
+    "apps/apple/StillKit/Sources/StillKit/ApplePurchaseCatalog.swift": 'let id = "still_pro_yearly"',
+    "apps/apple/Still/Still.storekit": '{"productID": "still_pro_monthly"}',
+  };
+  const found = identifiersFromSources((p) => files[p] ?? "");
+  const missing = (reg) => checkCoverage(reg, found).map((m) => m.identifier).sort();
+  assert.deepEqual(missing({ ...registry, items: lifetime }), [
+    "still_pro_future", "still_pro_monthly", "still_pro_monthly", "still_pro_trial_30d", "still_pro_yearly", "still_pro_yearly", "still_pro_yearly",
+  ]);
+  assert.deepEqual(missing({ ...registry, items: [...lifetime, yearly, trial] }),
+    ["still_pro_future", "still_pro_monthly", "still_pro_monthly", "still_pro_yearly"]);
+});
+
+test("Stripe plan settings need the corresponding registered secret name and kind", () => {
+  const found = identifiersFromSources((p) => p.endsWith("/managed-checkout-config.ts") ? 'get("STRIPE_YEARLY_PRICE_ID")' : "");
+  const price = {
+    provider: "stripe", kind: "price", identifier: null, logical_name: "still_pro_yearly_price", live_id_secret: "PROD_STRIPE_YEARLY_PRICE_ID",
+    benefit: "still_pro_v3", term: "subscription",
+  };
+  const added = { ...registry, items: [...lifetime, price] };
+  assert.deepEqual(validateRegistry(added), []);
+  assert.deepEqual(checkCoverage({ ...registry, items: lifetime }, found).map((f) => f.identifier), [price.live_id_secret]);
+  assert.deepEqual(checkCoverage(added, found), []);
+  price.kind = "product";
+  assert.equal(checkCoverage(added, found).length, 1);
+  price.kind = "price";
+  price.live_id_secret = "PROD_STRIPE_PRICE_ID";
+  assert.ok(validateRegistry(added).some((p) => p.includes("lifetime")));
 });
 
 test("the registry holds identifiers only: no numbers, no committed Stripe IDs", () => {
   const text = readFileSync(join(ROOT, "config", "protected-purchases.json"), "utf8");
   assert.doesNotMatch(text, /"(price|prod|sk|rk|pk)_[A-Za-z0-9]{8,}"/);
   assert.ok(validateRegistry({ ...registry, items: [...registry.items, { ...registry.items[0], identifier: "x", price: 199 }] }).some((p) => /numbers are not allowed/.test(p)));
-  for (const item of registry.items.filter((i) => i.identifier === null)) assert.match(item.live_id_secret, /^PROD_STRIPE_(PRICE|PRODUCT)_ID$/);
+  for (const item of registry.items.filter((i) => i.identifier === null)) {
+    assert.match(item.live_id_secret, item.term === "lifetime" ? /^PROD_STRIPE_(PRICE|PRODUCT)_ID$/ : /^PROD_STRIPE_[A-Z_]+_ID$/);
+  }
 });
 
 test("deleting, archiving, renaming, remapping or unmapping a registered item is refused", () => {
@@ -104,7 +210,7 @@ test("a new product must map onto an existing benefit and already be appended to
   assert.match(one(draft).refusals[0].reason, /append it under benefit still_pro_v3/);
   // Appended under the same benefit: allowed.
   const appended = structuredClone(live);
-  appended.items.push({ provider: "apple", kind: "product", identifier: "still_pro_lifetime_2027", benefit: "still_pro_v3" });
+  appended.items.push({ term: "lifetime", provider: "apple", kind: "product", identifier: "still_pro_lifetime_2027", benefit: "still_pro_v3" });
   assert.equal(one(draft, appended).ok, true);
   // A benefit that does not exist: refused, even if registered.
   assert.deepEqual(codes(one({ ...draft, benefit: "still_pro_yearly" }, appended)), [CODE]);
@@ -113,7 +219,7 @@ test("a new product must map onto an existing benefit and already be appended to
   assert.deepEqual(codes(one({ action: "add_product", provider: "apple", kind: "product", identifier: "still_sync", benefit: "still_pro_v3" })), [CODE]);
   // A Stripe price is registered by logical name before Stripe assigns its ID.
   const stripe = structuredClone(live);
-  stripe.items.push({ provider: "stripe", kind: "price", logical_name: "still_pro_v3_price_2027", identifier: null, live_id_secret: "PROD_STRIPE_PRICE_ID", benefit: "still_pro_v3" });
+  stripe.items.push({ term: "lifetime", provider: "stripe", kind: "price", logical_name: "still_pro_v3_price_2027", identifier: null, live_id_secret: "PROD_STRIPE_PRICE_ID", benefit: "still_pro_v3" });
   assert.equal(one({ action: "add_price", provider: "stripe", kind: "price", logical_name: "still_pro_v3_price_2027", benefit: "still_pro_v3" }, stripe).ok, true);
 });
 
@@ -161,7 +267,7 @@ test("the coverage check reports a product the registry does not list", () => {
     ["example2.env", 'ACCESS_APPLE_PRODUCTS_JSON=[{"bundleId":"com.example","appAppleId":1,"productId":"still_new_iap"}]'],
     ["example3.env", 'ACCESS_PROVIDER_PRODUCTS_JSON=[{"product_id":"p","app_id":"a","store":"stripe","store_identifier":"price_Any","entitlement_lookup_key":"still_pro_v3","benefit_product":"still_pro_v3"}]'],
   ]);
-  assert.deepEqual(checkCoverage(registry, found).map((m) => m.identifier), ["still_pro_yearly", "still_new_iap"]);
+  assert.deepEqual(checkCoverage({ ...registry, items: lifetime }, found).map((m) => m.identifier), ["still_pro_yearly", "still_new_iap"]);
 });
 
 test("switching the live Stripe price is checked against the updated secrets: the new price is live and the outgoing one retired", () => {
@@ -173,7 +279,7 @@ test("switching the live Stripe price is checked against the updated secrets: th
   // The first switch, with no earlier retired price.
   assert.deepEqual(one(action, resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: NEW, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: LIVE_PRICE })), { ok: true, refusals: [] });
   // The state before the update (LIVE_PRICE still live, not retired) is refused.
-  const pre = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
+  const pre = resolveRegistry(registry, { ...catalogIds, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
   assert.match(one(action, pre).refusals[0].reason, /not the live price in PROD_STRIPE_PRICE_ID; update the secrets/);
   assert.deepEqual(codes(one(action)), [CODE]);
   // The new price is live but the outgoing one was not appended to the retired list.
@@ -192,7 +298,7 @@ test("switching the live Stripe price is checked against the updated secrets: th
 
 test("retired live price IDs from the secret are protected like the live one", () => {
   const OLDER = "price_OlderSynthetic0002";
-  const retired = resolveRegistry(registry, { PROD_STRIPE_PRICE_ID: LIVE_PRICE, PROD_STRIPE_PRODUCT_ID: LIVE_PRODUCT, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
+  const retired = resolveRegistry(registry, { ...catalogIds, PROD_STRIPE_RETIRED_PRICE_IDS: OLDER });
   for (const provider of ["stripe", "access_mapping"]) {
     assert.deepEqual(codes(one({ action: "archive", provider, kind: "price", identifier: OLDER }, retired)), [CODE]);
   }

@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 import { isUuid } from "./types.ts";
-import { MAX_PRICE_AMOUNT_MINOR, type CheckoutPrice } from "./managed-checkout.ts";
+import { MAX_PRICE_AMOUNT_MINOR, type CheckoutPrice, type CheckoutTerm } from "./managed-checkout.ts";
 
 export type PurchaseOperationStatus =
   | "prepared" | "session_bound" | "paid_verified" | "import_pending" | "imported"
@@ -11,6 +11,7 @@ export type CheckoutEnvironment = "sandbox" | "production";
 export interface CheckoutAdmission { readonly surface: "chrome_desktop" | "firefox_desktop"; readonly build: string; }
 
 export interface PurchaseOperation<E extends CheckoutEnvironment = CheckoutEnvironment> {
+  readonly term?: CheckoutTerm;
   readonly operation_id: string;
   readonly holder: string;
   readonly environment: E;
@@ -36,7 +37,7 @@ export type DeletedAccountPurchaseOperation<E extends CheckoutEnvironment = Chec
 export interface PurchaseOperationStore<E extends CheckoutEnvironment = CheckoutEnvironment> {
   /** `accepted` lists every fingerprint an existing unresolved operation may carry (default: only
    * `configurationHash`); a new operation always gets `configurationHash`. */
-  prepare(operation: string, holder: string, configurationHash: string, accepted?: readonly string[]): Promise<PurchaseOperation<E>>;
+  prepare(operation: string, holder: string, configurationHash: string, accepted?: readonly string[], term?: CheckoutTerm): Promise<PurchaseOperation<E>>;
   /** `price`, when given, is recorded on the operation in the same transaction that wins the claim. */
   claimCreation(operation: string, holder: string, configurationHash: string, price?: CheckoutPrice): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }>;
   bindSession(operation: string, holder: string, session: string, configurationHash: string): Promise<PurchaseOperation<E>>;
@@ -86,7 +87,8 @@ function sessionId(value: unknown, environment: CheckoutEnvironment): value is s
 function receipt<E extends CheckoutEnvironment>(value: unknown, environment: E): PurchaseOperation<E>;
 function receipt<E extends CheckoutEnvironment>(value: unknown, environment: E, deletedAccount: true): DeletedAccountPurchaseOperation<E>;
 function receipt<E extends CheckoutEnvironment>(value: unknown, environment: E, deletedAccount = false): PurchaseOperation<E> | DeletedAccountPurchaseOperation<E> {
-  if (!object(value) || !exactKeys(value, KEYS) || value.environment !== environment ||
+  if (!object(value) || !(exactKeys(value, KEYS) || (exactKeys(value, [...KEYS, "term"]) &&
+    (value.term === "lifetime" || value.term === "monthly" || value.term === "yearly"))) || value.environment !== environment ||
     typeof value.configuration_hash !== "string" || !HASH.test(value.configuration_hash) ||
     typeof value.status !== "string" || !STATUSES.includes(value.status) ||
     (value.stripe_session_id !== null && !sessionId(value.stripe_session_id, environment)) ||
@@ -166,26 +168,35 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
     this.admission = admission ? Object.freeze({ ...admission }) : undefined;
   }
 
-  async prepare(operation: string, holder: string, configurationHash: string, accepted: readonly string[] = [configurationHash]): Promise<PurchaseOperation<E>> {
+  async prepare(operation: string, holder: string, configurationHash: string, accepted: readonly string[] = [configurationHash], term: CheckoutTerm = "lifetime"): Promise<PurchaseOperation<E>> {
     try {
       operation = uuid(operation); holder = uuid(holder); configuration(configurationHash);
       if (!Array.isArray(accepted) || accepted.length < 1 || accepted.length > 4 || !accepted.includes(configurationHash)) throw unavailable();
       accepted.forEach(configuration);
+      if (term !== "lifetime" && term !== "monthly" && term !== "yearly") throw unavailable();
       let value: PurchaseOperation<E>;
       if (this.environment === "production") {
-        value = priced(result(await this.sql`select public.production_prepare_checkout_operation_accepting(${operation}::uuid, ${holder}::uuid, ${configurationHash}, pg_catalog.string_to_array(${accepted.join(",")}, ','), ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}) as result`), this.environment);
+        value = term === "lifetime"
+          ? priced(result(await this.sql`select public.production_prepare_checkout_operation_accepting(${operation}::uuid, ${holder}::uuid, ${configurationHash}, pg_catalog.string_to_array(${accepted.join(",")}, ','), ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}) as result`), this.environment)
+          : priced(result(await this.sql`select public.production_prepare_term_checkout(${operation}::uuid, ${holder}::uuid, ${configurationHash}, pg_catalog.string_to_array(${accepted.join(",")}, ','), ${this.admission?.surface ?? null}, ${this.admission?.build ?? null}, ${term}) as result`), this.environment);
       } else {
         if (accepted.length !== 1) throw unavailable();
         // The QA ledger records no Price (price stays undefined): its Sessions are checked against the
         // accepted Prices instead.
-        value = receipt(result(await this.sql`select public.qa_sandbox_prepare_checkout_operation(${operation}::uuid, ${holder}::uuid, ${configurationHash}) as result`), this.environment);
+        value = term === "lifetime"
+          ? receipt(result(await this.sql`select public.qa_sandbox_prepare_checkout_operation(${operation}::uuid, ${holder}::uuid, ${configurationHash}) as result`), this.environment)
+          : receipt(result(await this.sql`select public.qa_sandbox_prepare_term_checkout(${operation}::uuid, ${holder}::uuid, ${configurationHash}, ${term}) as result`), this.environment);
       }
       // SQL inserts a new operation with configurationHash; an existing one may carry any accepted one.
       scope(value, null, holder, accepted);
+      if ((value.term ?? "lifetime") !== term) throw unavailable();
       // An existing unresolved attempt may replace the requested ID, never a foreign/closed one.
       if (value.operation_id !== operation && (value.status === "refunded" || value.status === "closed_unpaid")) throw unavailable();
       return value;
-    } catch { throw unavailable(this.environment); }
+    } catch (error) {
+      if (object(error) && error.code === "PT409") throw Object.assign(new Error("Checkout conflict"), { code: "PT409" });
+      throw unavailable(this.environment);
+    }
   }
 
   async claimCreation(operation: string, holder: string, configurationHash: string, price?: CheckoutPrice): Promise<{ operation: PurchaseOperation<E>; claimed: boolean }> {
@@ -214,7 +225,10 @@ export class PgPurchaseOperationStore<E extends CheckoutEnvironment> implements 
       if (stored.creation_started_at === null || (value.claimed && (stored.status !== "prepared" || stored.stripe_session_id !== null || stored.paid_at !== null))) throw unavailable();
       // Neither this production RPC nor the QA ledger reads a Price (undefined: not read).
       return { operation: stored, claimed: value.claimed };
-    } catch { throw unavailable(this.environment); }
+    } catch (error) {
+      if (object(error) && error.code === "PT409") throw Object.assign(new Error("Checkout conflict"), { code: "PT409" });
+      throw unavailable(this.environment);
+    }
   }
 
   async bindSession(operation: string, holder: string, session: string, configurationHash: string): Promise<PurchaseOperation<E>> {

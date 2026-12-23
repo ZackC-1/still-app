@@ -23,7 +23,7 @@
 //   revoke_access                always refused: a job never takes an access right away
 //   add_product, add_price       (+ benefit, and identifier or logical_name) allowed only when the
 //                                benefit already exists and the registry at this commit already
-//                                lists the new item under that same benefit
+//                                lists the new item under that same benefit. If supplied, term must match.
 //   add_to_access_mapping        allowed only for an item already in the registry
 //   set_active_price (+ previous_identifier)
 //                                allowed only when previous_identifier is the current live price
@@ -64,10 +64,37 @@ export const ACTIONS = Object.freeze([...DESTRUCTIVE, "revoke_access", "set_acti
 const SECRET_NAME = /^PROD_[A-Z0-9_]+$/;
 const ID = /^[A-Za-z0-9_$.-]{1,128}$/;
 
+// This minimum must be independent of the candidate file. A benefit with the same ID,
+// or another provider selling the same SKU, cannot replace a historical purchase.
+const priceSecrets = { live_id_secret: "PROD_STRIPE_PRICE_ID", retired_ids_secret: "PROD_STRIPE_RETIRED_PRICE_IDS" };
+const lifetimeItems = new Map([
+  ["apple:product:still_sync", { benefit: "still_sync" }],
+  ["apple:product:still_pro_v3", { benefit: "still_pro_v3" }],
+  ["revenuecat:entitlement:still_sync", { benefit: "still_sync" }],
+  ["revenuecat:entitlement:still_pro_v3", { benefit: "still_pro_v3" }],
+  ["revenuecat:product:still_sync", { benefit: "still_sync", stores: ["app_store"] }],
+  ["revenuecat:product:still_sync_web", { benefit: "still_sync", stores: ["rc_billing"] }],
+  ["revenuecat:product:still_pro_v3", { benefit: "still_pro_v3", stores: ["app_store"] }],
+  ["revenuecat:product:still_pro_v3_stripe_price_in_revenuecat", { benefit: "still_pro_v3", stores: ["stripe"], ...priceSecrets }],
+  ["stripe:product:still_pro_v3_stripe_product", { benefit: "still_pro_v3", live_id_secret: "PROD_STRIPE_PRODUCT_ID" }],
+  ["stripe:price:still_pro_v3_stripe_price", { benefit: "still_pro_v3", ...priceSecrets }],
+]);
+const planTerms = new Map([
+  ["still_pro_monthly", "subscription"],
+  ["still_pro_yearly", "subscription"],
+  ["still_pro_trial_30d", "trial"],
+]);
+
 export function loadRegistry(path = REGISTRY_PATH) {
   const registry = JSON.parse(readFileSync(path, "utf8"));
   const problems = validateRegistry(registry);
   if (problems.length) throw new Error(`Invalid customer-protection registry: ${problems.join("; ")}`);
+  // Older releases put the lifetime term on the benefit. Normalize only after validation.
+  if (registry.schema_version === 1) {
+    registry.schema_version = 2;
+    for (const benefit of registry.benefits) delete benefit.term;
+    for (const item of registry.items) item.term = "lifetime";
+  }
   return registry;
 }
 
@@ -75,7 +102,8 @@ export function loadRegistry(path = REGISTRY_PATH) {
 export function validateRegistry(registry) {
   const problems = [];
   if (!registry || typeof registry !== "object") return ["registry is not an object"];
-  if (registry.schema_version !== 1) problems.push("schema_version must be 1");
+  const legacy = registry.schema_version === 1;
+  if (!legacy && registry.schema_version !== 2) problems.push("schema_version must be 1 or 2");
   const benefits = Array.isArray(registry.benefits) ? registry.benefits : [];
   if (!benefits.length) problems.push("benefits must be a non-empty list");
   const benefitIds = new Set();
@@ -83,11 +111,21 @@ export function validateRegistry(registry) {
     if (!b || typeof b.id !== "string" || !ID.test(b.id)) problems.push("a benefit has no valid id");
     else if (benefitIds.has(b.id)) problems.push(`benefit ${b.id} is listed twice`);
     else benefitIds.add(b.id);
-    if (b?.term !== "lifetime") problems.push(`benefit ${b?.id} must state term "lifetime" (the only term sold so far)`);
+    if (legacy && b?.term !== "lifetime") problems.push(`benefit ${b?.id} must state term "lifetime" in schema 1`);
+    if (!legacy && b?.term !== undefined) problems.push(`benefit ${b.id}: schema 2 requires term on each item only`);
+  }
+  for (const [id, required] of [
+    ["still_sync", { server_access_product: "still_sync", restored_as: "still_pro_v3" }],
+    ["still_pro_v3", { server_access_product: "still_pro_v3", granted_package: "still-pro-v3" }],
+  ]) {
+    const benefit = benefits.find((b) => b?.id === id);
+    for (const [key, value] of Object.entries(required))
+      if (benefit?.[key] !== value) problems.push(`benefit ${id}: must preserve ${key} as ${value}`);
   }
   const items = Array.isArray(registry.items) ? registry.items : [];
   if (!items.length) problems.push("items must be a non-empty list");
   const seen = new Set();
+  const missing = new Set(lifetimeItems.keys());
   for (const item of items) {
     const label = `${item?.provider}:${item?.kind}:${item?.identifier ?? item?.logical_name}`;
     if (!PROVIDERS.includes(item?.provider) || item.provider === "access_mapping") problems.push(`${label}: unknown provider`);
@@ -101,9 +139,27 @@ export function validateRegistry(registry) {
       problems.push(`${label}: retired_live_ids must be a list of identifiers`);
     if (item?.retired_ids_secret !== undefined && (typeof item.retired_ids_secret !== "string" || !SECRET_NAME.test(item.retired_ids_secret)))
       problems.push(`${label}: retired_ids_secret must be a PROD_* secret name`);
-    if (seen.has(label)) problems.push(`${label}: listed twice`);
-    seen.add(label);
+    if (seen.has(norm(label))) problems.push(`${label}: listed twice`);
+    seen.add(norm(label));
+    const term = legacy ? "lifetime" : item?.term;
+    if (legacy && item?.term !== undefined) problems.push(`${label}: schema 1 records term only on benefits`);
+    if (!["lifetime", "subscription", "trial"].includes(term)) problems.push(`${label}: invalid or missing term`);
+    if (term !== "lifetime" && [priceSecrets.live_id_secret, "PROD_STRIPE_PRODUCT_ID"].includes(item?.live_id_secret))
+      problems.push(`${label}: cannot reuse a lifetime live_id_secret for a different term`);
+    const plannedTerm = planTerms.get(norm(item?.identifier ?? item?.logical_name));
+    if (plannedTerm && (term !== plannedTerm || item.benefit !== "still_pro_v3"))
+      problems.push(`${label}: must have term ${plannedTerm} and benefit still_pro_v3`);
+    const required = lifetimeItems.get(label);
+    if (!required) continue;
+    missing.delete(label);
+    if (term !== "lifetime") problems.push(`${label}: cannot change lifetime term`);
+    if ((item.identifier === null) !== Boolean(required.live_id_secret)) problems.push(`${label}: cannot change identifier binding`);
+    for (const [key, value] of Object.entries(required)) {
+      const kept = Array.isArray(value) ? Array.isArray(item[key]) && value.every((v) => item[key].includes(v)) : item[key] === value;
+      if (!kept) problems.push(`${label}: must preserve ${key}`);
+    }
   }
+  for (const label of missing) problems.push(`${label}: missing protected lifetime item`);
   // Identifiers only: a number anywhere but schema_version would be a price, a count or revenue.
   const walk = (value, path) => {
     if (typeof value === "number" && path !== "schema_version") problems.push(`${path}: numbers are not allowed (identifiers only)`);
@@ -267,13 +323,17 @@ export function checkPlan(plan, registry) {
         refusals.push(refusal(CODE, index, action, `${name} is already registered under another benefit; a product never moves between benefits`));
         return;
       }
+      if (action.term !== undefined && same.some((item) => item.term !== action.term))
+        refusals.push(refusal(CODE, index, action, `${name} cannot change its registered term`));
       if (!same.length)
         refusals.push(refusal(CODE, index, action, `${name} is not in config/protected-purchases.json; append it under benefit ${action.benefit} in the same change`));
       return;
     }
     if (action.action === "add_to_access_mapping") {
-      const known = typeof action.identifier === "string" && registry.items.some((item) => namesOf(item).includes(norm(action.identifier)));
-      if (!known) refusals.push(refusal(CODE, index, action, `${action.identifier} is not registered; register it before it can grant access`));
+      const matches = registry.items.filter((item) => typeof action.identifier === "string" && namesOf(item).includes(norm(action.identifier)));
+      if (!matches.length) refusals.push(refusal(CODE, index, action, `${action.identifier} is not registered; register it before it can grant access`));
+      else if (action.term !== undefined && matches.some((item) => item.term !== action.term))
+        refusals.push(refusal(CODE, index, action, "An access mapping cannot change a registered term"));
     }
   });
   return { ok: refusals.length === 0, refusals };
@@ -287,20 +347,64 @@ const SOURCES = Object.freeze({
   catalog: "apps/apple/StillKit/Sources/StillKit/ApplePurchaseCatalog.swift",
 });
 
+// Some products are compared directly or listed in constants instead of type declarations.
+const literalSources = {
+  apple: [
+    SOURCES.apple, SOURCES.catalog,
+    "supabase/functions/_shared/apple-edge-verifier.ts",
+    "supabase/functions/_shared/apple-account-access.ts",
+    "supabase/functions/_shared/apple-fulfillment.ts",
+    "supabase/functions/_shared/apple-review-access-store.ts",
+    "apps/apple/Still/Still.storekit",
+    "apps/apple/Still/Shared (App)/Purchases/PurchaseManager.swift",
+    "apps/apple/Still/Shared (App)/Purchases/AppStoreRestoreCheck.swift",
+    "apps/apple/StillKit/Sources/StillKit/AppleOwnershipScan.swift",
+  ],
+  revenuecat: [SOURCES.revenuecat],
+  stripe: [
+    "supabase/functions/_shared/managed-checkout.ts",
+    "supabase/functions/_shared/managed-checkout-processor.ts",
+    "supabase/functions/_shared/managed-checkout-config.ts",
+    "supabase/functions/_shared/managed-stripe-webhook.ts",
+    "supabase/functions/create-web-checkout/index.ts",
+    "supabase/functions/stripe-webhook/index.ts",
+  ],
+};
+
 const literals = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 
 /** Product and entitlement identifiers named by the access-mapping code and the Apple catalog. */
 export function identifiersFromSources(read) {
   const found = [];
-  const rc = read(SOURCES.revenuecat);
+  const texts = new Map(Object.values(literalSources).flat().map((source) => [source, read(source) ?? ""]));
+  const rc = texts.get(SOURCES.revenuecat);
   for (const field of ["store_identifier", "entitlement_lookup_key", "benefit_product"])
     for (const m of rc.matchAll(new RegExp(`readonly ${field}:\\s*([^;]+);`, "g")))
       for (const id of literals(m[1])) found.push({ source: SOURCES.revenuecat, field, identifier: id });
-  const apple = read(SOURCES.apple);
+  const apple = texts.get(SOURCES.apple);
   for (const m of apple.matchAll(/productId:\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)/g))
     for (const id of literals(m[1])) found.push({ source: SOURCES.apple, field: "productId", identifier: id });
-  const catalog = read(SOURCES.catalog);
+  const catalog = texts.get(SOURCES.catalog);
   for (const m of catalog.matchAll(/(productID|entitlementID):\s*"([^"]+)"/g)) found.push({ source: SOURCES.catalog, field: m[1], identifier: m[2] });
+  for (const [provider, sources] of Object.entries(literalSources)) {
+    for (const source of sources) {
+      const text = texts.get(source);
+      for (const m of text.matchAll(/(["'`])(still_[a-zA-Z0-9_.-]+)\1/g)) {
+        const identifier = m[2];
+        // The old products are already checked above and by the independent lifetime minimum.
+        if (["still_sync", "still_sync_web", "still_pro_v3"].includes(identifier)) continue;
+        if (found.some((f) => f.source === source && f.identifier === identifier)) continue;
+        found.push({ source, field: "literal", identifier, provider });
+      }
+      if (provider === "stripe") {
+        // Bind new price and product settings by secret name. Never read a live ID.
+        for (const m of text.matchAll(/["'](STRIPE_[A-Z_]*(?:PRICE|PRODUCT)_ID(?:_[A-Z_]+)?)["']/g)) {
+          if (["STRIPE_PRICE_ID", "STRIPE_PRODUCT_ID"].includes(m[1])) continue;
+          found.push({ source, field: "live_id_secret", identifier: `PROD_${m[1]}` });
+        }
+      }
+    }
+  }
   return found;
 }
 
@@ -358,7 +462,17 @@ export function checkCoverage(registry, found) {
   const known = new Set();
   for (const b of registry.benefits) for (const n of [b.id, b.server_access_product, b.granted_package]) if (n) known.add(norm(n));
   for (const item of registry.items) for (const n of namesOf(item)) known.add(n);
-  return found.filter((f) => !known.has(norm(f.identifier)));
+  return found.filter(({ field, identifier, provider }) => {
+    if (field === "live_id_secret") {
+      const kind = identifier.includes("_PRICE_ID") ? "price" : "product";
+      return !registry.items.some((i) => i.provider === "stripe" && i.kind === kind && i.live_id_secret === identifier);
+    }
+    if (field === "productId" || field === "productID") provider = "apple";
+    if (field === "store_identifier" || field === "entitlement_lookup_key" || field === "entitlementID") provider = "revenuecat";
+    if (!provider) return !known.has(norm(identifier));
+    const kind = field === "entitlement_lookup_key" || field === "entitlementID" ? "entitlement" : "product";
+    return !registry.items.some((item) => item.provider === provider && item.kind === kind && namesOf(item).includes(norm(identifier)));
+  });
 }
 
 export function main(argv = process.argv.slice(2), env = process.env, out = process.stdout) {

@@ -17,11 +17,21 @@ const ENTITLEMENT = {
   updated_at: "2026-09-08T00:00:00Z",
 };
 
+const trial = { environment: "production", provider_source: "still", provider_product: "still_pro_v3",
+  term: "trial", active: false, expires_at: 2592001000, auto_renew: null, billing_retry: null };
+const RIGHTS = [
+  trial,
+  { ...trial, provider_source: "revenuecat", provider_product: "still_sync", term: "lifetime", active: true, expires_at: null },
+  { ...trial, provider_source: "apple", provider_product: "still_pro_yearly", term: "subscription",
+    active: true, expires_at: 4102444800000, auto_renew: true, billing_retry: false },
+];
+
 // Only HTTP is replaced: the handler, adapter, SDK and JWT verification all run normally.
 async function exportFromHttp(
   profile: unknown[] | number,
   entitlement: unknown[] | number,
   jwtOverride?: string | null,
+  rights: unknown = { holder: USER, rights: RIGHTS },
 ) {
   const jwt = await signHs256({
     sub: USER,
@@ -37,7 +47,7 @@ async function exportFromHttp(
       const url = new URL(request.url);
       const result = url.pathname === "/rest/v1/profiles"
         ? profile
-        : entitlement;
+        : url.pathname === "/rest/v1/rpc/export_account_rights" ? rights : entitlement;
       return Promise.resolve(
         new Response(
           JSON.stringify(
@@ -97,6 +107,7 @@ Deno.test("export adapter: healthy rows retain the complete successful response"
     user_id: USER,
     profile: PROFILE,
     entitlement: ENTITLEMENT,
+    rights: RIGHTS,
   });
 });
 
@@ -138,6 +149,7 @@ for (
       user_id: USER,
       profile: name === "entitlement absent" ? PROFILE : null,
       entitlement: name === "profile absent" ? ENTITLEMENT : null,
+      rights: RIGHTS,
     });
   });
 }
@@ -171,12 +183,21 @@ Deno.test("export adapter: reads only the verified subject despite a different b
         path: "/rest/v1/profiles",
         query: { select: "settings,updated_at", id: `eq.${USER}` },
       },
+      {
+        method: "POST",
+        origin: URL_BASE,
+        path: "/rest/v1/rpc/export_account_rights",
+        query: {},
+      },
     ],
   );
+  const rpc = requests.find(request => request.method === "POST");
+  assertEquals(await rpc?.json(), { p_holder: USER });
   assertEquals(await response.json(), {
     user_id: USER,
     profile: PROFILE,
     entitlement: ENTITLEMENT,
+    rights: RIGHTS,
   });
 });
 
@@ -220,5 +241,19 @@ Deno.test("export adapter: missing or invalid auth cannot read account data", as
       assertEquals(await response.json(), { error: "unauthorized" });
       assertEquals(requests, []);
     });
+  }
+});
+
+
+Deno.test("export adapter: an empty rights history is different from an error or malformed record", async () => {
+  const { response } = await exportFromHttp([], [], undefined, { holder: USER, rights: [] });
+  assertEquals(response.status, 200);
+  assertEquals((await response.json()).rights, []);
+  for (const result of [403, null, {}, { holder: OTHER_USER, rights: RIGHTS }, { holder: USER, rights: null },
+    { holder: USER, rights: [{ ...trial, expires_at: null }] },
+    { holder: USER, rights: [{ ...trial, provider_key: "private-value" }] }]) {
+    const failure = await exportFromHttp([], [], undefined, result);
+    assertEquals(failure.response.status, 500);
+    assertEquals(await failure.response.json(), { error: "internal" });
   }
 });

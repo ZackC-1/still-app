@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { loadRegistry } from "./customer-protection.mjs";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
 import { checkEnvironmentProtection } from "./chrome-release.mjs";
 import { checkInputs, checkRunContext, classifyBuildFailure, EXPECTED, KEY_REQUEST, keyPath, main, runArchiveScript } from "./apple-release.mjs";
@@ -33,6 +34,7 @@ after(() => {
 
 const BASE_ENV = Object.freeze({
   GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_SHA: "a".repeat(40),
   GITHUB_REF: "refs/heads/main",
   GITHUB_REPOSITORY: EXPECTED.repository,
   GITHUB_REPOSITORY_ID: EXPECTED.repositoryId,
@@ -86,6 +88,8 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       { id: "iap-sync", productId: APP.historicalIapProductId, name: "Still Sync", type: "NON_CONSUMABLE", state: "DEVELOPER_REMOVED_FROM_SALE" },
     ],
     subscriptionGroups: [],
+    subscriptions: [],
+    omitOnSubmit: null,
     roleRefused,
     absentAccepted,
     policyBuilds: policyBuilds ?? [
@@ -148,9 +152,32 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     if (method === "GET" && path === `/v1/apps/${APP.id}/inAppPurchasesV2`) {
       const ids = list(q, "filter[productId]");
       const data = state.iaps.filter((i) => !ids || ids.includes(i.productId));
-      return json(200, { data: data.map((i) => ({ type: "inAppPurchases", id: i.id, attributes: { productId: i.productId, name: i.name, inAppPurchaseType: i.type, state: i.state } })) });
+      return json(200, { data: data.map((i) => ({ type: "inAppPurchases", id: i.id, attributes: { productId: i.productId, name: i.name, inAppPurchaseType: i.type, state: i.state, familySharable: false } })) });
     }
     if (method === "GET" && path === `/v1/apps/${APP.id}/subscriptionGroups`) return json(200, { data: state.subscriptionGroups.map((g) => ({ type: "subscriptionGroups", id: g.id, attributes: { referenceName: g.referenceName } })) });
+    if (method === "POST" && path === "/v1/subscriptionGroups") {
+      assert.equal(body.data.relationships.app.data.id, APP.id);
+      state.subscriptionGroups.push({ id: "123", ...body.data.attributes });
+      return json(201, { data: { id: "123" } });
+    }
+    if (method === "GET" && path === "/v1/subscriptionGroups/123/subscriptions")
+      return json(200, { data: state.subscriptions.map((attributes, n) => ({ type: "subscriptions", id: String(n + 500), attributes })) });
+    if (method === "POST" && path === "/v1/subscriptions") {
+      assert.equal(body.data.relationships.group.data.id, "123");
+      state.subscriptions.push({ ...body.data.attributes, state: "MISSING_METADATA" });
+      return json(201, { data: { id: String(state.subscriptions.length + 499) } });
+    }
+    if (method === "POST" && path === "/v2/inAppPurchases") {
+      assert.equal(body.data.relationships.app.data.id, APP.id);
+      state.iaps.push({ id: "800", ...body.data.attributes, type: body.data.attributes.inAppPurchaseType, state: "MISSING_METADATA" });
+      return json(201, { data: { id: "800" } });
+    }
+    if (method === "GET" && /^\/v1\/(subscriptions|subscriptionGroups)\/\d+\/versions$/.test(path)) {
+      const id = path.split("/")[3];
+      const sent = state.submissions.some(s => s.submittedDate && s.items.some(i => i.entityId === "version-" + id));
+      return json(200, { data: [{ type: id === "123" ? "subscriptionGroupVersions" : "subscriptionVersions",
+        id: "version-" + id, attributes: { state: sent ? "WAITING_FOR_REVIEW" : "PREPARE_FOR_SUBMISSION" } }] });
+    }
     if (method === "PATCH" && path === `/v1/subscriptionGroups/${ABSENT_ID}`) return state.absentAccepted ? json(200, { data: {} }) : state.roleRefused ? json(403, { errors: [{ code: "FORBIDDEN_ERROR", title: "role" }] }) : json(404, { errors: [{ code: "NOT_FOUND", title: "no such group" }] });
     if (method === "GET" && path === "/v1/reviewSubmissions") {
       assert.equal(q.get("filter[app]"), APP.id);
@@ -164,7 +191,7 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
       // Relationship linkage appears only for the relationships asked for in include, as Apple serves it.
       const s = state.submissions.find((x) => x.id === m[1]);
       const asked = list(q, "include") ?? [];
-      const kinds = { 6: ["appStoreVersion", "appStoreVersions"], 17: ["inAppPurchaseVersion", "inAppPurchaseVersions"] };
+      const kinds = { 6: ["appStoreVersion", "appStoreVersions"], 17: ["inAppPurchaseVersion", "inAppPurchaseVersions"], 18: ["subscriptionVersion", "subscriptionVersions"], 19: ["subscriptionGroupVersion", "subscriptionGroupVersions"] };
       const data = s.items.map((i, n) => {
         const [name, type] = kinds[i.typeCode];
         return {
@@ -187,6 +214,8 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
         }
         s.state = "WAITING_FOR_REVIEW";
         s.submittedDate = "2026-12-21T12:00:00Z";
+        for (const sub of state.subscriptions) sub.state = "WAITING_FOR_REVIEW";
+        s.items = s.items.filter(i => i.entityId !== state.omitOnSubmit);
         for (const item of s.items) {
           const v = state.versions.find((x) => x.id === item.entityId);
           if (v) v.state = "WAITING_FOR_REVIEW";
@@ -243,6 +272,11 @@ function makeWorld({ iapState = "APPROVED", builds, versions = [], submissions =
     }
     if (method === "POST" && path === "/v1/reviewSubmissionItems") {
       const s = state.submissions.find((x) => x.id === body.data.relationships.reviewSubmission.data.id);
+      const { subscriptionVersion, subscriptionGroupVersion } = body.data.relationships;
+      if (subscriptionVersion || subscriptionGroupVersion) {
+        s.items.push({ typeCode: subscriptionVersion ? 18 : 19, entityId: (subscriptionVersion ?? subscriptionGroupVersion).data.id });
+        return json(201, { data: { type: "reviewSubmissionItems", id: "subscription-item" } });
+      }
       s.items.push({ typeCode: 6, entityId: body.data.relationships.appStoreVersion.data.id });
       s.versionForReview = body.data.relationships.appStoreVersion.data.id;
       // Apple: added to a submission, not yet sent.
@@ -628,10 +662,10 @@ test("submit refuses outside main even with every other input right", async () =
 test("iap-plan lists purchases and runs the customer-protection check, reading only", async () => {
   const env = { ...BASE_ENV, RELEASE_MODE: "iap-plan" };
   const none = makeWorld();
-  const listed = await run(["iap-plan", "--dir", workDir()], { env, world: none });
+  const listed = await run(["iap-plan", "--dir", workDir()], { env, world: none, registry: catalogRegistry() });
   assert.equal(listed.code, 0, listed.err);
   assert.match(listed.out, /In-app purchase still_sync \(NON_CONSUMABLE\): DEVELOPER_REMOVED_FROM_SALE/);
-  assert.match(listed.out, /No plan given/);
+  assert.match(listed.out, /still_pro_trial_30d/);
 
   const harmful = makeWorld();
   const plan = JSON.stringify({ actions: [{ action: "delete", provider: "apple", kind: "product", identifier: "still_sync" }] });
@@ -952,6 +986,7 @@ test("every App Store Connect endpoint the job uses is answered by a stub", asyn
     "GET /v1/apps/{id}",
     "GET /v1/apps/{id}/appStoreVersions",
     "GET /v1/apps/{id}/inAppPurchasesV2",
+    "GET /v1/apps/{id}/subscriptionGroups",
     "GET /v1/builds",
     "GET /v1/reviewSubmissions",
     "GET /v1/reviewSubmissions/{id}",
@@ -969,4 +1004,141 @@ test("every App Store Connect endpoint the job uses is answered by a stub", asyn
     "PATCH /v1/reviewSubmissions/{id}",
   ];
   assert.deepEqual([...hits].sort(), [...expected].sort());
+});
+
+const products = ["still_pro_monthly", "still_pro_yearly", "still_pro_trial_30d"];
+function catalogRegistry() {
+  const registry = loadRegistry();
+  for (const identifier of products) {
+    if (!registry.items.some(i => i.provider === "apple" && i.identifier === identifier))
+      registry.items.push({ provider: "apple", kind: "product", identifier, benefit: "still_pro_v3", term: identifier === products[2] ? "trial" : "subscription" });
+  }
+  return registry;
+}
+
+async function catalogRun(world, mode, digest = "", registry = catalogRegistry(), extra = {}) {
+  const dir = workDir();
+  const env = { ...BASE_ENV, RELEASE_MODE: mode, RELEASE_IAP_PLAN: digest, ...extra };
+  const result = await run([mode, "--dir", dir], { env, world, registry });
+  const file = join(dir, "iap-plan.json");
+  return { ...result, plan: existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null };
+}
+
+test("iap applies only a fresh, registered create plan, reads every creation back and leaves lifetime untouched", async () => {
+  const world = makeWorld();
+  const dry = await catalogRun(world, "iap-plan");
+  assert.equal(dry.code, 0, dry.err);
+  assert.match(dry.plan.digest, /^[a-f0-9]{64}$/);
+  assert.equal(world.writes().length, 0);
+  const applied = await catalogRun(world, "iap", dry.plan.digest);
+  assert.equal(applied.code, 0, applied.err);
+  assert.deepEqual(world.writes().map(w => w.path), ["/v1/subscriptionGroups", "/v1/subscriptions", "/v1/subscriptions", "/v2/inAppPurchases"]);
+  assert.deepEqual(world.writes().slice(1).map(w => w.body.data.attributes.productId), products);
+  assert.ok(world.writes().slice(1).every(w => w.method === "POST" && w.body.data.attributes.familySharable === false));
+  assert.equal(world.writes()[3].body.data.attributes.inAppPurchaseType, "NON_CONSUMABLE");
+  assert.deepEqual(world.state.subscriptions.map(s => s.subscriptionPeriod), ["ONE_MONTH", "ONE_YEAR"]);
+  assert.equal((await catalogRun(world, "iap", dry.plan.digest)).code, 1);
+  const fresh = await catalogRun(world, "iap-plan");
+  assert.deepEqual(fresh.plan.creates, []);
+  assert.equal((await catalogRun(world, "iap", fresh.plan.digest)).code, 0);
+  assert.equal(world.writes().length, 4);
+});
+
+test("iap rejects arbitrary JSON, a different commit, unregistered products, drift and unapproved lifetime before writing", async () => {
+  const world = makeWorld();
+  const dry = await catalogRun(world, "iap-plan");
+  const digest = dry.plan.digest;
+  assert.equal((await catalogRun(world, "iap", '{"actions":[]}')).code, 1);
+  assert.equal((await catalogRun(world, "iap", digest, catalogRegistry(), { GITHUB_SHA: "b".repeat(40) })).code, 1);
+  const registry = catalogRegistry();
+  registry.items = registry.items.filter(i => i.identifier !== products[1]);
+  assert.equal((await catalogRun(world, "iap", digest, registry)).code, 1);
+  world.state.subscriptionGroups.push({ id: "123", referenceName: "Still Pro" });
+  assert.equal((await catalogRun(world, "iap", digest)).code, 1);
+  world.state.iaps[0].state = "READY_TO_SUBMIT";
+  assert.equal((await catalogRun(world, "iap-plan")).code, 1);
+  assert.equal(world.writes().length, 0);
+});
+
+function firstSubscriptions(options) {
+  const world = makeWorld(options);
+  world.state.subscriptionGroups.push({ id: "123", referenceName: "Still Pro" });
+  world.state.subscriptions = ["ONE_MONTH", "ONE_YEAR"].map((subscriptionPeriod, i) => ({
+    productId: products[i], subscriptionPeriod, state: "READY_TO_SUBMIT", familySharable: false, groupLevel: 1,
+  }));
+  return world;
+}
+
+test("first subscription review attaches exact versions once, resumes a failed send and leaves the trial out", async () => {
+  const world = firstSubscriptions({ failSubmitOnce: true });
+  const submit = () => run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+  assert.equal((await submit()).code, 1);
+  const again = await submit();
+  assert.equal(again.code, 0, again.err);
+  const [ios, mac] = world.state.submissions;
+  assert.deepEqual(ios.items.map(i => i.entityId).sort(), [ios.versionForReview, "version-123", "version-500", "version-501"].sort());
+  assert.deepEqual(mac.items.map(i => i.entityId), [mac.versionForReview]);
+  assert.equal(world.writes().filter(w => w.path === "/v1/reviewSubmissionItems").length, 5);
+});
+
+test("status and submit detect a missing yearly item even when both products say waiting for review", async () => {
+  const world = firstSubscriptions();
+  world.state.omitOnSubmit = "version-501";
+  const result = await run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+  assert.equal(result.code, 1);
+  assert.match(result.err, /still_pro_yearly/);
+  assert.equal(world.state.submissions.length, 1);
+  const status = await run(["status", "--dir", workDir()], { env: { ...BASE_ENV, RELEASE_MODE: "status" }, world });
+  assert.equal(status.code, 0, status.err);
+  assert.match(status.out, /missing.*still_pro_yearly/i);
+  const retry = await run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+  assert.equal(retry.code, 1);
+  assert.equal(world.state.submissions.length, 1);
+});
+
+test("an incomplete or unsafe subscription catalog blocks submission before any write", async () => {
+  for (const change of [s => s.pop(), s => s[0].familySharable = true, s => s[1].subscriptionPeriod = "ONE_MONTH", s => s[1].state = "MISSING_METADATA"]) {
+    const world = firstSubscriptions();
+    change(world.state.subscriptions);
+    const result = await run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+    assert.equal(result.code, 1);
+    assert.equal(world.writes().length, 0);
+  }
+});
+
+test("catalog mode has no general release writes and other modes cannot create catalog records", async () => {
+  const options = { tokenFor: () => "synthetic", fetchImpl: () => assert.fail("unexpected request"), readOnly: false };
+  const catalog = createAscClient({ ...options, catalogOnly: true });
+  await assert.rejects(catalog.post("/v1/reviewSubmissions", {}), { code: "write-not-allowed" });
+  assert.throws(() => catalog.createCatalogItem(APP.iapProductId, "123"), { code: "write-not-allowed" });
+  await assert.rejects(createAscClient(options).createCatalogItem(products[0], "123"), { code: "write-not-allowed" });
+  await assert.rejects(createAscClient({ ...options, readOnly: true }).createCatalogItem(products[0], "123"), { code: "read-only" });
+});
+
+test("a concurrent change during creation stops the next write and a new plan resumes from Apple's state", async () => {
+  const world = makeWorld();
+  const dry = await catalogRun(world, "iap-plan");
+  const fetch = world.fetchImpl;
+  world.fetchImpl = async (path, init) => {
+    const response = await fetch(path, init);
+    if (init.method === "POST" && path.endsWith("/subscriptionGroups")) world.state.iaps[0].name = "Changed externally";
+    return response;
+  };
+  const interrupted = await catalogRun(world, "iap", dry.plan.digest);
+  assert.equal(interrupted.code, 1);
+  assert.equal(world.writes().length, 1);
+  const retry = await catalogRun(world, "iap-plan");
+  assert.deepEqual(retry.plan.creates, products);
+  assert.equal((await catalogRun(world, "iap", retry.plan.digest)).code, 0);
+  assert.equal(world.writes().length, 4);
+});
+
+test("repeating submission verifies the pending iOS version and does not reattach subscriptions", async () => {
+  const world = firstSubscriptions();
+  const submit = () => run(["submit", "--dir", workDir()], { env: submitEnv(), world });
+  assert.equal((await submit()).code, 0);
+  const before = world.writes().length;
+  const retry = await submit();
+  assert.equal(retry.code, 0, retry.err);
+  assert.equal(world.writes().length, before);
 });

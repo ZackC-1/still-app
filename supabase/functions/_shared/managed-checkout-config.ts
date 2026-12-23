@@ -2,6 +2,15 @@ import { ManagedCheckout, MAX_PRICE_AMOUNT_MINOR, STRIPE_API_VERSION, type Manag
 import { checkAccessProductMappings, checkRetiredStripePriceIds, checkStripeMappings } from "./revenuecat-access.ts";
 import type { CheckoutEnvironment } from "./purchase-operation-store.ts";
 
+export const RECURRING_PRICE_INPUTS = ["STRIPE_MONTHLY_PRICE_ID", "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR",
+  "STRIPE_YEARLY_PRICE_ID", "STRIPE_YEARLY_PRICE_AMOUNT_MINOR"] as const;
+function recurringPrices(get: (suffix: string) => string) {
+  if (!RECURRING_PRICE_INPUTS.some(name => get(name))) return undefined;
+  const price = (term: "MONTHLY" | "YEARLY") => Object.freeze({ priceId: get(`STRIPE_${term}_PRICE_ID`),
+    amountMinor: parsePriceAmountMinor(get(`STRIPE_${term}_PRICE_AMOUNT_MINOR`)) ?? 0, currency: "usd" as const });
+  return Object.freeze({ monthly: price("MONTHLY"), yearly: price("YEARLY") });
+}
+
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
 /** STRIPE_PRICE_AMOUNT_MINOR: the active Price's unit amount in minor units (cents), digits only. */
@@ -30,6 +39,10 @@ export function managedCheckoutConfigIssue(get: (suffix: string) => string): str
   if (parsePriceAmountMinor(get("STRIPE_PRICE_AMOUNT_MINOR")) === null) return "STRIPE_PRICE_AMOUNT_MINOR:missing_or_invalid";
   const retired = checkRetiredStripePriceIds(get("STRIPE_RETIRED_PRICE_IDS"), get("STRIPE_PRICE_ID"));
   if (retired.error !== undefined) return `STRIPE_RETIRED_PRICE_IDS:${retired.error}`;
+  const prices = recurringPrices(get);
+  if (prices && (prices.monthly.priceId === prices.yearly.priceId || [prices.monthly, prices.yearly].some(p =>
+    !/^price_[A-Za-z0-9]{1,200}$/.test(p.priceId) || !p.amountMinor || p.priceId === get("STRIPE_PRICE_ID") ||
+    retired.ids.includes(p.priceId)))) return "STRIPE_RECURRING_PRICES:invalid";
   const products = checkAccessProductMappings(get("ACCESS_PROVIDER_PRODUCTS_JSON"));
   if (products.error !== undefined) return `ACCESS_PROVIDER_PRODUCTS_JSON:${products.error}`;
   const bound = checkStripeMappings(products.mappings, get("STRIPE_PRICE_ID"), retired.ids);
@@ -53,7 +66,7 @@ export function readManagedCheckoutBindings(get: (suffix: string) => string, env
     const paths = JSON.parse(get("WEB_RETURN_PATHS_JSON")) as { success: string; cancel: string };
     const retiredPriceIds = checkRetiredStripePriceIds(get("STRIPE_RETIRED_PRICE_IDS"), get("STRIPE_PRICE_ID")).ids!;
     const mappings = checkAccessProductMappings(get("ACCESS_PROVIDER_PRODUCTS_JSON")).mappings!;
-    const billing: ManagedCheckoutConfig = Object.freeze({ environment, stripeSecretKey: get("STRIPE_SECRET_API_KEY"), stripeAccountId: get("STRIPE_ACCOUNT_ID"),
+    const billing: ManagedCheckoutConfig = Object.freeze({ environment, recurringPrices: recurringPrices(get), stripeSecretKey: get("STRIPE_SECRET_API_KEY"), stripeAccountId: get("STRIPE_ACCOUNT_ID"),
       priceId: get("STRIPE_PRICE_ID"), priceAmountMinor: parsePriceAmountMinor(get("STRIPE_PRICE_AMOUNT_MINOR"))!, retiredPriceIds,
       productId: get("STRIPE_PRODUCT_ID"), revenueCatStripePublicKey: get("REVENUECAT_STRIPE_PUBLIC_API_KEY"),
       successUrl: origin.origin + paths.success, cancelUrl: origin.origin + paths.cancel });

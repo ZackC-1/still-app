@@ -2949,12 +2949,47 @@ test("0030 pins every routine it creates at the exact body, and its adoption swe
   const bodies = [...source.matchAll(/create function ([\w.]+)\(([^)]*)\)[\s\S]*?as \$\$([\s\S]*?)\$\$;/g)];
   assert.deepEqual(bodies.map((m) => m[1]).sort(), [...routinesChanged(source)].sort());
   assert.equal(bodies.length, 6);
+  const terms = await read("supabase/migrations/0031_access_right_terms.sql");
+  const upgraded = new Map([...terms.matchAll(/create or replace function ([\w.]+)\(([^)]*)\)[\s\S]*?as \$\$([\s\S]*?)\$\$;/g)]
+    .map(([, name, , body]) => [name, createHash("md5").update(body).digest("hex")]));
   for (const [, name, , body] of bodies) {
-    assert.match(gate, new RegExp(`\\('${name.replace(".", "\\.")}\\([^']*\\)','${createHash("md5").update(body).digest("hex")}'`), name);
+    const pin = createHash("md5").update(body).digest("hex");
+    const expected = upgraded.has(name)
+      ? `case when exists(select from supabase_migrations.schema_migrations where version='0031') then '${upgraded.get(name)}' else '${pin}' end`
+      : `'${pin}'`;
+    const row = gate.split("\n").find((line) => line.startsWith(` ('${name}(`));
+    assert.ok(row?.includes(`)',${expected},`), name);
   }
   // A sweep waiting on a busy row must give up before PostgreSQL's deadlock check (deadlock_timeout,
   // 1s by default) could choose the other transaction, such as an account deletion, as the victim.
   const adopt = bodies.find((m) => m[1] === "public.production_adopt_checkout_binding")[3];
   const [, value, unit] = /set_config\('lock_timeout','(\d+)(ms|s)',true\)/.exec(adopt);
   assert.ok(Number(value) * (unit === "s" ? 1000 : 1) < 1000);
+});
+
+test("checkout rehearsal seeds historical buyers before comparing the rights migration snapshots", async () => {
+  const workflow = await readFile(new URL("../../../.github/workflows/supabase-production-checkout-rehearsal.yml", import.meta.url), "utf8");
+  const steps = [
+    "supabase db reset --local --no-seed --version 0030",
+    "supabase/tests/access_right_terms_seed.sql",
+    "snapshot_rights before",
+    "supabase migration up --local",
+    "snapshot_rights after",
+    'cmp -s "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after"',
+    "STILL_ACCESS_RIGHT_TERMS_TEST_DATABASE_URL=",
+    "supabase/tests/access_right_terms_test.ts",
+    "STILL_LIFECYCLE_TEST_DATABASE_URL=",
+    "supabase/tests/lifecycle_daily_view_test.ts",
+    "supabase db reset --local --no-seed --version 0030",
+  ];
+  let offset = 0;
+  for (const step of steps) {
+    const index = workflow.indexOf(step, offset);
+    assert.ok(index >= 0, `Missing or out-of-order rehearsal step: ${step}`);
+    offset = index + step.length;
+  }
+  const snapshot = workflow.match(/snapshot_rights\(\) \{([\s\S]+?)\n {10}\}/)?.[1] ?? "";
+  assert.match(snapshot, /for stem in 0031_access_right_terms 0032_lifecycle_daily_view/);
+  assert.ok(snapshot.includes("verify/${stem}.invariant.sql"));
+  assert.match(snapshot, /parseRowCounts\(readFileSync/);
 });

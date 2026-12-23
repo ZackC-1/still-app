@@ -13,7 +13,8 @@ import { VerifiedAppleAccountRefresher } from "./apple-account-access.ts";
 import { PgAccessRightStore } from "./pg-access-store.ts";
 import { HttpRevenueCatAccessClient, type AccessProductMapping } from "./revenuecat-access.ts";
 import { ManagedCheckout, STRIPE_API_VERSION } from "./managed-checkout.ts";
-import { readManagedCheckoutBindings } from "./managed-checkout-config.ts";
+import { createWebSubscriptions } from "./web-subscriptions.ts";
+import { RECURRING_PRICE_INPUTS, readManagedCheckoutBindings } from "./managed-checkout-config.ts";
 import { adoptProductionCheckoutBinding, PgPurchaseOperationStore, type PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { handleManagedCheckout, type ManagedCheckoutRequestDeps } from "./managed-checkout-handler.ts";
 
@@ -32,7 +33,7 @@ const LEGACY_FINGERPRINT_AMOUNT = 999;
 /** Price settings. They are outside the configuration fingerprint, because each operation records its
  * own Price: switching the active Price must not strand checkouts that are already open. */
 export const PRICE_INPUTS = ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS"] as const;
-const INPUTS = [...LEGACY_INPUTS, "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS"] as const;
+const INPUTS = [...LEGACY_INPUTS, ...RECURRING_PRICE_INPUTS, "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS"] as const;
 
 async function sha256Hex(parts: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(parts));
@@ -146,15 +147,16 @@ export async function readProductionCheckoutRuntime(read: (name: string) => stri
   const key = read("POSTHOG_PROJECT_KEY")?.trim();
   const analyticsDigest = key && read("ANALYTICS_SUBJECTS_ENABLED") === "true"
     ? bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key)))) : null;
+  const billing = new ManagedCheckout(config.billing);
   return { jwtSecret: apple.jwtSecret,jwksUrl: apple.jwksUrl,expected: apple.expected,accounts: apple.accounts,limiter,
     environment: "production",configurationHash: config.configurationHash,acceptedConfigurationHashes: config.acceptedConfigurationHashes,
     operationStore: (admission,analytics) => adopting(new PgPurchaseOperationStore(sql,"production",admission,
       analyticsDigest && analytics?.projectKeySha256 === analyticsDigest ? analytics.originProof : undefined),adopt),
-    billing: new ManagedCheckout(config.billing),
+    billing, subscriptions: createWebSubscriptions(sql, billing),
     // Stopped sales blocks new SQL admission, not fulfilment of already-paid purchases.
     // Confirmed Auth, canonical provider evidence and SQL observations still fence every proof.
     canGrant: () => Promise.resolve(true),admissionError: "sales_unavailable",
-    access: { signer: apple.access.signer,rights: new PgAccessRightStore(sql),
+    access: { signer: apple.access.signer,trialEnabled: read("TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("APPLE_BACKUP_TRIAL_ENABLED") === "true",rights: new PgAccessRightStore(sql),
       provider: new HttpRevenueCatAccessClient(config.revenueCatSecret,config.project,config.mappings,"production"),
       apple: new VerifiedAppleAccountRefresher(appleStore,apple.access.verifier) } };
 }

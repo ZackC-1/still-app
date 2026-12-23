@@ -132,17 +132,23 @@ with the code that proves it whenever practical.
 - Still removes YouTube Shorts and Instagram/Facebook Reels and blocks the TikTok website
   for free on supported web surfaces without an account.
 - Sign-in is optional and enables free cross-device settings sync. It must never gate blocking.
-- The current goal is adoption growth. Do not promise permanent free pricing. Free blocking and
-  sync must never gain a purchase requirement; the V3 Still Pro tier (twelve optional extras,
-  $9.99 one-time lifetime, approved in D514) is the only separately approved purchase, and it
-  must never gate the free outcome. Both paid-tier flags remain disabled in shipped 2.x builds;
-  preserve RevenueCat identity, historical entitlements, and purchase infrastructure.
+- The current goal is adoption growth and a Still Pro that pays for the product. Do not promise
+  permanent free pricing. Free blocking and sync must never gain a purchase requirement, a time
+  limit, a trial or an account requirement. Still Pro is the only approved purchase: optional
+  extras sold as a one-time lifetime purchase (V3, D514) and, from the owner decision of
+  21 Dec 2026, also as monthly and yearly subscriptions, with a free trial of the extras. A trial
+  or plan never gates the free outcome; when a trial or subscription ends, only the Pro extras turn
+  off and free blocking keeps working. Lifetime is the plan the offer recommends. Both paid-tier
+  flags remain disabled in shipped 2.x builds; preserve RevenueCat identity, historical
+  entitlements, and purchase infrastructure.
 - Everyone who has already bought Still (Still Pro, or the 1.x paid tier, which restores as Still Pro
   on sign-in) keeps lifetime access to all of the Still Pro features, including Pro features added later,
   whatever new pricing models are added. No Pro feature may be removed from what a past buyer gets; tests in
   `scripts/release/customer-protection.test.mjs` fail if one is. No job or agent may delete, archive, rename, remap or
   unmap a product, price or entitlement that a past purchase depends on, or take away an access
-  right. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and
+  right. A subscription or trial never replaces, shortens or downgrades a lifetime right, its expiry
+  removes only the subscription or trial right, Still never offers a trial or subscription to
+  anyone it knows owns lifetime, and the server refuses a web subscription checkout for them. A new plan maps onto an existing benefit (for example the same Still Pro entitlement) and
   is added to [`config/protected-purchases.json`](config/protected-purchases.json) in the same
   change. Payment and store jobs check every plan with `scripts/release/customer-protection.mjs`.
 - Mobile support means websites opened in Safari on iPhone and iPad. Firefox on Android is deferred

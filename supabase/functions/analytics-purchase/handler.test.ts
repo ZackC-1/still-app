@@ -1,16 +1,17 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { mintHs256, TEST_EXPECTED_CLAIMS } from "../_shared/test-helpers.ts";
 import {
   handlePurchaseAnalytics,
   type PurchaseAnalyticsDeps,
 } from "./handler.ts";
 import { sendPurchaseAnalytics } from "./posthog.ts";
-import type { PurchaseAnalyticsClaim } from "./store.ts";
+import { readPurchaseAnalyticsClaim, type PurchaseAnalyticsClaim } from "./store.ts";
 const SECRET = "test-jwt-secret-at-least-32-characters-long!!";
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const ORIGIN = "a".repeat(64),
   PROJECT = "b".repeat(64);
 const claim: PurchaseAnalyticsClaim = {
+  term: "lifetime",
   operation: "22222222-2222-4222-8222-222222222222",
   token: "33333333-3333-4333-8333-333333333333",
   subject: "44444444-4444-4444-8444-444444444444",
@@ -49,7 +50,9 @@ function fixture() {
     store: {
       claim: (account, origin) => {
         scopes.push([account, origin]);
-        return Promise.resolve(claim);
+        return Promise.resolve(scopes.length === 1 ? claim : {
+          ...claim, event: "purchase_refunded" as const, id: "66666666-6666-4666-8666-666666666666",
+        });
       },
       current: () => Promise.resolve(active),
       finish: (_, delivered) => {
@@ -100,6 +103,7 @@ Deno.test(
       },
       { originProof: ORIGIN, projectKeySha256: PROJECT, subject: ACCOUNT },
       { originProof: "bad", projectKeySha256: PROJECT },
+      { originProof: ORIGIN, projectKeySha256: PROJECT, term: "yearly" },
     ]) {
       const f = fixture();
       assertEquals(
@@ -214,6 +218,7 @@ Deno.test(
             app_version: "3.0.0",
             purchase_origin: "web",
             product: "still-pro-v3",
+            term: "lifetime",
           },
         },
       ],
@@ -225,4 +230,41 @@ Deno.test("authorization/rate-limit waiting cannot extend the original device di
   const f = fixture();
   await handlePurchaseAnalytics(await request(), { ...f.deps, limiter: { consume: () => { f.setClock(4001); return Promise.resolve(0); } } });
   assertEquals(f.scopes, []); assertEquals(f.sent, []);
+});
+
+Deno.test("only a canonical sale adds a closed purchase term, including legacy lifetime claims", async () => {
+  const { term: _term, ...legacy } = claim;
+  assertEquals(readPurchaseAnalyticsClaim(legacy)?.term, "lifetime");
+  for (const term of [null, "", "trial", "annual", ["monthly"], { term: "yearly" }]) {
+    assertThrows(() => readPurchaseAnalyticsClaim({ ...claim, term }));
+  }
+  assertThrows(() => readPurchaseAnalyticsClaim({ ...claim, term: "monthly", providerKey: "extra" }));
+  for (const term of ["monthly", "yearly", "lifetime"]) {
+    const f = fixture();
+    const received: Record<string, unknown>[] = [];
+    const db = f.deps.store!;
+    const response = await handlePurchaseAnalytics(await request(), {
+      ...f.deps,
+      store: { ...db, claim: async (user, origin) => readPurchaseAnalyticsClaim({ ...await db.claim(user, origin), term }) },
+      send: (sale, signal) => sendPurchaseAnalytics(
+        { projectKey: "public-key", host: "https://example.invalid" }, sale, signal,
+        (_url, init) => {
+          received.push(JSON.parse(String(init?.body)).batch[0].properties);
+          return Promise.resolve(new Response());
+        },
+      ),
+    });
+    assertEquals((await response.json()).delivered, 2);
+    assertEquals(received.map(p => p.term), [term, undefined]);
+    assertEquals(received.some(p => "trial_converted" in p || "operation" in p || "originProof" in p), false);
+  }
+});
+
+Deno.test("a repeated claim in the same request cannot dispatch a sale twice", async () => {
+  const f = fixture();
+  await handlePurchaseAnalytics(await request(), {
+    ...f.deps, store: { ...f.deps.store!, claim: () => Promise.resolve(claim) },
+  });
+  assertEquals(f.sent.map(c => c.id), [claim.id]);
+  assertEquals(f.finished, [true, false]);
 });

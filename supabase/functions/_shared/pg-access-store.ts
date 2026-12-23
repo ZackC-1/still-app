@@ -1,3 +1,4 @@
+import { accountRightsSnapshot, trialGrant } from "./account-rights.ts";
 import type postgres from "postgres";
 import type { AccessEnvironment } from "@still/shared-types";
 import { isAccountAccessRemovals, type AccountAccessRemovals, type AccessRightStore, type CommittedAccess, type ProviderRight } from "./access-issuer.ts";
@@ -5,6 +6,21 @@ import { isAccountAccessRemovals, type AccountAccessRemovals, type AccessRightSt
 /** Same narrow connection as the existing entitlement writer; no direct ledger privileges. */
 export class PgAccessRightStore implements AccessRightStore {
   constructor(private readonly sql: ReturnType<typeof postgres>) {}
+  async readAccountRights(holder: string, environment: AccessEnvironment) {
+    if (environment !== "production") throw new Error("Production rights required");
+    const rows = await this.sql<{ result: unknown }[]>`select public.read_account_rights(${holder}::uuid, ${environment}) as result`;
+    if (rows.length !== 1) throw new Error("Account rights unavailable");
+    return accountRightsSnapshot(rows[0]?.result, holder, environment);
+  }
+  async startAccountTrial(holder: string, environment: AccessEnvironment, verifiedAppleKey?: string) {
+    if (environment !== "production") throw new Error("Production rights required");
+    if (verifiedAppleKey !== undefined && !/^[a-f0-9]{64}$/.test(verifiedAppleKey)) throw new Error("Invalid trial evidence");
+    const rows = verifiedAppleKey === undefined
+      ? await this.sql<{ result: unknown }[]>`select public.start_account_trial(${holder}::uuid, ${environment}) as result`
+      : await this.sql<{ result: unknown }[]>`select public.start_apple_backup_trial(${holder}::uuid, ${verifiedAppleKey}) as result`;
+    if (rows.length !== 1) throw new Error("Account rights unavailable");
+    return trialGrant(rows[0]?.result, holder, environment);
+  }
   async begin(holder: string, environment: AccessEnvironment): Promise<string> {
     const rows = await this.sql<{ token: string }[]>`select public.begin_access_observation(${holder}::uuid, ${environment}) as token`;
     const token = rows[0]?.token;

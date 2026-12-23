@@ -1,6 +1,7 @@
+import type { WebSubscriptions } from "./web-subscriptions.ts";
 import { jsonResponse } from "./store.ts";
 import { type AccountFence, narrowFence } from "./auth.ts";
-import type { CheckoutOperation, CheckoutPrice, CheckoutRecovery } from "./managed-checkout.ts";
+import type { CheckoutOperation, CheckoutPrice, CheckoutRecovery, CheckoutTerm } from "./managed-checkout.ts";
 import type { CheckoutEnvironment, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
 import { reconcileScopedAccess, type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
 
@@ -10,7 +11,8 @@ export interface ManagedCheckoutBilling {
   verifyMerchant?(): Promise<boolean>;
   /** The active Price as the provider reports it matches configuration. Checked before every creation
    * claim, so a misconfigured amount refuses the checkout without spending the claim. */
-  verifyActivePrice?(): Promise<boolean>;
+  priceForTerm?(term: CheckoutTerm): CheckoutPrice | undefined;
+  verifyActivePrice?(deadline?: number, term?: CheckoutTerm): Promise<boolean>;
   createCheckout(operation: CheckoutOperation, creationStartedAtMs: number): Promise<CheckoutRecovery | { readonly status: "unavailable" }>;
   recoverCheckout(operation: CheckoutOperation, session: string): Promise<CheckoutRecovery>;
   recoverUnknownCheckout(operation: CheckoutOperation, startedAtMs: number): Promise<CheckoutRecovery>;
@@ -27,11 +29,13 @@ export interface ManagedCheckoutProcessingDeps {
   readonly operations: PurchaseOperationStore;
   readonly billing: ManagedCheckoutBilling;
   readonly access?: ScopedReconcileAccess;
+  readonly accessSchema?: 1 | 2;
+  readonly subscriptions?: WebSubscriptions;
 }
 
 /** The provider binding of an operation, with the Price recorded on it (null when none was recorded). */
 export function checkoutIdentity(operation: PurchaseOperation, price: CheckoutPrice | null | undefined = operation.price): CheckoutOperation {
-  return { operationId: operation.operation_id, holderId: operation.holder, price: price ?? null };
+  return { ...(operation.term && operation.term !== "lifetime" ? { term: operation.term } : {}), operationId: operation.operation_id, holderId: operation.holder, price: price ?? null };
 }
 export function acceptsConfiguration(deps: Pick<ManagedCheckoutProcessingDeps, "configurationHash" | "acceptedConfigurationHashes">, hash: string): boolean {
   return (deps.acceptedConfigurationHashes ?? [deps.configurationHash]).includes(hash);
@@ -54,14 +58,17 @@ export async function confirmedStatus(fence: AccountFence, operation: PurchaseOp
  * handlers may reuse this only AFTER signature and exact existing holder/Session binding checks.
  * Receipt ACK and operation states never create access; only scoped reconciliation can do so. */
 export async function processManagedCheckout(operation: PurchaseOperation, recovery: CheckoutRecovery | { readonly status: "unavailable" },
-  deps: ManagedCheckoutProcessingDeps, fence: AccountFence): Promise<Response> {
+  deps: ManagedCheckoutProcessingDeps, fence: AccountFence, onLifetimeGrant?: (subscriptions: WebSubscriptions) => void): Promise<Response> {
   if (!scoped(operation,operation.holder,deps) || (deps.access && deps.access.signer.environment !== deps.environment)) return unavailable();
+  const term = operation.term ?? "lifetime";
+  const recurring = term !== "lifetime";
+  if (recurring && deps.subscriptions?.environment !== deps.environment) return unavailable();
   let current = operation;
   // The recorded Price is immutable once set; ledger writes that do not return it keep this copy.
   let price = operation.price;
   const refresh = async () => {
     const stored = await deps.operations.read(current.operation_id,current.holder);
-    if (!stored || !scoped(stored,current.holder,deps) || stored.stripe_session_id !== current.stripe_session_id ||
+    if (!stored || (stored.term ?? "lifetime") !== term || !scoped(stored,current.holder,deps) || stored.stripe_session_id !== current.stripe_session_id ||
       stored.configuration_hash !== current.configuration_hash) throw new Error("checkout binding changed");
     if (stored.price !== undefined) {
       if (price !== undefined && !samePrice(price,stored.price)) throw new Error("checkout Price changed");
@@ -80,6 +87,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       if (current.stripe_session_id !== null && current.stripe_session_id !== recovery.sessionId) return unavailable();
       if (!current.stripe_session_id) current = await deps.operations.bindSession(current.operation_id,current.holder,recovery.sessionId,current.configuration_hash);
     }
+    if ((current.term ?? "lifetime") !== term) return unavailable();
     if (["refunded","closed_unpaid"].includes(current.status)) return await confirmedStatus(fence, current);
     if (recovery.status === "absent") {
       // Proven: no Session was ever created for this claim. Close it unpaid so the holder can buy
@@ -99,7 +107,7 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       // Reuse the fixed claim RPC as the last atomic membership/configuration fence. The
       // one-way claim already exists, so this can never dispatch another provider POST.
       const reclaim = await deps.operations.claimCreation(current.operation_id,current.holder,current.configuration_hash);
-      if (!scoped(reclaim.operation,current.holder,deps) || reclaim.operation.stripe_session_id !== recovery.sessionId ||
+      if ((reclaim.operation.term ?? "lifetime") !== term || !scoped(reclaim.operation,current.holder,deps) || reclaim.operation.stripe_session_id !== recovery.sessionId ||
         reclaim.operation.paid_at !== null || !["session_bound","recovery_required"].includes(reclaim.operation.status) || !fence.current()) return unavailable();
       // A verified open Session can resume an uncertain operation. Keep the ledger
       // unchanged and report the verified binding to clients that require session_bound.
@@ -122,10 +130,12 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
       await refresh();
       if (!["imported","access_observed"].includes(current.status)) {
         if (current.status !== "import_pending") return await confirmedStatus(fence, current);
-        const tracked = await deps.billing.trackCompletedPurchase(checkoutIdentity(current,price),current.stripe_session_id!);
+        const tracked = recurring
+          ? await deps.subscriptions!.syncCheckout(checkoutIdentity(current,price), current.stripe_session_id!)
+          : (await deps.billing.trackCompletedPurchase(checkoutIdentity(current,price),current.stripe_session_id!)).status === "tracked";
         await refresh();
         if (["refunded","closed_unpaid"].includes(current.status)) return await confirmedStatus(fence, current);
-        if (tracked.status !== "tracked") {
+        if (!tracked) {
           current = await deps.operations.recordStatus(current.operation_id,current.stripe_session_id,"recovery_required");
           return await confirmedStatus(fence, current);
         }
@@ -135,8 +145,11 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
     // Begin before the current provider lookup. Keep canonical negative processing reachable
     // after membership disablement; positive commits and confirmation remain SQL fenced.
     const token = await deps.access?.rights.begin(current.holder,deps.environment) ?? null;
-    const response = await reconcileScopedAccess(current.holder,deps.access,token,{},accessFence);
+    const response = await reconcileScopedAccess(current.holder,deps.access,token,{},accessFence,deps.accessSchema,recurring ? "subscription" : "lifetime");
     const result = await response.json();
+    if (!recurring && result.access?.status === "verified" && deps.subscriptions?.environment === deps.environment) {
+      onLifetimeGrant?.(deps.subscriptions);
+    }
     // This is ACCOUNT access observed after this import ACK, not an invented correlation
     // from a Stripe Session to a particular RevenueCat purchase/right identity.
     if (current.status !== "access_observed" && result.access?.status === "verified" && await accessFence.grant()) {
@@ -150,7 +163,10 @@ export async function processManagedCheckout(operation: PurchaseOperation, recov
     }
     if (!fence.current()) return unavailable();
     return statusResponse(current,{ access: result.access ?? { status: "unavailable" } });
-  } catch {
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "PT409") {
+      return jsonResponse(409, { error: "already_entitled" });
+    }
     // Retain an already dispatched or paid attempt. No replacement operation/POST follows.
     try { await refresh(); } catch { return unavailable(); }
     if (current.creation_started_at !== null && !["refunded","closed_unpaid"].includes(current.status)) {

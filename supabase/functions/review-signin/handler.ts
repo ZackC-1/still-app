@@ -50,6 +50,7 @@ export interface ReviewAdmin {
   generateMagicLinkTokenHash(email: string): Promise<string>;
   /** Server-side verifyOtp({token_hash, type:"email"}) → the minted session. */
   verifyMagicLinkTokenHash(tokenHash: string): Promise<ReviewSession>;
+  resetReviewTrial(holder: string, reviewEmail: string): Promise<void>;
 }
 
 export interface ReviewSigninDeps {
@@ -121,7 +122,7 @@ export async function handleReviewSignin(req: Request, deps: ReviewSigninDeps): 
   }
 
   try {
-    const session = await mintSession(deps.admin, email);
+    const session = await mintSession(deps.admin, reviewEmail);
     logVerifyAttempt("verified");
     return jsonResponse(200, session);
   } catch {
@@ -191,7 +192,10 @@ async function mintSession(admin: ReviewAdmin, email: string): Promise<ReviewSes
     await admin.confirmEmail(user.id);
   }
   const tokenHash = await admin.generateMagicLinkTokenHash(email);
-  return await admin.verifyMagicLinkTokenHash(tokenHash);
+  const session = await admin.verifyMagicLinkTokenHash(tokenHash);
+  if (session.user_id !== user.id) throw new Error("Review subject changed");
+  await admin.resetReviewTrial(user.id, email);
+  return session;
 }
 
 /** Audit trail: timestamp and fixed outcome only; request identifiers stay out of logs. */

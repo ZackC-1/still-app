@@ -1,4 +1,5 @@
-import { Environment, SignedDataVerifier } from "@apple/app-store-server-library";
+import { isAppleReviewProduct, isAppleSubscription } from "./apple-products.ts";
+import { Environment, SignedDataVerifier, type StatusResponse } from "@apple/app-store-server-library";
 import * as asn1 from "asn1js";
 import * as pki from "pkijs";
 import { compactVerify, importPKCS8, importSPKI, SignJWT } from "jose";
@@ -208,27 +209,39 @@ export class EdgeAppleSignedDataVerifier extends SignedDataVerifier {
     // performs its transaction schema and application checks after this seam.
     if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
     const transaction = value as Record<string, unknown>;
-    if (transaction.bundleId !== this.transactionScope.bundle || transaction.environment !== this.transactionScope.environment ||
-      transaction.productId !== "still_pro_v3") return fail();
+    // Apple renewal JWSs omit the bundle. The paired transaction and status response
+    // bind it to this app and to exactly one original transaction before use.
+    const renewal = transaction.bundleId === undefined && isAppleSubscription(transaction.productId) &&
+      (transaction.autoRenewStatus === 0 || transaction.autoRenewStatus === 1);
+    if ((!renewal && transaction.bundleId !== this.transactionScope.bundle) ||
+      transaction.environment !== this.transactionScope.environment || !isAppleReviewProduct(transaction.productId)) return fail();
     await this.revocation.verify(leaf!, intermediate!, root!);
     return value;
   }
 }
 
-/** Only Apple's read-only transaction-info API; fixed environment host and no redirects.
+/** Only Apple's read-only transaction and subscription APIs; fixed environment host and no redirects.
  * JOSE uses native WebCrypto for the API bearer, avoiding Node/OpenSSL key operations. */
 export class EdgeAppleTransactionClient {
   constructor(private readonly config: { privateKey: string; keyId: string; issuerId: string; bundleId: string; environment: Environment }) {}
-  async getTransactionInfo(id: string): Promise<{ signedTransactionInfo: string }> {
+  private async get(endpoint: "transactions" | "subscriptions", id: string): Promise<unknown> {
     if (!/^[1-9][0-9]{0,39}$/.test(id)) return fail();
     const host = this.config.environment === Environment.SANDBOX ? "api.storekit-sandbox.apple.com" :
       this.config.environment === Environment.PRODUCTION ? "api.storekit.apple.com" : fail();
     const key = await importPKCS8(this.config.privateKey, "ES256");
     const bearer = await new SignJWT({ bid: this.config.bundleId }).setProtectedHeader({ alg: "ES256", kid: this.config.keyId, typ: "JWT" })
       .setIssuer(this.config.issuerId).setAudience("appstoreconnect-v1").setIssuedAt().setExpirationTime("5m").sign(key);
-    const response = await fetchBytes(new URL(`https://${host}/inApps/v1/transactions/${id}`), {
+    const response = await fetchBytes(new URL(`https://${host}/inApps/v1/${endpoint}/${id}`), {
       method: "GET", headers: { authorization: `Bearer ${bearer}`, accept: "application/json" } }, 10_000);
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(response));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(response));
+  }
+  async getAllSubscriptionStatuses(id: string): Promise<StatusResponse> {
+    const value = await this.get("subscriptions", id);
+    if (!value || typeof value !== "object" || !("data" in value) || !Array.isArray(value.data)) return fail();
+    return { ...value, data: value.data };
+  }
+  async getTransactionInfo(id: string): Promise<{ signedTransactionInfo: string }> {
+    const value = await this.get("transactions", id);
     if (!value || typeof value !== "object" || typeof (value as Record<string, unknown>).signedTransactionInfo !== "string") return fail();
     const signed = (value as Record<string, string>).signedTransactionInfo!;
     if (signed.length > 24_000) return fail();

@@ -1,8 +1,11 @@
 import {
   accessSigningBytes, canonicalAccessClaims, encodeAccessBase64,
   PAID_ACCESS_WINDOW_MS, STILL_PRO_V3_BENEFITS,
-  type AccessClaims, type AccessEnvironment,
+  type AccessClaims, type AccessClaimsV2, type AccessEnvironment,
 } from "@still/shared-types";
+
+import { type AppleSubscriptionId, isAppleSubscription } from "./apple-products.ts";
+import { type AccountRightsSnapshot, proofDeadline, type ServerAccountRight, validServerRight } from "./account-rights.ts";
 
 export interface ProviderRight {
   readonly key: string; readonly product: "still_pro_v3" | "still_sync";
@@ -43,18 +46,21 @@ export interface AccessRightStore {
   begin(holder: string, environment: AccessEnvironment): Promise<string>;
   commit(holder: string, environment: AccessEnvironment, token: string, rights: readonly ProviderRight[]): Promise<CommittedAccess>;
   confirm(holder: string, environment: AccessEnvironment, token: string): Promise<boolean>;
+  readAccountRights?(holder: string, environment: AccessEnvironment): Promise<AccountRightsSnapshot>;
+  startAccountTrial?(holder: string, environment: AccessEnvironment, verifiedAppleKey?: string): Promise<{ snapshot: AccountRightsSnapshot; counted: boolean }>;
   /** Optional for older deployments; absence yields plain unavailable, never inferred removal. */
   removals?(holder: string, environment: AccessEnvironment, token: string): Promise<AccountAccessRemovals | null>;
 }
 export interface AccessSigner {
   readonly environment: AccessEnvironment;
   sign(right: AccountRight, kind?: "paid_account" | "paid_apple_local"): Promise<string>;
+  signV2?(right: ServerAccountRight, scope?: "account" | "apple_local"): Promise<string>;
   signAppleBinding?(binding: AppleRightBinding): Promise<string>;
 }
 
 export type AppleRightBinding = {
   readonly environment: AccessEnvironment; readonly appBundleId: string;
-  readonly productId: "still_pro_v3"; readonly originalTransactionId: string; readonly right: string;
+  readonly productId: "still_pro_v3" | AppleSubscriptionId; readonly originalTransactionId: string; readonly right: string;
   readonly ownershipRevision: number; readonly verifiedAt: number; readonly expiresAt: number;
 } & ({ readonly schema: 1 } | { readonly schema: 2; readonly transactionEnvironment: "sandbox" });
 export function canonicalAppleRightBinding(binding: AppleRightBinding): string {
@@ -85,29 +91,45 @@ export async function createAccessSigner(config: {
     const challenge = new TextEncoder().encode(`still-access-key-check-v1:${environment}:${kid}`);
     const check = await crypto.subtle.sign("Ed25519", privateKey, challenge);
     if (!await crypto.subtle.verify("Ed25519", publicKey, check, challenge)) return null;
+    const envelope = async (claims: AccessClaims | AccessClaimsV2): Promise<string> => {
+      const canonical = canonicalAccessClaims(claims);
+      const signature = await crypto.subtle.sign("Ed25519", privateKey, new Uint8Array(accessSigningBytes(canonical, claims.schema)));
+      return JSON.stringify({ payload: encodeAccessBase64(new TextEncoder().encode(canonical)), kid,
+        alg: "ed25519", signature: encodeAccessBase64(new Uint8Array(signature)) });
+    };
     return {
       environment,
       async sign(right, kind = "paid_account") {
-        if (!UUID.test(right.right) || !UUID.test(right.holder) || !safe(right.revision) || !safe(right.verified_at) ||
+        if (("term" in right && right.term !== "lifetime") || !UUID.test(right.right) || !UUID.test(right.holder) || !safe(right.revision) || !safe(right.verified_at) ||
             !safe(right.verified_at + PAID_ACCESS_WINDOW_MS) ||
             (kind !== "paid_account" && kind !== "paid_apple_local") || (kind === "paid_apple_local" && right.holder !== right.right)) throw new Error("Invalid access right");
         const claims: AccessClaims = { schema: 1, issuer: "still-access", environment, audience: "still-app",
           kind, provenance: "provider_verified", right: right.right, holder: right.holder,
           product: "still-pro-v3", benefits: STILL_PRO_V3_BENEFITS, ownership_revision: right.revision,
           verified_at: right.verified_at, expires_at: right.verified_at + PAID_ACCESS_WINDOW_MS };
-        const canonical = canonicalAccessClaims(claims);
-        const signature = await crypto.subtle.sign("Ed25519", privateKey, new Uint8Array(accessSigningBytes(canonical)));
-        return JSON.stringify({ payload: encodeAccessBase64(new TextEncoder().encode(canonical)), kid,
-          alg: "ed25519", signature: encodeAccessBase64(new Uint8Array(signature)) });
+        return await envelope(claims);
+      },
+      async signV2(right, scope = "account") {
+        const local = scope === "apple_local";
+        if (!validServerRight(right) || (scope !== "account" && !local) ||
+          (local && (right.provider_source !== "apple" || right.holder !== right.right))) throw new Error("Invalid dated right");
+        const kind = right.term === "trial" ? "trial_account" : right.term === "subscription"
+          ? (local ? "subscription_apple_local" : "subscription_account") : (local ? "paid_apple_local" : "paid_account");
+        return await envelope({ schema: 2, issuer: "still-access", environment, audience: "still-app",
+          kind, term: right.term, provenance: right.term === "trial" ? "server_trial" : "provider_verified",
+          right: right.right, holder: right.holder, product: "still-pro-v3", benefits: STILL_PRO_V3_BENEFITS,
+          ownership_revision: right.revision, verified_at: right.verified_at, expires_at: local && right.term === "subscription"
+            ? Math.min(proofDeadline(right), right.expires_at) : proofDeadline(right) });
       },
       async signAppleBinding(binding) {
         if ((binding.schema !== 1 && binding.schema !== 2) ||
           (binding.schema === 2 && (environment !== "production" || binding.transactionEnvironment !== "sandbox")) ||
           binding.environment !== environment || !UUID.test(binding.right) ||
           !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(binding.appBundleId) || binding.appBundleId.length > 160 ||
-          binding.productId !== "still_pro_v3" || !/^[1-9][0-9]{0,39}$/.test(binding.originalTransactionId) ||
+          (binding.productId !== "still_pro_v3" && !isAppleSubscription(binding.productId)) || !/^[1-9][0-9]{0,39}$/.test(binding.originalTransactionId) ||
           !safe(binding.ownershipRevision) || !safe(binding.verifiedAt) || !safe(binding.expiresAt) ||
-          binding.expiresAt !== binding.verifiedAt + PAID_ACCESS_WINDOW_MS) throw new Error("Invalid Apple binding");
+          binding.expiresAt <= binding.verifiedAt || binding.expiresAt > binding.verifiedAt + PAID_ACCESS_WINDOW_MS ||
+          (binding.productId === "still_pro_v3" && binding.expiresAt !== binding.verifiedAt + PAID_ACCESS_WINDOW_MS)) throw new Error("Invalid Apple binding");
         const payload = canonicalAppleRightBinding(binding);
         const bytes = new TextEncoder().encode(`still-apple-right-binding-v${binding.schema}\n` + payload);
         const signature = await crypto.subtle.sign("Ed25519", privateKey, bytes);

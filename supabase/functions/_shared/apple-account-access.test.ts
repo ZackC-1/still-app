@@ -185,3 +185,12 @@ Deno.test("real reconcile never publishes a proof whose final observation expire
   await signing; current = false; release();
   assertEquals((await (await pending).json()).access, { status: "unavailable" });
 });
+
+Deno.test("a linked plan change commits the new period without entering legacy lifetime proofs", async () => {
+  const s = setup();
+  s.flags.transactions = [{ ...tx, productId: "still_pro_monthly" }];
+  s.flags.canonical = { ...tx, productId: "still_pro_yearly", subscriptionGroupId: "501", transactionId: "990",
+    subscription: { expiresAt: 9000, signedAt: 900, autoRenew: true, billingRetry: false, refunded: false, renewal: true } };
+  assertEquals(await s.refresh.refresh(holder, "sandbox"), { ready: true, rights: [] });
+  assertEquals(s.calls, ["list", "begin", "canonical", "commit", "confirm"]);
+});

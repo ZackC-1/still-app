@@ -265,7 +265,7 @@ Deno.test("final access confirmation after operation-status latency prevents lat
 });
 Deno.test("malformed/oversized requests cannot enter provider composition", async () => {
   const s = setup(), token = await jwt();
-  for (const value of [null,[],{ access_schema:2 },{ access_schema:1,operation_id:"bad" },{ access_schema:1,padding:"a".repeat(4096) }]) {
+  for (const value of [null,[],{ access_schema:3 },{ access_schema:1,operation_id:"bad" },{ access_schema:1,padding:"a".repeat(4096) }]) {
     assertEquals((await handleQaSandboxCreateCheckout(request(token,value),s.deps)).status,400);
   }
   assertEquals(s.state.creates,0);
@@ -413,4 +413,26 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
     assert(await crypto.subtle.verify("Ed25519",publicKey,decode(envelope.signature),new TextEncoder().encode("still-access-proof-v1\n"+canonical)));
     assertEquals(rpcCalls.some(rpc => rpc === "set_entitlement" || !rpc.startsWith("qa_sandbox_")),false);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+Deno.test("schema 2 checkout returns the paid proof only after observing lifetime, never on a trial alone", async () => {
+  for (const purchased of [false,true]) {
+    const s = setup(), token = await jwt();
+    const access = s.deps.access!;
+    const right = { right: OP, holder: HOLDER, verified_at: 1000, revision: 1, provider_product: "still_pro_v3" as const,
+      billing_retry: null, auto_renew: null };
+    const deps: QaSandboxCheckoutDeps = { ...s.deps, access: { ...access,
+      signer: { ...access.signer, signV2: r => Promise.resolve(r.term) },
+      rights: { ...access.rights, readAccountRights: () => Promise.resolve({
+        holder: HOLDER, environment: "sandbox", trial: purchased && s.state.imports ? "used" : "running", issuer_time: 1500,
+        rights: purchased && s.state.imports ? [{ ...right, term: "lifetime", provider_source: "revenuecat", expires_at: null }] :
+          [{ ...right, term: "trial", provider_source: "still", expires_at: 5000 }],
+      }) } } };
+    const start = await handleQaSandboxCreateCheckout(request(token, { access_schema: 2 }), deps);
+    assertEquals(start.status, 200);
+    s.state.paid = true;
+    const result = await (await handleQaSandboxCompleteCheckout(request(token, { access_schema: 2, operation_id: OP }), deps)).json();
+    assertEquals(result.status, purchased ? "access_observed" : "imported");
+    if (purchased) assertEquals([result.access.schema, result.access.proofs], [2, ["lifetime"]]);
+  }
 });

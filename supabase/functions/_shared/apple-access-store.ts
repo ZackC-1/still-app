@@ -1,3 +1,4 @@
+import { isAppleSubscription } from "./apple-products.ts";
 import type postgres from "postgres";
 import type { AccessEnvironment } from "@still/shared-types";
 import type { AccountRight } from "./access-issuer.ts";
@@ -19,18 +20,27 @@ export interface AppleAccessStore {
 }
 const uuid = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
 const safe = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+export function applePeriod(tx: VerifiedAppleTransaction) {
+  if (!isAppleSubscription(tx.productId) || !tx.subscription || !safe(tx.purchasedAt)) throw new Error("Missing Apple period");
+  return { product: tx.productId, transaction: tx.transactionId, purchasedAt: tx.purchasedAt, ...tx.subscription };
+}
 export class PgAppleAccessStore implements AppleAccessStore {
   constructor(private readonly sql: ReturnType<typeof postgres>, private readonly environment: AccessEnvironment) {}
   async begin(tx: VerifiedAppleTransaction): Promise<string> {
-    if (tx.environment !== this.environment) throw new Error("Apple environment mismatch");
+    if (tx.environment !== this.environment || (tx.productId !== "still_pro_v3" && !isAppleSubscription(tx.productId))) throw new Error("Apple environment mismatch");
     const rows = await this.sql<{ token: string }[]>`select public.begin_apple_access_observation(
       ${tx.key}, ${tx.environment}, ${tx.bundleId}, ${tx.productId}, ${tx.originalTransactionId}) as token`;
     if (!uuid(rows[0]?.token)) throw new Error("Apple observation unavailable");
     return rows[0].token;
   }
   async commit(tx: VerifiedAppleTransaction, token: string, link?: AppleAccessLink): Promise<AppleAccessCommit> {
-    if (tx.environment !== this.environment) throw new Error("Apple environment mismatch");
-    const rows = await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_access_observation(
+    if (tx.environment !== this.environment || (tx.productId !== "still_pro_v3" && !isAppleSubscription(tx.productId))) throw new Error("Apple environment mismatch");
+    if (isAppleSubscription(tx.productId) && tx.environment !== "production") throw new Error("Apple subscription environment mismatch");
+    const rows = isAppleSubscription(tx.productId)
+      ? await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_subscription_observation(
+        ${tx.key}, ${token}::uuid, ${tx.active}, ${link?.holder ?? null}::uuid, ${link?.operation ?? null}::uuid,
+        ${link?.expectedRevision ?? null}::bigint, ${link?.sourceHolder ?? null}::uuid, ${this.sql.json(applePeriod(tx))}::jsonb) as result`
+      : await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_access_observation(
       ${tx.key}, ${tx.environment}, ${token}::uuid, ${tx.active}, ${link?.holder ?? null}::uuid,
       ${link?.operation ?? null}::uuid, ${link?.expectedRevision ?? null}::bigint,
       ${link?.sourceHolder ?? null}::uuid) as result`;
@@ -49,7 +59,7 @@ export class PgAppleAccessStore implements AppleAccessStore {
     const rows = await this.sql<{ result: unknown }[]>`select public.read_linked_apple_transactions(${holder}::uuid, ${environment}) as result`;
     const value = rows[0]?.result;
     if (!Array.isArray(value) || value.length > 16 || value.some(tx => !tx || typeof tx !== "object" ||
-      tx.environment !== environment || !/^[0-9a-f]{64}$/.test(tx.key) || tx.productId !== "still_pro_v3" ||
+      tx.environment !== environment || !/^[0-9a-f]{64}$/.test(tx.key) || (tx.productId !== "still_pro_v3" && !isAppleSubscription(tx.productId)) ||
       typeof tx.bundleId !== "string" || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(tx.bundleId) ||
       typeof tx.originalTransactionId !== "string" || !/^[1-9][0-9]{0,39}$/.test(tx.originalTransactionId) ||
       tx.transactionId !== tx.originalTransactionId || tx.active !== true)) throw new Error("Invalid Apple account transactions");

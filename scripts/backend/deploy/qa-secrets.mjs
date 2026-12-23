@@ -52,14 +52,14 @@
 //              EXPECTED_PLAN_DIGEST, DEPLOY_MODE (must equal plan.mode),
 //              SUPABASE_PRODUCTION_PROJECT_REF, SUPABASE_DB_URL (postgres on the protected ref,
 //              direct or pooler; checked by assertQaTarget), SUPABASE_QA_SECRETS_ACCESS_TOKEN (a
-//              Supabase token with Secrets read+write only), and for apply/rotate the 19
+//              Supabase token with Secrets read+write only), and for apply/rotate the 20 required and six optional
 //              QA_STAGE_<SUFFIX> values listed in STAGED_SECRETS (STILL_QA_SANDBOX_<SUFFIX> <-
-//              QA_STAGE_<SUFFIX>). Pass the token and QA_STAGE_* values ONLY to this step.
+//              QA_STAGE_<SUFFIX>). The earlier price gate sees only nine noncredential fields.
 //   onProgress receives a copy of the receipt before every write; persist it so an interrupted run
 //              still has a durable "outcome-unknown" record.
 //
 // Guarantees (each has a test in qa-secrets.test.mjs):
-// - the writable names are exactly REQUIRED_SECRETS from qa-functions.mjs; SUPABASE_* names are
+// - the writable names are REQUIRED_SECRETS plus the six optional offer settings; SUPABASE_* names are
 //   refused; disable deletes only STILL_QA_SANDBOX_* names;
 // - passwords exist only in this process's memory: never printed, logged, written to disk or put
 //   in argv. psql receives only a SCRAM-SHA-256 verifier through its environment; the Management
@@ -149,9 +149,37 @@ export const QA_ROLE_LOGINS = Object.freeze([
 const QA_WRITER = "still_qa_sandbox_writer";
 const GENERATED = new Set(QA_ROLE_LOGINS.map((item) => item.secret));
 
+// Both lanes publish the same offer. Existing lifetime-only installations need no new values.
+export const RECURRING_PRICE_INPUTS = Object.freeze([
+  "STRIPE_MONTHLY_PRICE_ID",
+  "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR",
+  "STRIPE_YEARLY_PRICE_ID",
+  "STRIPE_YEARLY_PRICE_AMOUNT_MINOR",
+]);
+const TRIAL_FLAGS = ["TRIAL_ENABLED", "APPLE_BACKUP_TRIAL_ENABLED"];
+export const OFFER_INPUTS = Object.freeze([...TRIAL_FLAGS, ...RECURRING_PRICE_INPUTS]);
+const OPTIONAL_SECRETS = OFFER_INPUTS.map((name) => QA_SECRET_PREFIX + name);
+const WRITABLE = [...REQUIRED_SECRETS, ...OPTIONAL_SECRETS];
+
+/** Return suffixes only. Partial catalogs or overlapping prices cannot reach either checkout. */
+export function offerValueIssues(get) {
+  const issues = TRIAL_FLAGS.filter((name) => ![undefined, "true", "false"].includes(get(name)));
+  if (RECURRING_PRICE_INPUTS.some((name) => get(name) !== undefined)) {
+    const used = new Set([get("STRIPE_PRICE_ID"), ...(get("STRIPE_RETIRED_PRICE_IDS") ?? "").split(",")]);
+    for (const [term, amount] of [["MONTHLY", "99"], ["YEARLY", "599"]]) {
+      const id = `STRIPE_${term}_PRICE_ID`;
+      const cents = `STRIPE_${term}_PRICE_AMOUNT_MINOR`;
+      if (!/^price_[A-Za-z0-9]{1,200}$/.test(get(id)) || used.has(get(id))) issues.push(id);
+      if (get(cents) !== amount) issues.push(cents);
+      used.add(get(id));
+    }
+  }
+  return issues;
+}
+
 /** Provider values staged as write-only GitHub environment secrets: name <- env `from`. */
 export const STAGED_SECRETS = Object.freeze(
-  REQUIRED_SECRETS.filter((name) => !GENERATED.has(name)).map((name) => {
+  WRITABLE.filter((name) => !GENERATED.has(name)).map((name) => {
     if (!name.startsWith(QA_SECRET_PREFIX)) {
       throw new Error(`${name} is neither generated nor a QA-prefixed secret`);
     }
@@ -163,9 +191,9 @@ export const STAGED_SECRETS = Object.freeze(
 );
 /** Disable removes only these. */
 export const DISABLE_SECRETS = Object.freeze(
-  REQUIRED_SECRETS.filter((name) => name.startsWith(QA_SECRET_PREFIX)),
+  WRITABLE.filter((name) => name.startsWith(QA_SECRET_PREFIX)),
 );
-for (const name of REQUIRED_SECRETS) {
+for (const name of WRITABLE) {
   if (/^SUPABASE_/i.test(name)) throw new Error(`${name} is platform-reserved`);
 }
 for (const { secret } of QA_ROLE_LOGINS) {
@@ -189,7 +217,7 @@ export function assertWritableName(name, { remove = false } = {}) {
   if (
     typeof name !== "string" ||
     /^SUPABASE_/i.test(name) ||
-    !REQUIRED_SECRETS.includes(name) ||
+    !WRITABLE.includes(name) ||
     (remove && !name.startsWith(QA_SECRET_PREFIX))
   ) {
     refuse("qa-secrets-name-refused");
@@ -588,12 +616,15 @@ function readStaged(env) {
   const padded = [];
   for (const { name, from } of STAGED_SECRETS) {
     const value = env[from];
+    if (OPTIONAL_SECRETS.includes(name) && (value === undefined || value === "")) continue;
     if (typeof value !== "string" || !value.trim()) missing.push(from);
     else if (!cleanEdges(value)) padded.push(from);
     else values.set(name, value);
   }
   if (missing.length) refuse("qa-stage-value-missing", missing);
   if (padded.length) refuse("qa-stage-value-whitespace", padded);
+  const invalid = offerValueIssues((name) => values.get(QA_SECRET_PREFIX + name));
+  if (invalid.length) refuse("qa-stage-value-invalid", invalid.map((name) => STAGE_PREFIX + name));
   return values;
 }
 
@@ -664,8 +695,20 @@ function decide(mode, { inventory, roles }, staged) {
     }
   } else {
     const conflicts = [];
+    const active = QA_SECRET_PREFIX + "STRIPE_PRICE_ID";
     for (const { name } of STAGED_SECRETS) {
       const present = digest.get(name);
+      // Rotating the lifetime price may leave its previous value or the subscription pair unstaged.
+      if (OPTIONAL_SECRETS.includes(name) && name.endsWith("_PRICE_ID")) {
+        if (present === sha256(staged.get(active)) ||
+            (staged.has(name) && sha256(staged.get(name)) === digest.get(active))) {
+          refuse("qa-stage-value-invalid", [STAGE_PREFIX + "STRIPE_PRICE_ID"]);
+        }
+      }
+      if (!staged.has(name)) {
+        secrets.push({ name, action: present ? "keep" : "absent", present: !!present });
+        continue;
+      }
       const same = present === sha256(staged.get(name));
       let action = !present ? "install" : same ? "none" : "replace";
       if (action === "replace" && mode === "apply") conflicts.push(name);
@@ -1069,7 +1112,8 @@ export function renderQaSecretsPlan(plan) {
     `- Digest: \`${plan.digest}\`; project ref bound; commit ${plan.revision ? `\`${plan.revision}\`` : "bound by the workflow"}.`,
     `- Pinned SQL: ${plan.files.map((file) => `\`${file.path}\` \`${file.sha256}\``).join(", ")}.`,
     `- Generated in runner memory (direct host, exact role): ${plan.roles.map((item) => `\`${item.secret}\` for \`${item.role}\``).join(", ")}.`,
-    `- Copied from ${plan.staged.length} staged \`${STAGE_PREFIX}*\` values to the matching \`${QA_SECRET_PREFIX}*\` names.`,
+    `- Up to ${plan.staged.length} staged \`${STAGE_PREFIX}*\` values map to the matching \`${QA_SECRET_PREFIX}*\` names.`,
+    "- The two trial flags and four recurring price settings are optional. Omitted settings keep any installed values.",
     `- apply never replaces an existing secret or a working login; rotate changes each password first, then rewrites the URLs; disable removes the ${plan.removable.length} \`${QA_SECRET_PREFIX}*\` names and switches \`${QA_WRITER}\` to NOLOGIN.`,
     "- An emergency stop wins: a role that is switched off while its URL exists (pause-settings-sync, pause-qa-sandbox) stops the run; run the matching resume first. This operation never turns a login back on by itself.",
     "- **Shared names:** `PRODUCT_POLICY_READER_DB_URL` and `SETTINGS_WRITER_DB_URL` are also read by the production `product-policy` and `sync-settings` functions. Those are not deployed today, so this switches nothing on for customers now, but a future production deploy of either function would sign in with these URLs and logins.",

@@ -123,7 +123,7 @@ test("the plan binds the module's plan, the commit on main and the tooling under
     p.digest,
     head,
     "SUPABASE_QA_SECRETS_ACCESS_TOKEN",
-    "20 `QA_STAGE_*` values",
+    "26 `QA_STAGE_*` values",
     "the plan job reads no secret",
   ])
     assert.ok(shown.includes(needle), needle);

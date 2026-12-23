@@ -3,9 +3,9 @@
 // commit-on-main, tooling, plan-digest, freshness, approval and closing-record contract as every
 // other operation, and rehearses it on the runner's throwaway database.
 //
-// Modes are the workflow `mode` input: plan-only (no secret at all), apply, rotate, disable. Only
-// the apply step of this operation receives SUPABASE_QA_SECRETS_ACCESS_TOKEN and the QA_STAGE_*
-// values (see the workflow); the plan job never sees a secret.
+// Modes are the workflow `mode` input: plan-only (no secret at all), apply, rotate, disable. The
+// apply step receives the Secrets-only token and staged inputs. Its preceding QA price check gets
+// only Stripe identifiers, amounts and API version. The plan job never sees a secret.
 //
 // Rehearsal (plan job, no secret, no network): the module runs unchanged against the runner's own
 // database. Its psql calls are pointed at that database (the role names stay exact, so the new
@@ -161,7 +161,7 @@ export function renderSecretsOperationPlan(plan) {
   return [
     renderQaSecretsPlan(plan),
     `- Commit \`${plan.revision}\` on main (workflow from \`${plan.workflowRevision}\`)${plan.onFirstParent ? "" : " ⚠️ reached main through a merged branch; allowed only because every bound file is identical"}.`,
-    `- Approval environment \`${ENVIRONMENT_NAME}\`: only its apply step receives \`${QA_SECRETS_TOKEN_ENV}\` and the ${STAGED_SECRETS.length} \`QA_STAGE_*\` values; ${plan.mode === "plan-only" ? "a plan-only run reads no secret and writes nothing" : "the plan job reads no secret"}.`,
+    `- Approval environment \`${ENVIRONMENT_NAME}\`: only its apply step receives \`${QA_SECRETS_TOKEN_ENV}\` and up to ${STAGED_SECRETS.length} \`QA_STAGE_*\` values. The QA price gate sees only identifiers, amounts and the API version. ${plan.mode === "plan-only" ? "a plan-only run reads no secret and writes nothing" : "the plan job reads no secret"}.`,
     `- Bound tooling: ${plan.tooling.length} files (workflow, deploy tools and this module), checked again before the run.`,
     "",
   ].join("\n");
@@ -333,6 +333,14 @@ export async function runSecretsReplay({
       `rehearsal-${from.toLowerCase()}-${randomBytes(6).toString("hex")}`,
     ]),
   );
+  Object.assign(staged, {
+    QA_STAGE_TRIAL_ENABLED: "false",
+    QA_STAGE_APPLE_BACKUP_TRIAL_ENABLED: "false",
+    QA_STAGE_STRIPE_MONTHLY_PRICE_ID: "price_QAMonthly",
+    QA_STAGE_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+    QA_STAGE_STRIPE_YEARLY_PRICE_ID: "price_QAYearly",
+    QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+  });
   const envFor = (p, extra = {}) => ({
     GITHUB_ACTIONS: "true",
     RUNNER_ENVIRONMENT: "github-hosted",
@@ -537,7 +545,8 @@ export async function runSecretsReplay({
   prove(
     "no value, password or URL appears in any receipt",
     [...api.store.values(), ...Object.values(staged)].every(
-      (value) => !printed.includes(value),
+      // Booleans and short numbers also occur as ordinary receipt metadata.
+      (value) => !printed.includes(value.length < 8 ? JSON.stringify(value) : value),
     ),
   );
   return {

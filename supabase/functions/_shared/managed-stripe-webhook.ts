@@ -1,3 +1,4 @@
+import { scheduleCancellationRetry, type WebSubscriptions } from "./web-subscriptions.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { jsonResponse } from "./store.ts";
 import { refusingFence } from "./auth.ts";
@@ -98,6 +99,12 @@ async function deletedAccountRefund(canonical: Extract<ChargeRefund, { operation
 }
 async function refund(event: { readonly id: string; readonly type: string }, chargeId: string, deps: ManagedStripeWebhookDeps): Promise<Response> {
   const canonical: ChargeRefund = await deps.refunds.readChargeRefund(chargeId);
+  if (canonical.status === "subscription") {
+    const subscriptions = deps.checkout.subscriptions;
+    if (subscriptions?.environment !== deps.checkout.environment) return reply(502);
+    await subscriptions.refresh(canonical.subscriptionId);
+    return reply(200);
+  }
   if (canonical.status === "foreign") return ignored(event);
   if (canonical.status === "unknown") return reply(502);
   if (canonical.status !== "full_refund") return reply(200);
@@ -140,6 +147,7 @@ async function refund(event: { readonly id: string; readonly type: string }, cha
 export async function handleManagedStripeWebhook(req: Request, deps: ManagedStripeWebhookDeps | null): Promise<Response> {
   if (req.method !== "POST") return jsonResponse(405, { error: "method_not_allowed" });
   if (!deps || !validManagedWebhookSecret(deps.secret)) return reply(503);
+  let retryQueue: WebSubscriptions | undefined;
   try {
     const live = deps.checkout.environment === "production";
     const sessionPattern = live ? /^cs_live_[A-Za-z0-9]{1,200}$/ : /^cs_test_[A-Za-z0-9]{1,200}$/;
@@ -149,6 +157,26 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     if (!object(event) || event.object !== "event" || typeof event.id !== "string" || !/^evt_[A-Za-z0-9]{1,200}$/.test(event.id) ||
       event.livemode !== live || typeof event.type !== "string" || event.type.length > 160 || !object(event.data) || !object(event.data.object)) return reply(400);
     const hint = event.data.object;
+    const subscriptions = deps.checkout.subscriptions;
+    if (subscriptions && subscriptions.environment !== deps.checkout.environment) return reply(502);
+    retryQueue = subscriptions;
+    if (event.type.startsWith("customer.subscription.") || event.type.startsWith("invoice.")) {
+      if (hint.livemode !== live) return reply(400);
+      let sub: unknown;
+      if (event.type.startsWith("customer.subscription.")) {
+        if (hint.object !== "subscription") return reply(400);
+        sub = hint.id;
+      } else {
+        if (hint.object !== "invoice" || typeof hint.id !== "string" || !/^in_[A-Za-z0-9]{1,200}$/.test(hint.id)) return reply(400);
+        const details = object(hint.parent) ? hint.parent.subscription_details : null;
+        sub = object(details) ? details.subscription : hint.subscription;
+        if (sub == null) return reply(200);
+      }
+      if (typeof sub !== "string" || !/^sub_[A-Za-z0-9]{1,200}$/.test(sub)) return reply(400);
+      if (!subscriptions) return reply(502);
+      await subscriptions.refresh(sub);
+      return reply(200);
+    }
     if (event.type === "charge.refunded") {
       if (hint.object !== "charge" || hint.livemode !== live || typeof hint.id !== "string" || !/^ch_[A-Za-z0-9]{1,200}$/.test(hint.id)) return reply(400);
       return await refund({ id: event.id, type: event.type }, hint.id, deps);
@@ -166,7 +194,12 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
       return reply(502);
     }
     const checkout = deps.checkout;
-    const operation = await checkout.operations.read(operationId, holder);
+    const operation = await checkout.operations.read(operationId, holder).catch(() => null);
+    if (!operation && subscriptions &&
+      (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded")) {
+      const queued = await subscriptions.cancelDetachedCheckout(operationId, holder, hint.id, hash => acceptsConfiguration(checkout, hash));
+      return reply(queued ? 200 : 502);
+    }
     if (!scoped(operation, operationId, holder, checkout, hint.id,checkout.environment)) return reply(502);
     if (operation.status === "closed_unpaid" && operation.stripe_session_id === null) {
       // Closed because Stripe proved no Session existed for this claim. A Still-owned Session naming it
@@ -186,4 +219,7 @@ export async function handleManagedStripeWebhook(req: Request, deps: ManagedStri
     const result = await response.json();
     return reply(result.status === "recovery_required" || recovery.status === "unknown" ? 502 : 200);
   } catch { return reply(502); }
+  finally {
+    if (retryQueue) scheduleCancellationRetry(retryQueue);
+  }
 }

@@ -1,9 +1,10 @@
 import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
+import { scheduleCancellationRetry } from "./web-subscriptions.ts";
 import { isUuid } from "./types.ts";
 import { jsonResponse } from "./store.ts";
 import { enforceRateLimit, type RateLimiter } from "./rate-limit.ts";
 import type { CheckoutEnvironment, CheckoutAdmission, PurchaseOperation, PurchaseOperationStore } from "./purchase-operation-store.ts";
-import type { CheckoutRecovery } from "./managed-checkout.ts";
+import type { CheckoutRecovery, CheckoutTerm } from "./managed-checkout.ts";
 import { acceptsConfiguration, checkoutIdentity as identity, confirmedStatus, processManagedCheckout, type ManagedCheckoutProcessingDeps } from "./managed-checkout-processor.ts";
 import { reconcileScopedAccess } from "../reconcile-entitlement/handler.ts";
 import { createStepTimer, timedPort, type StepTimer } from "./checkout-timing.ts";
@@ -15,10 +16,10 @@ export interface ManagedCheckoutRequestDeps extends AuthDeps, Omit<ManagedChecko
   readonly canGrant: (holder: string) => Promise<boolean>;
   readonly admissionError: "qa_membership_required" | "sales_unavailable";
 }
-const CHECKOUT_RATE = { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 };
+export const CHECKOUT_RATE = { maxPerUser: 5, maxPerIp: 20, windowSeconds: 60 };
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
-async function body(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
+export async function checkoutJson(req: Request): Promise<unknown> {
   const reader = req.body?.getReader();
   if (!reader) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -38,26 +39,32 @@ async function body(req: Request, complete: boolean, environment: CheckoutEnviro
     }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.byteLength; }
-    const value: unknown = JSON.parse(new TextDecoder("utf-8",{ fatal: true }).decode(bytes));
-    if (!object(value) || value.access_schema !== 1 || Object.keys(value).some(key => !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
-      (complete && !Object.hasOwn(value,"operation_id")) ||
-      (Object.hasOwn(value,"operation_id") && (typeof value.operation_id !== "string" || !isUuid(value.operation_id)))) return null;
-    let admission: CheckoutAdmission | undefined;
-    if (environment === "production") {
-      if ((value.surface !== "chrome_desktop" && value.surface !== "firefox_desktop") ||
-        typeof value.build !== "string" || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(value.build)) return null;
-      admission = { surface: value.surface, build: value.build };
-    }
-    // An invalid optional analytics value is ignored, never a reason to refuse payment.
-    const a = value.analytics;
-    const analytics = environment === "production" && !complete && object(a) &&
-      Object.keys(a).sort().join(",") === "originProof,projectKeySha256" &&
-      typeof a.originProof === "string" && /^[0-9a-f]{64}$/.test(a.originProof) &&
-      typeof a.projectKeySha256 === "string" && /^[0-9a-f]{64}$/.test(a.projectKeySha256)
-      ? { originProof: a.originProof, projectKeySha256: a.projectKeySha256 } : undefined;
-    return { ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
+    return JSON.parse(new TextDecoder("utf-8",{ fatal: true }).decode(bytes));
   } catch { return null; }
   finally { clearTimeout(timer); reader.releaseLock(); }
+}
+
+export async function parseCheckoutRequest(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ schema: 1 | 2; term?: CheckoutTerm; operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
+  const value = await checkoutJson(req);
+  if (!object(value) || (value.access_schema !== 1 && value.access_schema !== 2) || (Object.hasOwn(value,"term") && (value.access_schema !== 2 ||
+      (value.term !== "monthly" && value.term !== "yearly" && value.term !== "lifetime"))) ||
+    Object.keys(value).some(key => key !== "term" && !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
+    (complete && !Object.hasOwn(value,"operation_id")) ||
+    (Object.hasOwn(value,"operation_id") && (typeof value.operation_id !== "string" || !isUuid(value.operation_id)))) return null;
+  let admission: CheckoutAdmission | undefined;
+  if (environment === "production") {
+    if ((value.surface !== "chrome_desktop" && value.surface !== "firefox_desktop") ||
+      typeof value.build !== "string" || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(value.build)) return null;
+    admission = { surface: value.surface, build: value.build };
+  }
+  // An invalid optional analytics value is ignored, never a reason to refuse payment.
+  const a = value.analytics;
+  const analytics = environment === "production" && !complete && object(a) &&
+    Object.keys(a).sort().join(",") === "originProof,projectKeySha256" &&
+    typeof a.originProof === "string" && /^[0-9a-f]{64}$/.test(a.originProof) &&
+    typeof a.projectKeySha256 === "string" && /^[0-9a-f]{64}$/.test(a.projectKeySha256)
+    ? { originProof: a.originProof, projectKeySha256: a.projectKeySha256 } : undefined;
+  return { schema: value.access_schema, ...(value.term !== undefined ? { term: value.term as CheckoutTerm } : {}), ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
 }
 function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
   return operation.holder === holder && operation.environment === deps.environment && acceptsConfiguration(deps, operation.configuration_hash);
@@ -109,9 +116,9 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     if (timer && gateStarted !== undefined) timer.record("auth.jwt", gateStarted);
     const limited = await enforceRateLimit(runtime.limiter,"checkout",holder,req,CHECKOUT_RATE);
     if (limited) return limited;
-    const input = await body(req,complete,runtime.environment);
+    const input = await parseCheckoutRequest(req,complete,runtime.environment);
     if (!input) return jsonResponse(400,{ error: "invalid_checkout_request" });
-    const deps = { ...runtime,operations: runtime.operationStore(input.admission,input.analytics) };
+    const deps = { ...runtime,accessSchema: input.schema,operations: runtime.operationStore(input.admission,input.analytics) };
     const bearer = req.headers.get("Authorization")!.slice(7);
     // A failed live confirmation makes every later reused check fail. A later live confirmation
     // asks again, and the latest result wins.
@@ -131,9 +138,14 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
         if (complete || !await fence.grantReusing()) return jsonResponse(403,{ error: runtime.admissionError });
-        operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash,deps.acceptedConfigurationHashes ?? [deps.configurationHash]);
+        operation = await deps.operations.prepare(crypto.randomUUID(),holder,deps.configurationHash,deps.acceptedConfigurationHashes ?? [deps.configurationHash],input.term ?? "lifetime");
       }
       if (!scoped(operation,holder,deps)) return unavailable();
+      const term = operation.term ?? "lifetime";
+      const recurring = term !== "lifetime";
+      if ((recurring && input.schema !== 2) || (input.term !== undefined && input.term !== term) ||
+        (!input.operation && (input.term ?? "lifetime") !== term)) return jsonResponse(400,{ error: "invalid_checkout_request" });
+      if (recurring && (!deps.access || deps.subscriptions?.environment !== deps.environment)) return unavailable();
       if (["refunded","closed_unpaid"].includes(operation.status)) return await confirmedStatus(fence, operation);
       let recovery: CheckoutRecovery | { readonly status: "unavailable" };
       if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
@@ -142,7 +154,9 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         if (complete || !await fence.grantReusing()) return await confirmedStatus(fence, operation);
         // The active Price as Stripe reports it must match configuration BEFORE the one-way claim
         // records it: a wrong amount must refuse the checkout, never spend the claim (managed-checkout.ts).
-        const priceMatches = () => deps.billing.verifyActivePrice ? deps.billing.verifyActivePrice().catch(() => false) : Promise.resolve(true);
+        const price = recurring ? deps.billing.priceForTerm?.(term) : deps.billing.activePrice;
+        if (recurring && (!price || !deps.billing.verifyActivePrice)) return unavailable();
+        const priceMatches = () => deps.billing.verifyActivePrice ? deps.billing.verifyActivePrice(undefined, term).catch(() => false) : Promise.resolve(true);
         // Refuse a known current account purchase before a NEW payment handoff. An unknown
         // first-customer RC lookup cannot prove absence and supplies no grant, but is not a
         // blanket first-purchase prohibition. The one-open operation still fences retries.
@@ -154,11 +168,12 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
           // Start only reads of our merchant identity and active Price alongside the access lookup.
           // createCheckout still enforces its own existing merchant check and TTL.
           const [existing, merchant, priced] = await step("access.check", () => Promise.all([
-            reconcileScopedAccess(holder,access,observation,{}, fence).then(response => response.json()),
+            reconcileScopedAccess(holder,access,observation,{}, fence,input.schema,"lifetime").then(response => response.json()),
             deps.billing.verifyMerchant?.().catch(() => false) ?? true,
             priceMatches(),
           ]));
-          if (existing.access?.status === "verified" && existing.access.proofs?.length) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
+          if ((existing.access?.status === "verified" && existing.access.proofs?.length) || (recurring && existing.access?.offer?.subscription)) return jsonResponse(409,{ error: "already_entitled", operation_id: operation.operation_id });
+          if (recurring && (existing.access?.status !== "none" || existing.access.offer?.subscription !== null)) return unavailable();
           if (!merchant || !priced) return unavailable();
         } else if (!await priceMatches()) return unavailable();
         // Live confirmation before the one-way claim. The check above ends with a database write after
@@ -166,8 +181,8 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         if (!await fence.grant()) return await confirmedStatus(fence, operation);
         // The claim records the active Price on the operation in the same transaction that wins it, so
         // the Session, its recovery and its fulfilment all check against that Price, even after a switch.
-        const claim = await deps.operations.claimCreation(operation.operation_id,holder,operation.configuration_hash,deps.billing.activePrice);
-        if (claim.operation.configuration_hash !== operation.configuration_hash) return unavailable();
+        const claim = await deps.operations.claimCreation(operation.operation_id,holder,operation.configuration_hash,price);
+        if ((claim.operation.term ?? "lifetime") !== term || claim.operation.configuration_hash !== operation.configuration_hash) return unavailable();
         operation = claim.operation;
         if (!scoped(operation,holder,deps)) return unavailable();
         if (claim.claimed) {
@@ -177,7 +192,10 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         } else if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
         else recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at!));
       }
-      return processManagedCheckout(operation,recovery,deps,fence);
-    } catch { return unavailable(); }
+      return processManagedCheckout(operation,recovery,deps,fence,scheduleCancellationRetry);
+    } catch (error) {
+      if (object(error) && error.code === "PT409") return jsonResponse(409, { error: "already_entitled" });
+      return unavailable();
+    }
   });
 }

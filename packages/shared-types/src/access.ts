@@ -96,3 +96,25 @@ export interface BenefitAccessSnapshot {
    */
   readonly accountHoldsProFor?: string | null;
 }
+
+/** Only an explicit schema-2 request opts into dated access. Legacy verifiers keep AccessClaims. */
+export type AccessTerm = "lifetime" | "trial" | "subscription";
+export interface AccessClaimsV2 extends Omit<AccessClaims, "schema" | "kind" | "provenance" | "expires_at"> {
+  readonly schema: 2;
+  readonly kind: "paid_account" | "paid_apple_local" | "trial_account" | "subscription_account" | "subscription_apple_local";
+  readonly provenance: "provider_verified" | "server_trial";
+  readonly term: AccessTerm;
+  readonly expires_at: number;
+}
+
+export interface AccountOfferFacts {
+  readonly apple_backup_trial_enabled: boolean;
+  readonly trial: "never" | "running" | "used" | "unavailable";
+  readonly subscription: {
+    readonly store: "apple" | "web";
+    readonly term: "monthly" | "yearly";
+    readonly expires_at: number;
+    readonly auto_renew: boolean;
+    readonly billing_retry: boolean;
+  } | null;
+}

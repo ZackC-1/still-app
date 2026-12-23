@@ -19,9 +19,11 @@ export const QA_FUNCTIONS = Object.freeze([
   ["qa-sandbox-reconcile-entitlement", true],
   ["qa-sandbox-verify-apple-access", false],
   ["qa-sandbox-link-apple-access", true],
-  ["qa-sandbox-create-web-checkout", true],
+  ["qa-sandbox-start-trial", true],
+  ["qa-sandbox-manage-web-subscription", true],
   ["qa-sandbox-complete-web-checkout", true],
   ["qa-sandbox-stripe-webhook", false],
+  ["qa-sandbox-create-web-checkout", true],
 ].map(([name, verifyJwt]) => Object.freeze({ name, verifyJwt })));
 
 /**
@@ -58,10 +60,10 @@ export const ANALYTICS_SWITCH_BUNDLE_SET = routeSet(
 );
 /**
  * Production purchase routes, in deploy order (see purchase-operations.mjs): the read-only routes
- * first (the public policy read, the account export), then the routes that verify a purchase and
- * issue access, then the routes that READ checkout operations (Managed Payments completion and the
- * provider webhooks), and the one route that WRITES new checkout operations, create-web-checkout,
- * last. `verify_jwt` equals config.toml.
+ * first (the public policy read, the account export), then the cancellation worker before account
+ * deletion and access changes can queue new work. The routes that READ checkout operations (Managed Payments completion and the
+ * provider webhooks) precede the one route that WRITES new checkout operations, create-web-checkout.
+ * `verify_jwt` equals config.toml. The analytics deploy also refreshes delete-user from this source.
  *
  * Readers before the writer: a new create-web-checkout writes operations in the new form (a new
  * configuration fingerprint and a recorded Price). An old completion route or Stripe webhook could not
@@ -75,9 +77,13 @@ export const ANALYTICS_SWITCH_BUNDLE_SET = routeSet(
 export const PURCHASE_FUNCTIONS = Object.freeze([
   ["product-policy", false],
   ["export-user-data", true],
+  ["retry-web-cancellations", false],
+  ["delete-user", true],
   ["verify-apple-access", false],
   ["link-apple-access", true],
   ["reconcile-entitlement", true],
+  ["start-trial", true],
+  ["manage-web-subscription", true],
   ["complete-web-checkout", true],
   ["revenuecat-webhook", false],
   ["stripe-webhook", false],

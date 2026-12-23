@@ -59,6 +59,14 @@ export function checkProposed(input: unknown): ParserCheck[] {
   }
   const has = (name: string) => typeof values[name] === "string" && values[name] !== "";
   const checks: ParserCheck[] = [];
+  const sandbox = values.sandboxPriceCheck === "true";
+  // This check receives only test prices, never a live mapping or API credential.
+  // Supply a synthetic lifetime row so the same runtime validates the complete price set.
+  if (sandbox && has("STRIPE_PRICE_ID") && !has("ACCESS_PROVIDER_PRODUCTS_JSON")) {
+    values.ACCESS_PROVIDER_PRODUCTS_JSON = JSON.stringify([{ product_id: "test", app_id: "test",
+      store_identifier: values.STRIPE_PRICE_ID, store: "stripe", entitlement_lookup_key: "still_pro_v3",
+      benefit_product: "still_pro_v3" }]);
+  }
   if (has("ACCESS_PROVIDER_PRODUCTS_JSON"))
     checks.push(attempt("provider-mappings-parse", (refuse) => {
       const checked = checkAccessProductMappings(values.ACCESS_PROVIDER_PRODUCTS_JSON);
@@ -74,11 +82,12 @@ export function checkProposed(input: unknown): ParserCheck[] {
       readAccessProductMappings(values.ACCESS_PROVIDER_PRODUCTS_JSON, values.STRIPE_PRICE_ID, values.STRIPE_RETIRED_PRICE_IDS ?? "", refuse) !== null));
   if (has("ACCESS_PROVIDER_PRODUCTS_JSON") && has("STRIPE_PRICE_ID") && has("STRIPE_PRODUCT_ID")) {
     const get = (suffix: string): string => {
+      if (sandbox && suffix === "STRIPE_SECRET_API_KEY") return ["rk", "test", "PurchaseGatePlaceholder0"].join("_");
       if (CREDENTIALS.includes(suffix)) return PLACEHOLDERS[suffix];
       if (suffix === "STRIPE_API_VERSION") return has(suffix) ? values[suffix] : STRIPE_API_VERSION;
       return has(suffix) ? values[suffix] : (PLACEHOLDERS[suffix] ?? "");
     };
-    checks.push(attempt("checkout-bindings", (refuse) => readManagedCheckoutBindings(get, "production", refuse) !== null));
+    checks.push(attempt("checkout-bindings", (refuse) => readManagedCheckoutBindings(get, sandbox ? "sandbox" : "production", refuse) !== null));
   }
   return checks;
 }

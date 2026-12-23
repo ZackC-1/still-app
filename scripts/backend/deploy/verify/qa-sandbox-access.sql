@@ -1,6 +1,8 @@
--- Read-only 0021 catalog gate. Returns [] only for the exact reviewed bodies/roles/ACLs.
+-- Read-only catalog gate for 0021 and its 0031 extension. Returns [] only for the exact reviewed bodies/roles/ACLs.
 -- No account, transaction identity, credential or private provider payload is returned.
-with expected(signature,owner,definer,body_md5,execute_role) as (values
+with installed as (
+ select exists(select from supabase_migrations.schema_migrations where version='0031') as terms
+), baseline(signature,owner,definer,body_md5,execute_role) as (values
  ('private.begin_access_observation_core(uuid,text)','postgres',false,'c38d125ea8557e5bfd2705123b7c5ee2','still_qa_sandbox_owner'),
  ('public.begin_access_observation(uuid,text)','postgres',true,'4918b74b2c10bd706b82dffee0335412','still_entitlement_writer'),
  ('private.commit_access_observation_core(uuid,text,uuid,jsonb)','postgres',false,'2f3c1aa3b2ccafd018d20378a92c8429','still_qa_sandbox_owner'),
@@ -41,6 +43,47 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  ('public.qa_sandbox_record_checkout_status(uuid,text,text)','still_qa_sandbox_owner',true,'f6d1374e0cd3b3efdf22178970836c39','still_qa_sandbox_writer'),
  ('private.cleanup_qa_sandbox_rate_counters()','postgres',true,'21402f33fc29688820c560050ac6ace4','postgres'),
  ('public.qa_sandbox_consume_rate_limit(text,integer,integer)','still_qa_sandbox_owner',true,'de6233e1d69b0aa0971fed9303c0cd76','still_qa_sandbox_writer')
+), expected as (
+ select b.signature,b.owner,b.definer,
+  case when i.terms and b.signature='private.commit_access_observation_core(uuid,text,uuid,jsonb)' then 'a10127fde75d73961f5750b2c670c7e9'
+       when i.terms and b.signature='private.read_linked_apple_transactions_core(uuid,text)' then '734cdef01992ffd62c1b8f7f741432ed'
+       when i.terms and b.signature='public.qa_sandbox_prepare_checkout_operation(uuid,uuid,text)' then '232cf1a958605b020ae223bf71811109'
+       when i.terms and b.signature='public.qa_sandbox_claim_checkout_creation(uuid,uuid,text)' then '4aefad94683f014fef875935495e8a81'
+       when i.terms and b.signature='public.qa_sandbox_bind_checkout_session(uuid,uuid,text,text)' then '0ccf44d1822cf0b76159ba18520492b5'
+       when i.terms and b.signature='public.qa_sandbox_read_checkout_operation(uuid,uuid)' then 'fc803345abc8490a3770ab7e457b8fad'
+       when i.terms and b.signature='public.qa_sandbox_record_checkout_status(uuid,text,text)' then 'fc6e25760a49fd555e802d3749c7800c'
+       when i.terms and b.signature='private.begin_apple_access_observation_core(text,text,text,text,text)' then '43b2451598bc860269b0bd0b0ea45ba2'
+       when i.terms and b.signature='private.commit_apple_access_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid)' then 'cbf910855b0c1b2e0bfb2f090398ccf2'
+       when i.terms and b.signature='private.confirm_apple_access_observation_core(text,text,uuid,uuid,uuid,bigint,bigint)' then '861fa37704c076bfac225889d64711a0'
+       else b.body_md5 end as body_md5,b.execute_role
+ from baseline b cross join installed i
+ union all select extra.* from installed i cross join (values
+ ('private.protect_access_right_term()','postgres',false,'0d82fcc718065367b168ee99582497fd','postgres'),
+ ('private.account_has_right_history(uuid,text)','postgres',false,'2895c365778f11d8b55344a95cd402bc','still_qa_sandbox_owner'),
+ ('private.read_account_rights_core(uuid,text)','postgres',false,'40d448a4b4ff75a7768a6de7130ea2c1','still_qa_sandbox_owner'),
+ ('private.start_account_trial_core(uuid,text)','postgres',false,'1d38ca1352af428c8a688bb1d636458a','still_qa_sandbox_owner'),
+ ('public.start_account_trial(uuid,text)','postgres',true,'38ce55cfed2db99a3e6e2d4681634958','still_entitlement_writer'),
+ ('public.read_account_rights(uuid,text)','postgres',true,'e0d371a4bbb7f119951e5bb300302cf7','still_entitlement_writer'),
+ ('public.qa_sandbox_start_account_trial(uuid)','still_qa_sandbox_owner',true,'1db9403594ecfc78caf2fcdb358b6dfe','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_read_account_rights(uuid)','still_qa_sandbox_owner',true,'dbb4a783489a7a1ed22d4f002b7ddcce','still_qa_sandbox_writer'),
+ ('private.require_subscription_eligibility(uuid,text)','postgres',false,'18a82e55979b0f2c5390895c597e02b3','still_qa_sandbox_owner'),
+ ('private.begin_web_subscription(text,text)','postgres',false,'2e0b83714caaea01fa8fd2f6ad90e73d','still_qa_sandbox_owner'),
+ ('private.commit_web_subscription(text,uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','postgres',false,'862732c908299736ddec58d59da6385c','still_qa_sandbox_owner'),
+ ('private.checkout_receipt(jsonb)','postgres',false,'cea1449f8c590f95826e4998b1c8b892','still_qa_sandbox_owner'),
+ ('public.qa_sandbox_detached_web_checkout(uuid,text)','still_qa_sandbox_owner',true,'de4e71dec5703833c53e0fcbb3fe06b9','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_cancel_detached_web_checkout(uuid,text,text,text,text,text)','still_qa_sandbox_owner',true,'6585488aad022eb4ff9a80d20aa06c0c','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_begin_web_subscription(text)','still_qa_sandbox_owner',true,'3ac3b78262400886ed430f0a7a44f0b0','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_find_web_subscription(text)','still_qa_sandbox_owner',true,'113d7c4f18c1459b12e1777f987f5d06','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,'da1dac9c1f5ce1c8e79a58c5cd7dc1f7','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_confirm_subscription_cancellation(text,boolean)','still_qa_sandbox_owner',true,'fd72adbfcf6b2afeeb8b35439399c000','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_prepare_term_checkout(uuid,uuid,text,text)','still_qa_sandbox_owner',true,'1c7533d0ef3292cdb17246876e15c61d','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_start_apple_backup_trial(uuid,text)','still_qa_sandbox_owner',true,'ca44b240a4cdbce82c3a4d11035b75a5','still_qa_sandbox_writer'),
+ ('private.valid_apple_period(jsonb,boolean,bigint)','postgres',false,'7fbbf7488e4df5c3f3c7d1bf913d6dd5','still_qa_sandbox_owner'),
+ ('private.apply_apple_observation_core(text,text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','postgres',false,'19599fc89eaef09604bfcb0bd9d4b09b','still_qa_sandbox_owner'),
+ ('public.qa_sandbox_commit_apple_subscription(text,uuid,boolean,uuid,uuid,bigint,uuid,jsonb)','still_qa_sandbox_owner',true,'05ccd6ab3c8b1c54374742da9d875aae','still_qa_sandbox_writer')
+ ) extra where i.terms
 ), routines as (
  select e.*,p.oid,p.proowner,p.prosecdef,p.proconfig,p.prosrc,p.proacl
  from expected e left join pg_catalog.pg_proc p on p.oid=pg_catalog.to_regprocedure(e.signature)
@@ -71,6 +114,12 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
   where (select count(*) from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid=p.polrelid join pg_catalog.pg_namespace n on n.oid=c.relnamespace where n.nspname='private' and c.relname=t.name)<>1
  union all select 'QA_shared_trigger:'||c.relname from pg_catalog.pg_trigger tr join pg_catalog.pg_class c on c.oid=tr.tgrelid join pg_catalog.pg_namespace n on n.oid=c.relnamespace
   where n.nspname='private' and c.relname in ('access_observations','access_rights','access_revocations','access_transfer_operations','apple_access_observations','apple_access_link_operations') and not tr.tgisinternal
+   and not ((select terms from installed) and c.relname='access_rights' and
+    ((tr.tgname='protect_access_right_term' and tr.tgfoid=to_regprocedure('private.protect_access_right_term()') and tr.tgtype=23)
+     or (tr.tgname='record_paid_activation' and tr.tgfoid=to_regprocedure('private.record_paid_activation()') and tr.tgtype=21)) and tr.tgenabled='O'
+    and tr.tgqual is null and tr.tgnargs=0 and tr.tgattr=''::int2vector)
+ union all select 'QA_shared_trigger:access_rights' where (select terms from installed) and not exists(
+  select from pg_catalog.pg_trigger where tgrelid=to_regclass('private.access_rights') and tgname='protect_access_right_term' and not tgisinternal)
  union all select 'QA_owner_default_execute' where exists(
   select 1 from pg_catalog.pg_roles r left join pg_catalog.pg_default_acl d on d.defaclrole=r.oid and d.defaclnamespace=0 and d.defaclobjtype='f',
    lateral pg_catalog.aclexplode(coalesce(d.defaclacl,pg_catalog.acldefault('f',r.oid))) a
@@ -78,16 +127,16 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
  union all select 'QA_retention_schedule' where not exists(select 1 from cron.job
   where jobname='still-qa-sandbox-rate-retention' and schedule='* * * * *' and active and username='postgres'
    and database=current_database() and command='set lock_timeout = ''1s''; set statement_timeout = ''5s''; select private.cleanup_qa_sandbox_rate_counters();')
- union all select 'QA_owner_schema_create' where pg_catalog.has_schema_privilege('still_qa_sandbox_owner','public','CREATE')
+ union all select 'QA_owner_schema_create' where (case when pg_catalog.to_regrole('still_qa_sandbox_owner') is null then false else pg_catalog.has_schema_privilege('still_qa_sandbox_owner','public','CREATE') end)
  union all select 'QA_live_RPC:'||signature from expected where signature like 'public.%' and signature not like 'public.qa_sandbox_%'
-  and pg_catalog.has_function_privilege('still_qa_sandbox_writer',signature,'EXECUTE')
+  and (case when pg_catalog.to_regrole('still_qa_sandbox_writer') is null or pg_catalog.to_regprocedure(signature) is null then false else pg_catalog.has_function_privilege('still_qa_sandbox_writer',pg_catalog.to_regprocedure(signature),'EXECUTE') end)
  union all select 'QA_internal_core:'||signature from expected where signature like 'private.%'
-  and pg_catalog.has_function_privilege('still_qa_sandbox_writer',signature,'EXECUTE')
+  and (case when pg_catalog.to_regrole('still_qa_sandbox_writer') is null or pg_catalog.to_regprocedure(signature) is null then false else pg_catalog.has_function_privilege('still_qa_sandbox_writer',pg_catalog.to_regprocedure(signature),'EXECUTE') end)
  union all select 'QA_direct_table:'||c.relname from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace
   where ((n.nspname='private' and c.relname in ('qa_sandbox_subjects','qa_sandbox_purchase_operations','qa_sandbox_negative_rights','qa_sandbox_rate_windows','qa_sandbox_rate_counters',
    'access_rights','access_observations','access_revocations','access_transfer_operations','apple_access_observations','apple_access_link_operations')) or (n.nspname='public' and c.relname='entitlements'))
-   and (pg_catalog.has_table_privilege('still_qa_sandbox_writer',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-    or pg_catalog.has_any_column_privilege('still_qa_sandbox_writer',c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+   and ((case when pg_catalog.to_regrole('still_qa_sandbox_writer') is null then false else pg_catalog.has_table_privilege('still_qa_sandbox_writer',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') end)
+    or (case when pg_catalog.to_regrole('still_qa_sandbox_writer') is null then false else pg_catalog.has_any_column_privilege('still_qa_sandbox_writer',c.oid,'SELECT,INSERT,UPDATE,REFERENCES') end))
  union all select 'QA_missing_table_or_RLS:'||name from unnest(array['qa_sandbox_subjects','qa_sandbox_purchase_operations','qa_sandbox_negative_rights','qa_sandbox_rate_windows','qa_sandbox_rate_counters']) name
   where not exists(select 1 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace where n.nspname='private' and c.relname=name and c.relrowsecurity)
  union all select 'QA_new_table_ACL:'||c.relname from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace,
@@ -98,15 +147,15 @@ with expected(signature,owner,definer,body_md5,execute_role) as (values
   join pg_catalog.pg_attribute col on col.attrelid=c.oid,lateral pg_catalog.aclexplode(col.attacl) a
   where n.nspname='private' and c.relname in ('qa_sandbox_subjects','qa_sandbox_purchase_operations','qa_sandbox_negative_rights','qa_sandbox_rate_windows','qa_sandbox_rate_counters')
    and a.grantee<>c.relowner and (a.grantee is distinct from (select oid from pg_catalog.pg_roles where rolname='still_qa_sandbox_owner') or a.is_grantable)
- union all select 'QA_owner_auth_mutation' where pg_catalog.has_table_privilege('still_qa_sandbox_owner','auth.users','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  or pg_catalog.has_any_column_privilege('still_qa_sandbox_owner','auth.users','INSERT,UPDATE,REFERENCES')
- union all select 'QA_owner_legacy_mutation' where pg_catalog.has_table_privilege('still_qa_sandbox_owner','public.entitlements','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  or pg_catalog.has_any_column_privilege('still_qa_sandbox_owner','public.entitlements','INSERT,UPDATE,REFERENCES')
+ union all select 'QA_owner_auth_mutation' where (case when pg_catalog.to_regrole('still_qa_sandbox_owner') is null then false else pg_catalog.has_table_privilege('still_qa_sandbox_owner','auth.users','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') end)
+  or (case when pg_catalog.to_regrole('still_qa_sandbox_owner') is null then false else pg_catalog.has_any_column_privilege('still_qa_sandbox_owner','auth.users','INSERT,UPDATE,REFERENCES') end)
+ union all select 'QA_owner_legacy_mutation' where (case when pg_catalog.to_regrole('still_qa_sandbox_owner') is null then false else pg_catalog.has_table_privilege('still_qa_sandbox_owner','public.entitlements','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') end)
+  or (case when pg_catalog.to_regrole('still_qa_sandbox_owner') is null then false else pg_catalog.has_any_column_privilege('still_qa_sandbox_owner','public.entitlements','INSERT,UPDATE,REFERENCES') end)
  union all select 'QA_wrong_RLS_policy:'||t.name from unnest(array['access_observations','access_rights','access_revocations','access_transfer_operations','apple_access_observations','apple_access_link_operations']) t(name)
   where not exists(select 1 from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid=p.polrelid join pg_catalog.pg_namespace n on n.oid=c.relnamespace
    where n.nspname='private' and c.relname=t.name and p.polname='qa_sandbox_owner' and p.polcmd='*' and p.polpermissive and p.polroles=array[(select oid from pg_catalog.pg_roles where rolname='still_qa_sandbox_owner')]
     and pg_catalog.pg_get_expr(p.polqual,p.polrelid)='(environment = ''sandbox''::text)' and pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid)='(environment = ''sandbox''::text)')
  union all select 'QA_client_RPC:'||e.signature from expected e,pg_catalog.pg_roles r where e.signature like 'public.qa_sandbox_%'
-  and r.rolname in ('anon','authenticated','service_role','still_entitlement_writer') and pg_catalog.has_function_privilege(r.oid,e.signature,'EXECUTE')
+  and r.rolname in ('anon','authenticated','service_role','still_entitlement_writer') and (case when pg_catalog.to_regprocedure(e.signature) is null then false else pg_catalog.has_function_privilege(r.oid,pg_catalog.to_regprocedure(e.signature),'EXECUTE') end)
 )
 select coalesce(json_agg(code order by code),'[]'::json) from (select distinct code from issues) sorted;

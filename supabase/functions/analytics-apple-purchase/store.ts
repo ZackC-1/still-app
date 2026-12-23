@@ -73,11 +73,20 @@ export class PgAppleAnalyticsStore implements AppleAnalyticsStore {
     s: AppleAnalyticsScope,
     tx: VerifiedAppleTransaction,
   ): Promise<AppleAnalyticsState | null> {
+    // Store only the immutable purchase identity and canonical payment facts.
+    // Subscription state, renewal settings and billing history stay out of analytics.
+    const facts = {
+      key: tx.key, environment: tx.environment, bundleId: tx.bundleId, productId: tx.productId,
+      transactionId: tx.transactionId, originalTransactionId: tx.originalTransactionId,
+      active: tx.active, purchasedAt: tx.purchasedAt,
+      ...(tx.localOnly ? { localOnly: true } : {}),
+      ...(tx.fullRefundAt !== undefined ? { fullRefundAt: tx.fullRefundAt } : {}),
+    };
     return this.one(
       this
         .sql`select private.apple_analytics_commit(${hash},${s.originProof},${s.holder}::uuid,
       ${s.anonIndex}::integer,${s.projectKeySha256},${
-        this.sql.json(tx as unknown as postgres.JSONValue)
+        this.sql.json(facts as postgres.JSONValue)
       }) as value`,
     );
   }

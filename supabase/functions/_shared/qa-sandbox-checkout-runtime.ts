@@ -1,5 +1,6 @@
 import type postgres from "postgres";
-import { readManagedCheckoutBindings } from "./managed-checkout-config.ts";
+import { createWebSubscriptions, type WebSubscriptions } from "./web-subscriptions.ts";
+import { RECURRING_PRICE_INPUTS, readManagedCheckoutBindings } from "./managed-checkout-config.ts";
 import { handleManagedCheckout } from "./managed-checkout-handler.ts";
 import type { ManagedCheckoutBilling } from "./managed-checkout-processor.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -17,10 +18,10 @@ import { PgQaPurchaseOperationStore, type QaPurchaseOperationStore } from "./qa-
 import { type ScopedReconcileAccess } from "../reconcile-entitlement/handler.ts";
 
 const PREFIX = "STILL_QA_SANDBOX_";
-const PAYMENT_INPUTS = ["STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRODUCT_ID", "REVENUECAT_STRIPE_PUBLIC_API_KEY", "WEB_RETURN_ORIGIN", "WEB_RETURN_PATHS_JSON", "REVENUECAT_PROJECT_ID", "REVENUECAT_ACCESS_SECRET_API_KEY", "ACCESS_PROVIDER_PRODUCTS_JSON"] as const;
+const PAYMENT_INPUTS = [...RECURRING_PRICE_INPUTS, "STRIPE_SECRET_API_KEY", "STRIPE_ACCOUNT_ID", "STRIPE_API_VERSION", "STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRODUCT_ID", "REVENUECAT_STRIPE_PUBLIC_API_KEY", "WEB_RETURN_ORIGIN", "WEB_RETURN_PATHS_JSON", "REVENUECAT_PROJECT_ID", "REVENUECAT_ACCESS_SECRET_API_KEY", "ACCESS_PROVIDER_PRODUCTS_JSON"] as const;
 /** Outside the fingerprint, as in production: each Session is checked against an accepted Price, so a
  * Price switch does not strand open QA checkouts. The Stripe mapping entries follow the Prices. */
-const PRICE_INPUTS: readonly string[] = ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "ACCESS_PROVIDER_PRODUCTS_JSON"];
+const PRICE_INPUTS: readonly string[] = [...RECURRING_PRICE_INPUTS, "STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "ACCESS_PROVIDER_PRODUCTS_JSON"];
 const AUTHORITY_INPUTS = ["ACCESS_PROOF_KEY_ID", "ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64", "ACCESS_PROOF_PUBLIC_KEY_HEX", "ACCESS_APPLE_PRODUCTS_JSON", "APP_STORE_SERVER_PRIVATE_KEY", "APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_ISSUER_ID", "ENTITLEMENT_WRITER_DB_URL"] as const;
 
 export type QaCheckoutBilling = ManagedCheckoutBilling;
@@ -31,6 +32,7 @@ export interface QaSandboxCheckoutDeps extends AuthDeps {
   readonly limiter: RateLimiter;
   readonly operations: QaPurchaseOperationStore;
   readonly billing: QaCheckoutBilling;
+  readonly subscriptions?: WebSubscriptions;
   readonly access?: ScopedReconcileAccess;
 }
 export interface QaSandboxCheckoutConfig {
@@ -76,9 +78,10 @@ export async function readQaSandboxCheckoutRuntime(read: (name: string) => strin
   if (!config) return null;
   const sql = createSql(config.apple.writerDbUrl);
   const provider = new HttpRevenueCatAccessClient(config.revenueCatSecret, config.project, config.mappings);
-  const runtime = await createQaSandboxRuntime(config.apple, { sql, provider });
+  const runtime = await createQaSandboxRuntime(config.apple, { sql, provider, trialEnabled: read("STILL_QA_SANDBOX_TRIAL_ENABLED") === "true", appleBackupTrialEnabled: read("STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED") === "true" });
+  const billing = new QaSandboxManagedCheckout(config.billing);
   return { ...runtime.reconcile, configurationHash: config.configurationHash,
-    operations: new PgQaPurchaseOperationStore(sql), billing: new QaSandboxManagedCheckout(config.billing) };
+    operations: new PgQaPurchaseOperationStore(sql), billing, subscriptions: createWebSubscriptions(sql, billing) };
 }
 
 export function handleQaSandboxCreateCheckout(req: Request, deps: QaSandboxCheckoutDeps): Promise<Response> { return handleManagedCheckout(req,{ ...deps,environment: "sandbox",operationStore: () => deps.operations,canGrant: holder => deps.membership.enabled(holder),admissionError: "qa_membership_required" },false); }

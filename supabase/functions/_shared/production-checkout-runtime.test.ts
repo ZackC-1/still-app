@@ -1017,3 +1017,59 @@ Deno.test("a claim whose Session Stripe never created is closed once its creatio
     assert(second.operation_id !== WAITING_OP);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+Deno.test("subscription prices are configured as a pair, separate from lifetime and its fingerprints", async () => {
+  const inputs = await configurationInputs();
+  const values: Record<string,string> = { ...inputs, STRIPE_MONTHLY_PRICE_ID: "price_Month", STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "123",
+    STRIPE_YEARLY_PRICE_ID: "price_Year", STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "1256" };
+  const before = await readProductionCheckoutConfig(name => inputs[name]);
+  const ready = await readProductionCheckoutConfig(name => values[name]);
+  assert(before && ready);
+  assertEquals(ready.billing.recurringPrices?.yearly.amountMinor, 1256);
+  assertEquals(ready.configurationHash, before.configurationHash);
+  assertEquals(ready.legacyConfigurationHash, before.legacyConfigurationHash);
+  for (const patch of [{ STRIPE_MONTHLY_PRICE_ID: "price_Year" }, { STRIPE_MONTHLY_PRICE_ID: values.STRIPE_PRICE_ID },
+    { STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "0" }, { STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "" }]) {
+    assertEquals(await readProductionCheckoutConfig(name => ({ ...values, ...patch } as Record<string,string | undefined>)[name]), null);
+  }
+});
+
+Deno.test("schema 2 subscription admission refuses lifetime and both stores, and only fresh eligible accounts can claim the yearly price", async () => {
+  for (const source of ["apple","web","lifetime","none","unavailable","conflict"]) {
+    const { state, deps } = setup();
+    const existing = deps.operationStore(ADMISSION);
+    const yearly = { priceId: "price_Annual", amountMinor: 234, currency: "usd" as const };
+    const claims: unknown[] = [];
+    const runtime: ManagedCheckoutRequestDeps = { ...deps,
+      subscriptions: { environment: "production", retryCancellations: () => Promise.resolve(true),
+        cancelDetachedCheckout: () => { throw Error("unexpected detached checkout"); },
+        syncCheckout: () => Promise.resolve(true), refresh: () => Promise.resolve(), portal: () => Promise.resolve(null) },
+      operationStore: () => ({ ...existing, prepare: async (...args) => {
+        const operation = await existing.prepare(...args);
+        if (source === "conflict") throw Object.assign(new Error(), { code: "PT409" });
+        state.row = { ...operation, environment: "production", term: args[4] };
+        return state.row;
+      }, claimCreation: (...args) => { claims.push(args[3]); return existing.claimCreation(...args); } }),
+      billing: { ...deps.billing, priceForTerm: term => term === "yearly" ? yearly : undefined,
+        verifyActivePrice: (_deadline,term) => Promise.resolve(term === "yearly") },
+      access: { signer: { environment: "production", sign: () => Promise.resolve("v1"), signV2: () => Promise.resolve("v2") },
+        provider: { getRights: () => Promise.resolve(source === "unavailable" ? { status: "unavailable" } : { status: "verified", rights: [] }) },
+        rights: { begin: () => Promise.resolve(OP), confirm: () => Promise.resolve(true),
+          commit: () => Promise.resolve({ status: "committed", rights: [], revocations: [], issuer_time: 1500 }),
+          readAccountRights: () => Promise.resolve({ holder: HOLDER, environment: "production", trial: "used", issuer_time: 1500,
+            rights: source === "none" || source === "unavailable" ? [] : [{
+              right: OP, holder: HOLDER, verified_at: 1000, revision: 1, provider_source: source === "apple" ? "apple" : "revenuecat",
+              ...(source === "lifetime" ? { term: "lifetime", provider_product: "still_pro_v3", expires_at: null, auto_renew: null, billing_retry: null } :
+                { term: "subscription", provider_product: "still_pro_yearly", expires_at: 3500, auto_renew: true, billing_retry: false }),
+            }] }) } },
+    };
+    const response = await handleProductionCheckout(await request({ access_schema: 2, term: "yearly", ...ADMISSION }), runtime, false);
+    assertEquals(response.status, source === "none" ? 200 : source === "unavailable" ? 502 : 409,source);
+    assertEquals(state.creates, source === "none" ? 1 : 0);
+    assertEquals(claims, source === "none" ? [yearly, undefined] : []);
+    if (source === "none") {
+      assertEquals((await handleProductionCheckout(await request({ access_schema: 1, operation_id: OP, ...ADMISSION }),runtime,true)).status,400);
+      assertEquals((await handleProductionCheckout(await request({ access_schema: 2, operation_id: OP, term: "monthly", ...ADMISSION }),runtime,true)).status,400);
+    }
+  }
+});

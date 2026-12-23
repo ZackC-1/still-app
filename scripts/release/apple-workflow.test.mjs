@@ -41,7 +41,7 @@ const steps = (job) => job.steps ?? [];
 const runText = (job) => steps(job).map((s) => s.run ?? "").join("\n");
 const command = (s) =>
   /apple-release\.mjs ([a-z-]+)/.exec(s.run ?? "")?.[1] ??
-  (/purchase-gate\.mjs check --only apple-iap /.test(s.run ?? "") ? "purchase-gate-iap" : /purchase-gate\.mjs check /.test(s.run ?? "") ? "purchase-gate" : null);
+  (s.if === "inputs.mode == 'iap'" && /purchase-gate\.mjs check /.test(s.run ?? "") ? "catalog-gate" : /purchase-gate\.mjs check --only apple-iap /.test(s.run ?? "") ? "purchase-gate-iap" : /purchase-gate\.mjs check /.test(s.run ?? "") ? "purchase-gate" : null);
 // The secret-free part: surfaces from the platforms input, as apple-release.mjs sales asks them.
 const GATE_RUN = 'node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"';
 // The keyed part: the read-only App Store Connect check alone, which must not pass without running.
@@ -53,7 +53,7 @@ const checks = {
     assert.deepEqual(Object.keys(w.on), ["workflow_dispatch"]);
     const inputs = w.on.workflow_dispatch.inputs;
     assert.equal(inputs.mode.default, "status");
-    assert.deepEqual(inputs.mode.options, ["status", "submit", "iap-plan", "build-upload", "abilities"]);
+    assert.deepEqual(inputs.mode.options, ["status", "submit", "iap-plan", "iap", "build-upload", "abilities"]);
     assert.deepEqual(inputs.platforms.options, ["both", "ios", "macos"]);
     assert.deepEqual(inputs.mac_release.options, ["manual", "automatic"]);
     assert.equal(inputs.mac_release.default, "manual");
@@ -90,7 +90,7 @@ const checks = {
     assert.ok(!t.includes("github.event."));
   },
   "the key reaches only the steps that call App Store Connect": (_t, w) => {
-    const keySteps = { connect: ["status", "abilities", "iap-plan", "purchase-gate-iap", "submit"], "build-upload": ["purchase-gate-iap", "build-check", "build-upload"] };
+    const keySteps = { connect: ["status", "abilities", "iap-plan", "iap", "purchase-gate-iap", "submit"], "build-upload": ["purchase-gate-iap", "build-check", "build-upload"] };
     for (const [name, job] of Object.entries(w.jobs)) {
       assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."), "secrets are step-scoped, not job-wide");
       for (const s of steps(job)) {
@@ -121,7 +121,7 @@ const checks = {
       assert.equal(steps(job).filter((s) => command(s) === "purchase-gate").length, 1);
       assert.equal(steps(job).filter((s) => command(s) === "purchase-gate-iap").length, 1);
       assert.equal(steps(job)[gate].if, condition);
-      assert.equal(steps(job)[iap].if, condition);
+      assert.equal(steps(job)[iap].if, job === connect ? "inputs.mode == 'submit' || inputs.mode == 'iap'" : condition);
       assert.equal(steps(job)[gate].run, GATE_RUN);
       assert.equal(steps(job)[iap].run, GATE_IAP_RUN);
       // The part that runs historical grammar code from git holds no secret and no variable.
@@ -129,6 +129,15 @@ const checks = {
     }
     // The gate reads every shipped grammar from git, so both checkouts keep full history.
     for (const job of [connect, build]) assert.equal(steps(job).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
+  },
+  "catalog writes require both gates and an explicit iap dispatch": (_t, w) => {
+    const job = w.jobs.connect;
+    const gate = at(job, "catalog-gate");
+    assert.ok(gate > at(job, "protection") && gate < at(job, "purchase-gate-iap") && at(job, "purchase-gate-iap") < at(job, "iap"));
+    assert.equal(steps(job)[gate].run, GATE_RUN.split(" --surface")[0]);
+    assert.equal(steps(job)[gate].env, undefined);
+    assert.equal(steps(job)[at(job, "iap")].if, "inputs.mode == 'iap'");
+    assert.equal(steps(job)[at(job, "iap-plan")].if, "inputs.mode == 'iap-plan'");
   },
   "protection is checked with the run token before any key step": (_t, w) => {
     for (const job of Object.values(w.jobs)) {
@@ -250,6 +259,7 @@ test("the purchase gate's Apple reader check fails on a copy that widens it", as
 });
 
 const BREAKS = [
+  ["catalog writes require both gates and an explicit iap dispatch", (t) => t.replace("if: inputs.mode == 'iap'\n        env:", "if: inputs.mode == 'iap-plan'\n        env:")],
   ["starts only by hand, read-only by default", (t) => t.replace("on:\n  workflow_dispatch:", "on:\n  push:\n    branches: [main]\n  workflow_dispatch:")],
   ["starts only by hand, read-only by default", (t) => t.replace("        default: status\n", "        default: submit\n")],
   ["no default token permissions; serialized runs", (t) => t.replace("permissions: {}", "permissions:\n  contents: write")],

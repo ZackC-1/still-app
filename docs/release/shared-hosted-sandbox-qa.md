@@ -13,7 +13,7 @@ migration history, prerequisite objects, production RPC definitions/owners/ACLs/
 role memberships, enabled routes/JWT settings and configuration-name presence. Preserve private
 account lists, credentials and database fingerprints outside Git and public CI logs.
 
-Required 0015/0016/0019/0020/0021 history, their current objects and the sandbox policy row must exist
+Required 0015/0016/0019/0020/0021/0031 history, their current objects and the sandbox policy row must exist
 and pass the current prerequisite and QA catalog gates. Earlier migration gates deliberately pin
 their original schema and RPC bodies; running those unchanged against the latest schema is not a
 valid prerequisite check. If current objects are missing, stop and prepare a separately reviewed
@@ -21,7 +21,7 @@ prerequisite change. A successful disposable-database rehearsal does not establi
 on the hosted target.
 
 The generic migration workflow refuses caller-selected Edge Function deployment. The separate
-fixed `qa-sandbox-functions` operation deploys only the eight sealed QA bundles through the
+fixed `qa-sandbox-functions` operation deploys only the ten sealed QA bundles through the
 protected workflow. Its `baseline-only` mode is the read-only readiness check: when the catalog gate
 fails, the closing record lists the fixed issue codes from the 0021 gate and the current
 prerequisite query (for example `role_not_login:<role>`, `role_membership:<role>` or
@@ -34,19 +34,18 @@ changes while catalog verification passes. Investigate that warning before prepa
 activation packet. Concurrent production traffic can change those fingerprints, so the warning
 does not identify the cause. A successful migration exit code alone never authorizes QA activation.
 
-The `supabase-production` GitHub environment exists with owner-only required approval (2026-10-09).
-Every protected run still re-reads that protection itself and refuses without the owner's
-approval; do not let a workflow implicitly create or widen an environment. On 2026-10-09 the
+Every protected run checks that `supabase-production` is restricted to `main` with no admin bypass.
+The separate GitHub reviewer requirement was removed on 21 Dec 2026. On 2026-10-09 the
 pending database updates 0014 through 0021 began to be applied one protected run per step, each
 from the last `main` commit on which that update was the newest one. PR #373 bound the deploy
 configuration so this catch-up can run, and PR #374 lets the 0021 end-state check run before 0021
-is applied. Confirm the hosted history ends at `0021` before any activation step below.
+is applied. For this release confirm the hosted history matches the planned commit through `0031`.
 
 ## Exact route scope
 
 The compiled client profile is `shared-hosted-sandbox`; it must agree with sandbox public trust in
 the browser, WebView, Apple app and Safari extension. Unknown configuration holds requests and
-never falls back to production. The seven client routes and separate provider receiver are:
+never falls back to production. The sandbox has nine client routes and a separate provider receiver.
 
 | Function | Gateway JWT | Authority |
 | --- | --- | --- |
@@ -55,6 +54,8 @@ never falls back to production. The seven client routes and separate provider re
 | `qa-sandbox-reconcile-entitlement` | true | Current Auth and fixed sandbox account access |
 | `qa-sandbox-verify-apple-access` | false | Independently verified sandbox Apple local possession |
 | `qa-sandbox-link-apple-access` | true | Deliberate account link; transfer also proves the source |
+| `qa-sandbox-start-trial` | true | Enabled QA subject and eligible sandbox trial |
+| `qa-sandbox-manage-web-subscription` | true | Enabled QA subject and verified test subscription owner |
 | `qa-sandbox-create-web-checkout` | true | Enabled QA subject and persisted managed operation |
 | `qa-sandbox-complete-web-checkout` | true | Bound operation and verified current provider evidence |
 | `qa-sandbox-stripe-webhook` | false | Dedicated webhook signature and bound sandbox observation |
@@ -90,25 +91,41 @@ protected `main` with CI green, its row is blocked.
 
 | Step | What happens | How | Verify before moving on |
 | --- | --- | --- | --- |
-| A. Preconditions | Hosted history ends at `0021`; the support PRs are merged; the private secret bundle passes the offline check | Local only | Offline check prints `PASS overall` (see below) |
+| A. Preconditions | Hosted history matches the planned commit including `0031`; the support PRs are merged; the private secret bundle passes the offline check | Local only | Offline check prints `PASS overall` (see below) |
 | B. Provider settings | Dedicated QA Apple In-App Purchase key; RevenueCat and Stripe sandbox checks; Stripe webhook endpoint for `qa-sandbox-stripe-webhook`; provider mapping bound to the sandbox price | Owner portal visits | Names and IDs read back; no values in Git or chat |
-| C. Secrets and logins | Owner stores the Secrets-only token; the 19 bundle values are staged as write-only environment secrets; `qa-sandbox-secrets` with workflow `mode` `apply` (*planned*) sets LOGIN with generated passwords for the three narrow roles and installs every required secret | Protected run | Closing record lists names and installed/unchanged only; every `REQUIRED_SECRETS` name present by digest |
+| C. Secrets and logins | Owner stores the Secrets-only token; the 20 required bundle values and any authorized optional values are staged as write-only environment secrets; `qa-sandbox-secrets` with workflow `mode` `apply` (*planned*) sets LOGIN with generated passwords for the three narrow roles and installs every required secret | Protected run | Closing record lists names and installed/unchanged only; every `REQUIRED_SECRETS` name present by digest |
 | D. First sales-policy entry | `qa-sandbox-sales-policy` mode `off` (*planned*) publishes sandbox revision 1 with sales off and no cutoff | Protected run | `sandbox_sales_policy_missing` no longer reported; production revisions unchanged |
-| E. Readiness and deploy | `qa-sandbox-functions` `baseline-only`, then `apply` with that baseline digest; change nothing in between | Two protected runs | Readiness lists no issues; apply closing record `verified` with eight routes; production function versions unchanged |
+| E. Readiness and deploy | `qa-sandbox-functions` `baseline-only`, then `apply` with that baseline digest; change nothing in between | Two protected runs | Readiness lists no issues; apply closing record `verified` with ten routes; production function versions unchanged |
 | F. Test accounts | `qa-sandbox-subjects` mode `enable` (*planned*) makes the enabled memberships exactly the designated QA accounts (any other enabled member is switched off, never deleted), bound by `subjects_sha256` (see below) | Protected run | The plan shows the approved account count and it matches the QA accounts file; closing record `admitted` equals that count; non-member, expired-Auth and production-RPC negatives refused |
 | G. Test sales on | Website return pages `/qa/success` and `/qa/cancel` answer 200; then `qa-sandbox-sales-policy` mode `on` (*planned*) | Protected run | Public sandbox policy read shows the new revision; cutoff row for sandbox only; production unchanged |
 
 ### Offline secret bundle check
 
 Before staging any value, run the [offline bundle check](../../scripts/backend/qa-secret-bundle-check.ts)
-against the private bundle (one JSON object with exactly the 19 `STILL_QA_SANDBOX_*` provider and
-authority values; database URLs are generated later inside the protected run) and the public
-paid-sandbox trust record. It runs the real config readers with dummy database URLs that use the
+against the private bundle and the public paid-sandbox trust record. The bundle is a JSON object
+with 20 required `STILL_QA_SANDBOX_*` values and up to six optional offer settings. Omit unused
+names entirely. The protected run generates the database URLs. It runs the real config readers with dummy database URLs that use the
 exact role usernames, checks that the signer public key is in the public trust list and that the
 list matches its recorded fingerprint, and confirms the approved return pages. It can read only
 those two files, has no network permission, and prints one PASS or FAIL line per check name. The
 exact command is in the script header. A PASS proves composition only, not provider permissions,
 hosted reachability or purchase acceptance.
+
+### Optional offer settings
+
+The protected workflow maps `QA_STAGE_<NAME>` to `STILL_QA_SANDBOX_<NAME>`. The trial flags
+`TRIAL_ENABLED` and `APPLE_BACKUP_TRIAL_ENABLED` accept only `true` or `false`. Leave both
+off until authorized. Apple backup requires the trial switch. If the catalog is pending,
+omit all four recurring settings. After verifying the test catalog, stage both test prices
+`STRIPE_MONTHLY_PRICE_ID` and `STRIPE_YEARLY_PRICE_ID` with `STRIPE_MONTHLY_PRICE_AMOUNT_MINOR`
+set to `99` and `STRIPE_YEARLY_PRICE_AMOUNT_MINOR` set to `599`. Use three distinct test price
+IDs for lifetime, monthly and yearly. The protected workflow checks those proposed bindings
+before apply or rotation. Provider credentials stay out of this check.
+
+Omitting an optional setting keeps its current value. An absent flag starts off. To stop an
+installed trial switch, stage `false` and use the protected rotation procedure, which also
+rotates all three role passwords. Emergency disable needs no staged catalog and removes the
+QA settings including the six optional names. The shared role URLs remain installed.
 
 ### Which builds the sandbox sales switch admits
 
