@@ -18,7 +18,7 @@ The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route l
 | `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `retry-web-cancellations` (false), `delete-user` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `start-trial` (true), `manage-web-subscription` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Completion and the webhooks deploy before `create-web-checkout` so a partial run leaves the new checkout writer off until its readers are ready. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
 | `purchase-functions-sync-settings` | Deploys `sync-settings` (verify_jwt true) alone. It serves the released 2.x apps' free sync, so it is a separate run with its own approval. | `plan-only`, `apply` |
 | `purchase-secrets` | Copies each GitHub environment secret `PROD_<NAME>` to the function secret `<NAME>`, and sets `ACCESS_PROOF_ENVIRONMENT` to `production` itself. `apply` installs absent names and refuses if a name already holds a different value. `rotate` replaces only names that already hold a value. | `plan-only`, `apply`, `rotate` |
-| `purchase-retry-schedule` | Verifies migrations 0031 and 0033 and the deployed worker, then activates the fixed private schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
+| `purchase-retry-schedule` | Verifies migrations 0031, 0033 and 0034 and the deployed worker, then activates the fixed private schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
 | `review-signin-function` | Deploys `review-signin` (verify_jwt false) alone, the same way as `sync-settings`: a sealed single-file bundle built from the planned commit and read back byte for byte, left alone if already at that source. It serves the App Review sign-in, so it is a separate run with its own approval. It never sets, rotates or changes a secret. | `plan-only`, `apply` |
 
 `policy_mode` is always `none`; `migrations`, `functions`, `policy_expected_revision`,
@@ -59,8 +59,20 @@ Use the protected **Supabase production deploy** workflow on `main` with the sam
 commit as `purchase-functions`. Select `purchase-retry-schedule`, leave `policy_mode` at
 `none` and leave all optional inputs empty, including the QA baseline digest.
 
+Each environment rotates through batches of up to 50 pending cancellations. A failed
+read can skip a turn. Later sweeps revisit unacknowledged requests and change which
+request goes first. Only a matching acknowledgement removes work. The original
+request time still controls the overdue alert.
+
+Migration 0034 is forward-only. Compare the pending count and fingerprint on either
+side of the migration. If they differ, keep the relay paused and reconcile changes
+against concurrent acknowledgements before proceeding. If the new readers need to
+be reverted, use a reviewed forward migration restoring the two 0031 readers and
+their verification checks. Preserve all outstanding requests and their timestamps.
+Rehearse and verify both environments before enabling the relay again.
+
 1. Run `plan-only` to inspect the worker digest and proposed 15-minute schedule.
-2. Run `baseline-only` to verify the migration history, 0031 and 0033 catalog checks, secret
+2. Run `baseline-only` to verify the migration history, 0031, 0033 and 0034 catalog checks, secret
    names, deployed worker bytes and JWT setting. Only `ready` allows activation. An `active`
    result means that the exact binding already exists. Investigate all other outcomes without
    changing grants, previous jobs or the existing project binding.

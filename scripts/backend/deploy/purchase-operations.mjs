@@ -26,7 +26,7 @@
 //      recording or comparing them, never sees or writes a value, and its preservation check
 //      compares secret names only.
 //   5. purchase-retry-schedule            (mode baseline-only or apply)
-//      Checks migrations 0031 and 0033, the deployed worker and the private relay first. Apply binds
+//      Checks migrations 0031, 0033 and 0034, the deployed worker and the private relay first. Apply binds
 //      the verified project to a fixed scheduler command and reads both back. No route upload.
 //
 // Hard gates, all checked read-only before the first write (any failure stops the run and names
@@ -235,6 +235,7 @@ const RETRY_ROUTE = "retry-web-cancellations";
 const RETRY_GATES = Object.freeze([
   "scripts/backend/deploy/verify/0031_access_right_terms.sql",
   "scripts/backend/deploy/verify/0033_cancellation_retry_relay.sql",
+  "scripts/backend/deploy/verify/0034_cancellation_retry_rotation.sql",
 ]);
 const RETRY_SQL = Object.freeze({
   check: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.check.sql",
@@ -1104,7 +1105,7 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
 
 const DESCRIPTIONS = {
   [RETRY_OP]:
-    "Check migrations 0031 and 0033, the exact handler and private relay. Apply authorizes only pending retries every 15 minutes. No credentials enter the HTTP queue. Baseline-only reads the prerequisites without changing them.",
+    "Check migrations 0031, 0033 and 0034, the exact handler and private relay. Apply authorizes only pending retries every 15 minutes. No credentials enter the HTTP queue. Baseline-only reads the prerequisites without changing them.",
   [FUNCTIONS_OP]:
     "Deploy exactly these routes, in this order, as sealed single-file bundles from this commit, each read back byte for byte. A route already at this source is left alone.",
   [SYNC_OP]:
@@ -1509,7 +1510,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
 
   if (plan.operation === RETRY_OP) {
     // Never register a real cron job in a plan job, even on a throwaway database. Rehearse the
-    // exact operation with the real 0031 and 0033 gates and model only the three scheduler SQL responses.
+    // exact operation with the real 0031, 0033 and 0034 gates and model only the three scheduler SQL responses.
     let active = false;
     let writes = 0;
     const isolated = (cmd, args, opts) => {

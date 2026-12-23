@@ -1,4 +1,4 @@
--- Read-only catalog gate for 0021 and its 0031 extension. Returns [] only for the exact reviewed bodies/roles/ACLs.
+-- Read-only catalog gate for 0021 and its 0031 and 0034 extensions. Returns [] only for the exact reviewed bodies/roles/ACLs.
 -- No account, transaction identity, credential or private provider payload is returned.
 with installed as (
  select exists(select from supabase_migrations.schema_migrations where version='0031') as terms
@@ -76,7 +76,9 @@ with installed as (
  ('public.qa_sandbox_commit_web_subscription(uuid,uuid,text,text,text,text,bigint,bigint,boolean,boolean,boolean,boolean)','still_qa_sandbox_owner',true,'7068045cdb9b4eed80e83003fb9a0e1d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_read_web_subscription(uuid)','still_qa_sandbox_owner',true,'8c2d2404a7f6a37739bd99648189a711','still_qa_sandbox_writer'),
  ('public.qa_sandbox_find_web_subscription(text)','still_qa_sandbox_owner',true,'113d7c4f18c1459b12e1777f987f5d06','still_qa_sandbox_writer'),
- ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,'da1dac9c1f5ce1c8e79a58c5cd7dc1f7','still_qa_sandbox_writer'),
+ ('public.qa_sandbox_pending_subscription_cancellations()','still_qa_sandbox_owner',true,
+  case when exists(select from supabase_migrations.schema_migrations where version='0034')
+   then 'd5add9d365cc56ef430b958382dc0fde' else 'da1dac9c1f5ce1c8e79a58c5cd7dc1f7' end,'still_qa_sandbox_writer'),
  ('public.qa_sandbox_confirm_subscription_cancellation(text,boolean)','still_qa_sandbox_owner',true,'fd72adbfcf6b2afeeb8b35439399c000','still_qa_sandbox_writer'),
  ('public.qa_sandbox_prepare_term_checkout(uuid,uuid,text,text)','still_qa_sandbox_owner',true,'1c7533d0ef3292cdb17246876e15c61d','still_qa_sandbox_writer'),
  ('public.qa_sandbox_start_apple_backup_trial(uuid,text)','still_qa_sandbox_owner',true,'ca44b240a4cdbce82c3a4d11035b75a5','still_qa_sandbox_writer'),

@@ -15,6 +15,7 @@ Deno.test({
     const admin = connection(url);
     const relay = connection(url, "still_cancellation_relay", SYNTHETIC_PASSWORD);
     const gate = await read("../../scripts/backend/deploy/verify/0033_cancellation_retry_relay.sql");
+    const rotation = await read("../../scripts/backend/deploy/verify/0034_cancellation_retry_rotation.sql");
     const redeem = async () => (await relay`select still_retry.redeem() as token`)[0]!.token;
     const authorize = async () => (await admin`select private.authorize_cancellation_retry() as ok`)[0]!.ok;
     const consume = async (token: string) =>
@@ -25,6 +26,19 @@ Deno.test({
     let activated = false;
     try {
       assertEquals((await admin.unsafe(gate))[0]!.issues, []);
+      assertEquals((await admin.unsafe(rotation))[0]!.issues, []);
+      for (const [change, code] of [
+        ["revoke usage on schema private from still_qa_sandbox_owner", "rotation_reader_access"],
+        ["revoke select on private.pending_subscription_cancellations from still_qa_sandbox_owner", "rotation_reader_access"],
+        ["revoke usage on sequence private.qa_sandbox_cancellation_turn from still_qa_sandbox_owner", "rotation_privilege"],
+      ] as const) {
+        await admin.begin(async tx => {
+          await tx`savepoint clean`;
+          await tx.unsafe(change);
+          assert((await tx.unsafe(rotation))[0]!.issues.includes(code));
+          await tx`rollback to savepoint clean`;
+        });
+      }
       const fixtures = await admin.reserve();
       try {
         await fixtures.unsafe(await read("cancellation_retry_relay_cases.sql"));
