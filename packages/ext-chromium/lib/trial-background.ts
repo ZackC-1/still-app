@@ -14,6 +14,7 @@ interface BrowserTrialDeps extends Pick<TrialStarterDeps, "epoch" | "trust" | "r
   readonly surface: Promise<string | null>;
   // A trial can still start when the host has no offer analytics.
   readonly analytics: BrowserAnalytics | OfferAnalytics;
+  readonly waitForStartupAccount: () => Promise<void>;
   readonly purchaseAllowed: () => Promise<boolean>;
   readonly open: (url: string) => Promise<{ id?: number }>;
   readonly close: (id: number) => Promise<void>;
@@ -150,6 +151,12 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
         return true;
       }
       if (!await starter || !current() || !("assignedVariant" in deps.analytics)) return false;
+      // The welcome tab can open before a newly started worker confirms who is signed in.
+      // Bound only the offer wait. Never assign after a switch or an unresolved identity.
+      if (!deps.analytics.accountConfirmed) {
+        await bounded(deps.waitForStartupAccount);
+        if (!current() || !deps.analytics.accountConfirmed) return false;
+      }
       const result = await deps.analytics.assignedVariant(message.experiment);
       if (!current()) return false;
       const ticket = crypto.randomUUID();

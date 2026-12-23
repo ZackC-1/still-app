@@ -51,7 +51,7 @@ function fixture() {
       getClaims: async () => ({ data: { claims: { sub: account, session_id: other } } }),
     };
     const listener = createBrowserTrialRouter({
-      analytics, epoch: () => epoch, install, routeProfile: "production", build: "3.1.2.1524",
+      analytics, waitForStartupAccount: async () => {}, epoch: () => epoch, install, routeProfile: "production", build: "3.1.2.1524",
       trust: { environment: "production", keys: [{ kid: "synthetic-access", publicKeyHex, environment: "production", purpose: "access" }] },
       surface: Promise.resolve("chrome_desktop"), client: { auth, functions: { invoke } } as unknown as SupabaseClient,
       purchaseAllowed: async () => true, open: async () => ({}), close: async () => {},

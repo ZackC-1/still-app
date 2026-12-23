@@ -26,7 +26,9 @@ function fixture(sandbox = false, surface = "firefox_desktop") {
     lettingGoOfNobody: async () => false, isCurrent: () => true, assignedVariant: vi.fn(), captureObservation: vi.fn().mockResolvedValue(observation),
     track: vi.fn().mockResolvedValue(undefined), trackTrialStarted: vi.fn().mockResolvedValue(undefined) };
   const client = { auth: { getSession, getClaims }, functions: { invoke } } as unknown as SupabaseClient;
+  const waitForStartupAccount = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   const listener = createBrowserTrialRouter({
+    waitForStartupAccount,
     client, analytics, open, close, purchaseAllowed, surface: Promise.resolve(surface),
     epoch: () => epoch, install: vi.fn(), build: "3.2.0", routeProfile: sandbox ? "shared-hosted-sandbox" : "production",
     trust: { environment: sandbox ? "sandbox" : "production", keys: [] },
@@ -34,10 +36,39 @@ function fixture(sandbox = false, surface = "firefox_desktop") {
   const dispatch = (payload: unknown, page: SessionMessageSender = sender) => new Promise<unknown>(resolve => {
     if (!listener(payload, page, resolve)) resolve(undefined);
   });
-  return { listener, dispatch, invoke, getSession, getClaims, purchaseAllowed, open, close, analytics, invalidate: () => { epoch++; } };
+  return { waitForStartupAccount, listener, dispatch, invoke, getSession, getClaims, purchaseAllowed, open, close, analytics, invalidate: () => { epoch++; } };
 }
 
 describe("browser trial and subscription authority", () => {
+  it.each(["confirmed", "switched", "unknown"] as const)("checks startup identity before the first offer (%s)", async state => {
+    const h = fixture();
+    h.analytics.accountConfirmed = false;
+    h.waitForStartupAccount.mockImplementation(async () => {
+      expect(h.analytics.assignedVariant).not.toHaveBeenCalled();
+      if (state === "switched") h.invalidate();
+      h.analytics.accountConfirmed = state !== "unknown";
+    });
+    h.analytics.assignedVariant.mockResolvedValue({ variant: "holdout", exposed: vi.fn() });
+    const result = await browserOfferExperiment("E1", request =>
+      h.dispatch(request, { ...sender, url: origin + "first-run.html" }));
+    expect(h.waitForStartupAccount).toHaveBeenCalledOnce();
+    expect(result.variant).toBe(state === "confirmed" ? "holdout" : "control");
+    expect(h.analytics.assignedVariant).toHaveBeenCalledTimes(state === "confirmed" ? 1 : 0);
+  });
+
+  it("still shows the normal offer if the startup account never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = fixture();
+      h.analytics.accountConfirmed = false;
+      h.waitForStartupAccount.mockReturnValue(new Promise<void>(() => {}));
+      const result = browserOfferExperiment("E2", h.dispatch);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await result).variant).toBe("control");
+      expect(h.analytics.assignedVariant).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(["E1", "E2"] as const)("keeps %s assignment and one exposure bound to its page and tab", async experiment => {
     const h = fixture();
     const variant = experiment === "E1" ? "holdout" : "lifetime_first";

@@ -425,7 +425,7 @@ export default defineBackground(() => {
       key: import.meta.env.VITE_POSTHOG_KEY as string | undefined,
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
-    if (PAID_TIER_ENABLED) spine.registerTrialActions?.(analytics.client);
+    if (PAID_TIER_ENABLED) spine.registerTrialActions?.(analytics);
     spine.setPurchaseAnalytics(capture);
     spine.setCheckoutAnalytics({
       permissionOrigin: async () => (await analytics.client.observeCheckoutMeasurement())?.permission.origin ?? null,
@@ -641,7 +641,7 @@ function createSessionSpine(
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
   currentOffer?: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
-  registerTrialActions?: (analytics: import("@still/core/analytics").AnalyticsQueue) => void;
+  registerTrialActions?: (host: import("@still/core/analytics").ExtensionAnalyticsHost) => void;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
   setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
@@ -807,9 +807,10 @@ function createSessionSpine(
     : created;
   return { session, client,
     ...(PAID_TIER_ENABLED && scoped ? {
-      registerTrialActions: (analytics: import("@still/core/analytics").AnalyticsQueue) => {
+      registerTrialActions: (host: import("@still/core/analytics").ExtensionAnalyticsHost) => {
         chrome.runtime.onMessage.addListener(createBrowserTrialRouter({
-          client, analytics, surface: checkoutSurface, routeProfile, trust: accessTrust,
+          client, analytics: host.client, waitForStartupAccount: host.waitForStartupAccount,
+          surface: checkoutSurface, routeProfile, trust: accessTrust,
           build: browser.runtime.getManifest().version, epoch: () => accessEpoch, install: scoped.installTrial,
           purchaseAllowed: () => import.meta.env.FIREFOX ? firefoxDataGranted(firefoxPermissions, "purchase") : Promise.resolve(true),
           open: url => browser.tabs.create({ url }),

@@ -1,4 +1,4 @@
-import type { BrowserContext } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
 import { test, expect } from "./_extension.js";
 
 // Only the modern-sync lane supplies the synthetic auth host. All other origins are blocked.
@@ -34,6 +34,21 @@ async function trialBackend(context: BrowserContext) {
   return { token, requests };
 }
 
+async function requestTrial(page: Page, backend: Awaited<ReturnType<typeof trialBackend>>) {
+  const context = page.context();
+  await page.getByRole("button", { name: "Try Still Pro free" }).click();
+  const dialog = page.getByRole("dialog", { name: "Sign In to try Still Pro for free" });
+  await dialog.getByRole("textbox").fill(email);
+  await dialog.getByRole("button", { name: "Send code" }).click();
+  await dialog.getByLabel("6‑digit code").fill("123456");
+  expect(backend.requests).toContain("/auth/v1/otp");
+  expect(backend.requests).not.toContain("/functions/v1/start-trial");
+  const start = context.waitForEvent("request", request => request.method() === "POST" &&
+    request.url() === "https://still-audit.invalid/functions/v1/start-trial");
+  await dialog.getByRole("button", { name: "Verify code" }).click();
+  return start;
+}
+
 for (const variant of ["control", "holdout"] as const) {
   test(`welcome applies E1 ${variant} without gating free setup`, async ({ context, extensionId }) => {
     const backend = await trialBackend(context);
@@ -64,17 +79,7 @@ for (const variant of ["control", "holdout"] as const) {
       return;
     }
     await expect(page.getByText("No payment required", { exact: true })).toBeVisible();
-    await trial.click();
-    const dialog = page.getByRole("dialog", { name: "Sign In to try Still Pro for free" });
-    await dialog.getByRole("textbox").fill(email);
-    await dialog.getByRole("button", { name: "Send code" }).click();
-    await dialog.getByLabel("6‑digit code").fill("123456");
-    expect(backend.requests).toContain("/auth/v1/otp");
-    expect(backend.requests).not.toContain("/functions/v1/start-trial");
-    const start = context.waitForEvent("request", request => request.method() === "POST" &&
-      request.url() === "https://still-audit.invalid/functions/v1/start-trial");
-    await dialog.getByRole("button", { name: "Verify code" }).click();
-    const request = await start;
+    const request = await requestTrial(page, backend);
     expect(request.headers().authorization).toBe(`Bearer ${backend.token}`);
     expect(request.postDataJSON()).toMatchObject({ access_schema: 2, surface: "chrome_desktop" });
     // Refusing the trial and reconciliation leaves the free signed-in setup usable.
@@ -107,4 +112,61 @@ test("the desktop popup opens Still Pro in Settings and the back action returns 
   await expect(plans.getByRole("button", { name: "Try Still Pro free" })).toBeEnabled();
   await plans.getByRole("button", { name: "Back to Still settings" }).click();
   await expect(plans.getByRole("button", { name: /^YouTube Blocker/ })).toBeVisible();
+});
+
+test("turning usage sharing off stops trial measurement while sign-in still works", async ({ context, extensionId }) => {
+  const backend = await trialBackend(context);
+  const posts: string[] = [];
+  const events: string[] = [];
+  await context.route("https://analytics.still-audit.invalid/**", (route, request) => {
+    const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*" };
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+    const path = new URL(request.url()).pathname;
+    posts.push(path);
+    if (path === "/flags") return route.fulfill({ headers, json: { errorsWhileComputingFlags: false, flags: {
+      "still-pro-setup-offer": { enabled: true, variant: "control" },
+    } } });
+    if (path === "/batch/") events.push(...request.postDataJSON().batch.map((entry: { event: string }) => entry.event));
+    return route.fulfill({ headers, json: {} });
+  });
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/first-run.html`);
+  const sharing = page.getByRole("switch", { name: "Share usage data" });
+  await expect(sharing).toBeChecked();
+  const trial = page.getByRole("button", { name: "Try Still Pro free" });
+  await trial.scrollIntoViewIfNeeded();
+  // Positive control through the actual worker and its delayed batch flush. A build
+  // with reporting absent, or a broken route observer, must fail this test.
+  await expect.poll(() => events, { timeout: 15_000 }).toContain("offer_shown");
+  // The first welcome page must obtain an actual assignment before reporting exposure.
+  expect(posts).toContain("/flags");
+  await expect.poll(() => events, { timeout: 15_000 }).toContain("experiment_exposed");
+  await sharing.click();
+  await expect(sharing).not.toBeChecked();
+  posts.length = 0;
+  await page.reload();
+  await expect(sharing).not.toBeChecked();
+  const request = await requestTrial(page, backend);
+  expect((await request.response())?.status()).toBe(503);
+  await expect(page.getByText(`Signed in as ${email}.`)).toBeVisible();
+  // A fresh page reads the persisted choice and asks the worker for an offer again.
+  await page.reload();
+  await expect(sharing).not.toBeChecked();
+  await expect(page.getByText(`Signed in as ${email}.`)).toBeVisible();
+  expect(backend.requests).not.toContain("/functions/v1/analytics-identify");
+  expect(posts).toEqual([]);
+  // Check retained events as well as requests. A delayed batch must not hide a leak.
+  const queued = await page.evaluate(() => new Promise<number>((resolve, reject) => {
+    const open = indexedDB.open("still-analytics");
+    open.onerror = () => reject(open.error);
+    open.onupgradeneeded = () => open.transaction?.abort();
+    open.onsuccess = () => {
+      const db = open.result;
+      const read = db.transaction("kv", "readonly").objectStore("kv").get("still:analytics:queue");
+      read.onerror = () => reject(read.error);
+      read.onsuccess = () => resolve(Array.isArray(read.result) ? read.result.length : -1);
+      db.close();
+    };
+  }));
+  expect(queued).toBe(0);
 });

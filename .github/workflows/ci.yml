@@ -214,6 +214,11 @@ jobs:
               VITE_SUPABASE_URL=https://still-audit.invalid \
               VITE_SUPABASE_ANON_KEY=public-audit-placeholder pnpm build ;;
             modern-sync|paid-tier)
+              if [ "$LANE" = "modern-sync" ]; then
+                # Exercise the real sharing switch using only the offline Playwright host.
+                export VITE_POSTHOG_KEY=phc_fixture
+                export VITE_POSTHOG_HOST=https://analytics.still-audit.invalid
+              fi
               VITE_SUPABASE_URL=https://still-audit.invalid \
               VITE_SUPABASE_ANON_KEY=public-audit-placeholder \
               VITE_MODERN_SETTINGS_SYNC_ENABLED=true pnpm build ;;
