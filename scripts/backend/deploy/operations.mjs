@@ -132,6 +132,10 @@ const loginSwitch = ({
 
 /** Kind of an operation that publishes a pinned SANDBOX sales body (one transaction, compare-and-set). */
 export const QA_SALES_POLICY = "qa-sales-policy";
+const QA_ADMISSION = "qa-sandbox-admit-builds";
+const QA_PRIOR_REVISION = 20;
+const QA_PRIOR_HASH = "2b610b38a1d8052301edcc3d105b6e6abcb2d73e6d362f967ca26bfd2be39658";
+const QA_ADMITTED_HASH = "8082aa1a996a142c687e40ea111f76704f380fbc9e31bafa786e8d010cf3d94e";
 export const PRODUCTION_SALES_POLICY = "production-sales-policy";
 /** Kind of an operation that enables or disables QA sandbox memberships (one transaction, never deletes). */
 export const QA_SUBJECTS = "qa-subjects";
@@ -141,11 +145,9 @@ export const PROTECTED_OPERATOR_SUBJECT =
   "00000000-0000-0000-0000-000000000000";
 
 /**
- * Decision A3: retain test set 7 (main 4b94f2c8, sequence 351) alongside the builds still installed
- * during QA: the notification candidate 361 (the Firefox Android emulator), the 17 Oct package 383
- * (every other runtime) and the 18 Oct packages 385 and 387. The server accepts at most 32 build entries
- * (private.product_policy_body_valid), so superseded packages that no device runs any more (357,
- * 359, 370, 371, 374, 376, 379) were removed on 18 Oct 2026 to make room.
+ * Keep the existing sandbox admissions. The Still Pro integration package is based on
+ * bd959e6a (main first-parent count 524 plus 1000). The Apple QA apps keep the source
+ * marketing version. The sandbox policy admits at most 32 surface and build pairs.
  * Extensions present their manifest version
  * (`browser.runtime.getManifest().version` = package.json version + `.` + VITE_QA_BUILD_SEQUENCE);
  * Apple hosts present CFBundleShortVersionString (MARKETING_VERSION). A new QA test set changes these
@@ -171,6 +173,11 @@ export const QA_SANDBOX_SALES_BUILDS = Object.freeze(
     ["firefox_android", "2.1.1.1444"],
     ["apple_mobile_host", "2.1.0"],
     ["apple_macos_host", "2.1.0"],
+    ["chrome_desktop", "3.1.2.1524"],
+    ["firefox_desktop", "3.1.2.1524"],
+    ["firefox_android", "3.1.2.1524"],
+    ["apple_mobile_host", "3.1.0"],
+    ["apple_macos_host", "3.1.0"],
   ].map(([surface, build]) => Object.freeze({ surface, build })),
 );
 
@@ -407,7 +414,7 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-off.sql`,
       sha256:
-        "dcf79c22401b584a8714ba3ef4840c6734bc089eb05c52756d9fdc7f4aa24523",
+        "b4ada916287eba1794ac50afc37e66c8484e1cfa70cf2098a2c9a1922266d537",
     },
     verification: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-off.verify.sql`,
@@ -419,13 +426,37 @@ export const OPERATIONS = Object.freeze({
     sql: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-on.sql`,
       sha256:
-        "5aa7f6258ae2b6193a7f85f7218ffdb54308bf34069a96fb2b6d4c12d8d48bb1",
+        "340f78909a9e6bccc8ee62d0e911eb3b55c19c0eb4aaed57d8dce14ff7dc8314",
     },
     verification: {
       path: `${OPERATIONS_DIR}/qa-sandbox-sales-policy-on.verify.sql`,
       sha256:
         "c6c5277462a826f796ee259226d70da53585d581bae6a59446cb1a78e56df25f",
     },
+  }),
+  [QA_ADMISSION]: Object.freeze({
+    kind: QA_ADMISSION,
+    workflowOperation: QA_ADMISSION,
+    policyMode: "none",
+    run: QA_ADMISSION,
+    requiresMigration: "0016_product_policy.sql",
+    sql: Object.freeze({
+      path: `${OPERATIONS_DIR}/qa-sandbox-admit-builds.sql`,
+      sha256: "a7c7564d7ecb0de0f4876ddcc2496717f605e26e2eba3888ca6a0abf2f291040",
+    }),
+    verification: Object.freeze({
+      path: `${OPERATIONS_DIR}/qa-sandbox-admit-builds.verify.sql`,
+      sha256: "22b3f91396771ddd143fa29b8e15e9ca0bb007f26e416f1377a3e10540e02a64",
+    }),
+    template: QA_SANDBOX_SALES_TEMPLATES.on,
+    cutoff: null,
+    provisional: Object.freeze([]),
+    noChange: "already-admitted",
+    effect: "append five reviewed QA builds to active sandbox sales revision 20, preserving both cutoffs and every existing policy",
+    lane: "QA build admission",
+    counterpart: "pause-qa-sandbox",
+    lastResort: "pause QA purchases with pause-qa-sandbox",
+    preconditionRecovery: "No change. Verify both cutoffs and the exact active sandbox revision. Any other build list requires a new review.",
   }),
   "production-sales-policy-off": productionSalesPolicy("off", {
     sql: {
@@ -495,6 +526,7 @@ export const WORKFLOW_OPERATIONS = Object.freeze({
     off: "qa-sandbox-sales-policy-off",
     on: "qa-sandbox-sales-policy-on",
   }),
+  [QA_ADMISSION]: Object.freeze({ none: QA_ADMISSION }),
   "production-sales-policy": Object.freeze({
     off: "production-sales-policy-off",
     on: "production-sales-policy-on",
@@ -764,6 +796,44 @@ function salesPolicyKind(environment, templates, cutoff) {
   });
 }
 
+const sandboxSales = salesPolicyKind("sandbox", QA_SANDBOX_SALES_TEMPLATES, QA_SANDBOX_CUTOFF);
+const priorQaTemplate = Object.freeze({
+  ...QA_SANDBOX_SALES_TEMPLATES.on,
+  builds: Object.freeze(QA_SANDBOX_SALES_BUILDS.slice(0, 17)),
+});
+
+// Separate workflow choice and kind. Share only the transaction, rendering and
+// receipt machinery. Neither sales switch acquires any new closable issue.
+const qaAdmission = Object.freeze({
+  ...sandboxSales,
+  definition(op, bad) {
+    if (op.workflowOperation !== QA_ADMISSION || op.policyMode !== "none" ||
+        op.role !== undefined || op.login !== undefined || op.cutoff !== null ||
+        op.template !== QA_SANDBOX_SALES_TEMPLATES.on || op.noChange !== "already-admitted" ||
+        !Array.isArray(op.provisional) ||
+        sha256(renderSalesBody(priorQaTemplate, QA_PRIOR_REVISION)) !== QA_PRIOR_HASH ||
+        sha256(renderSalesBody(op.template, QA_PRIOR_REVISION + 1)) !== QA_ADMITTED_HASH)
+      bad("QA build admission requires the exact reviewed transition");
+  },
+  inputs(op, inputs) {
+    const fields = sandboxSales.inputs(op, inputs);
+    if (fields.expectedRevision !== QA_PRIOR_REVISION)
+      throw new Refusal("operation-input-invalid", "QA build admission requires policy_expected_revision 20");
+    return { ...fields, priorBodySha256: QA_PRIOR_HASH };
+  },
+  pinned: (plan, op) => sandboxSales.pinned(plan, op) &&
+    plan.workflowOperation === QA_ADMISSION && plan.expectedRevision === QA_PRIOR_REVISION &&
+    plan.policyRevision === QA_PRIOR_REVISION + 1 && plan.priorBodySha256 === QA_PRIOR_HASH &&
+    plan.bodySha256 === QA_ADMITTED_HASH,
+  closes: () => ["qa_append_pending"],
+  refusals: Object.freeze({
+    ...sandboxSales.refusals,
+    QP006: "unreviewed-prior-policy",
+    QP007: "cutoff-mismatch",
+    QP008: "policy-preservation-failed",
+  }),
+});
+
 export const KINDS = Object.freeze({
   [ROLE_LOGIN]: Object.freeze({
     definition(op, bad) {
@@ -819,11 +889,8 @@ export const KINDS = Object.freeze({
         : { removed: [], added: [] };
     },
   }),
-  [QA_SALES_POLICY]: salesPolicyKind(
-    "sandbox",
-    QA_SANDBOX_SALES_TEMPLATES,
-    QA_SANDBOX_CUTOFF,
-  ),
+  [QA_SALES_POLICY]: sandboxSales,
+  [QA_ADMISSION]: qaAdmission,
   [PRODUCTION_SALES_POLICY]: salesPolicyKind(
     "production",
     PRODUCTION_SALES_TEMPLATES,
@@ -1243,7 +1310,9 @@ export async function createOperationPlan({
     tooling,
     effect: op.effect,
     recovery:
-      op.kind !== ROLE_LOGIN
+      op.kind === QA_ADMISSION
+        ? "Repeat to verify revision 21. Admission is append-only. To stop QA purchases run pause-qa-sandbox."
+        : op.kind !== ROLE_LOGIN
         ? `safe to repeat (once the end state holds it reports no change and writes nothing); to undo, run ${op.counterpart}${op.cutoff ? " (the sandbox paid cutoff stays: it is write-once)" : ""}`
         : op.login
           ? `safe to repeat; to stop ${op.lane} again, run ${op.counterpart}`
@@ -1432,6 +1501,7 @@ function transactionRecovery(op, situation, sideFailed, reason) {
         `Do not run ${op.run} again to fix that, and do not undo it because of it; inspect role settings and migration history privately (Supabase SQL editor) and decide.`
       );
     case "verified":
+      if (op.kind === QA_ADMISSION) return "Admission is append-only. To stop QA purchases run pause-qa-sandbox.";
       return `none needed; to undo, run ${op.counterpart}${op.cutoff ? " (the sandbox paid cutoff stays: it is write-once)" : ""}${op.verifiedNote ? `. ${op.verifiedNote}` : ""}`;
     default:
       throw new Error(`unknown recovery situation ${situation}`);
@@ -1884,7 +1954,7 @@ export async function runOperationReplay({
       loginEnv,
       snapshot,
     };
-    return [QA_SALES_POLICY, PRODUCTION_SALES_POLICY].includes(op.kind)
+    return [QA_SALES_POLICY, PRODUCTION_SALES_POLICY, QA_ADMISSION].includes(op.kind)
       ? replaySalesPolicy(shared)
       : replaySubjects(shared);
   }
@@ -2135,6 +2205,7 @@ async function replaySalesPolicy({
   snapshot,
 }) {
   const target = "local-replay";
+  const admission = op.kind === QA_ADMISSION;
   const environment = op.template.environment;
   const otherEnvironment =
     environment === "production" ? "sandbox" : "production";
@@ -2190,10 +2261,16 @@ async function replaySalesPolicy({
   };
 
   // Starting state, rehearsal only.
-  await seed(otherEnvironment, 1, {
+  await seed(otherEnvironment, 1, admission ? PRODUCTION_SALES_TEMPLATES.on : {
     ...QA_SANDBOX_SALES_TEMPLATES.off,
     builds: [],
   });
+  if (admission) {
+    await sql(
+      "insert into private.paid_cutoff (environment, product, benefits, sales_revision, operation_id, activated_at) " +
+        `select 'production', '${PRODUCTION_CUTOFF.product}', array[${PRODUCTION_CUTOFF.benefits.map((b) => `'${b}'`).join(", ")}], 1, operation_id, pg_catalog.clock_timestamp() from private.product_policy_revisions where environment = 'production' and namespace = 'sales' and revision = 1`,
+    );
+  }
   if (environment === "production")
     await sql(
       "insert into private.paid_cutoff (environment, product, benefits, sales_revision, operation_id, activated_at) " +
@@ -2201,7 +2278,7 @@ async function replaySalesPolicy({
     );
   const opposite = op.policyMode === "on" ? "off" : "on";
   for (let r = 1; r <= e; r++) {
-    await seed(environment, r, templates[r === e ? opposite : "off"]);
+    await seed(environment, r, admission && r === e ? priorQaTemplate : templates[r === e ? opposite : "off"]);
     if (r === e && opposite === "on")
       await sql(
         "insert into private.paid_cutoff (environment, product, benefits, sales_revision, operation_id, activated_at) " +
@@ -2217,15 +2294,6 @@ async function replaySalesPolicy({
   const startFacts = await facts();
 
   // Negative controls: each must be refused and write nothing.
-  const stale = await run(
-    derivePolicyPlan(plan, op.policyMode, e + 1, registry),
-  );
-  prove(
-    "negative control: a stale expected revision is refused inside the transaction",
-    stale.status === "stopped" &&
-      stale.issues.includes("operation-refused:stale-expected-revision"),
-    stale.issues.join(", ") || stale.status,
-  );
   const direct = async (expected, body) =>
     runOperationSql({
       exec,
@@ -2238,6 +2306,28 @@ async function replaySalesPolicy({
         STILL_OPERATION_POLICY_BODY: body,
       },
     });
+  if (admission) {
+    const stale = await direct(String(e + 1), plan.body);
+    prove("unreviewed revision refused inside the transaction", stale.refusal === "QP001");
+    for (const [reason, body] of [
+      ["disabled policy", renderSalesBody(templates.off, e + 1)],
+      ["old entry changed", plan.body.replace("2.1.1.351", "2.1.1.352")],
+      ["unreviewed build", plan.body.replace("3.1.2.1524", "3.1.2.1525")],
+    ]) {
+      const result = await direct(String(e), body);
+      prove(`refused ${reason}`, result.refusal === "QP003");
+    }
+  } else {
+    const stale = await run(
+      derivePolicyPlan(plan, op.policyMode, e + 1, registry),
+    );
+    prove(
+      "negative control: a stale expected revision is refused inside the transaction",
+      stale.status === "stopped" &&
+        stale.issues.includes("operation-refused:stale-expected-revision"),
+      stale.issues.join(", ") || stale.status,
+    );
+  }
   const otherBody = renderSalesBody(
     { ...op.template, environment: otherEnvironment },
     e + 1,
@@ -2725,7 +2815,7 @@ function renderPlanInputs(plan) {
       "- ⚠️ **Provisional content: plan-only.** Apply is refused until a reviewed change settles it:",
       ...plan.provisional.map((reason) => `  - ${reason}`),
     );
-  if ([QA_SALES_POLICY, PRODUCTION_SALES_POLICY].includes(plan.operationKind)) {
+  if ([QA_SALES_POLICY, PRODUCTION_SALES_POLICY, QA_ADMISSION].includes(plan.operationKind)) {
     const environment =
       plan.operationKind === PRODUCTION_SALES_POLICY ? "production" : "sandbox";
     lines.push(
@@ -2740,6 +2830,8 @@ function renderPlanInputs(plan) {
         : `- The ${environment} paid cutoff is not written.`,
     );
   }
+  if (plan.operationKind === QA_ADMISSION)
+    lines.push(`- Required active revision 20 SHA-256 \`${plan.priorBodySha256}\`. Preserve both cutoffs, every existing build, and all production policies.`);
   if (plan.operationKind === QA_SUBJECTS)
     lines.push(
       plan.policyMode === "enable"

@@ -55,6 +55,7 @@ on:
           - pause-qa-sandbox
           - resume-qa-sandbox
           - qa-sandbox-sales-policy
+          - qa-sandbox-admit-builds
           - production-sales-policy
           - qa-sandbox-subjects
           - qa-sandbox-functions
@@ -80,7 +81,7 @@ on:
           - enable
           - disable
       policy_expected_revision:
-        description: "sales policies: the current target environment sales revision the change must start from (compare-and-set; 0 for the first entry)"
+        description: "Use 20 for qa-sandbox-admit-builds. For sales switches enter the current revision or 0 for the first entry."
         required: false
         default: ""
         type: string

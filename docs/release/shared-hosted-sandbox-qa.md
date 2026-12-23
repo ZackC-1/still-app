@@ -134,6 +134,18 @@ The sandbox sales bodies list one build id per surface (`QA_SANDBOX_SALES_BUILDS
 test set (for test set 7, `2.1.1.351`). The Apple id `2.1.0` is not specific to one test set: every sandbox-routed Apple build at marketing version 2.1.0 matches it (Apple QA builds keep MARKETING_VERSION; the build number is not presented). The public App Store build is excluded because it reads the production policy environment, never this sandbox body. A new test set needs a reviewed change to those ids and
 a new sandbox sales revision.
 
+### Still Pro QA build admission after the production cutoff
+
+For the QA branch based on `bd959e6a`, pin `VITE_QA_BUILD_SEQUENCE=1524`. Chrome desktop,
+Firefox desktop and Firefox Android must present `3.1.2.1524`. Both Apple hosts must present
+`3.1.0`. Apple admission covers all sandbox builds with that marketing version.
+
+Use [the protected QA operation](../../scripts/backend/README.md#qa-sandbox-sales-switch-and-test-accounts-owner-approved-operations)
+`qa-sandbox-admit-builds` with `policy_mode=none` and `policy_expected_revision=20`. Verify that
+revision 21 retains the 17 existing entries in order and adds only these five. The old QA sales
+switches remain blocked. Never increment the sequence or change the expected revision to get
+past a refusal.
+
 ### Building the test-account list
 
 The `QA_SANDBOX_SUBJECT_EMAILS_JSON` environment secret is one JSON object,

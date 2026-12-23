@@ -68,11 +68,13 @@ const QA_RESUME = "resume-qa-sandbox";
 const LOGIN_SWITCHES = [PAUSE, RESUME, QA_PAUSE, QA_RESUME];
 const POLICY_OFF = "qa-sandbox-sales-policy-off";
 const POLICY_ON = "qa-sandbox-sales-policy-on";
+const ADMIT = "qa-sandbox-admit-builds";
 const SUBJECTS_ENABLE = "qa-sandbox-subjects-enable";
 const SUBJECTS_DISABLE = "qa-sandbox-subjects-disable";
 const TRANSACTIONAL = [
   POLICY_OFF,
   POLICY_ON,
+  ADMIT,
   "production-sales-policy-off",
   "production-sales-policy-on",
   SUBJECTS_ENABLE,
@@ -1977,7 +1979,10 @@ test("the sales bodies, cutoff and builds are pinned identically in JS and SQL, 
     assert.equal(template.environment, "sandbox");
     assert.equal(template.salesEnabled, mode === "on");
     assert.deepEqual(template.builds, [...QA_SANDBOX_SALES_BUILDS]);
-    // Preserve prior QA candidates alongside the notification candidate.
+    // Keep every earlier package and the Still Pro integration candidate in both templates.
+    assert.ok(template.builds.length <= 32);
+    const pairs = template.builds.map(({ surface, build }) => surface + "/" + build);
+    assert.equal(new Set(pairs).size, pairs.length);
     assert.deepEqual(
       QA_SANDBOX_SALES_BUILDS.map((b) => [b.surface, b.build]),
       [
@@ -1998,6 +2003,11 @@ test("the sales bodies, cutoff and builds are pinned identically in JS and SQL, 
         ["firefox_android", "2.1.1.1444"],
         ["apple_mobile_host", "2.1.0"],
         ["apple_macos_host", "2.1.0"],
+        ["chrome_desktop", "3.1.2.1524"],
+        ["firefox_desktop", "3.1.2.1524"],
+        ["firefox_android", "3.1.2.1524"],
+        ["apple_mobile_host", "3.1.0"],
+        ["apple_macos_host", "3.1.0"],
       ],
     );
     assert.doesNotMatch(sql, /qa-provisional/);
@@ -2900,4 +2910,77 @@ test("production stop-sales runs through the same fixed transaction and repeats 
   const again = await runTx(fx, db);
   assert.equal(again.status, "no-change", JSON.stringify(again));
   assert.equal(again.writeAttempted, false);
+});
+
+test("QA admission plans exactly the five reviewed additions at revision 20 without switch inputs", async (t) => {
+  const { root, head } = await repo(t);
+  const op = OPERATIONS[ADMIT];
+  const approved = await plan(root, head, ADMIT, { policyMode: "none", expectedRevision: "20" });
+  assertPlanPinned(approved);
+  assert.equal(approved.operationKind, ADMIT);
+  assert.equal(approved.policyRevision, 21);
+  assert.equal(approved.cutoff, undefined);
+  const before = renderSalesBody({ ...QA_SANDBOX_SALES_TEMPLATES.on, builds: QA_SANDBOX_SALES_BUILDS.slice(0, 17) }, 20);
+  assert.equal(approved.priorBodySha256, sha256(before));
+  const additions = ["chrome_desktop", "firefox_desktop", "firefox_android", "apple_mobile_host", "apple_macos_host"]
+    .map((surface) => ({ surface, build: surface.startsWith("apple_") ? "3.1.0" : "3.1.2.1524" }));
+  assert.deepEqual(JSON.parse(approved.body), {
+    ...JSON.parse(before), revision: 21, builds: [...JSON.parse(before).builds, ...additions],
+  });
+  const sql = await real(op.sql.path);
+  const check = await real(op.verification.path);
+  assert.equal(sha256(sql), op.sql.sha256);
+  assert.equal(sha256(check), op.verification.sha256);
+  assert.equal(lintVerificationSql(check), true);
+  for (const text of [sql, check]) {
+    assert.ok(text.includes(approved.priorBodySha256));
+    assert.ok(text.includes(approved.bodySha256));
+  }
+  assert.ok(sql.includes(JSON.stringify(additions)));
+  assert.doesNotMatch(stripComments(sql), /production|insert into private.paid_cutoff|update |delete /);
+  assert.match(sql, /lock table private.product_policy_operations, private.product_policy_revisions, private.paid_cutoff/);
+  assert.match(renderOperationPlan(approved), /Required active revision 20/);
+  for (const policyMode of ["off", "on", "enable", "disable"]) {
+    throwsCategory(() => resolveOperation(ADMIT, policyMode), "operation-input-invalid");
+  }
+  for (const expectedRevision of ["", "0", "19", "21", "020", "20.0"]) {
+    await assert.rejects(plan(root, head, ADMIT, { expectedRevision }), { category: "operation-input-invalid" });
+  }
+  for (const edit of [
+    { priorBodySha256: ZERO }, { policyRevision: 22 }, { policyMode: "on" }, { expectedRevision: 19 },
+    { cutoff: QA_SANDBOX_CUTOFF }, { workflowOperation: "qa-sandbox-sales-policy" },
+    ...["2.1.1.351", "3.1.2.1524", "3.1.0"].map(version => {
+      const body = approved.body.replace(version, "9.9.9");
+      return { body, bodySha256: sha256(body) };
+    }),
+  ]) throwsCategory(() => assertPlanPinned({ ...approved, ...edit }), "operation-sql-unpinned");
+});
+
+test("QA admission closes only an exact pending append and both legacy switches still refuse", async (t) => {
+  const fx = await txFixture(t, ADMIT, { expectedRevision: "20" });
+  for (const issue of ["qa_cutoffs_unverified", "qa_prior_policy_unverified", "qa_unexpected_revision",
+    "qa_append_target_unverified", "sandbox_sales_policy_missing", "sandbox_sales_policy_differs"]) {
+    const db = fakeTxDb({ issues: () => ["qa_append_pending", issue] });
+    const receipt = await runTx(fx, db);
+    assert.equal(receipt.status, "refused");
+    assert.equal(receipt.writeAttempted, false);
+  }
+  for (const mode of ["off", "on"]) {
+    const legacy = await txFixture(t, "qa-sandbox-sales-policy", { policyMode: mode, expectedRevision: "20" });
+    const db = fakeTxDb({ issues: () => ["production_cutoff_present"] });
+    assert.match(await real(legacy.p.verification.path), /production_cutoff_present/);
+    assert.equal((await runTx(legacy, db)).writeAttempted, false);
+  }
+  const db = fakeTxDb({
+    issues: state => state.applied ? [] : ["qa_append_pending"],
+    apply: env => {
+      assert.equal(env.STILL_OPERATION_EXPECTED_REVISION, "20");
+      assert.equal(env.STILL_OPERATION_POLICY_BODY, fx.p.body);
+      return { revision: 21, cutoff: "unchanged" };
+    },
+  });
+  assert.equal((await runTx(fx, db)).status, "verified");
+  const repeat = await runTx(fx, db);
+  assert.equal(repeat.status, "no-change");
+  assert.equal(repeat.writeAttempted, false);
 });
