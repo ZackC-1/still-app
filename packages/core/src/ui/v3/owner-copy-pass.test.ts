@@ -216,6 +216,38 @@ describe("approved Still Pro offer and plan copy", () => {
     }
     expect(screen.queryByText("Try Still Pro free")).toBeNull();
   });
+  it.each(["apple", "browser"] as const)("shows the approved setup offer and payment note on %s", host => {
+    render(TrialStatusCard, { props: { model: plans(), placement: "setup", host } });
+    expect(screen.getByRole("heading", { name: "Want even fewer distractions?" })).toBeVisible();
+    expect(screen.getByText("Still Pro blocks the rest of your attention traps. Try it free for 30 days.")).toBeVisible();
+    expect(screen.getByText(host === "apple" ? "30 days · No payment required" : "No payment required")).toBeVisible();
+    expect(screen.getByText(freeLine)).toBeVisible();
+  });
+  it("keeps the popup trial status on one line without the Settings explanation", () => {
+    const endsAt = new Date(2027, 0, 9, 12).getTime();
+    const offer = offerState({ term: "trial", endsAt }, null, undefined, endsAt - 18 * 86400000);
+    render(TrialStatusCard, { props: { model: plans({ offer }), placement: "popup" } });
+    expect(screen.getByRole("status")).toHaveTextContent(/^Trial: 18 days left, ends 9 Jan$/);
+    expect(screen.queryByText("Works on every device where you’re signed in.")).toBeNull();
+    expect(screen.getByText(freeLine)).toBeVisible();
+  });
+  it.each(["apple", "web"] as const)("routes both renewal controls when the primary plan is from %s", async store => {
+    const subscription = { store, term: "monthly", auto_renew: true, billing_retry: false, expires_at: Date.now() + 86400000 } as const;
+    const model = plans({
+      offer: { state: "owned_lifetime", subscription, renewalReminder: true },
+      twoRenewals: true, onManage: vi.fn(), onManageOther: vi.fn(),
+    });
+    showPlans(model);
+    expect(screen.getByText("You have two plans that renew. Stop the one you don’t need in its store’s settings.")).toBeVisible();
+    expect(screen.queryByText("Your Apple plan keeps renewing. Stop it in your Apple settings.")).toBeNull();
+    expect(screen.getByText(freeLine)).toBeVisible();
+    await fireEvent.click(screen.getByRole("button", { name: "Manage Apple subscription" }));
+    expect(store === "apple" ? model.onManage : model.onManageOther).toHaveBeenCalledOnce();
+    expect(store === "apple" ? model.onManageOther : model.onManage).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "Manage web subscription" }));
+    expect(model.onManage).toHaveBeenCalledOnce();
+    expect(model.onManageOther).toHaveBeenCalledOnce();
+  });
   it("never resells a recurring plan to a subscriber, and never resells lifetime", () => {
     const subscription = { store: "apple", term: "yearly", auto_renew: true, billing_retry: false, expires_at: Date.now() + 86400000 } as const;
     const view = showPlans(plans({ offer: { state: "subscribed", subscription, endsAt: subscription.expires_at } }), "apple");
