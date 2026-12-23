@@ -25,7 +25,7 @@ import { createIdentityStore, createSessionStores } from "../lib/session-stores.
 import { createSessionWithCheckoutAvailability } from "../lib/checkout-availability.js";
 import { createCheckoutWarmup } from "../lib/checkout-warmup.js";
 import { firefoxDataGranted, type FirefoxDataCollectionApi } from "../lib/data-permission.js";
-import { gateAccountAnalytics, guardFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
+import { gateAccountAnalytics, guardFirefoxDataFetch, guardPaidFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
 import {
   createSessionMessageRouter,
 } from "../lib/session-messages.js";
@@ -65,6 +65,7 @@ import {
   type TiktokTabBrowser,
 } from "../lib/tiktok-tab-authority.js";
 import { tiktokBlockedPageEnabled } from "./tiktok-blocked/gate.js";
+import { createBrowserTrialRouter } from "../lib/trial-background.js";
 
 // Chromium/Firefox background (Chrome MV3 service worker / Firefox MV3 event page). Three
 // independent jobs:
@@ -446,6 +447,7 @@ export default defineBackground(() => {
       key: import.meta.env.VITE_POSTHOG_KEY as string | undefined,
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
+    spine.registerTrialActions?.(analytics.client);
     spine.setPurchaseAnalytics(capture);
     spine.setCheckoutAnalytics({
       permissionOrigin: async () => (await analytics.client.observeCheckoutMeasurement())?.permission.origin ?? null,
@@ -661,6 +663,7 @@ function createSessionSpine(
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
   currentOffer: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
+  registerTrialActions?: (analytics: import("@still/core/analytics").AnalyticsClient) => void;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
   setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
@@ -683,7 +686,7 @@ function createSessionSpine(
   const firefoxPermissions = (): FirefoxDataCollectionApi | undefined =>
     chrome.permissions as unknown as FirefoxDataCollectionApi;
   const accountFetch = import.meta.env.FIREFOX
-    ? guardFirefoxDataFetch(paymentFetch, { supabaseUrl: config.url, granted: (kind) => firefoxDataGranted(firefoxPermissions, kind) })
+    ? (PAID_TIER_ENABLED ? guardPaidFirefoxDataFetch : guardFirefoxDataFetch)(paymentFetch, { supabaseUrl: config.url, granted: (kind) => firefoxDataGranted(firefoxPermissions, kind) })
     : paymentFetch;
   const client = createClient(config.url, config.anonKey, {
     ...(import.meta.env.FIREFOX || PAID_TIER_ENABLED ? { global: { fetch: accountFetch } } : {}),
@@ -822,6 +825,17 @@ function createSessionSpine(
       })
     : created;
   return { session, client,
+    ...(PAID_TIER_ENABLED && scoped ? {
+      registerTrialActions: (analytics: import("@still/core/analytics").AnalyticsClient) => {
+        chrome.runtime.onMessage.addListener(createBrowserTrialRouter({
+          client, analytics, surface: checkoutSurface, routeProfile, trust: accessTrust,
+          build: browser.runtime.getManifest().version, epoch: () => accessEpoch, install: scoped.installTrial,
+          purchaseAllowed: () => import.meta.env.FIREFOX ? firefoxDataGranted(firefoxPermissions, "purchase") : Promise.resolve(true),
+          open: url => browser.tabs.create({ url }),
+          close: id => browser.tabs.remove(id),
+        }, chrome.runtime.id, chrome.runtime.getURL("")));
+      },
+    } : {}),
     setPurchaseAnalytics: capture => { capturePurchaseAnalytics = capture; },
     setCheckoutAnalytics: measurement => { checkoutAnalytics = measurement; },
     preparePurchaseAnalytics: async () => {

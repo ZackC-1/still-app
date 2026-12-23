@@ -54,7 +54,7 @@ vi.mock("@still/core/sync", async (importOriginal) => {
 vi.mock("../analytics.js", () => ({
   storageKeyValue: () => ({}),
   createBackgroundAnalytics: () => ({
-    client: { enabled: false },
+    client: { enabled: false, captureObservation: async () => null },
     onInstalled: vi.fn(),
     onStart: vi.fn(),
     onActivity: vi.fn(),
@@ -99,6 +99,7 @@ async function start(
     install?: boolean;
     configured?: boolean;
     scopedReply?: unknown;
+    trialReply?: unknown;
     accessEnvironment?: string;
     salesPolicy?: () => unknown;
     build?: string;
@@ -204,6 +205,7 @@ async function start(
   let signedIn = options.signedIn ?? false;
   const session = {
     user: { id: USER, email: "synthetic@example.test" },
+    access_token: "synthetic-browser-session",
   } as Session;
   // A current cloud row is deliberately newer than the retained local timestamp.
   let cloudSettings = {
@@ -260,6 +262,7 @@ async function start(
         const policy = options.salesPolicy?.();
         return policy === undefined ? new Response(null, {status:503}) : respond(policy);
       }
+      if (url.pathname.endsWith("/qa-sandbox-start-trial")) return respond(options.trialReply ?? {});
       if (url.pathname.endsWith("/qa-sandbox-create-web-checkout")) return respond({
         operation_id: LINEAGE, status: "session_bound",
         checkout_url: "https://checkout.stripe.com/c/pay/cs_test_synthetic",
@@ -425,6 +428,25 @@ const signed = () => ({
   },
 });
 describe("configured modern paid background scoped access", () => {
+  it("installs an authenticated QA trial through the real background listener and access writer", async () => {
+    const offer = { trial: "running", subscription: null, apple_backup_trial_enabled: false };
+    const trialReply = { started: false, access: { ...signed().access, schema: 2, offer,
+      proofs: [vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope] } };
+    const h = await start({ signedIn: true, flag: "true", build: "3.2.0", trialReply });
+    h.requests.length = 0;
+    expect(await h.message({ kind: "still:pro-offer", action: "prepareTrial" })).toBe(true);
+    expect(await h.message({ kind: "still:pro-offer", action: "startTrial", accountId: USER })).toEqual({ status: "active" });
+    expect(h.requests).toEqual([{ path: "/functions/v1/qa-sandbox-start-trial",
+      body: { access_schema: 2, surface: "chrome_desktop", build: "3.2.0" } }]);
+    expect(await h.message({ kind: "observeBenefits" })).toMatchObject({
+      ok: true, snapshot: { states: { "youtube.comments": "purchased" }, offer },
+    });
+  });
+  it("does not register the paid trial listener for the legacy client", async () => {
+    const h = await start({ signedIn: true, flag: "", accessEnvironment: "production" });
+    expect(await h.message({ kind: "still:pro-offer", action: "prepareTrial" })).toBeUndefined();
+  });
+
   it.each(["off", "unavailable", "wrong-environment"])("configured sandbox %s sales cannot create checkout", async state => {
     const policy = JSON.parse(salesBody({build:"3.1.0", salesEnabled: state !== "off"}));
     if (state !== "wrong-environment") policy.environment = "sandbox";

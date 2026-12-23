@@ -93,6 +93,20 @@ export interface FirefoxDataGuardOptions {
   readonly granted: (kind: DataPermissionKind) => Promise<boolean>;
 }
 
+/** The portal request reveals a billing relationship. Keep this guard entirely out of the
+ * paid-off worker. The free trial sends only the signed-in session and build admission facts. */
+export function guardPaidFirefoxDataFetch(base: typeof fetch, options: FirefoxDataGuardOptions): typeof fetch {
+  const portals = (["production", "shared-hosted-sandbox"] as const).map(profile =>
+    options.supabaseUrl.replace(/\/+$/, "") + "/functions/v1/" + backendRoutes(profile).manageWebSubscription);
+  return guardFirefoxDataFetch(async (input, init) => {
+    const endpoint = urlOf(input).split(/[?#]/, 1)[0]!.replace(/\/+$/, "");
+    if (portals.includes(endpoint) && !(await options.granted("purchase").catch(() => false))) {
+      throw new TypeError("Firefox purchase permission unavailable");
+    }
+    return base(input, init);
+  }, options);
+}
+
 export function guardFirefoxDataFetch(base: typeof fetch, options: FirefoxDataGuardOptions): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const kind = dataKindForRequest(urlOf(input), options.supabaseUrl);
