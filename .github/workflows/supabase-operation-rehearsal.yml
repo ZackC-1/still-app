@@ -15,6 +15,7 @@ name: Supabase operation rehearsal
 # way (routes, sync-settings, secrets apply and rotate, review-signin, with their refusals); the
 # function rows also build the real purchase, sync-settings and review-signin bundles through the
 # compiler boundary, and the secrets rows use synthetic staged values only.
+# The retry row checks the real migration gate and simulates scheduling. No cron job is created.
 # No environment, secret or production access; it never deploys anything.
 on:
   pull_request:
@@ -94,6 +95,9 @@ jobs:
           - operation: purchase-secrets
             policy_mode: none
             mode: apply
+          - operation: purchase-retry-schedule
+            policy_mode: none
+            mode: apply
           - operation: review-signin-function
             policy_mode: none
             mode: apply
@@ -105,7 +109,7 @@ jobs:
         with:
           node-version: "22"
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
-        if: startsWith(matrix.operation, 'analytics-') || startsWith(matrix.operation, 'purchase-functions') || matrix.operation == 'review-signin-function'
+        if: startsWith(matrix.operation, 'analytics-') || startsWith(matrix.operation, 'purchase-functions') || matrix.operation == 'review-signin-function' || matrix.operation == 'purchase-retry-schedule'
         with:
           deno-version: "2.8.3"
       - name: Install pinned Supabase CLI (checksum verified)

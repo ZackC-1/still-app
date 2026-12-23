@@ -29,6 +29,7 @@ import {
   PURCHASE_KIND,
   PURCHASE_OPERATIONS,
   PURCHASE_TOOLING,
+  RETRY_TOOLING,
   PRESENCE_ONLY_SECRETS,
   readStaged,
   rehearsalApi,
@@ -80,6 +81,7 @@ async function put(root, path, bytes) {
   await writeFile(join(root, path), bytes);
 }
 
+const RETRY_OP = "purchase-retry-schedule";
 const MIGRATIONS = ["0023_qa_settings_notifications", "0024_legacy_settings_guard_non_retryable", "0031_access_right_terms"];
 
 /** A throwaway repository with the real tooling and placeholder migrations. */
@@ -90,7 +92,7 @@ async function repo(t, { migrations = MIGRATIONS } = {}) {
   git(root, "config", "user.email", "test@example.invalid");
   git(root, "config", "user.name", "Test");
   git(root, "config", "commit.gpgsign", "false");
-  for (const path of PURCHASE_TOOLING) await put(root, path, await real(path));
+  for (const path of [...PURCHASE_TOOLING, ...RETRY_TOOLING]) await put(root, path, await real(path));
   await put(root, "supabase/config.toml", 'project_id = "still-app"\n');
   for (const name of migrations) await put(root, `supabase/migrations/${name}.sql`, "select 1;\n");
   await put(root, "packages/core/src/index.ts", "export {};\n");
@@ -152,11 +154,34 @@ function refusesSync(fn, category, codes) {
 
 /** The hosted history the read-only gate sees. */
 function database({ history = ["0023", "0024", "0031"], unadopted = 0, swept = true } = {}) {
-  const state = { history, files: [], unadopted, swept };
+  const state = { history, files: [], unadopted, swept, gate: "[]", transport: "ready", writes: 0, readback: "t" };
   const exec = async (cmd, args, opts) => {
     if (cmd !== "psql") return defaultExec(cmd, args, opts);
+    if (args[0] === "--version") return { code: 0, stdout: "psql (PostgreSQL) " + (state.psql ?? 17), stderr: "" };
     const file = args.includes("-f") ? basename(args[args.indexOf("-f") + 1]) : null;
     state.files.push(file);
+    const reply = (stdout) => ({ code: 0, stdout: stdout + "\n", stderr: "" });
+    if (file === "0031_access_right_terms.sql") {
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      return reply(state.gate);
+    }
+    if (file?.startsWith("purchase-retry-schedule.")) {
+      assert.ok(!args.join(" ").includes(REF));
+      assert.equal(opts.env.STILL_OPERATION_RETRY_PROJECT_REF, REF);
+      assert.equal(opts.env.GH_TOKEN, undefined);
+      assert.equal(opts.env[FUNCTIONS_TOKEN_ENV], undefined);
+      if (file === "purchase-retry-schedule.activate.sql") {
+        assert.ok(args.includes("--single-transaction"));
+        assert.ok(args.includes("VERBOSITY=sqlstate"));
+        state.writes++;
+        if (state.fail) return { code: 1, stdout: "", stderr: "admin-password" };
+        state.transport = "active";
+        return reply("t");
+      }
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      if (file === "purchase-retry-schedule.check.sql") return reply(state.transport);
+      if (file === "purchase-retry-schedule.verify.sql") return reply(state.readback);
+    }
     if (file === "migration-history.sql") {
       return { code: 0, stdout: `${JSON.stringify(state.history.map((version) => ({ version, name: "m" })))}\n`, stderr: "" };
     }
@@ -196,6 +221,7 @@ async function harness(t, options = {}) {
   const made = {};
   for (const operation of Object.keys(PURCHASE_OPERATIONS)) {
     made[operation] = await plan(t, root, head, { operation });
+    if (operation === RETRY_OP) made.baseline = await plan(t, root, head, { operation, mode: "baseline-only" });
     if (operation === SECRETS_OP) {
       made.rotate = await plan(t, root, head, { operation, mode: "rotate" });
     }
@@ -227,7 +253,7 @@ async function harness(t, options = {}) {
 // ── Closed lists ─────────────────────────────────────────────────────────────────────────────
 
 test("the operations, secret names and groups are closed lists with no QA or platform name", () => {
-  assert.deepEqual(Object.keys(PURCHASE_OPERATIONS), [FUNCTIONS_OP, SYNC_OP, SECRETS_OP, REVIEW_OP]);
+  assert.deepEqual(Object.keys(PURCHASE_OPERATIONS), [FUNCTIONS_OP, SYNC_OP, SECRETS_OP, REVIEW_OP, RETRY_OP]);
   assert.equal(REVIEW_OP, "review-signin-function");
   assert.equal(PURCHASE_OPERATIONS[FUNCTIONS_OP].set, PURCHASE_BUNDLE_SET);
   assert.equal(PURCHASE_OPERATIONS[SYNC_OP].set, SYNC_SETTINGS_BUNDLE_SET);
@@ -1069,4 +1095,98 @@ test("optional offer inputs default off, preserve omitted live settings and prot
   assert.throws(() => decideSecrets("rotate", live, switchTo({ STRIPE_PRICE_ID: offer.PROD_STRIPE_YEARLY_PRICE_ID,
     ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(offer.PROD_STRIPE_YEARLY_PRICE_ID, "rc-new")]) })),
     /purchase-price-switch-unsafe/);
+});
+
+test("retry schedule preflight and activation check the protected route, 0031 and transport without deploying", async (t) => {
+  const h = await harness(t);
+  const { plan: p, sourceDir } = h.made[RETRY_OP];
+  assert.match(renderPurchasePlan(p), /every 15 minutes/);
+  for (const file of ["check", "activate", "verify"]) assert.ok(p.files.some(item => item.path.endsWith("purchase-retry-schedule." + file + ".sql")));
+  for (const name of ROUTE_SECRETS[FUNCTIONS_OP]) h.api.secrets.set(name, "synthetic-" + name);
+  assert.ok((await h.run(RETRY_OP)).issues.includes("retry-route-differs"));
+  assert.equal(h.api.calls.deploys, 0);
+  assert.equal((await h.run(FUNCTIONS_OP)).status, "verified");
+  const deployments = h.api.calls.deploys;
+  const state = h.db.state;
+  const refused = async (key, code, patch = {}) => {
+    const result = await h.run(key, patch);
+    assert.equal(result.status, "stopped-before-write");
+    assert.equal(result.writeAttempted, false);
+    assert.ok(result.issues.includes(code), result.issues.join(" "));
+  };
+  h.api.functions.get("retry-web-cancellations").verify_jwt = true;
+  await refused(RETRY_OP, "retry-route-differs");
+  h.api.functions.get("retry-web-cancellations").verify_jwt = false;
+  state.history = ["0023", "0024"];
+  await refused(RETRY_OP, "history_missing:0031");
+  state.history.push("0031");
+  state.psql = 15;
+  await refused(RETRY_OP, "retry-psql-too-old");
+  state.psql = 17;
+  state.gate = '["unexpected_routine_grant"]';
+  await refused(RETRY_OP, "retry-migration-unverified");
+  state.gate = "[]";
+  for (const status of ["pg-cron-missing", "pg-net-missing", "transport-unsafe", "target-mismatch", "schedule-mismatch"]) {
+    state.transport = status;
+    for (const key of [RETRY_OP, "baseline"]) await refused(key, "retry-" + status);
+  }
+  state.transport = "admin-password";
+  await refused(RETRY_OP, "retry-check-invalid");
+  state.transport = "ready";
+  await refused(RETRY_OP, "purchase-target-invalid", { DEPLOY_MODE: "baseline-only" });
+  await refused(RETRY_OP, "plan-differs", { EXPECTED_PLAN_DIGEST: "a".repeat(64) });
+  const bypass = await h.run(RETRY_OP, {}, {
+    fetchImpl: async (url, init) => {
+      const response = await h.api.fetchImpl(url, init);
+      if (!url.endsWith("/environments/supabase-production")) return response;
+      return Response.json({ ...await response.json(), can_admins_bypass: true });
+    },
+  });
+  assert.equal(bypass.writeAttempted, false);
+  assert.deepEqual(bypass.issues, ["purchase-environment-protection-missing"]);
+  const baseline = await h.run("baseline");
+  assert.equal(baseline.status, "verified");
+  assert.equal(baseline.writeAttempted, false);
+  assert.equal(state.writes, 0);
+  const snapshots = [];
+  const applied = await h.run(RETRY_OP, {}, { onProgress: async r => snapshots.push(r) });
+  assert.equal(applied.status, "verified", applied.issues.join(" "));
+  assert.equal(applied.writeAttempted, true);
+  assert.equal(state.writes, 1);
+  assert.ok(snapshots.some(r => r.writeAttempted && r.steps.some(s => s.outcome === "outcome-unknown")));
+  assert.equal((await h.run(RETRY_OP)).status, "no-change");
+  assert.equal(state.writes, 1);
+  assert.equal(h.api.calls.deploys, deployments);
+  assert.equal(h.api.calls.secretPosts, 0);
+  state.transport = "ready";
+  state.readback = "f";
+  const drift = await h.run(RETRY_OP);
+  assert.equal(drift.status, "outcome-unknown");
+  assert.ok(drift.issues.includes("retry-readback-failed"));
+  state.transport = "ready";
+  state.fail = true;
+  assert.equal((await h.run(RETRY_OP)).status, "outcome-unknown");
+  await put(sourceDir, "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql", "select true;");
+  assert.equal((await h.run(RETRY_OP)).status, "stopped-before-write");
+  assert.equal(state.writes, 3);
+  const printed = [JSON.stringify(h.receipts), renderPurchasePlan(p), renderPurchaseFinal(drift)].join(" ");
+  for (const value of [REF, "admin-password", "functions-token", "synthetic-STRIPE_SECRET_API_KEY"]) assert.ok(!printed.includes(value));
+});
+
+test("retry schedule plan rehearses readback without scheduling or making a real request", async (t) => {
+  const { root, head } = await repo(t);
+  const { plan: p, sourceDir } = await plan(t, root, head, { operation: RETRY_OP, mode: "baseline-only" });
+  const db = database();
+  const conn = parseDbUrl("postgresql://postgres:postgres@127.0.0.1:54322/postgres");
+  const result = await runPurchaseReplay({ exec: db.exec, plan: p, dir: sourceDir, conn, cwd: root });
+  assert.equal(result.status, "verified", JSON.stringify(result.proofs.filter(proof => !proof.ok)));
+  assert.ok(result.proofs.some(proof => proof.name.startsWith(RETRY_OP)));
+  assert.equal(db.state.writes, 0);
+  await refuses(plan(t, root, head, { operation: RETRY_OP, mode: "rotate" }), "purchase-input-invalid");
+  await refuses(plan(t, root, head, { operation: RETRY_OP, baselineSha256: "a".repeat(64) }), "purchase-input-invalid");
+  const sql = "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql";
+  await put(root, sql, "select true;");
+  git(root, "add", sql);
+  git(root, "commit", "-q", "-m", "drift");
+  await refuses(plan(t, root, git(root, "rev-parse", "HEAD"), { operation: RETRY_OP }), "retry-sql-unpinned");
 });

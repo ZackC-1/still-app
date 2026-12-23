@@ -1,4 +1,4 @@
-// Four operations that put Still's production purchase routes, their function secrets, and the App
+// The protected operations for production purchase routes, secrets, cancellation retries and App
 // Review sign-in route on the hosted project through the protected `Supabase production deploy`
 // workflow. Nothing here is done with the Supabase CLI or by hand, and every write runs only from
 // main, inside the protected environment, after a plan-only run (no owner approval since 21 Dec 2026).
@@ -25,6 +25,9 @@
 //      every secret to the runner (over TLS); this operation drops those digests in memory without
 //      recording or comparing them, never sees or writes a value, and its preservation check
 //      compares secret names only.
+//   5. purchase-retry-schedule            (mode baseline-only or apply)
+//      Checks migration 0031, the deployed retry worker and the transport first. Apply binds
+//      the verified project to a fixed scheduler command and reads both back. No route upload.
 //
 // Hard gates, all checked read-only before the first write (any failure stops the run and names
 // fixed codes only):
@@ -57,6 +60,7 @@ import {
   migrationsAt,
   parseDbUrl,
   parseHistory,
+  pgEnv,
   readProtection,
   Refusal,
   requireProductionContext,
@@ -87,6 +91,7 @@ export const FUNCTIONS_OP = "purchase-functions";
 export const SYNC_OP = "purchase-functions-sync-settings";
 export const SECRETS_OP = "purchase-secrets";
 export const REVIEW_OP = "review-signin-function";
+export const RETRY_OP = "purchase-retry-schedule";
 
 /**
  * The closed operations; apply purchase secrets before deploying purchase functions.
@@ -111,6 +116,12 @@ export const PURCHASE_OPERATIONS = Object.freeze({
     set: REVIEW_SIGNIN_BUNDLE_SET,
     secretNamesOnly: true,
   }),
+  [RETRY_OP]: Object.freeze({
+    modes: Object.freeze(["plan-only", "baseline-only", "apply"]),
+    // Compile the identical upload as purchase-functions. This operation can only read it back.
+    set: PURCHASE_BUNDLE_SET,
+    secretNamesOnly: true,
+  }),
 });
 export const isPurchaseOperation = (name) =>
   Object.hasOwn(PURCHASE_OPERATIONS, String(name ?? ""));
@@ -129,6 +140,7 @@ function hasRouteMigrations(operation, versions) {
  */
 export const ROUTE_SECRETS = Object.freeze({
   [FUNCTIONS_OP]: PURCHASE_ROUTE_SECRETS,
+  [RETRY_OP]: PURCHASE_ROUTE_SECRETS,
   [SYNC_OP]: Object.freeze(["SETTINGS_WRITER_DB_URL"]),
   [REVIEW_OP]: Object.freeze(["ENTITLEMENT_WRITER_DB_URL", "REVIEW_SIGNIN_CODE", "REVIEW_SIGNIN_EMAIL"]),
 });
@@ -219,6 +231,17 @@ for (const name of WRITABLE_SECRETS) {
 /** The Secrets-only token (read and write project secrets; no database or function access). */
 export const SECRETS_TOKEN_ENV = "SUPABASE_QA_SECRETS_ACCESS_TOKEN";
 export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
+const RETRY_ROUTE = "retry-web-cancellations";
+const RETRY_GATE = "scripts/backend/deploy/verify/0031_access_right_terms.sql";
+const RETRY_SQL = Object.freeze({
+  check: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.check.sql",
+    sha256: "d188609aec37c0397b7db8fe58d0dd3cf601edaccbc624020d41cb1363a26647" }),
+  activate: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql",
+    sha256: "02d49baa0b668c5c146ecdc74ef29fb289e378752d6d2d6350af866bdf913838" }),
+  verify: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.verify.sql",
+    sha256: "c125903ea4d88b7b9f77245392980c7f088acab46abc6640fedbfd46f9a13b23" }),
+});
+export const RETRY_TOOLING = Object.freeze([RETRY_GATE, ...Object.values(RETRY_SQL).map((pin) => pin.path)]);
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
 /** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
 const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
@@ -347,6 +370,7 @@ export async function createPurchasePlan({
   const paths = [
     ...new Set([
       ...PURCHASE_TOOLING,
+      ...(operation === RETRY_OP ? RETRY_TOOLING : []),
       ...(bundles ? bundles.sources.map((item) => item.path) : []),
     ]),
   ].sort();
@@ -359,6 +383,8 @@ export async function createPurchasePlan({
     }
     files.push({ path, sha256: sha256(source) });
   }
+  if (operation === RETRY_OP && Object.values(RETRY_SQL).some((pin) =>
+    files.find((file) => file.path === pin.path)?.sha256 !== pin.sha256)) refuse("retry-sql-unpinned");
   const manifest = {
     protocol: 1,
     kind: PURCHASE_KIND,
@@ -724,6 +750,9 @@ function recoveryFor(receipt) {
   if (!receipt.writeAttempted) {
     return "Nothing was written. Correct the named problem, then create a new plan and approve it again.";
   }
+  if (receipt.operation === RETRY_OP) {
+    return "Stop and run the protected baseline-only check. Verify the schedule and project binding before any further change.";
+  }
   if (receipt.operation === SECRETS_OP) {
     return "Stop; do not re-run apply. Names marked outcome-unknown may or may not have changed. Check them privately (names and dashboard only), then recover with a separately approved purchase-secrets rotate; a leaked value is rotated at its provider first.";
   }
@@ -741,7 +770,9 @@ function assertPlanShape(plan) {
   if (
     plan?.kind !== PURCHASE_KIND || !spec ||
     plan.environment !== ENVIRONMENT_NAME ||
-    !["apply", "rotate"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    !["apply", "rotate", "baseline-only"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    (plan.operation === RETRY_OP && (!plan.files?.some((file) => file.path === RETRY_GATE) ||
+      Object.values(RETRY_SQL).some((pin) => !plan.files.some((file) => file.path === pin.path && file.sha256 === pin.sha256)))) ||
     plan.policyMode !== "none" || !validRef(plan.projectRef) ||
     (spec.set !== null) !== (plan.bundles !== null) ||
     (spec.set
@@ -894,6 +925,13 @@ async function deployFunctions({
   codes.push(...purchaseRouteIssues(history, plan.migrations, await listSecrets(), plan.requiredSecrets));
   if (codes.length) refuse("purchase-gate-failed", codes);
 
+  if (plan.operation === RETRY_OP) {
+    const upload = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    const matchingRoute = async () => deployedMatches(api, upload, await bundleBytes(upload),
+      (await listFunctions()).find((item) => item.slug === RETRY_ROUTE));
+    return scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute });
+  }
+
   for (const upload of plan.bundles.functions) step(upload.name, "pending");
   await progress();
   for (const upload of plan.bundles.functions) {
@@ -909,6 +947,44 @@ async function deployFunctions({
       listSecrets, current });
   }
   if (receipt.steps.every((item) => item.outcome === "unchanged")) receipt.status = "no-change";
+}
+
+/** Readiness and activation never upload a function, install an extension or change an ACL. */
+async function scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute }) {
+  const vars = { STILL_OPERATION_RETRY_PROJECT_REF: plan.projectRef };
+  const read = (path, inputs = vars) => runReadOnlySql({
+    exec, conn, target: "production", cwd, file: join(sourceDir, path), vars: inputs,
+  });
+  const version = await exec("psql", ["--version"], { cwd });
+  if (version.code !== 0 || !(Number(/^psql \(PostgreSQL\) (\d+)/.exec(String(version.stdout))?.[1]) >= 16)) {
+    refuse("retry-psql-too-old");
+  }
+  if (await read(RETRY_GATE, {}) !== "[]") refuse("retry-migration-unverified");
+  if (!await matchingRoute()) refuse("retry-route-differs");
+  step(RETRY_ROUTE, "verified");
+  const state = await read(RETRY_SQL.check.path);
+  if (["pg-cron-missing", "pg-net-missing", "transport-unsafe", "target-mismatch", "schedule-mismatch"].includes(state)) {
+    refuse("retry-" + state);
+  }
+  if (!["ready", "active"].includes(state)) refuse("retry-check-invalid");
+  step("retry-prerequisites", state);
+  if (plan.mode === "baseline-only") return;
+  if (state === "active") {
+    receipt.status = "no-change";
+    return;
+  }
+  step("retry-schedule", OUTCOME_UNKNOWN);
+  receipt.writeAttempted = true;
+  receipt.status = "activating";
+  await progress();
+  const written = await exec("psql", [
+    "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate",
+    "--single-transaction", "-c", "set local statement_timeout = '60s'", "-c", "set local lock_timeout = '10s'",
+    "-f", join(sourceDir, RETRY_SQL.activate.path),
+  ], { cwd, env: { ...pgEnv(conn, "production"), ...vars } });
+  if (written.code !== 0 || String(written.stdout).trim() !== "t") refuse("retry-activation-failed");
+  if (await read(RETRY_SQL.verify.path) !== "t" || !await matchingRoute()) refuse("retry-readback-failed");
+  step("retry-schedule", "verified");
 }
 
 /**
@@ -1022,6 +1098,8 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
 // ── Public records (names, outcomes, counts and fixed codes only) ─────────────────────────────
 
 const DESCRIPTIONS = {
+  [RETRY_OP]:
+    "Check migration 0031, the exact retry handler and protected transport. Apply schedules only pending cancellation retries every 15 minutes. Baseline-only reads the prerequisites without changing them.",
   [FUNCTIONS_OP]:
     "Deploy exactly these routes, in this order, as sealed single-file bundles from this commit, each read back byte for byte. A route already at this source is left alone.",
   [SYNC_OP]:
@@ -1046,7 +1124,10 @@ export function renderPurchasePlan(plan) {
     `- Digest: \`${plan.digest}\`; commit \`${plan.revision}\` on main (workflow from \`${plan.workflowRevision}\`)${plan.onFirstParent ? "" : " ⚠️ reached main through a merged branch; allowed only because every bound file is identical"}; project ref bound.`,
     `- What it does: ${what}`,
   ];
-  if (plan.bundles) {
+  if (plan.operation === RETRY_OP) {
+    const worker = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    lines.push(`- Verify \`${worker.name}\` against \`${worker.sha256}\` with gateway JWT disabled. No function, secret, extension or grant changes.`);
+  } else if (plan.bundles) {
     lines.push(
       `- Routes, in order: ${plan.bundles.functions.map((f) => `\`${f.name}\` (verify_jwt ${f.verifyJwt}) \`${f.sha256.slice(0, 12)}…\``).join(", ")} (${plan.bundles.sources.length} bound source files).`,
       `- Refuses before any write unless the hosted migration history holds all ${plan.migrations.length} migrations at this commit (last \`${plan.migrations.at(-1)}\`${plan.operation === SYNC_OP ? `; sync-settings needs \`${SYNC_GUARD_MIGRATION}\`` : ""}) and these secrets exist: ${plan.requiredSecrets.map((name) => `\`${name}\``).join(", ")}.`,
@@ -1244,7 +1325,7 @@ export function syntheticStaged() {
 }
 
 /**
- * Plan-job rehearsal of all three operations through the exact module code path, against the
+ * Plan-job rehearsal of the purchase operations through the exact module code path, against the
  * runner's throwaway database (every migration at the commit applied) with the Management API and
  * GitHub stubbed in memory. Synthetic bundles stand in for the real ones (the plan job has already
  * compiled the real ones through the bundle compiler, which has its own tests).
@@ -1287,7 +1368,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     siblingPlan(plan, {
       operation,
       mode,
-      bundles: bundles[operation] ?? null,
+      bundles: bundles[operation === RETRY_OP ? FUNCTIONS_OP : operation] ?? null,
       migrations: operation === SECRETS_OP ? [] : history,
       requiredSecrets: operation === SECRETS_OP ? [] : [...ROUTE_SECRETS[operation]],
       secrets: operation === SECRETS_OP ? secretsManifest() : null,
@@ -1315,10 +1396,10 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     ...extra,
   });
   const receipts = [];
-  const operate = async (p, extra, fetchImpl = api.fetchImpl) => {
+  const operate = async (p, extra, fetchImpl = api.fetchImpl, execution = run) => {
     const receipt = await runPurchaseOperation({
       plan: p, env: envFor(p, extra), platform: "linux", cwd, sourceDir: dir, artifactDir,
-      exec: run, fetchImpl, verifyBundles: async () => true,
+      exec: execution, fetchImpl, verifyBundles: async () => true,
     });
     receipts.push(receipt);
     return receipt;
@@ -1420,6 +1501,33 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
       (await operate(functionsPlan)).status === "no-change",
     issues(deployed),
   );
+
+  if (plan.operation === RETRY_OP) {
+    // Never register a real cron job in a plan job, even on a throwaway database. Rehearse the
+    // exact operation with the real 0031 gate and model only the three scheduler SQL responses.
+    let active = false;
+    let writes = 0;
+    const isolated = (cmd, args, opts) => {
+      const file = cmd === "psql" && args.includes("-f") ? args[args.indexOf("-f") + 1] : null;
+      const reply = (stdout) => ({ code: 0, stdout, stderr: "" });
+      if (file === join(dir, RETRY_SQL.check.path)) return reply(active ? "active" : "ready");
+      if (file === join(dir, RETRY_SQL.verify.path)) return reply(active ? "t" : "f");
+      if (file === join(dir, RETRY_SQL.activate.path)) {
+        writes++;
+        active = true;
+        return reply("t");
+      }
+      return run(cmd, args, opts);
+    };
+    const check = await operate(planFor(RETRY_OP, "baseline-only"), {}, api.fetchImpl, isolated);
+    const job = planFor(RETRY_OP, "apply");
+    const activation = await operate(job, {}, api.fetchImpl, isolated);
+    const repeat = await operate(job, {}, api.fetchImpl, isolated);
+    prove("purchase-retry-schedule: read-only preflight, one simulated activation, verified repeat",
+      check.status === "verified" && !check.writeAttempted && activation.status === "verified" &&
+      activation.writeAttempted && repeat.status === "no-change" && !repeat.writeAttempted && writes === 1 &&
+      api.calls.deploys === order.length, [check, activation, repeat].map(issues).join(" / "));
+  }
 
   const syncPlan = planFor(SYNC_OP, "apply");
   const synced = await operate(syncPlan);

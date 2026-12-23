@@ -485,7 +485,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
   assert.doesNotMatch(plan.if, /operation/);
   assert.equal(
     apply.if,
-    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && inputs.operation == 'qa-sandbox-functions') || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
   );
   for (const [jobName, job] of Object.entries({ plan, apply })) {
     const conditionals = job.steps.filter((step) =>
@@ -494,7 +494,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
     const expected = new Map([
       [
         "denoland/setup-deno",
-        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'" +
+        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function' || inputs.operation == 'purchase-retry-schedule'" +
           (jobName === "apply" ? " || (inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable')" : ""),
       ],
       [
@@ -662,17 +662,19 @@ test("the pull-request operation rehearsal has no environment or secret and cove
       [PURCHASE_FUNCTIONS_OP, "none", "apply"],
       [PURCHASE_SYNC_OP, "none", "apply"],
       [PURCHASE_SECRETS_OP, "none", "apply"],
+      ["purchase-retry-schedule", "none", "apply"],
       [PURCHASE_REVIEW_OP, "none", "apply"],
     ],
   );
   const deno = job.steps.find((s) => s.uses?.startsWith("denoland/setup-deno@"));
   assert.equal(
     deno.if,
-    "startsWith(matrix.operation, 'analytics-') || startsWith(matrix.operation, 'purchase-functions') || matrix.operation == 'review-signin-function'",
+    "startsWith(matrix.operation, 'analytics-') || startsWith(matrix.operation, 'purchase-functions') || matrix.operation == 'review-signin-function' || matrix.operation == 'purchase-retry-schedule'",
   );
   assert.ok([PURCHASE_FUNCTIONS_OP, PURCHASE_SYNC_OP].every((name) => name.startsWith("purchase-functions")));
   assert.ok(!PURCHASE_SECRETS_OP.startsWith("purchase-functions"));
   assert.equal(PURCHASE_REVIEW_OP, "review-signin-function");
+  assert.deepEqual(PURCHASE_OPERATIONS["purchase-retry-schedule"].modes, ["plan-only", "baseline-only", "apply"]);
   assert.equal(deno.with["deno-version"], "2.8.3");
   assert.deepEqual(
     rows

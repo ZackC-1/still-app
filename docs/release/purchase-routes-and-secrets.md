@@ -18,6 +18,7 @@ The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route l
 | `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `retry-web-cancellations` (false), `delete-user` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `start-trial` (true), `manage-web-subscription` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Completion and the webhooks deploy before `create-web-checkout` so a partial run leaves the new checkout writer off until its readers are ready. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
 | `purchase-functions-sync-settings` | Deploys `sync-settings` (verify_jwt true) alone. It serves the released 2.x apps' free sync, so it is a separate run with its own approval. | `plan-only`, `apply` |
 | `purchase-secrets` | Copies each GitHub environment secret `PROD_<NAME>` to the function secret `<NAME>`, and sets `ACCESS_PROOF_ENVIRONMENT` to `production` itself. `apply` installs absent names and refuses if a name already holds a different value. `rotate` replaces only names that already hold a value. | `plan-only`, `apply`, `rotate` |
+| `purchase-retry-schedule` | Verifies the deployed retry worker and migration 0031, then activates the fixed schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
 | `review-signin-function` | Deploys `review-signin` (verify_jwt false) alone, the same way as `sync-settings`: a sealed single-file bundle built from the planned commit and read back byte for byte, left alone if already at that source. It serves the App Review sign-in, so it is a separate run with its own approval. It never sets, rotates or changes a secret. | `plan-only`, `apply` |
 
 `policy_mode` is always `none`; `migrations`, `functions`, `policy_expected_revision`,
@@ -51,6 +52,32 @@ before enabling sales. Runtime handlers refuse incomplete or invalid configurati
 functions, a `PROD_*` name is unknown, a value has stray whitespace, a key group is incomplete, the
 access-proof private key does not match its public key, or a product list is not a non-empty JSON
 array. No value, and no digest of a value, appears in a plan, a log or a closing record.
+
+## Activate cancellation retries
+
+Use the protected **Supabase production deploy** workflow on `main` with the same reviewed
+commit as `purchase-functions`. Select `purchase-retry-schedule`, leave `policy_mode` at
+`none` and leave all optional inputs empty, including the QA baseline digest.
+
+1. Run `plan-only` to inspect the worker digest and the proposed 15-minute schedule.
+2. Run `baseline-only`. This checks migration history and the 0031 catalog gate, required secret
+   names, the deployed worker bytes and JWT setting, and the database transport. No write occurs.
+   A `ready` result permits activation. An `active` result means the exact binding already exists.
+3. Run `apply` only for the approved activation. It repeats the checks and binds the verified
+   deployment project to `still-retry-web-cancellations`. The closing record must show the
+   schedule verified or unchanged. A failed readback after activation is an unknown outcome.
+   Stop and run `baseline-only` again before any further change.
+
+The runner requires psql 16 or newer, named pg_cron jobs and pg_net. It never installs an
+extension or changes grants. A transport refusal needs a review of the extension and queue
+permissions, including inherited grants. [Supabase documents](https://supabase.com/docs/guides/database/extensions/pg_net)
+that the outgoing queue temporarily holds the request headers. A project or schedule mismatch
+stops the run. The runner never replaces an existing project binding or a different job.
+
+Only pending work triggers the fixed Edge Function. The database stores one short-lived token
+digest and spends it once. The worker takes no customer or environment input and processes the
+production and sandbox queues through their respective server runtimes. Successful schedule
+verification confirms the binding. Provider-side cancellation still requires confirmation.
 
 ## Secret names the owner creates
 

@@ -61,7 +61,7 @@ const ANALYTICS_KIND = "supabase-analytics-subjects";
 const isAnalyticsName = (operation) => /^analytics-/.test(operation);
 const analyticsOperations = () => import("./analytics-subjects.mjs");
 /**
- * Plan kind of the three purchase operations and review-signin-function (purchase-operations.mjs,
+ * Plan kind of the purchase operations and review-signin-function (purchase-operations.mjs,
  * loaded on demand).
  */
 const PURCHASE_KIND = "supabase-purchase-operations";
@@ -1917,8 +1917,8 @@ export async function main(
     // DEPLOY_OPERATION selects numbered migrations (empty or "migrations", the default) or one
     // owner-approved operation; an operation refuses to run together with any migration.
     const operation = String(env.DEPLOY_OPERATION ?? "").trim();
-    if (env.DEPLOY_MODE === "baseline-only" && operation !== "qa-sandbox-functions")
-      throw new Refusal("mode-invalid", "baseline-only is reserved for the fixed QA function operation");
+    if (env.DEPLOY_MODE === "baseline-only" && !["qa-sandbox-functions", "purchase-retry-schedule"].includes(operation))
+      throw new Refusal("mode-invalid", "baseline-only is reserved for QA functions and the cancellation retry schedule");
     if (
       ["rotate", "disable"].includes(env.DEPLOY_MODE) && operation !== SECRETS_OPERATION &&
       !(env.DEPLOY_MODE === "rotate" &&

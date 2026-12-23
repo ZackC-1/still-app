@@ -388,7 +388,7 @@ async function fixture(t, mode = "apply", { existingQa = false, beforeTerms = fa
   };
 }
 
-test("baseline-only is a QA-only operation and never becomes a migration apply", async () => {
+test("baseline-only never becomes a migration apply", async () => {
   await assert.rejects(
     main(["plan"], {
       DEPLOY_MODE: "baseline-only",
