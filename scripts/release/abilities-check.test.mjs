@@ -49,7 +49,7 @@ function providers({ refuse = () => null, projects = ["projfixture"] } = {}) {
     if (url.host === "api.supabase.com" && url.pathname.endsWith("/functions") && bearer.endsWith(KEYS.SUPABASE_QA_SECRETS_ACCESS_TOKEN)) return reply(403, { message: "Forbidden" });
     if (url.host === "us.posthog.com" && url.pathname.endsWith("/query/")) return reply(200, { results: [[1]] });
     if (method === "GET") return reply(200, url.pathname === "/v2/projects" ? { items: projects.map((id) => ({ id })) } : { data: [], items: [] });
-    if (url.pathname === "/v1/billing_portal/sessions") return reply(400, { error: { type: "invalid_request_error", code: "parameter_missing", param: "customer" } });
+    if (url.pathname === "/v1/billing_portal/sessions") return reply(400, { error: { type: "invalid_request_error", code: "parameter_missing", message: "Must provide customer or customer_account." } });
     if (url.host === "api.stripe.com") return reply(404, { error: { type: "invalid_request_error", code: "resource_missing" } });
     if (url.host === "api.revenuecat.com") return reply(404, { object: "error", type: "resource_missing" });
     return reply(404, { type: "invalid_request", code: "not_found" });
@@ -147,6 +147,20 @@ test("the RevenueCat project must be the one the jobs will change", async () => 
     assert.match(gaps[0].step, /REVENUECAT_PROJECT_ID/);
   }
   assert.deepEqual((await check("payments", { projects: ["proja", "projb"], env: { REVENUECAT_PROJECT_ID: "projb" } })).names, []);
+});
+
+test("only the empty portal probe accepts Stripe's two missing-customer responses", () => {
+  const probe = (error, options = { missingParameter: "customer" }) =>
+    writeOutcome("portal", { status: 400, body: { error } }, "step", options).state;
+  const missing = { code: "parameter_missing", message: "Must provide customer or customer_account." };
+  assert.equal(probe({ code: "parameter_missing", param: "customer" }), "ok");
+  assert.equal(probe(missing), "ok");
+  assert.equal(probe(missing, {}), "unknown");
+  assert.equal(probe(missing, { missingParameter: "flow" }), "unknown");
+  assert.equal(writeOutcome("portal", { status: 404, body: { error: { code: "resource_missing" } } }, "step", { missingParameter: "customer" }).state, "unknown");
+  assert.equal(probe({ ...missing, param: "return_url" }), "unknown");
+  assert.equal(probe({ ...missing, code: "invalid_request_error" }), "unknown");
+  assert.equal(probe({ code: "parameter_missing", message: "Must provide return_url." }), "unknown");
 });
 
 test("an outage or an answer that proves nothing is unknown, never ok", async () => {
