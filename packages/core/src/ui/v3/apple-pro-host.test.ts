@@ -2847,6 +2847,26 @@ describe("Apple trial and plan controls", () => {
     return { ...h, track, start, manage, exposed, setAccess(next: BenefitAccessSnapshot) { current = next; } };
   }
 
+  it("keeps Restore success until a signed-out read loses the last right", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.setAccess({ ...lifetime, accountHoldsProFor: user.id });
+    h.host.settings().pro?.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).not.toHaveBeenCalled();
+    h.setAccount(null);
+    h.host.observeAccess(access("checking"));
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.host.observeAccess(lifetime);
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.setAccess(available);
+    await h.host.refresh();
+    expect(h.host.settings().pro?.ownership).toBe("none");
+    expect(h.host.settings().restore).toBeUndefined();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
   it("measures a visible Settings card once and continues a signed-out trial once after the code", async () => {
     const h = await setup();
     h.host.settingsShown();

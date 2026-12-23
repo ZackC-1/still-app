@@ -213,6 +213,8 @@ export function createAppleProHost(deps: AppleProHostDeps) {
   // Still Pro never shows before the answer.
   let historical = false;
   const changed = () => {
+    // An account-only Restore can lose its last right on sign-out. Keep pending checks and local rights.
+    if (restore?.state === "restored" && owner() === "none") restore = undefined;
     if (!stopped) deps.publish();
   };
   const track: UiAnalytics["track"] = (name, props) => {

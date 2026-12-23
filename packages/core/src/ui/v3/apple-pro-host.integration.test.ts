@@ -1193,6 +1193,18 @@ describe("mounted Apple account-only native authority", () => {
 
 
 describe("mounted Apple known account removal", () => {
+  it("drops the account-only Restore notice after signing out", async () => {
+    const f = await compose({ accountOnly: true, accountState: "locked" });
+    f.setAccountState("purchased");
+    await fireEvent.click(await screen.findByRole("button", { name: "Restore purchase" }));
+    await screen.findByText("Still Pro is restored on this device.");
+    f.controller.userId = null;
+    f.controller.accountEmail = null;
+    f.setNativeAccess("locked");
+    window.dispatchEvent(new Event("still:accountAccess"));
+    await waitFor(() => expect(f.authority.entitlement.currentAccessSnapshot().states["youtube.related"]).toBe("locked"));
+    await waitFor(() => expect(screen.queryByText("Still Pro is restored on this device.")).toBeNull());
+  });
   it("native account-only removal after sign-out updates an already open purchase view", async () => {
     const f = await compose({accountOnly: true});
     f.setRoute(93);
