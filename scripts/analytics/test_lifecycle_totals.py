@@ -1,0 +1,152 @@
+"""No production connections. Every captured payload and database answer is synthetic."""
+import contextlib
+import importlib.util
+import io
+import os
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import TestCase, mock
+
+SPEC = importlib.util.spec_from_file_location("lifecycle", Path(__file__).with_name("lifecycle-totals.py"))
+m = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(m)
+DAY = date(2026, 12, 21)
+REF = "a" * 20
+ENV = {
+    "SUPABASE_PRODUCTION_PROJECT_REF": REF,
+    "STILL_LIFECYCLE_READONLY_DB_URL": f"postgres://still_lifecycle_reporter.{REF}:synthetic@aws-0-us-west-2.pooler.supabase.com:5432/postgres",
+    "POSTHOG_AGENT_KEY": "phx_synthetic",
+    "POSTHOG_PROJECT_KEY": "phc_synthetic",
+}
+
+
+def totals(days=1):
+    daily = [dict.fromkeys(m.DAILY, 0) | {"day": DAY.isoformat(), "channel": c} for c in ("web", "apple", "still")]
+    cohorts = [dict.fromkeys(m.COHORT, 0) | {"start_day": DAY.isoformat(), "cohort_complete": False}]
+    return {
+        "daily": [dict(row, day=(DAY - timedelta(days=i)).isoformat()) for i in reversed(range(days)) for row in daily],
+        "cohorts": [dict(cohorts[0], start_day=(DAY - timedelta(days=i)).isoformat(), cohort_complete=i >= 30)
+                    for i in reversed(range(days))],
+    }
+
+
+class ImportTests(TestCase):
+    def test_closed_days_recover_gaps_and_late_buyers_update_their_original_cohort(self):
+        data = totals(31)
+        cohort = data["cohorts"][0]
+        cohort.update(trials_started=1, trials_ended_unconverted=1)
+        first = m.events(data, DAY)
+        self.assertEqual(len(first), 31 * 4)
+        cohort.update(trials_converted_late=1, late_lifetime=1)
+        corrected = m.events(data, DAY)
+        self.assertEqual([e["uuid"] for e in first], [e["uuid"] for e in corrected])
+        changes = [(x,y) for x,y in zip(first, corrected) if x != y]
+        self.assertEqual(len(changes), 1)
+        old, new = changes[0]
+        self.assertEqual(old["timestamp"], new["timestamp"])
+        self.assertEqual(old["event"], "still_trial_cohort")
+        self.assertEqual(new["properties"]["trials_ended_unconverted"], 1)
+        for key in ["daily", "cohorts"]:
+            broken = totals(31)
+            del broken[key][5]
+            with self.assertRaises(ValueError):
+                m.events(broken, DAY)
+
+
+    def test_zeros_are_real_and_missing_duplicate_or_extra_person_fields_are_rejected(self):
+        self.assertEqual(len(m.events(totals(), DAY)), 4)
+        for change in (lambda d: d["daily"].pop(), lambda d: d["cohorts"].clear(),
+                       lambda d: d["daily"].append(d["daily"][0]),
+                       lambda d: d["daily"][0].update(channel="unknown"),
+                       lambda d: d["daily"][0].update(purchases_yearly=-1),
+                       lambda d: d["daily"][0].update(trials_started=True),
+                       lambda d: d["cohorts"][0].update(cohort_complete=True),
+                       lambda d: d["cohorts"][0].update(holder="private"),
+                       lambda d: d["daily"][0].update(day="2026-12-20")):
+            data = totals()
+            change(data)
+            with self.assertRaises(ValueError):
+                m.events(data, DAY)
+
+    def test_rerun_skips_unchanged_events_and_upserts_a_correction_with_the_same_identity(self):
+        captured, existing = [], {}
+        def send(url, key, body):
+            if url == m.QUERY:
+                self.assertEqual(key, ENV["POSTHOG_AGENT_KEY"])
+                return {"results": [list(row) for row in existing.items()]}
+            self.assertEqual(url, m.CAPTURE)
+            self.assertEqual(key, ENV["POSTHOG_PROJECT_KEY"])
+            for event in body["batch"]:
+                self.assertFalse(event["options"]["process_person_profile"])
+                self.assertTrue(event["properties"]["$geoip_disable"])
+                existing[event["uuid"]] = event["properties"]["aggregate_revision"]
+                captured.append(event)
+            return {"results": {event["uuid"]: {"result": "ok"} for event in body["batch"]}}
+        data = totals()
+        for _ in range(2):
+            m.publish(m.events(data, DAY), ENV, send)
+        self.assertEqual(len(captured), 4)
+        data["daily"][0]["renewals"] = 8
+        m.publish(m.events(data, DAY), ENV, send)
+        self.assertEqual(len(captured), 5)
+        original = next(e for e in captured[:-1] if e["properties"].get("channel") == "web")
+        for key in ("uuid", "timestamp", "distinct_id", "event"):
+            self.assertEqual(captured[-1][key], original[key])
+        self.assertEqual(captured[-1]["properties"]["renewals"], 8)
+
+    def test_revision_lookups_are_bounded_to_the_utc_days_in_each_batch(self):
+        queries = []
+        def send(url, key, body):
+            if url == m.QUERY:
+                queries.append(body["query"]["query"])
+                return {"results": []}
+            return {"results": {e["uuid"]: {"result": "ok"} for e in body["batch"]}}
+        m.publish(list(reversed(m.events(totals(26), DAY))), ENV, send)
+        self.assertEqual(len(queries), 2)
+        for query, start, end in zip(queries, (DAY - timedelta(days=25), DAY), (DAY, DAY + timedelta(days=1))):
+            self.assertIn(f"timestamp >= toDateTime('{start} 00:00:00', 'UTC')", query)
+            self.assertIn(f"timestamp < toDateTime('{end} 00:00:00', 'UTC')", query)
+
+    def test_cancellation_only_returns_a_decision_and_invalid_response_fails_closed(self):
+        for value, expected in [(0, "clear"), (24689, "alarm")]:
+            self.assertEqual(m.cancellation_status({"overdue": value}), expected)
+        for bad in [None, {}, {"overdue": "0"}, {"overdue": False}, {"overdue": -1}, {"overdue": 0, "extra": "private"}]:
+            with self.assertRaises(ValueError):
+                m.cancellation_status(bad)
+
+    def test_role_and_connection_are_pinned_and_psql_gets_no_posthog_or_github_secret(self):
+        fake = mock.Mock(return_value=mock.Mock(stdout='{"overdue":0}',returncode=0))
+        self.assertEqual(m.read_database(ENV, True, fake), {"overdue": 0})
+        command, params = fake.call_args.args[0], fake.call_args.kwargs
+        self.assertNotIn("synthetic", repr(command))
+        self.assertIn("begin read only", params["input"].lower())
+        self.assertIn("set local role still_lifecycle_reader", params["input"].lower())
+        self.assertIn("still_lifecycle.cancellation_watch", params["input"])
+        self.assertNotIn("private.", params["input"])
+        self.assertEqual(params["env"]["PGSSLMODE"], "verify-full")
+        self.assertNotIn("POSTHOG_AGENT_KEY", params["env"])
+        for source, target in [("still_lifecycle_reporter", "postgres"), (REF, "b"*20), (".supabase.com", ".untrusted.com"),
+                               ("/postgres", "/postgres?options=anything"), (":5432", ":6123")]:
+            bad = dict(ENV)
+            bad["STILL_LIFECYCLE_READONLY_DB_URL"] = bad["STILL_LIFECYCLE_READONLY_DB_URL"].replace(source, target)
+            with self.assertRaises(ValueError):
+                m.read_database(bad, False, fake)
+        self.assertEqual(fake.call_count, 1)
+
+    def test_failed_ingest_is_not_acknowledged(self):
+        def send(url, *_):
+            return {"results": [] if url == m.QUERY else {}}
+        with self.assertRaises(ValueError):
+            m.publish(m.events(totals(), DAY), ENV, send)
+
+    def test_plan_reads_only_and_fails_loudly_without_printing_counts_or_private_errors(self):
+        data = totals()
+        data["daily"][0]["refunds"] = 24689
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), mock.patch.dict(os.environ, ENV):
+            with mock.patch.object(m, "read_database", return_value=data), mock.patch.object(m, "publish") as publish:
+                self.assertEqual(m.main(["plan"], now=datetime(2026,12,22,tzinfo=timezone.utc)), 0)
+                publish.assert_not_called()
+            with mock.patch.object(m, "read_database", side_effect=ValueError("private record 24689")):
+                self.assertEqual(m.main(["apply"]), 1)
+        self.assertNotRegex(output.getvalue(), "private record|24689|synthetic")

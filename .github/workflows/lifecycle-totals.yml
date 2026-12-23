@@ -1,0 +1,58 @@
+name: Lifecycle totals
+
+on:
+  schedule:
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Publish validated aggregate changes to PostHog"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: lifecycle-totals
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Validate yesterday's UTC totals and refresh trial cohorts
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: posthog-config
+    permissions:
+      contents: read
+      actions: read
+    env:
+      APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Confirm main-only environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment posthog-config
+      - name: Test the importer with synthetic data
+        run: python3 -B -m unittest scripts/analytics/test_lifecycle_totals.py
+      - name: Check the report and publish when enabled
+        env:
+          STILL_LIFECYCLE_READONLY_DB_URL: ${{ secrets.STILL_LIFECYCLE_READONLY_DB_URL }}
+          SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
+          POSTHOG_AGENT_KEY: ${{ secrets.POSTHOG_AGENT_KEY }}
+          POSTHOG_PROJECT_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+        run: |
+          if [ "$APPLY" = true ]; then
+            python3 -B scripts/analytics/lifecycle-totals.py apply
+          else
+            python3 -B scripts/analytics/lifecycle-totals.py plan
+          fi
