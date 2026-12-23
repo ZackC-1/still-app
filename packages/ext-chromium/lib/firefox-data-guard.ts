@@ -49,7 +49,7 @@ const emailFunctions = (): readonly string[] => ["review-signin", "analytics-ide
 /** Edge functions whose request references a purchase or checkout, on both route profiles:
  * starting a checkout (a transaction for the account), completing one (its operation id, a
  * transaction reference), Apple receipts, and purchase analytics. Reading the account's Still Pro
- * status (the reconcile, `{ access_schema: 1 }`, and the entitlement row) sends only the session
+ * status (the reconcile, `{ access_schema: 2 }`, and the entitlement row) sends only the session
  * token and the anon key, and only receives it. */
 function purchaseFunctions(): readonly string[] {
   return [

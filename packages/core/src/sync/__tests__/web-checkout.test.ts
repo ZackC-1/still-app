@@ -26,7 +26,7 @@ describe("SupabaseBackendPort.createWebCheckout (plan U4)", () => {
     // The invoke carries a body AND an AbortSignal deadline so a hung fetch can't strand the popup.
     expect(invoke).toHaveBeenCalledWith(
       "create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, surface: "chrome_desktop", build: "3.0.0.1" }, signal: expect.any(AbortSignal) }),
+      expect.objectContaining({ body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1" }, signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -113,10 +113,10 @@ describe("fixed QA checkout transport", () => {
     const { port, invoke } = qa({ data: success() });
     expect(await port.createWebCheckout()).toEqual({ kind: "checkout-url", url, operationId });
     expect(invoke).toHaveBeenCalledWith("qa-sandbox-create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1 }, signal: expect.any(AbortSignal) }));
+      expect.objectContaining({ body: { access_schema: 2 }, signal: expect.any(AbortSignal) }));
     await port.createWebCheckout(operationId);
     expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, operation_id: operationId } }));
+      expect.objectContaining({ body: { access_schema: 2, operation_id: operationId } }));
   });
   it("holds live/provider lookalike URLs, malformed identities and unknown response shapes", async () => {
     for (const data of [
@@ -151,7 +151,7 @@ describe("fixed QA checkout transport", () => {
     const { port, invoke } = qa({ data: { operation_id: operationId, status: "import_pending" } });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "observed", operationId, terminal: false });
     expect(invoke).toHaveBeenCalledWith("qa-sandbox-complete-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, operation_id: operationId }, signal: expect.any(AbortSignal) }));
+      expect.objectContaining({ body: { access_schema: 2, operation_id: operationId }, signal: expect.any(AbortSignal) }));
     for (const status of ["access_observed", "refunded", "closed_unpaid"]) {
       invoke.mockResolvedValue({ data: { operation_id: operationId, status }, error: null });
       expect(await port.completeWebCheckout(operationId)).toEqual({
@@ -170,12 +170,12 @@ describe("fixed QA checkout transport", () => {
     }
     const { port, invoke } = portWith({ data: success() });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "unavailable" });
-    expect(invoke).toHaveBeenCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema: 1, surface: "chrome_desktop", build: "3.0.0.1", operation_id: operationId } }));
+    expect(invoke).toHaveBeenCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1", operation_id: operationId } }));
   });
   it("routes QA reconcile and settings through the same namespace without reading live entitlements", async () => {
     const { port, invoke, client } = qa({ data: null });
     await port.reconcileEntitlement();
-    expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-reconcile-entitlement", expect.objectContaining({ body: { access_schema: 1 } }));
+    expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-reconcile-entitlement", expect.objectContaining({ body: { access_schema: 2 } }));
     await expect(port.readCanonicalSettings()).rejects.toThrow();
     expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-sync-settings", expect.objectContaining({ body: { protocol: 2, action: "read" } }));
     expect(await port.readEntitlement()).toBe("unknown");
@@ -203,10 +203,10 @@ describe("production Managed Payments transport", () => {
     const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,{ checkoutAdmission: metadata });
     metadata.build = "other";
     expect(await port.createWebCheckout(operationId)).toEqual({ kind:"checkout-url",url,operationId });
-    expect(invoke).toHaveBeenLastCalledWith("create-web-checkout",expect.objectContaining({ body: { access_schema:1,...admission,operation_id:operationId } }));
+    expect(invoke).toHaveBeenLastCalledWith("create-web-checkout",expect.objectContaining({ body: { access_schema:2,...admission,operation_id:operationId } }));
     invoke.mockResolvedValue({ data: { operation_id:operationId,status:"import_pending" } });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind:"observed",operationId,terminal:false });
-    expect(invoke).toHaveBeenLastCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema:1,...admission,operation_id:operationId } }));
+    expect(invoke).toHaveBeenLastCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema:2,...admission,operation_id:operationId } }));
   });
   it("accepts only the two Stripe paths for Chrome and Firefox with a bound live session", async () => {
     for (const surface of ["chrome_desktop", "firefox_desktop"] as const) {

@@ -1,4 +1,4 @@
-import { PAID_ACCESS_WINDOW_MS, type BenefitAccessSnapshot } from "@still/shared-types";
+import type { BenefitAccessSnapshot } from "@still/shared-types";
 import { boundedAccessRead, parseBenefitAccessSnapshot } from "../entitlement/access-policy.js";
 import type { AccountSyncStatus } from "../sync/account-status.js";
 import type { StillBridgeWindow, StillMessagePort } from "../storage/wkwebview-adapter.js";
@@ -7,7 +7,7 @@ import { isDeviceClass, isVersion, type AnalyticsDevice } from "../analytics/eve
 import { isAnalyticsId } from "../analytics/identity.js";
 import { readAnalyticsPermission, type AnalyticsPermission } from "../analytics/consent.js";
 import { parseAccessCacheRecord, type AccessCacheRecord } from "../entitlement/access-record.js";
-import { isAccessUUID, isSafeAccessInteger } from "../entitlement/access-proof.js";
+import { isAccessUUID, isSafeAccessInteger, validPaidWindow } from "../entitlement/access-proof.js";
 
 // The native action client (U19): the web→native calls beyond settings get/set, posted through the
 // same `window.webkit.messageHandlers.still` port the storage adapter uses (WebBridgeRouter.swift
@@ -84,7 +84,7 @@ export interface NativeProResult {
 
 /** Sensitive evidence for canonical Apple verification only; never a PostHog payload or log. */
 export interface NativeApplePurchaseEvidence {
-  readonly productId: "still_pro_v3" | "still_sync";
+  readonly productId: "still_pro_v3" | "still_sync" | "still_pro_monthly" | "still_pro_yearly";
   readonly bundleId: string;
   readonly signedTransaction: string;
 }
@@ -109,7 +109,7 @@ export interface NativeAccountAccessCommit {
   readonly proofIdentities: readonly string[];
 }
 export interface NativeAppleAccessCommit {
-  readonly schema: 1;
+  readonly schema: 1 | 2;
   readonly status: "committed";
   readonly generation: number;
   readonly localRight: string;
@@ -132,7 +132,7 @@ export interface NativeAppleAccessRight {
   readonly linkedAccount: string | null;
 }
 export interface NativeAppleAccessObservation {
-  readonly schema: 1;
+  readonly schema: 1 | 2;
   readonly generation: number;
   readonly rights: readonly NativeAppleAccessRight[];
 }
@@ -140,9 +140,9 @@ const APPLE_ACCESS_IDENTITY = /^[a-z0-9][a-z0-9._-]{0,95}:[0-9a-f]{128}$/;
 export function parseNativeAppleAccessCommit(value: unknown): NativeAppleAccessCommit {
   const r = asObject(value);
   if (!r || Object.keys(r).sort().join(",") !== "accountProofIdentity,expiresAt,generation,localProofIdentity,localRight,ownershipRevision,schema,status,verifiedAt" ||
-    r.schema !== 1 || r.status !== "committed" || !isAccessUUID(r.localRight) ||
+    (r.schema !== 1 && r.schema !== 2) || r.status !== "committed" || !isAccessUUID(r.localRight) ||
     ![r.generation, r.ownershipRevision, r.verifiedAt, r.expiresAt].every(isSafeAccessInteger) ||
-    (r.expiresAt as number) - (r.verifiedAt as number) !== PAID_ACCESS_WINDOW_MS ||
+    !validPaidWindow(r.schema, r.verifiedAt as number, r.expiresAt as number) ||
     typeof r.localProofIdentity !== "string" || !APPLE_ACCESS_IDENTITY.test(r.localProofIdentity) ||
     !(r.accountProofIdentity === null || (typeof r.accountProofIdentity === "string" && APPLE_ACCESS_IDENTITY.test(r.accountProofIdentity)))) {
     throw new Error("Native Apple access commit requires verification");
@@ -718,7 +718,7 @@ export class NativeBridge {
     const reply = asObject(await boundedNativeRead(() => this.post({ kind }), null, 10_000));
     const value = asObject(reply?.evidence);
     if (!value || Object.keys(value).sort().join(",") !== "bundleId,productId,signedTransaction" ||
-      (value.productId !== "still_pro_v3" && value.productId !== "still_sync") ||
+      (value.productId !== "still_pro_v3" && value.productId !== "still_sync" && value.productId !== "still_pro_monthly" && value.productId !== "still_pro_yearly") ||
       typeof value.bundleId !== "string" || !value.bundleId || value.bundleId.length > 255 ||
       typeof value.signedTransaction !== "string" || value.signedTransaction.length > 65_536 ||
       !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value.signedTransaction)) return null;
@@ -850,7 +850,7 @@ export class NativeBridge {
 
   private async readAppleAccess(kind: "observeAppleAccess" | "observeAppleLinkAccess"): Promise<NativeAppleAccessObservation> {
     const r = asObject(await boundedAccessRead(() => this.post({ kind })));
-    if (!r || Object.keys(r).sort().join(",") !== "generation,rights,schema" || r.schema !== 1 ||
+    if (!r || Object.keys(r).sort().join(",") !== "generation,rights,schema" || (r.schema !== 1 && r.schema !== 2) ||
       !isSafeAccessInteger(r.generation) || !Array.isArray(r.rights) || r.rights.length > 32) {
       throw new Error("Native Apple access observation requires verification");
     }
@@ -862,11 +862,11 @@ export class NativeBridge {
         throw new Error("Invalid native Apple right observation");
       }
       const { linkedAccount: _linkedAccount, ...signed } = right;
-      parseNativeAppleAccessCommit({ ...signed, schema: 1, status: "committed", generation: r.generation, accountProofIdentity: null });
+      parseNativeAppleAccessCommit({ ...signed, schema: r.schema, status: "committed", generation: r.generation, accountProofIdentity: null });
       return right as unknown as NativeAppleAccessRight;
     });
     if (new Set(rights.map(r => r.localRight)).size !== rights.length) throw new Error("Duplicate native Apple right");
-    return { schema: 1, generation: r.generation, rights };
+    return { schema: r.schema, generation: r.generation, rights };
   }
 
   /** Resolved native projection only. The native host owns account/mapping/trust/time context. */

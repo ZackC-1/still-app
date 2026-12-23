@@ -1,13 +1,33 @@
-import { isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+import type { AccountOfferFacts } from "@still/shared-types";
+import { isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 
 export type AccountAccessResult = {
   readonly status: "verified" | "none" | "conflict";
+  readonly offer?: AccountOfferFacts;
   readonly proofs: readonly VerifiedAccessProof[];
   readonly revocations: readonly { readonly right: string; readonly revision: number }[];
   readonly issuerTime: number;
 } | { readonly status: "unavailable" }
   | { readonly status: "unavailable"; readonly proofs: readonly []; readonly revocations: readonly { readonly right: string; readonly revision: number }[]; readonly issuerTime: number };
+
+function readOffer(value: unknown): AccountOfferFacts | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const offer = value as Record<string, unknown>;
+  if (Object.keys(offer).sort().join(",") !== "apple_backup_trial_enabled,subscription,trial" ||
+      typeof offer.apple_backup_trial_enabled !== "boolean" ||
+      (offer.trial !== "never" && offer.trial !== "running" && offer.trial !== "used" && offer.trial !== "unavailable")) return null;
+  let subscription: AccountOfferFacts["subscription"] = null;
+  if (offer.subscription !== null) {
+    if (!offer.subscription || typeof offer.subscription !== "object" || Array.isArray(offer.subscription)) return null;
+    const s = offer.subscription as Record<string, unknown>;
+    if (Object.keys(s).sort().join(",") !== "auto_renew,billing_retry,expires_at,store,term" ||
+        (s.store !== "apple" && s.store !== "web") || (s.term !== "monthly" && s.term !== "yearly") ||
+        !isSafeAccessInteger(s.expires_at) || typeof s.auto_renew !== "boolean" || typeof s.billing_retry !== "boolean") return null;
+    subscription = Object.freeze({ store: s.store, term: s.term, expires_at: s.expires_at, auto_renew: s.auto_renew, billing_retry: s.billing_retry });
+  }
+  return Object.freeze({ trial: offer.trial, apple_backup_trial_enabled: offer.apple_backup_trial_enabled, subscription });
+}
 
 /** Consume only the authenticated reconciliation transport, never checkout query parameters or
  * the retained broad Boolean. Persistence/session fences remain the existing writer's job. */
@@ -17,7 +37,9 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   const access = (value as { access?: unknown }).access;
   if (!access || typeof access !== "object" || Array.isArray(access)) return unavailable;
   const a = access as Record<string, unknown>;
-  if (Object.keys(a).length !== 5 || !["status", "environment", "proofs", "revocations", "issuer_time"].every(key => Object.hasOwn(a, key)) ||
+  const offer = a.schema === 2 ? readOffer(a.offer) : null;
+  if (a.schema === 2 && (!offer || a.status === "unavailable")) return unavailable;
+  if (Object.keys(a).length !== (offer ? 7 : 5) || !["status", "environment", "proofs", "revocations", "issuer_time"].every(key => Object.hasOwn(a, key)) ||
       !["verified", "none", "conflict", "unavailable"].includes(a.status as string) || a.environment !== trust.environment ||
       !isSafeAccessInteger(a.issuer_time) || !Array.isArray(a.proofs) || a.proofs.length > 16 ||
       !Array.isArray(a.revocations) || a.revocations.length > 64) return unavailable;
@@ -27,7 +49,7 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   for (const text of a.proofs) {
     if (typeof text !== "string") return unavailable;
     const result = await verifyAccessProof(text, trust);
-    if (result.status !== "verified" || result.proof.claims.kind !== "paid_account" ||
+    if (result.status !== "verified" || !isPaidAccountAccess(result.proof.claims) || result.proof.claims.schema !== (offer ? 2 : 1) ||
         result.proof.claims.holder !== accountId || result.proof.claims.verified_at > a.issuer_time ||
         !isSafeAccessInteger(result.proof.claims.expires_at) || result.proof.claims.expires_at <= a.issuer_time ||
         proofs.some(proof => proof.claims.right === result.proof.claims.right)) return unavailable;
@@ -45,19 +67,19 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   }
   if (removalsOnly) return { status: "unavailable", proofs: [] as const,
     revocations: Object.freeze(revocations), issuerTime: a.issuer_time };
-  return { status: a.status as "verified" | "none" | "conflict", proofs: Object.freeze(proofs),
+  return { ...(offer ? { offer } : {}), status: a.status as "verified" | "none" | "conflict", proofs: Object.freeze(proofs),
     revocations: Object.freeze(revocations), issuerTime: a.issuer_time };
 }
 
 /** Invoke adapter kept independent of Supabase SDK/UI. A caller must capture current account
  * generation before invoking and commit the result only through the existing fenced writer. */
 export async function reconcileAccountAccess(
-  invoke: (name: string, options: { body: { access_schema: 1 } }) => Promise<{ data: unknown; error: unknown }>,
+  invoke: (name: string, options: { body: { access_schema: 2 } }) => Promise<{ data: unknown; error: unknown }>,
   accountId: string, trust: AccessTrust, routeProfile: BackendRouteProfile = "production",
 ): Promise<AccountAccessResult> {
   try {
     if (!backendRouteEnvironmentMatches(routeProfile, trust.environment)) return { status: "unavailable" };
-    const result = await invoke(backendRoutes(routeProfile).reconcile, { body: { access_schema: 1 } });
+    const result = await invoke(backendRoutes(routeProfile).reconcile, { body: { access_schema: 2 } });
     return result.error ? { status: "unavailable" } : await verifyAccountAccessResponse(result.data, accountId, trust);
   } catch { return { status: "unavailable" }; }
 }

@@ -17,7 +17,7 @@ final class AppleRightBindingTests: XCTestCase {
   }
   func claims(_ revision: Int = 1, at: Int? = nil, id: String? = nil, holder: String? = nil) -> AccessClaims {
     let time = at ?? now, r = id ?? right
-    return .init(schema: 1, issuer: "still-access", environment: "sandbox", audience: "still-app", kind: holder == nil ? "paid_apple_local" : "paid_account", provenance: "provider_verified", right: r, holder: holder ?? r, product: "still-pro-v3", benefits: stillProV3Benefits, ownership_revision: revision, verified_at: time, expires_at: time + paidAccessWindowMilliseconds)
+    return .init(schema: 1, issuer: "still-access", environment: "sandbox", audience: "still-app", kind: holder == nil ? .paidAppleLocal : .paidAccount, provenance: .providerVerified, right: r, holder: holder ?? r, product: "still-pro-v3", benefits: stillProV3Benefits, ownership_revision: revision, verified_at: time, expires_at: time + paidAccessWindowMilliseconds)
   }
   func binding(_ revision: Int = 1, at: Int? = nil, id: String? = nil) -> AppleRightBindingClaims {
     let time = at ?? now
@@ -399,7 +399,7 @@ final class AppleRightBindingTests: XCTestCase {
     let unrelated = try VerifiedAccessProof.verify(envelope(claims(id: unrelatedID, holder: account).canonical()), trust: extendedTrust)
     _ = try store.installAccess(unrelated, generation: ack.generation, issuerNow: now, wall: now, localRights: [])
     let protectedClaims = AccessClaims(schema: 1, issuer: "still-access", environment: "sandbox", audience: "still-app",
-      kind: "protected_local", provenance: "legacy_free_verified", right: right, holder: right,
+      kind: .protectedLocal, provenance: .legacyFreeVerified, right: right, holder: right,
       product: "synthetic-free-snapshot", benefits: ["instagram.explore"], ownership_revision: 1, verified_at: now, expires_at: nil)
     let protected = try VerifiedAccessProof.verify(envelope(protectedClaims.canonical()), trust: extendedTrust)
     _ = try store.installAccess(protected, generation: ack.generation, issuerNow: now, wall: now, localRights: [right])
@@ -408,7 +408,7 @@ final class AppleRightBindingTests: XCTestCase {
     XCTAssertEqual(observed.0.rights.count, 4)
     XCTAssertTrue(observed.1.filter { $0.proof.claims.right == right && $0.proof.claims.isPaid }.allSatisfy { $0.revoked && !$0.validPaid })
     XCTAssertTrue(observed.1.first { $0.proof.claims.right == unrelatedID }?.validPaid == true)
-    XCTAssertFalse(try XCTUnwrap(observed.1.first { $0.proof.claims.kind == "protected_local" }).revoked)
+    XCTAssertFalse(try XCTUnwrap(observed.1.first { $0.proof.claims.kind == .protectedLocal }).revoked)
     XCTAssertTrue(observed.0.revocations.isEmpty, "Native Apple revocation must not become a global protected-right revocation")
     XCTAssertThrowsError(try store.installAppleAccess(request(revision: 2, at: now + 2), nativePurchase: native(), wall: now + 2))
     // A generic newer account proof cannot bypass the persisted native binding revocation marker.
@@ -459,9 +459,9 @@ final class AppleRightBindingTests: XCTestCase {
     XCTAssertTrue(try store.revokeAppleAccess(removal, wall: now + 1))
     let reopened = SharedEntitlementStore(backing: backing, trust: trust)
     let evidence = try reopened.observeAccess(wall: now + 1)
-    XCTAssertTrue(evidence.1.first { $0.proof.claims.kind == "paid_apple_local" }?.revoked == true)
-    XCTAssertTrue(evidence.1.first { $0.proof.claims.kind == "paid_account" }?.validPaid == true)
-    XCTAssertFalse(try XCTUnwrap(evidence.1.first { $0.proof.claims.kind == "paid_account" }).revoked)
+    XCTAssertTrue(evidence.1.first { $0.proof.claims.kind == .paidAppleLocal }?.revoked == true)
+    XCTAssertTrue(evidence.1.first { $0.proof.claims.kind == .paidAccount }?.validPaid == true)
+    XCTAssertFalse(try XCTUnwrap(evidence.1.first { $0.proof.claims.kind == .paidAccount }).revoked)
     XCTAssertEqual(evidence.0.appleBindings.first?.revokesAccount, false)
     XCTAssertTrue(try reopened.observeAppleAccess(wall: now + 1).rights.isEmpty)
     XCTAssertThrowsError(try reopened.installAppleAccess(request(), nativePurchase: native(ownership: .familyShared), wall: now + 1))
@@ -487,7 +487,7 @@ final class AppleRightBindingTests: XCTestCase {
     let observed = try store.observeAccess(wall: now + 3)
     XCTAssertEqual(observed.0.generation, scope.generation)
     XCTAssertEqual(observed.0.rights.count, 2)
-    XCTAssertTrue(observed.1.first { $0.proof.claims.kind == "paid_apple_local" }?.validPaid == true)
+    XCTAssertTrue(observed.1.first { $0.proof.claims.kind == .paidAppleLocal }?.validPaid == true)
     let unchangedAccount = try XCTUnwrap(observed.0.rights.first { $0.envelope == accountProof.envelope })
     XCTAssertEqual(unchangedAccount.clock?.wallAtReceipt, now)
     XCTAssertEqual(unchangedAccount.clock?.issuerTimeAtReceipt, now)
@@ -579,5 +579,48 @@ final class AppleRightBindingTests: XCTestCase {
     XCTAssertEqual(NativeAccessConfiguration.backendRouteProfile(info: ordinary), .production)
     XCTAssertNil(NativeAccessConfiguration.ratingPolicySupabaseURL(info: ordinary))
     XCTAssertNil(NativeAccessConfiguration.ratingPolicySupabaseURL(info: [:]))
+  }
+}
+
+extension AppleRightBindingTests {
+  func testSubscriptionBindingAllowsCappedLocalAndRenewingAccountWindows() throws {
+    let end = now + 12 * 86_400_000
+    let local = AccessClaims(schema: 2, issuer: "still-access", environment: "sandbox", audience: "still-app",
+      kind: .subscriptionAppleLocal, provenance: .providerVerified, right: right, holder: right,
+      product: "still-pro-v3", benefits: stillProV3Benefits, ownership_revision: 1, verified_at: now, expires_at: end, term: .subscription)
+    let accountClaims = AccessClaims(schema: 2, issuer: "still-access", environment: "sandbox", audience: "still-app",
+      kind: .subscriptionAccount, provenance: .providerVerified, right: right, holder: account,
+      product: "still-pro-v3", benefits: stillProV3Benefits, ownership_revision: 1, verified_at: now,
+      expires_at: now + paidAccessWindowMilliseconds, term: .subscription)
+    let localProof = try envelope(local.canonical(), domain: "still-access-proof-v2\n")
+    let accountProof = try envelope(accountClaims.canonical(), domain: "still-access-proof-v2\n")
+    func signedBinding(_ product: String, _ expires: Int) throws -> String {
+      let binding = AppleRightBindingClaims(schema: 1, environment: "sandbox", appBundleId: "org.example.Still",
+        productId: product, originalTransactionId: original, right: right, ownershipRevision: 1, verifiedAt: now, expiresAt: expires)
+      return try envelope(binding.canonical(), domain: "still-apple-right-binding-v1\n")
+    }
+    for product in ["still_pro_monthly", "still_pro_yearly"] {
+      let store = SharedEntitlementStore(backing: InMemoryBacking(), trust: trust)
+      let request = try AppleAccessInstallRequest(nativeBinding: signedBinding(product, end), localProof: localProof,
+        issuerTime: now, accountProof: accountProof, accessToken: token())
+      let commit = try store.installAppleAccess(request, nativePurchase: native(product: product),
+        session: verifiedSession(), expectedGeneration: 0, wall: now)
+      XCTAssertEqual(commit.schema, 2)
+      XCTAssertEqual(commit.expiresAt, end)
+      let active = try store.observeAppleAccess(wall: now)
+      XCTAssertEqual(active.schema, 2)
+      XCTAssertEqual(active.rights.first?.linkedAccount, account)
+      let evidence = try store.observeAccess(wall: end).1
+      XCTAssertEqual(evidence.first { $0.proof.claims.kind == .subscriptionAppleLocal }?.validPaid, false)
+      XCTAssertEqual(evidence.first { $0.proof.claims.kind == .subscriptionAccount }?.validPaid, true)
+      _ = try store.changeAccessAccount(nil)
+      XCTAssertFalse(try store.observeAccess(wall: end).1.contains { $0.validPaid })
+    }
+    for product in ["still_pro_v3", "still_sync", "still_pro_trial_30d"] {
+      XCTAssertThrowsError(try VerifiedAppleRightBinding.verify(signedBinding(product, end), trust: trust))
+    }
+    for boundary in [now, now + paidAccessWindowMilliseconds + 1] {
+      XCTAssertThrowsError(try VerifiedAppleRightBinding.verify(signedBinding("still_pro_monthly", boundary), trust: trust))
+    }
   }
 }

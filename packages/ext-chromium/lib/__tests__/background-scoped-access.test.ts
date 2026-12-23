@@ -443,7 +443,7 @@ describe("configured modern paid background scoped access", () => {
     });
     expect(h.requests).toEqual([
       {path:"/functions/v1/qa-sandbox-product-policy", body:{namespace:"sales", environment:"sandbox"}},
-      {path:"/functions/v1/qa-sandbox-create-web-checkout", body:{access_schema:1}},
+      {path:"/functions/v1/qa-sandbox-create-web-checkout", body:{access_schema:2}},
     ]);
     expect(h.store["still:qa-checkout-operation"]).toEqual({accountId:USER, operationId:LINEAGE});
   });
@@ -454,8 +454,8 @@ describe("configured modern paid background scoped access", () => {
     h.requests.length = 0;
     expect(await h.message({kind:"still:session", action:"restore"})).toBe("entitled");
     expect(h.requests).toEqual([
-      {path:"/functions/v1/qa-sandbox-complete-web-checkout", body:{access_schema:1, operation_id:LINEAGE}},
-      {path:"/functions/v1/qa-sandbox-reconcile-entitlement", body:{access_schema:1}},
+      {path:"/functions/v1/qa-sandbox-complete-web-checkout", body:{access_schema:2, operation_id:LINEAGE}},
+      {path:"/functions/v1/qa-sandbox-reconcile-entitlement", body:{access_schema:2}},
     ]);
     expect(h.store["still:qa-checkout-operation"]).toBeUndefined();
   });
@@ -488,7 +488,7 @@ describe("configured modern paid background scoped access", () => {
     expect(projection.snapshot.states["youtube.comments"]).toBe("purchased");
     expect(
       h.requests.find((r) => r.path.endsWith("/qa-sandbox-reconcile-entitlement"))?.body,
-    ).toEqual({ access_schema: 1 });
+    ).toEqual({ access_schema: 2 });
     expect(await h.spine!.backend.readEntitlement()).toBe("entitled");
     expect(
       h.requests.filter((r) => r.path.endsWith("/entitlements")),

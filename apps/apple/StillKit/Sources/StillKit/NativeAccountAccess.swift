@@ -1,5 +1,33 @@
 import Foundation
 
+public struct AccountOfferFacts: Decodable, Equatable {
+  public enum Trial: String, Decodable { case never, running, used, unavailable }
+  public struct Subscription: Decodable, Equatable {
+    public enum Store: String, Decodable { case apple, web }
+    public enum Term: String, Decodable { case monthly, yearly }
+    public let store: Store
+    public let term: Term
+    public let expires_at: Int
+    public let auto_renew: Bool
+    public let billing_retry: Bool
+  }
+  public let trial: Trial
+  public let apple_backup_trial_enabled: Bool
+  public let subscription: Subscription?
+
+  static func parse(_ raw: Any?) throws -> Self {
+    guard let value = raw as? [String: Any],
+      Set(value.keys) == ["trial", "apple_backup_trial_enabled", "subscription"]
+    else { throw AccessProofFailure.invalid }
+    if !(value["subscription"] is NSNull) {
+      guard let sub = value["subscription"] as? [String: Any],
+        Set(sub.keys) == ["store", "term", "expires_at", "auto_renew", "billing_retry"],
+        accountInteger(sub["expires_at"]) != nil else { throw AccessProofFailure.invalid }
+    }
+    return try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: value))
+  }
+}
+
 /// Produced only by native's compiled authenticated endpoint, never a JS-supplied snapshot.
 public struct NativeAccountAccessSnapshot {
   let holder: String
@@ -7,6 +35,7 @@ public struct NativeAccountAccessSnapshot {
   let issuerTime: Int
   let proofs: [VerifiedAccessProof]
   let revocations: [AccessRevocation]
+  public let offer: AccountOfferFacts?
 
   static func parse(_ data: Data, trust: AccessTrust, holder: String) throws -> Self {
     guard data.count <= 131_072, accessUUID(holder), !trust.keys.isEmpty, try uniqueAccountJSONMembers(data),
@@ -14,20 +43,24 @@ public struct NativeAccountAccessSnapshot {
       !AtomicSettingsRecord.keyCollision(body),
       Set(body.keys).isSubset(of: ["access", ApplePurchaseCatalog.historicalStillSync.entitlementID]),
       let access = body["access"] as? [String: Any],
-      Set(access.keys) == ["status", "environment", "proofs", "revocations", "issuer_time"],
       let status = access["status"] as? String, ["verified", "none", "conflict", "unavailable"].contains(status),
       access["environment"] as? String == trust.environment,
       let issuer = accountInteger(access["issuer_time"]),
       let envelopes = access["proofs"] as? [String], envelopes.count <= 16,
       let removals = access["revocations"] as? [[String: Any]], removals.count <= 64
     else { throw AccessProofFailure.verificationRequired }
+    let dated = accountInteger(access["schema"]) == 2
+    let required = ["status", "environment", "proofs", "revocations", "issuer_time"]
+    guard Set(access.keys) == Set(required + (dated ? ["schema", "offer"] : [])),
+      !dated || status != "unavailable" else { throw AccessProofFailure.invalid }
+    let offer = dated ? try AccountOfferFacts.parse(access["offer"]) : nil
     if let value = body[ApplePurchaseCatalog.historicalStillSync.entitlementID] {
       guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw AccessProofFailure.invalid }
     }
     guard (status == "verified" && !envelopes.isEmpty) || status == "conflict" || (["none", "unavailable"].contains(status) && envelopes.isEmpty) else { throw AccessProofFailure.invalid }
     let proofs = try envelopes.map { try VerifiedAccessProof.verify($0, trust: trust) }
     guard Set(proofs.map { $0.claims.right }).count == proofs.count,
-      proofs.allSatisfy({ $0.claims.kind == "paid_account" && $0.claims.holder == holder &&
+      proofs.allSatisfy({ $0.claims.isPaidAccount && $0.claims.schema == (dated ? 2 : 1) && $0.claims.holder == holder &&
         $0.claims.verified_at <= issuer && ($0.claims.expires_at ?? 0) > issuer })
     else { throw AccessProofFailure.invalid }
     let revocations = try removals.map { value -> AccessRevocation in
@@ -39,7 +72,7 @@ public struct NativeAccountAccessSnapshot {
     guard Set(revocations.map { $0.right }).count == revocations.count,
       !proofs.contains(where: { proof in revocations.contains { $0.right == proof.claims.right && $0.revision >= proof.claims.ownership_revision } })
     else { throw AccessProofFailure.invalid }
-    return Self(holder: holder, accountStatus: status, issuerTime: issuer, proofs: proofs, revocations: revocations)
+    return Self(holder: holder, accountStatus: status, issuerTime: issuer, proofs: proofs, revocations: revocations, offer: offer)
   }
 }
 
@@ -78,7 +111,7 @@ public final class NativeAccountAccessRuntime {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
     request.setValue(publicKey, forHTTPHeaderField: "apikey")
-    request.httpBody = Data("{\"access_schema\":1}".utf8)
+    request.httpBody = Data("{\"access_schema\":2}".utf8)
     let reply = try await transport.send(request, maxBytes: 131_072)
     guard reply.status == 200 else { throw AccessProofFailure.verificationRequired }
     return try NativeAccountAccessSnapshot.parse(reply.body, trust: trust, holder: session.accountId)

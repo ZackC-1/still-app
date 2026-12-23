@@ -420,7 +420,7 @@ describe("verified auth captured outside writer", () => {
     expect(h.r.read()).toBe("entitled");
     expect(h.commit).toHaveBeenCalledOnce();
     expect(h.invoke).toHaveBeenCalledWith("qa-sandbox-reconcile-entitlement", {
-      body: { access_schema: 1 },
+      body: { access_schema: 2 },
     });
     expect(h.readSession.mock.invocationCallOrder[0]).toBeLessThan(
       h.commit.mock.invocationCallOrder[0]!,

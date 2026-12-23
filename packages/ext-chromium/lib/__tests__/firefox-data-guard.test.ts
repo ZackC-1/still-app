@@ -94,14 +94,14 @@ describe("guardFirefoxDataFetch", () => {
 
   it("without the purchase permission, a stored checkout is not completed (its operation id stays on the device)", async () => {
     const h = setup({ email: true });
-    const body = JSON.stringify({ access_schema: 1, surface: "firefox_desktop", build: "3.0.0", operation_id: "11111111-1111-4111-8111-111111111111" });
+    const body = JSON.stringify({ access_schema: 2, surface: "firefox_desktop", build: "3.0.0", operation_id: "11111111-1111-4111-8111-111111111111" });
     await expect(h.guarded(`${SUPABASE}/functions/v1/complete-web-checkout`, { method: "POST", body })).rejects.toBeInstanceOf(TypeError);
     expect(h.base).not.toHaveBeenCalled();
   });
 
   it("without the purchase permission, Still Pro status is still received (it never locks for want of a grant)", async () => {
     const h = setup({});
-    await h.guarded(`${SUPABASE}/functions/v1/reconcile-entitlement`, { method: "POST", body: '{"access_schema":1}' });
+    await h.guarded(`${SUPABASE}/functions/v1/reconcile-entitlement`, { method: "POST", body: '{"access_schema":2}' });
     await h.guarded(`${SUPABASE}/rest/v1/entitlements?select=still_sync`);
     expect(h.base).toHaveBeenCalledTimes(2);
     expect(h.granted).not.toHaveBeenCalled();

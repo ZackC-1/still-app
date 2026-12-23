@@ -154,7 +154,7 @@ final class NativeAccountAccessTests: XCTestCase {
     XCTAssertEqual(snapshot.proofs.count, 1)
     let request = try XCTUnwrap(transport.requests.first)
     XCTAssertEqual(request.url?.absoluteString, "https://project.example/functions/v1/qa-sandbox-reconcile-entitlement")
-    XCTAssertEqual(String(data: request.httpBody!, encoding: .utf8), "{\"access_schema\":1}")
+    XCTAssertEqual(String(data: request.httpBody!, encoding: .utf8), "{\"access_schema\":2}")
     XCTAssertEqual(request.httpMethod, "POST"); XCTAssertFalse(request.httpShouldHandleCookies)
     info["StillBackendRouteProfile"] = "production"
     XCTAssertNil(NativeAccountAccessRuntime(info: info, transport: transport))
@@ -202,5 +202,41 @@ final class NativeAccountAccessTests: XCTestCase {
     let proof = try f.envelope(f.claims(holder: f.account).canonical())
     XCTAssertThrowsError(try store.installAccountAccess(snapshot([proof]), session: session, expectedGeneration: generation, wall: f.now + 300001))
     XCTAssertEqual(backing.read(), bytes)
+  }
+}
+
+extension NativeAccountAccessTests {
+  func testDatedResponseValidatesOfferAndTrialBeforeDurableInstall() throws {
+    let end = f.now + 12 * 86_400_000
+    let claims = AccessClaims(schema: 2, issuer: "still-access", environment: "sandbox", audience: "still-app",
+      kind: .trialAccount, provenance: .serverTrial, right: f.right, holder: f.account, product: "still-pro-v3",
+      benefits: stillProV3Benefits, ownership_revision: 1, verified_at: f.now, expires_at: end, term: .trial)
+    let trial = try f.envelope(claims.canonical(), domain: "still-access-proof-v2\n")
+    let offer: [String: Any] = ["trial": "running", "apple_backup_trial_enabled": false, "subscription": NSNull()]
+    func parse(_ offer: [String: Any], _ proof: String) throws -> NativeAccountAccessSnapshot {
+      let access: [String: Any] = ["schema": 2, "status": "verified", "environment": "sandbox", "proofs": [proof],
+        "revocations": [], "issuer_time": f.now, "offer": offer]
+      return try NativeAccountAccessSnapshot.parse(JSONSerialization.data(withJSONObject: ["access": access]), trust: f.trust, holder: f.account)
+    }
+    let reply = try parse(offer, trial)
+    XCTAssertEqual(reply.offer?.trial, .running)
+    let store = SharedEntitlementStore(backing: InMemoryBacking(), trust: f.trust)
+    let session = try f.verifiedSession()
+    let generation = try store.prepareAccountAccess(session, expectedGeneration: 0)
+    _ = try store.installAccountAccess(reply, session: session, expectedGeneration: generation, wall: f.now)
+    XCTAssertEqual(try store.observeAccess(wall: end - 1).1.first?.validPaid, true)
+    XCTAssertEqual(try store.observeAccess(wall: end).1.first?.validPaid, false)
+    _ = try store.changeAccessAccount(nil)
+    XCTAssertTrue(try store.observeAccess(wall: end).0.rights.isEmpty)
+    XCTAssertThrowsError(try parse(offer, f.envelope(f.claims(holder: f.account).canonical())))
+    XCTAssertThrowsError(try snapshot([trial]))
+    var changed = offer
+    changed["trial"] = "unexpected"
+    XCTAssertThrowsError(try parse(changed, trial))
+    changed = offer
+    changed["subscription"] = ["store": "apple", "term": "monthly", "auto_renew": true, "billing_retry": false, "expires_at": end] as [String: Any]
+    XCTAssertEqual(try parse(changed, trial).offer?.subscription?.term, .monthly)
+    changed["private"] = true
+    XCTAssertThrowsError(try parse(changed, trial))
   }
 }

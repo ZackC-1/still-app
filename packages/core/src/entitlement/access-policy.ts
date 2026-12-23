@@ -1,7 +1,7 @@
 import type { AccessCacheRecord } from "./access-record.js";
 import { parseLocalProtection } from "./local-protection.js";
-import { PAID_ACCESS_WINDOW_MS, type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
-import { isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
+import { type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
+import { isAccountAccess, validPaidWindow, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
 
 export interface AccessObservation {
   readonly wall: number;
@@ -12,7 +12,7 @@ export interface AccessObservation {
 
 export function validPaidClock(clock: PaidAccessClock, proof: VerifiedAccessProof): boolean {
   return clock.proofIdentity === proof.identity && clock.verifiedAt === proof.claims.verified_at &&
-    clock.expiresAt === proof.claims.expires_at && clock.expiresAt - clock.verifiedAt === PAID_ACCESS_WINDOW_MS &&
+    clock.expiresAt === proof.claims.expires_at && validPaidWindow(proof.claims.schema, clock.verifiedAt, clock.expiresAt) &&
     [clock.verifiedAt, clock.expiresAt, clock.issuerTimeAtReceipt, clock.wallAtReceipt, clock.highWater, clock.lastWall].every(isSafeAccessInteger) &&
     clock.issuerTimeAtReceipt >= clock.verifiedAt && clock.highWater >= clock.issuerTimeAtReceipt &&
     clock.lastWall >= clock.wallAtReceipt && typeof clock.expired === "boolean" && typeof clock.revoked === "boolean" && typeof clock.paused === "boolean";
@@ -61,7 +61,7 @@ export interface AccessResolutionContext {
 export function accessProofMatchesHolder(proof: VerifiedAccessProof, context: Pick<AccessResolutionContext, "accountId" | "localRights">): boolean {
   if (!isVerifiedAccessProof(proof)) return false;
   const c = proof.claims;
-  return c.kind === "paid_account" || c.kind === "protected_account"
+  return isAccountAccess(c)
     ? context.accountId !== null && c.holder === context.accountId
     : c.holder === c.right && context.localRights.has(c.right);
 }

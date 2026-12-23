@@ -244,9 +244,11 @@ public final class SharedEntitlementStore {
     else { throw AccessProofFailure.invalid }
     if let account, let session {
       let a = account.claims, l = local.claims
-      guard nativePurchase.ownership == .purchased, a.kind == "paid_account", a.provenance == "provider_verified", a.holder == session.accountId,
+      guard nativePurchase.ownership == .purchased, a.kind == (c.isSubscription ? .subscriptionAccount : .paidAccount),
+        a.schema == l.schema, a.provenance == .providerVerified, a.holder == session.accountId,
         a.right == l.right, a.product == l.product, a.environment == l.environment, a.benefits == l.benefits,
-        a.ownership_revision == l.ownership_revision, a.verified_at == l.verified_at, a.expires_at == l.expires_at
+        a.ownership_revision == l.ownership_revision, a.verified_at == l.verified_at,
+        a.expires_at == l.expires_at || (c.isSubscription && a.expires_at == a.verified_at + paidAccessWindowMilliseconds)
       else { throw AccessProofFailure.invalid }
     }
     return try transactionAccess { record in
@@ -283,14 +285,14 @@ public final class SharedEntitlementStore {
       }
       guard record.appleBindings.count < 32 else { throw AccessProofFailure.invalid }
       record.appleBindings.append(CachedAppleRightBinding(envelope: request.nativeBinding, localProofIdentity: local.identity))
-      return AppleAccessCommit(generation: record.generation, localRight: c.right, ownershipRevision: c.ownershipRevision,
+      return AppleAccessCommit(schema: local.claims.schema, generation: record.generation, localRight: c.right, ownershipRevision: c.ownershipRevision,
         verifiedAt: c.verifiedAt, expiresAt: c.expiresAt, localProofIdentity: local.identity,
         accountProofIdentity: account?.identity)
     }
   }
 
   private func accountRevoked(_ proof: VerifiedAccessProof, record: AccessCacheRecord) -> Bool {
-    proof.claims.kind == "paid_account" && record.accountRevocations.contains {
+    proof.claims.isPaidAccount && record.accountRevocations.contains {
       $0.holder == proof.claims.holder && $0.right == proof.claims.right && $0.revision >= proof.claims.ownership_revision
     }
   }
@@ -315,20 +317,20 @@ public final class SharedEntitlementStore {
       let known = record.rights.compactMap { try? VerifiedAccessProof.verify($0.envelope, trust: trust) }
       for removal in snapshot.revocations {
         let old = record.accountRevocations.first { $0.holder == session.accountId && $0.right == removal.right }
-        guard old != nil || known.contains(where: { $0.claims.kind == "paid_account" &&
+        guard old != nil || known.contains(where: { $0.claims.isPaidAccount &&
           $0.claims.holder == session.accountId && $0.claims.right == removal.right }) else { continue }
         record.accountRevocations.removeAll { $0.holder == session.accountId && $0.right == removal.right }
         guard record.accountRevocations.count < 64 else { throw AccessProofFailure.invalid }
         record.accountRevocations.append(.init(holder: session.accountId, right: removal.right, revision: max(old?.revision ?? 0, removal.revision)))
         let removals = record.accountRevocations
         record.rights.removeAll { cached in
-          guard let proof = try? VerifiedAccessProof.verify(cached.envelope, trust: trust), proof.claims.kind == "paid_account" else { return false }
+          guard let proof = try? VerifiedAccessProof.verify(cached.envelope, trust: trust), proof.claims.isPaidAccount else { return false }
           return removals.contains { $0.holder == proof.claims.holder && $0.right == proof.claims.right && $0.revision >= proof.claims.ownership_revision }
         }
       }
       for supplied in snapshot.proofs {
         let proof = try VerifiedAccessProof.verify(supplied.envelope, trust: trust)
-        guard proof.claims.kind == "paid_account", proof.claims.holder == session.accountId,
+        guard proof.claims.isPaidAccount, proof.claims.holder == session.accountId,
           proof.claims.verified_at <= snapshot.issuerTime, (proof.claims.expires_at ?? 0) > snapshot.issuerTime else { throw AccessProofFailure.invalid }
         try upsertAppleProof(proof, into: &record, issuerTime: snapshot.issuerTime, wall: wall)
       }
@@ -490,7 +492,7 @@ public final class SharedEntitlementStore {
     guard let nativePurchase else {
       return try transactionAccess { record in
         _ = observeRecord(&record, wall: wall())
-        return AppleAccessObservation(generation: record.generation, rights: [])
+        return AppleAccessObservation(schema: 1, generation: record.generation, rights: [])
       }
     }
     guard nativePurchase.ownership == .purchased, !nativePurchase.isRevoked else { throw AccessProofFailure.invalid }
@@ -502,17 +504,18 @@ public final class SharedEntitlementStore {
       let wall = wall()
       let evidence = observeRecord(&record, wall: wall)
       let boundAccount = record.accountId
-      let rights = verifiedAppleBindings(record).filter { cached, binding, proof in
+      let bindings = verifiedAppleBindings(record).filter { cached, binding, proof in
         cached.revokedAt == nil && !evidence.contains { $0.proof.identity == proof.identity && $0.revoked } &&
           (nativePurchase.map { purchase in !binding.claims.isSandboxReview && binding.matches(purchase) &&
             evidence.contains { $0.proof.identity == proof.identity && $0.validPaid && !$0.revoked } } ?? true)
-      }.map { cached, binding, proof in
+      }
+      let rights = bindings.map { cached, binding, proof in
         let valid = evidence.contains { $0.proof.identity == proof.identity && $0.validPaid && !$0.revoked }
         // Linked to whom is the server's answer: a valid, unrevoked account proof for this same
         // right (and environment) whose holder is the account this record bound from a verified
         // session. Binding another session or signing out deletes the earlier account proofs.
         let linked = boundAccount.flatMap { account in
-          evidence.contains { $0.proof.claims.kind == "paid_account" && $0.proof.claims.holder == account &&
+          evidence.contains { $0.proof.claims.kind == (binding.claims.isSubscription ? .subscriptionAccount : .paidAccount) && $0.proof.claims.holder == account &&
             $0.proof.claims.right == binding.claims.right && $0.proof.claims.environment == binding.claims.environment &&
             $0.proof.claims.ownership_revision >= binding.claims.ownershipRevision && $0.validPaid && !$0.revoked } ? account : nil
         }
@@ -521,7 +524,7 @@ public final class SharedEntitlementStore {
           localProofIdentity: cached.localProofIdentity, status: valid ? "purchased" : "verification_required",
           linkedAccount: linked)
       }
-      return AppleAccessObservation(generation: record.generation, rights: rights)
+      return AppleAccessObservation(schema: bindings.map { $0.2.claims.schema }.max() ?? 1, generation: record.generation, rights: rights)
     }
   }
 
@@ -547,8 +550,8 @@ public final class SharedEntitlementStore {
     for i in record.rights.indices {
       guard let proof = try? VerifiedAccessProof.verify(record.rights[i].envelope, trust: trust) else { continue }
       let appleIdentity = proof.claims.environment + "\n" + proof.claims.right
-      let nativeRevoked = (proof.claims.kind == "paid_apple_local" && revokedAppleLocalRights.contains(appleIdentity)) ||
-        (proof.claims.kind == "paid_account" && revokedAppleAccountRights.contains(appleIdentity))
+      let nativeRevoked = (proof.claims.isPaidAppleLocal && revokedAppleLocalRights.contains(appleIdentity)) ||
+        (proof.claims.isPaidAccount && revokedAppleAccountRights.contains(appleIdentity))
       let revoked = nativeRevoked || accountRevoked(proof, record: record) || (proof.claims.isAccount && record.rights[i].accountGeneration != record.generation) || record.revocations.contains { $0.right == proof.claims.right && $0.revision >= proof.claims.ownership_revision }
       if revoked { record.rights[i].clock?.revoked = true }
       let valid = record.rights[i].clock?.observe(proof, wall: wall, runningEstimate: runningEstimate) ?? false

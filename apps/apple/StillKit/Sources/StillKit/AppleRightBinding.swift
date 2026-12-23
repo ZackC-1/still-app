@@ -27,6 +27,7 @@ public struct AppleRightBindingClaims: Codable, Equatable {
   public let ownershipRevision: Int
   public let verifiedAt: Int
   public let expiresAt: Int
+  var isSubscription: Bool { productId == "still_pro_monthly" || productId == "still_pro_yearly" }
   var isSandboxReview: Bool { schema == 2 }
   var nativeEnvironment: String { transactionEnvironment ?? environment }
   func canonical() -> String {
@@ -56,17 +57,18 @@ public struct VerifiedAppleRightBinding {
       c.schema == version, c.environment == trust.environment, ["production", "sandbox"].contains(c.environment),
       version == 1 || (c.environment == "production" && c.transactionEnvironment == "sandbox"),
       c.appBundleId.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$", options: .regularExpression) != nil,
-      ApplePurchaseCatalog.all.contains(where: { $0.productID == c.productId }),
+      c.isSubscription || ApplePurchaseCatalog.all.contains(where: { $0.productID == c.productId }),
       c.originalTransactionId.range(of: "^[1-9][0-9]{0,39}$", options: .regularExpression) != nil,
       accessUUID(c.right), [c.ownershipRevision, c.verifiedAt, c.expiresAt].allSatisfy(accessInteger),
-      c.expiresAt == c.verifiedAt + paidAccessWindowMilliseconds,
+      c.expiresAt > c.verifiedAt, c.expiresAt <= c.verifiedAt + paidAccessWindowMilliseconds,
+      c.isSubscription || c.expiresAt == c.verifiedAt + paidAccessWindowMilliseconds,
       String(data: signed.payload, encoding: .utf8) == c.canonical()
     else { throw AccessProofFailure.invalid }
     return VerifiedAppleRightBinding(claims: c, envelope: envelope)
   }
   func matches(_ proof: VerifiedAccessProof) -> Bool {
     let p = proof.claims, c = claims
-    return p.kind == "paid_apple_local" && p.provenance == "provider_verified" && p.holder == p.right &&
+    return p.kind == (c.isSubscription ? .subscriptionAppleLocal : .paidAppleLocal) && p.provenance == .providerVerified && p.holder == p.right &&
       p.environment == c.environment && p.right == c.right && p.ownership_revision == c.ownershipRevision &&
       p.verified_at == c.verifiedAt && p.expires_at == c.expiresAt
   }
@@ -109,7 +111,7 @@ public struct AppleAccessInstallRequest {
 }
 
 public struct AppleAccessCommit: Encodable {
-  public let schema = 1
+  public let schema: Int
   public let status = "committed"
   public let generation: Int
   public let localRight: String
@@ -157,7 +159,7 @@ public struct AppleAccessObservation: Encodable {
       try c.encode(linkedAccount, forKey: .linkedAccount)
     }
   }
-  public let schema = 1
+  public let schema: Int
   public let generation: Int
   public let rights: [Right]
 }

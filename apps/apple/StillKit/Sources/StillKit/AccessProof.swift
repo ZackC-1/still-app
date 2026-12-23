@@ -28,13 +28,31 @@ public struct AccessTrust {
   }
 }
 
+public enum AccessTerm: String, Codable { case lifetime, trial, subscription }
+public enum AccessKind: String, Codable {
+  case paidAccount = "paid_account"
+  case paidAppleLocal = "paid_apple_local"
+  case protectedLocal = "protected_local"
+  case protectedAccount = "protected_account"
+  case trialAccount = "trial_account"
+  case subscriptionAccount = "subscription_account"
+  case subscriptionAppleLocal = "subscription_apple_local"
+}
+public enum AccessProvenance: String, Codable {
+  case providerVerified = "provider_verified"
+  case ownerAttestedLegacyPaid = "owner_attested_legacy_paid"
+  case legacyFreeVerified = "legacy_free_verified"
+  case freeSelfDeclaration = "free_self_declaration"
+  case serverTrial = "server_trial"
+}
+
 public struct AccessClaims: Codable, Equatable {
   public let schema: Int
   public let issuer: String
   public let environment: String
   public let audience: String
-  public let kind: String
-  public let provenance: String
+  public let kind: AccessKind
+  public let provenance: AccessProvenance
   public let right: String
   public let holder: String
   public let product: String
@@ -42,13 +60,34 @@ public struct AccessClaims: Codable, Equatable {
   public let ownership_revision: Int
   public let verified_at: Int
   public let expires_at: Int?
-  public var isPaid: Bool { kind == "paid_account" || kind == "paid_apple_local" }
-  public var isAccount: Bool { kind == "paid_account" || kind == "protected_account" }
+  public var term: AccessTerm? = nil
+  public var isPaidAccount: Bool { kind == .paidAccount || kind == .subscriptionAccount || kind == .trialAccount }
+  public var isPaidAppleLocal: Bool { kind == .paidAppleLocal || kind == .subscriptionAppleLocal }
+  public var isPaid: Bool { isPaidAccount || isPaidAppleLocal }
+  public var isAccount: Bool { isPaidAccount || kind == .protectedAccount }
+  var validScope: Bool {
+    switch (schema, kind, provenance, term) {
+    case (1, .paidAccount, .providerVerified, nil), (1, .paidAccount, .ownerAttestedLegacyPaid, nil),
+         (1, .paidAppleLocal, .providerVerified, nil), (1, .protectedLocal, .legacyFreeVerified, nil),
+         (1, .protectedAccount, .legacyFreeVerified, nil), (1, .protectedAccount, .freeSelfDeclaration, nil),
+         (2, .paidAccount, .providerVerified, .lifetime), (2, .subscriptionAccount, .providerVerified, .subscription),
+         (2, .trialAccount, .serverTrial, .trial): return true
+    case (2, .paidAppleLocal, .providerVerified, .lifetime), (2, .subscriptionAppleLocal, .providerVerified, .subscription):
+      return holder == right
+    default: return false
+    }
+  }
+  var validExpiry: Bool {
+    guard let end = expires_at, accessInteger(end), accessInteger(verified_at) else { return false }
+    let span = end - verified_at
+    return schema == 1 ? span == paidAccessWindowMilliseconds : span > 0 && span <= paidAccessWindowMilliseconds
+  }
 
   public func canonical() -> String {
     let quotedBenefits = benefits.map { "\"\($0)\"" }.joined(separator: ",")
-    let base = "{\"schema\":\(schema),\"issuer\":\"\(issuer)\",\"environment\":\"\(environment)\",\"audience\":\"\(audience)\",\"kind\":\"\(kind)\",\"provenance\":\"\(provenance)\",\"right\":\"\(right)\",\"holder\":\"\(holder)\",\"product\":\"\(product)\",\"benefits\":[\(quotedBenefits)],\"ownership_revision\":\(ownership_revision),\"verified_at\":\(verified_at)"
-    return base + (isPaid ? ",\"expires_at\":\(expires_at ?? -1)}" : "}")
+    let base = "{\"schema\":\(schema),\"issuer\":\"\(issuer)\",\"environment\":\"\(environment)\",\"audience\":\"\(audience)\",\"kind\":\"\(kind.rawValue)\",\"provenance\":\"\(provenance.rawValue)\",\"right\":\"\(right)\",\"holder\":\"\(holder)\",\"product\":\"\(product)\",\"benefits\":[\(quotedBenefits)],\"ownership_revision\":\(ownership_revision),\"verified_at\":\(verified_at)"
+    let dated = term.map { ",\"term\":\"\($0.rawValue)\"" } ?? ""
+    return base + dated + (isPaid ? ",\"expires_at\":\(expires_at ?? -1)}" : "}")
   }
 }
 
@@ -64,29 +103,24 @@ public struct VerifiedAccessProof {
 
   @available(macOS 10.15, *)
   public static func verify(_ text: String, trust: AccessTrust) throws -> VerifiedAccessProof {
-    let signed = try verifySignedAccessPayload(text, trust: trust, domain: "still-access-proof-v1\n")
+    let signed = try verifySignedAccessPayload(text, trust: trust)
     let payload = signed.payload
     guard let decoded = String(data: payload, encoding: .utf8),
       let dictionary = try JSONSerialization.jsonObject(with: payload) as? [String: Any]
     else { throw AccessProofFailure.invalid }
-    if let schema = dictionary["schema"] as? NSNumber, schema.intValue > 1 { throw AccessProofFailure.unsupported }
+    if let schema = dictionary["schema"] as? NSNumber, schema.intValue > 2 { throw AccessProofFailure.unsupported }
     let claims = try JSONDecoder().decode(AccessClaims.self, from: payload)
     let baseKeys = ["schema", "issuer", "environment", "audience", "kind", "provenance", "right", "holder", "product", "benefits", "ownership_revision", "verified_at"]
-    let allowedPairs: [String: [String]] = [
-      "paid_account": ["provider_verified", "owner_attested_legacy_paid"], "paid_apple_local": ["provider_verified"],
-      "protected_local": ["legacy_free_verified"], "protected_account": ["legacy_free_verified", "free_self_declaration"]
-    ]
     let allBenefits = Set(stillProV3Benefits + ["youtube.shorts", "instagram.reels", "facebook.reels", "tiktok.all"])
-    guard claims.schema == 1, claims.issuer == "still-access", claims.environment == trust.environment,
+    guard claims.validScope, claims.issuer == "still-access", claims.environment == trust.environment,
       ["production", "sandbox"].contains(claims.environment), claims.audience == "still-app",
-      allowedPairs[claims.kind]?.contains(claims.provenance) == true,
-      Set(dictionary.keys) == Set(baseKeys + (claims.isPaid ? ["expires_at"] : [])),
+      Set(dictionary.keys) == Set(baseKeys + (claims.schema == 2 ? ["term", "expires_at"] : claims.isPaid ? ["expires_at"] : [])),
       accessUUID(claims.right), accessUUID(claims.holder), accessInteger(claims.ownership_revision), accessInteger(claims.verified_at),
       matches(claims.product, "^[a-z0-9][a-z0-9._-]{0,95}$"), !claims.benefits.isEmpty, claims.benefits.count <= 32,
       claims.benefits == claims.benefits.sorted(), Set(claims.benefits).count == claims.benefits.count,
       claims.benefits.allSatisfy({ allBenefits.contains($0) }), claims.canonical() == decoded else { throw AccessProofFailure.invalid }
     if claims.isPaid {
-      guard let expiry = claims.expires_at, accessInteger(expiry), expiry == claims.verified_at + paidAccessWindowMilliseconds,
+      guard claims.validExpiry,
         claims.product == "still-pro-v3", claims.benefits.allSatisfy({ stillProV3Benefits.contains($0) }) else { throw AccessProofFailure.invalid }
     } else {
       guard let product = trust.protectedProduct else { throw AccessProofFailure.verificationRequired }
@@ -103,7 +137,7 @@ public struct VerifiedAccessProof {
 /// Shared closed-envelope verification. The distinct signing domains prevent proof/binding substitution.
 struct SignedAccessPayload { let payload: Data; let identity: String }
 @available(macOS 10.15, *)
-func verifySignedAccessPayload(_ text: String, trust: AccessTrust, domain: String) throws -> SignedAccessPayload {
+func verifySignedAccessPayload(_ text: String, trust: AccessTrust, domain: String? = nil) throws -> SignedAccessPayload {
     guard text.utf8.count <= 6_144, !text.contains("\\"), let bytes = text.data(using: .utf8),
       let raw = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
       Set(raw.keys) == Set(["payload", "kid", "alg", "signature"]),
@@ -121,7 +155,9 @@ func verifySignedAccessPayload(_ text: String, trust: AccessTrust, domain: Strin
       let key = trust.keys.first(where: { $0.kid == kid && $0.environment == trust.environment }), key.publicKey.count == 32,
       let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: key.publicKey),
       let decoded = String(data: payload, encoding: .utf8) else { throw AccessProofFailure.invalid }
-    guard publicKey.isValidSignature(signature, for: Data((domain + decoded).utf8)) else { throw AccessProofFailure.invalid }
+    // Only canonical proof payloads survive verification. Apple bindings always pass their own domain.
+    let signingDomain = domain ?? (decoded.hasPrefix("{\"schema\":2,") ? "still-access-proof-v2\n" : "still-access-proof-v1\n")
+    guard publicKey.isValidSignature(signature, for: Data((signingDomain + decoded).utf8)) else { throw AccessProofFailure.invalid }
     return SignedAccessPayload(payload: payload, identity: kid + ":" + signature.map { String(format: "%02x", $0) }.joined())
 }
 
@@ -159,7 +195,7 @@ public struct PaidAccessClock: Codable, Equatable {
   public mutating func observe(_ proof: VerifiedAccessProof, wall: Int, runningEstimate: Int? = nil) -> Bool {
     guard [verifiedAt, expiresAt, issuerTimeAtReceipt, wallAtReceipt, highWater, lastWall].allSatisfy(accessInteger),
       proofIdentity == proof.identity, verifiedAt == proof.claims.verified_at, expiresAt == proof.claims.expires_at,
-      expiresAt - verifiedAt == paidAccessWindowMilliseconds,
+      proof.claims.validExpiry,
       issuerTimeAtReceipt >= verifiedAt, highWater >= issuerTimeAtReceipt, lastWall >= wallAtReceipt,
       !expired, !revoked, !paused else { return false }
     guard accessInteger(wall), wall >= lastWall, runningEstimate.map(accessInteger) ?? true else { paused = true; return false }
@@ -365,7 +401,7 @@ public struct BenefitAccessSnapshot: Encodable {
 /// ISS-0105, display only. The Swift twin of the app's `readAccountHeldPro`
 /// (packages/core/src/native/apple-purchase-authority.ts); keep the two identical, the shared cases
 /// in tests/access-proof/account-holds-pro-vectors.json hold them together. True only for a proof
-/// in the observed record that verified under this build's trust (`evidence`) as `paid_account` for
+/// in the observed record that verified under this build's trust (`evidence`) as an account-scoped Pro right for
 /// exactly the record's signed-in account, installed under the record's current session
 /// generation, whose clock is present and not revoked, expired or paused, which carries a Still
 /// Pro benefit, has not reached its deadline at `wall`, and is on neither revocation list. That
@@ -378,7 +414,7 @@ func accountHoldsStillPro(_ record: AccessCacheRecord, evidence: [ScopedAccessEv
       !clock.revoked, !clock.expired, !clock.paused,
       let proof = evidence.first(where: { $0.proof.envelope == cached.envelope })?.proof else { return false }
     let c = proof.claims
-    guard c.kind == "paid_account", c.holder == account, c.benefits.contains(where: { stillProV3Benefits.contains($0) }),
+    guard c.isPaidAccount, c.holder == account, c.benefits.contains(where: { stillProV3Benefits.contains($0) }),
       let expiry = c.expires_at, wall < expiry else { return false }
     return !record.revocations.contains { $0.right == c.right && $0.revision >= c.ownership_revision } &&
       !record.accountRevocations.contains { $0.holder == c.holder && $0.right == c.right && $0.revision >= c.ownership_revision }
@@ -408,7 +444,7 @@ func resolveAccessSnapshot(_ record: AccessCacheRecord, evidence: [ScopedAccessE
       }
     }
   }
-  let local = evidence.filter { $0.proof.claims.kind == "protected_local" }
+  let local = evidence.filter { $0.proof.claims.kind == .protectedLocal }
   let independent = (PackagedFeatureRegistry.featureIDs + [PackagedFeatureRegistry.tiktokAlias]).filter { benefit in
     ["purchased", "protected"].contains(states[benefit] ?? "") && resolveBenefitAccess(benefit, evidence: local,
       paidMode: true, supported: context.supported.contains(benefit), free: false, accountId: nil,

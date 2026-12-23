@@ -93,7 +93,7 @@ export function withCheckoutAnalytics(
         !value ||
         typeof value !== "object" ||
         Array.isArray(value) ||
-        (value as Record<string, unknown>).access_schema !== 1
+        ((value as Record<string, unknown>).access_schema !== 1 && (value as Record<string, unknown>).access_schema !== 2)
       )
         return fetchImpl(input, init);
       body = { ...value };
