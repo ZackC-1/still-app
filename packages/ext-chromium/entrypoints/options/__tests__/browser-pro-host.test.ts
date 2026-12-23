@@ -82,6 +82,10 @@ interface Fixture {
   plans?: boolean;
   trial?: "active" | "used" | "expired";
   term?: "subscription" | "lifetime";
+  store?: "apple" | "web";
+  autoRenew?: boolean;
+  billingRetry?: boolean;
+  manage?: () => "unavailable" | "opened";
   signedIn?: boolean;
   /** What the page observes before any re-check (the lost "known none" after a worker restart). */
   before?: AccessState;
@@ -110,11 +114,16 @@ async function host(options: Fixture = {}) {
   const future = Date.now() + 3 * 86_400_000;
   let started = false;
   function observed(state: AccessState): BenefitAccessSnapshot {
+    if (options.term === "subscription" && state === "locked") return {
+      ...access(state), term: "subscription", endsAt: Date.now() - 1_000,
+      offer: { trial: "used", apple_backup_trial_enabled: false, subscription: null },
+    };
     if (options.term && state === "purchased") return {
       ...access(state), accountHoldsPro: true, accountHoldsProFor: ACCOUNT, term: options.term,
       endsAt: options.term === "subscription" ? future : null,
       offer: { trial: "used", apple_backup_trial_enabled: false,
-        subscription: { store: "web", term: "yearly", expires_at: future, auto_renew: true, billing_retry: false } },
+        subscription: { store: options.store ?? "web", term: "yearly", expires_at: future,
+          auto_renew: options.autoRenew ?? true, billing_retry: options.billingRetry ?? false } },
     };
     if (started || options.trial === "expired") return {
       ...access(started ? "purchased" : "locked"), term: "trial", endsAt: started ? future : Date.now() - 1_000,
@@ -142,7 +151,7 @@ async function host(options: Fixture = {}) {
     messages.push(message);
     if (message.kind === "still:pro-offer") {
       if (message.action === "assign") return { ticket: ACCOUNT, variant: "lifetime_first" };
-      if (message.action === "manage") return "opened";
+      if (message.action === "manage") return options.manage?.() ?? "opened";
       if (message.action === "startTrial") {
         if (options.trial === "used") return { status: "failed", reason: "already_used" };
         started = true;
@@ -392,6 +401,63 @@ describe("paid-tier browser Still Pro card", () => {
     expect(screen.queryByRole("radio")).toBeNull();
     expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
     expect(f.actions()).not.toContain("assign");
+  });
+
+  it("keeps a canceled Apple plan active through its end and opens only Apple management", async () => {
+    const f = await host({ plans: true, term: "subscription", store: "apple", autoRenew: false,
+      after: "purchased", outcome: "entitled" });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    render(OptionsApp);
+    await screen.findByText(/^Ends /);
+    expect(screen.queryByText(/^Renews /)).toBeNull();
+    const button = await screen.findByRole("button", { name: "Manage subscription" });
+    expect(screen.getByRole("button", { name: "Switch to lifetime" })).toBeTruthy();
+    await fireEvent.click(button);
+    expect(open).toHaveBeenCalledExactlyOnceWith("https://apps.apple.com/account/subscriptions", "_blank", "noopener,noreferrer");
+    expect(f.actions()).not.toContain("manage");
+    expect(f.actions()).not.toContain("createPlanCheckout");
+  });
+
+  it("retries a failed web portal request for the same account without starting checkout", async () => {
+    const manage = vi.fn<() => "unavailable" | "opened">().mockReturnValueOnce("unavailable").mockReturnValue("opened");
+    const f = await host({ plans: true, term: "subscription", billingRetry: true, manage,
+      after: "purchased", outcome: "entitled" });
+    render(OptionsApp);
+    await screen.findByText("Check your payment method");
+    const button = await screen.findByRole("button", { name: "Manage subscription" });
+    await fireEvent.click(button);
+    const error = await screen.findByText("We couldn’t open your subscription settings. Try again.");
+    expect(error.getAttribute("role")).toBe("alert");
+    await fireEvent.click(button);
+    await waitFor(() => expect(manage).toHaveBeenCalledTimes(2));
+    await flush();
+    expect(screen.queryByText("We couldn’t open your subscription settings. Try again.")).toBeNull();
+    const request = { kind: "still:pro-offer", action: "manage", accountId: ACCOUNT, reason: "manage" };
+    expect(f.messages.filter(message => message.action === "manage")).toEqual([request, request]);
+    expect(f.actions()).not.toContain("createPlanCheckout");
+  });
+
+  it("drops the renewal reminder after cancellation without losing lifetime access", async () => {
+    await host({ plans: true, term: "lifetime", autoRenew: false, after: "purchased", outcome: "entitled" });
+    render(OptionsApp);
+    await screen.findByText("You have Still Pro for life.");
+    await flush();
+    expect(screen.queryByText("Your web plan is still renewing.")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Manage subscription|Switch to lifetime|See plans/ })).toBeNull();
+  });
+
+  it("offers plans again after confirmed expiry without stale management or another trial", async () => {
+    const f = await host({ plans: true, term: "subscription", autoRenew: false,
+      before: "purchased", after: "locked", outcome: "not-entitled" });
+    render(OptionsApp);
+    await screen.findByText("Your plan has ended.");
+    const see = await screen.findByRole("button", { name: "See plans" });
+    expect(screen.queryByRole("button", { name: /Manage subscription|Switch to lifetime/ })).toBeNull();
+    await fireEvent.click(see);
+    await screen.findByRole("radio", { name: /Yearly/ });
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    expect(f.actions()).not.toContain("manage");
+    expect(f.actions()).not.toContain("createPlanCheckout");
   });
 
   it("re-checks when the page opens, reads access after the reconcile, and offers Buy with no price", async () => {
