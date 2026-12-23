@@ -1,3 +1,11 @@
+import { resolve } from "node:path";
+import * as ed from "@noble/ed25519";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import vectors from "../../../../../tests/access-proof/vectors.json";
+import { TEST_PERMISSION, TEST_PRIVACY_POLICY, TEST_SUBJECTS, testSubjectFor } from "../../analytics/__tests__/privacy-fixture.js";
+import { createAppAnalytics } from "../../analytics/apple-app.js";
+import { QUEUE_KEY } from "../../analytics/client.js";
+import { accessSigningBytes, encodeAccessBase64 } from "../../entitlement/access-proof.js";
 import { describe, it, expect, vi } from "vitest";
 import {
   FEATURE_REGISTRY,
@@ -2855,6 +2863,96 @@ describe("Apple trial and plan controls", () => {
     expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
     h.host.stop();
   });
+  it.each(["sharing", "off", "withdrawn", "replay"] as const)(
+    "delivers Apple Settings trial events through the actual consent boundary (%s)", async mode => {
+      // Keep the WebView package outside core's rootDir, as in the Settings host tests.
+      const path = resolve(import.meta.dirname, "../../../../app-webview/src/apple-plan-actions.ts");
+      const { createApplePlanActions } = await import(/* @vite-ignore */ path);
+      const account = vectors.account;
+      const store = new Map<string, unknown>();
+      const fetch = vi.fn(async () => { throw new TypeError("offline"); });
+      const analytics = createAppAnalytics({
+        config: { key: "phc_test", host: "https://us.i.posthog.com" },
+        permission: async () => TEST_PERMISSION, privacyPolicy: TEST_PRIVACY_POLICY, subjects: TEST_SUBJECTS,
+        store: { get: async key => structuredClone(store.get(key)),
+          set: async (key, value) => { store.set(key, structuredClone(value)); } },
+        bridge: {
+          analyticsContext: async () => ({
+            platform: "macos", appVersion: "3.2.0", device: "desktop",
+            installId: TEST_PERMISSION.provider.deviceId, anchorId: TEST_PERMISSION.provider.anonymousId,
+            created: true, returning: false, previousVersion: null,
+            consent: mode !== "off", noticeSeen: true, extensionEnabled: false,
+          }),
+          setAnalyticsConsent: async enabled => enabled, acknowledgeAnalyticsNotice: async () => {},
+        },
+        fetch,
+      });
+      await analytics.identifyAccount(account);
+      await analytics.start();
+
+      // Only production grants can count. Sign a synthetic trial locally and keep all IO in memory.
+      const key = crypto.getRandomValues(new Uint8Array(32));
+      const publicKeyHex = bytesToHex(await ed.getPublicKeyAsync(key));
+      const envelope = JSON.parse(vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope);
+      const payload = Buffer.from(envelope.payload, "base64url").toString().replace('"sandbox"', '"production"');
+      const signature = encodeAccessBase64(await ed.signAsync(accessSigningBytes(payload, 2), key));
+      const proof = JSON.stringify({ ...envelope, signature, payload: encodeAccessBase64(new TextEncoder().encode(payload)) });
+      const invoke = vi.fn(async () => {
+        if (mode === "withdrawn") analytics.adoptCommittedConsent(false);
+        return { error: null, data: { started: mode !== "replay", access: {
+          schema: 2, environment: "production", status: "verified", issuer_time: vectors.verifiedAt,
+          proofs: [proof], revocations: [], offer: trial.offer,
+        } } };
+      });
+      let current: BenefitAccessSnapshot = available;
+      const plans: NonNullable<AppleProHostDeps["plans"]> = createApplePlanActions({
+        client: { functions: { invoke }, auth: {
+          getSession: async () => ({ data: { session: { user: { id: account }, access_token: "synthetic" } } }),
+          getClaims: async () => ({ data: { claims: { sub: account, session_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } } }),
+        } },
+        bridge: { proBuild: async () => ({ surface: "apple_macos_host", build: "3.2.0" }) },
+        trust: { environment: "production", keys: [{ kid: envelope.kid, publicKeyHex, environment: "production", purpose: "access" }] },
+        epoch: () => 1, routeProfile: "production", analytics,
+        async refresh(afterGrant: boolean) {
+          if (afterGrant) current = { ...trial, accountHoldsProFor: account };
+          return current;
+        },
+      });
+      const h = await harness({ plans, analytics: analytics.ui, readAccess: async () => current,
+        refreshAccountAccess: async () => current, verifyLocalPurchase: async () => current });
+      try {
+        h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+        h.setAccount({ ...user, id: account });
+        await h.host.refresh();
+        h.host.settingsShown();
+        h.host.settingsShown();
+        const tap = h.host.settings().pro?.plans?.onTrial;
+        tap?.();
+        tap?.();
+        await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+        expect(invoke.mock.calls).toEqual([["start-trial", expect.objectContaining({
+          body: { access_schema: 2, surface: "apple_macos_host", build: "3.2.0" },
+        })]]);
+        const events = () => (store.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[] ?? []);
+        if (mode === "off" || mode === "withdrawn") {
+          const priorRequests = fetch.mock.calls.length;
+          await plans.assign();
+          expect(events()).toEqual([]);
+          expect(fetch).toHaveBeenCalledTimes(mode === "off" ? 0 : priorRequests);
+        } else {
+          await vi.waitFor(() => expect(events().filter(row => row.event === "offer_tapped")).toHaveLength(1));
+          if (mode === "sharing") await vi.waitFor(() => expect(events().some(row => row.event === "trial_started")).toBe(true));
+          expect(events().filter(row => row.event === "offer_shown")).toMatchObject([
+            { properties: { placement: "settings", offer: "trial", where: "app" } },
+          ]);
+          expect(events().filter(row => row.event === "trial_started")).toMatchObject(mode === "sharing"
+            ? [{ properties: { distinct_id: testSubjectFor(account), where: "app" } }] : []);
+          expect(events().some(row => row.event === "paywall_viewed" || row.event === "trial_start_failed")).toBe(false);
+          expect(JSON.stringify(events())).not.toContain(account);
+        }
+      } finally { h.host.stop(); }
+    },
+  );
   it("drops the pending trial on dismissal and starts explicitly on a later signed-in tap", async () => {
     const h = await setup();
     h.host.setupTrial();
