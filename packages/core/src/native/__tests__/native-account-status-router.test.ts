@@ -28,6 +28,7 @@ it.runIf(process.platform === "darwin")("the router's real signed-out status wri
   let accountSyncStatus: AccountSyncStatusStore
   let purchases = Purchases()
   var accessAccountLineage = 0
+  var lifetimeManagement = AppleLifetimeManagementHandoff()
   init(store: SharedEntitlementStore, status: AccountSyncStatusStore) {
     entitlement = EntitlementBridge(store: store, now: { 1_800_000_000_000 })
     accountSyncStatus = status
@@ -102,10 +103,12 @@ struct Shared {
       let s = Shared(), router = Router(store: s.store, status: s.status)
       try s.appObserves(.noPurchases)
       check(await send(router, signedIn).error == nil, "account status refused")
+      let handoff = router.lifetimeManagement
       // The app's first account check binds the verified session (no server answer yet).
       _ = try s.store.changeAccessSession(accountId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", sessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc")
       check(try s.safariProRows(.mac) == ["verification_required"], "a signed-in account without its own answer must not lock")
       check(await send(router, signedOut).error == nil, "null status refused")
+      check(router.lifetimeManagement !== handoff, "router left the previous purchase shortcut active")
       check(try s.store.observeAccess(wall: now).0.accountId == nil, "router left the account bound")
       check(try s.safariProRows(.mac) == ["locked"], "Safari did not lock after the session ended")
     }
