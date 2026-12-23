@@ -49,7 +49,7 @@ describe("pinned observer", () => {
 });
 
 describe("first-run analytics", () => {
-  it("records no events but keeps the existing sharing switch and attribution", async () => {
+  it("records the sign-in funnel, suppresses opens and keeps the existing sharing switch and attribution", async () => {
     const page = {
       track: vi.fn(),
       identify: vi.fn(),
@@ -61,6 +61,8 @@ describe("first-run analytics", () => {
     const analytics = firstRunAnalytics(page);
     analytics.track("opened", { where: "options" });
     expect(page.track).not.toHaveBeenCalled();
+    analytics.track("sign_in_opened", { purpose: "trial" });
+    expect(page.track).toHaveBeenCalledWith("sign_in_opened", { purpose: "trial" });
     analytics.identify("u1");
     expect(page.identify).toHaveBeenCalledWith("u1");
     expect(await analytics.sharing!()).toEqual({ enabled: true, noticeNeeded: true });

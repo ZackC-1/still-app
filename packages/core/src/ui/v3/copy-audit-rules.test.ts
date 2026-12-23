@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { cleanup, render, screen } from "@testing-library/svelte";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,7 @@ afterEach(cleanup);
 
 /** An admitted invitation, as PopupInvitation.test.ts builds it. */
 function admitted(
-  kind: "rating" | "sync" | "link" = "rating",
+  kind: "sync" | "link" = "link",
 ): PopupInvitationPresentation {
   const identity = {
     installation: "specimen-install",
@@ -38,22 +38,6 @@ function admitted(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "specimen-display",
-        identity: { ...identity },
-      },
-    },
     accept: {
       verified: true,
       status: "ready",
@@ -299,12 +283,6 @@ describe("owner rulings, 22 Oct 2026", () => {
         "utf8",
       ),
     ).toContain('unsupportedText="Not available in Safari. Your choice is saved."');
-  });
-
-  it("the rating invitation asks, and its button rates", () => {
-    render(PopupInvitation, { props: { presentation: admitted("rating") } });
-    const card = screen.getByRole("region", { name: "Enjoying Still?" });
-    expect(within(card).getByRole("button", { name: "Rate Still" })).toBeInTheDocument();
   });
 
   it("the sync invitation reads as the Settings sync card (no “every browser”)", () => {

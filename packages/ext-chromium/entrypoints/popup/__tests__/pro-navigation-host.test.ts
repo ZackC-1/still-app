@@ -259,7 +259,7 @@ describe("live popup/App/browser Pro navigation", () => {
     await screen.findByRole("button", { name: "Comments. Included in Still Pro. See Still Pro" });
     expect(document.querySelector('[data-access="checking"]')).toBeNull();
     expect(document.querySelector('[data-access="verify"]')).toBeNull();
-    expect(screen.getAllByText("Still Pro").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Pro").length).toBeGreaterThan(0);
   });
 
   it("withdraws navigation when its host destination is replaced or unavailable", async () => {

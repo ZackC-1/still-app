@@ -46,7 +46,7 @@ export async function presentInvitation(
   } catch {
     return false;
   }
-  if (!reserved) return false;
+  if (!reserved || reserved.reservation.kind === "rating") return false;
   try {
     if (ready() !== true) return false;
   } catch {

@@ -15,12 +15,7 @@ import {
 } from "@still/core/entitlement/product-policy-cache";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "@still/core/sync/backend-route-profile";
 
-// Chrome and Firefox client for the remote product policy (U6). Production uses the rating
-// path (U13-P3): lib/rating-invitation.ts, which background.ts loads behind the inline V3 build
-// gate, asks `freshCheck("rating")` once per locally eligible popup opening. Configured 2.x builds
-// do not contain it. The explicit QA profile also checks sales before a managed checkout opens.
-//
-// What it is for. Before a purchase may start or a review prompt may be requested, the background
+// Chrome and Firefox client for the remote product policy. Before checkout the background
 // asks the public `product-policy` function one fresh question and evaluates the answer with the
 // shared fail-safe evaluator. Free blocking, free sync and Restore never consult any of this
 // (owner decision 17: Restore is never gated by policy).
@@ -292,7 +287,7 @@ export function extensionPolicySurface(isFirefox: boolean): ProductPolicySurface
   return isFirefox ? "firefox_desktop" : "chrome_desktop";
 }
 
-/** Background-only wiring over chrome.storage.local, used only by the rating route. */
+/** Background-only wiring over chrome.storage.local, used by the paid checkout route. */
 export function createChromeProductPolicyRuntime(options: Omit<ProductPolicyRuntimeOptions, "area">): ProductPolicyRuntime {
   return createProductPolicyRuntime({ ...options, area: chrome.storage.local });
 }

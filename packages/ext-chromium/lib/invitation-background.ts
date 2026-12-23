@@ -1,26 +1,9 @@
-// Background owner of the invitation ledger: the sync invitation (U13-P2) and the browser rating
-// card (U13-P3) share this one handler, one ledger and one opening record per popup opening.
+// Background owner of the browser sync invitation ledger.
 //
 // Every browser ledger transaction runs here, in the service worker's single serialized storage
 // queue (the settings authority's `serializeLocalMutation`). The popup and options page send
 // messages; they never open their own port over chrome.storage.local. Only extension pages may
 // ask: a content script never reaches this handler.
-//
-// Nothing here produces analytics. The closed catalogue's sync prompt events are left to U18, and
-// the rating card has no events at all.
-//
-// Rules shared by both cards:
-//   * One opening record. `present` records the popup opening once (its local day of use and the
-//     first-run anchor), then the arbiter picks at most one card for it: sync before rating.
-//   * At least 168 hours between ANY two invitations, sync or rating (BROWSER_INVITATION_PARAMETERS).
-//   * The rating card's seven days count from the ledger's anchor: the later of the original-install
-//     record's first-run time and the moment the ledger first learned it (newLedgerAnchor). No
-//     known first-run time means rating never becomes due.
-//   * A private (or unknown) window contributes nothing: no opening, no direct control, no anchor.
-//   * Reserve here, commit from the popup immediately before the card renders. A rejected commit
-//     shows nothing.
-//   * The rating card also needs one fresh owner allowance for this opening (`rating.freshCheck`),
-//     asked only when the ledger would offer it. A cached allowance never counts.
 
 import {
   InvitationLedgerStore,
@@ -34,18 +17,9 @@ import {
   type InvitationOwnerParameters,
   type InvitationReservation,
 } from "@still/core/invitations";
-import {
-  newLedgerAnchor,
-  recordRatingOpening,
-  reserveRatingCard,
-  type RatingAllowance,
-  type RatingCardSurface,
-} from "@still/core/invitations/rating-allowance";
 
 export const INVITATION_MESSAGE_KIND = "still:invitation";
 
-/** Owner and coordinator rulings: the global pause counts (U13-P2), and the 168 hour spacing
- * applies between any two invitations, sync or rating (U13-P3). */
 // The pure annotations let configured store-style builds drop this module entirely.
 export const BROWSER_INVITATION_PARAMETERS: InvitationOwnerParameters = /* @__PURE__ */ Object.freeze({
   spaceRatingFromInvitations: true,
@@ -78,7 +52,7 @@ export type InvitationReply =
 
 const CONTROLS: readonly InvitationControl[] = ["site", "feature", "global"];
 /** Cards a browser popup may commit. The link card is Apple-only. */
-const COMMITTABLE: readonly InvitationKind[] = ["sync", "rating"];
+const COMMITTABLE: readonly InvitationKind[] = ["sync"];
 
 const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const keysAre = (v: Record<string, unknown>, keys: readonly string[]) =>
@@ -129,43 +103,13 @@ export interface InvitationBackgroundDeps {
   readonly signInAvailable: boolean;
   readonly now: () => number;
   readonly newInstallationId: () => string;
-  /** The original-install record's first-run time (UTC ms), or null while unknown (which pauses
-   * rating). Read only; never written here. */
-  readonly firstRunAt?: () => Promise<number | null>;
-  /** The rating card, where this build offers it. Absent: no rating card. */
-  readonly rating?: {
-    /** The popup surface this build is ("chrome" or "firefox"; never Safari). */
-    readonly surface: RatingCardSurface;
-    /** One fresh online allowance for this build's policy surface (Firefox for Android is
-     * firefox_android). Anything but a fresh On is Off. */
-    readonly freshCheck: () => Promise<RatingAllowance>;
-  };
 }
-
-/**
- * How long the rating card's fresh allowance may take inside one `present` (U13-P3 time budget).
- * The popup gives `present` INVITATION_REPLY_TIMEOUT_MS (5 s). The background first reads the
- * account (at most ACCOUNT_READ_LIMIT_MS, 3 s, in parallel with the setup and first-run reads),
- * then a few local ledger transactions, then this allowance: 3 s + 1.5 s leaves half a second for
- * storage. A slower answer is simply Off for this opening, so a card never arrives after the popup
- * stopped waiting. The popup's own budget stays 5 s for every message, including the commit.
- */
-export const BROWSER_RATING_ALLOWANCE_MS = 1_500;
 
 export function createInvitationHost(deps: InvitationBackgroundDeps) {
   const store = new InvitationLedgerStore(deps.port, BROWSER_INVITATION_PARAMETERS);
   const safe = <T>(read: () => Promise<T>, fallback: T): Promise<T> => read().catch(() => fallback);
-  const anchor = async (): Promise<number | null> => {
-    const at = deps.firstRunAt ? await safe(deps.firstRunAt, null) : null;
-    return typeof at === "number" && Number.isFinite(at) && at >= 0 && Number.isSafeInteger(Math.floor(at)) ? Math.floor(at) : null;
-  };
-
-  /** Create the ledger once (anchored no earlier than now), and fill a newly known anchor later. */
-  async function ensure(): Promise<boolean> {
-    const at = await anchor();
-    if ((await store.ensure(deps.newInstallationId(), newLedgerAnchor(at, deps.now()))) !== "ready") return false;
-    return at === null || (await store.adoptAnchor(newLedgerAnchor(at, deps.now())!)) === "ready";
-  }
+  // Keep schema 1 records, including pre-upgrade spacing, without collecting new use days.
+  const ensure = async () => (await store.ensure(deps.newInstallationId(), null)) === "ready";
   const installation = () =>
     deps.port.transaction(raw => ({ write: null, result: parseInvitationLedger(raw)?.installation ?? null }));
 
@@ -175,39 +119,21 @@ export function createInvitationHost(deps: InvitationBackgroundDeps) {
       // A private window, or one whose privacy is unknown, counts for nothing: the ledger is not
       // read, created or written, no allowance is asked and no card is reserved.
       if (request.ordinary === false) return { status: "present", card: null };
-      const [finished, account, at] = await Promise.all([
-        safe(deps.setupFinished, false), safe(deps.account, "unknown" as const), anchor(),
+      const [finished, account] = await Promise.all([
+        safe(deps.setupFinished, false), safe(deps.account, "unknown" as const),
       ]);
       const nowMs = deps.now();
-      // The one opening record for this popup opening: ledger, anchor and day of use together.
-      const opened = await recordRatingOpening(store, {
-        installation: deps.newInstallationId(), anchorMs: at, opening: request.opening,
-        ordinary: true, nowMs,
-      });
-      if (opened !== "ready") return { status: "present", card: null };
+      if (!await ensure() || await store.recordOpening({
+        opening: request.opening, ordinary: true, nowMs, localDay: null,
+      }) !== "ready") return { status: "present", card: null };
       const context = {
         opening: request.opening,
         nowMs,
-        // An unknown account may be signed out: a due sync card still outranks rating, and shows
-        // only when the account is known to be signed out.
-        syncApplicable: deps.signInAvailable && account !== "signed-in",
+        syncApplicable: deps.signInAvailable && account === "signed-out",
         linkApplicable: false,
         suppressed: finished ? (request.hold ?? null) : ("setup" as const),
       };
-      const decision = await store.arbitrate(context);
-      let reservation: InvitationReservation | null = null;
-      if (decision.kind === "sync" && account === "signed-out") {
-        reservation = await store.reserve("sync", context);
-      } else if (decision.kind === "rating" && deps.rating) {
-        const rated = await reserveRatingCard(
-          {
-            store, freshCheck: deps.rating.freshCheck, now: deps.now, hostSurface: deps.rating.surface,
-            timeoutMs: BROWSER_RATING_ALLOWANCE_MS,
-          },
-          { ...context, surface: deps.rating.surface },
-        );
-        reservation = rated.reserved ? rated.reservation : null;
-      }
+      const reservation = await store.reserve("sync", context);
       const id = reservation ? await installation() : null;
       return { status: "present", card: reservation && id ? { installation: id, reservation } : null };
     }

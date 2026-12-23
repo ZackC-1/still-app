@@ -191,7 +191,7 @@ async function sweepEverySection(page: Page, where: string): Promise<number> {
       await expect(control).toBeInViewport({ ratio: 0.99 }); // sub-pixel rounding
       if (!(await control.evaluate((element) => element.classList.contains("lock-pro")))) continue;
       locked++;
-      await expect(control).toHaveText("Still Pro");
+      await expect(control).toHaveText(PAID_TIER_ENABLED ? "Pro" : "Still Pro");
       const cut = await control.evaluate((element) => element.scrollWidth > element.clientWidth + 0.5);
       expect(cut, `${where}: a "Still Pro" label is cut short`).toBe(false);
     }
@@ -471,10 +471,8 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
     }
   });
 
-  test("at 2× the rating card and everything under it stay reachable, and nothing reaches sideways", async () => {
-    // The card needs a week-old install and a fresh owner allowance from the network, so the
-    // background's two answers are given here instead: it reserved a rating card for this opening,
-    // and the reservation committed. Everything the popup draws is the real card.
+  test("at 2× the sync invitation and everything under it stay reachable, and nothing reaches sideways", async () => {
+    // Supply the same sync reservation and commit the worker returns after three direct edits.
     const browser = await launchWithFontSize(32);
     try {
       const page = await browser.context.newPage();
@@ -492,7 +490,7 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
           if (ask.op === "present")
             return Promise.resolve({
               status: "present",
-              card: { installation: "text-scale-check", reservation: { kind: "rating", generation: 1 } },
+              card: { installation: "text-scale-check", reservation: { kind: "sync", generation: 1 } },
             });
           if (ask.op === "commit") return Promise.resolve({ status: "commit", committed: true });
           return send(message, ...rest);
@@ -501,12 +499,12 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
       await page.goto(`chrome-extension://${browser.id}/popup.html`);
       await page.bringToFront();
       await expect.poll(() => textScale(page)).toBe("2");
-      const card = page.getByRole("region", { name: "Enjoying Still?" });
+      const card = page.getByRole("region", { name: "Settings sync" });
       await expect(card).toBeVisible();
       await expectOnlyTheDocumentScrolls(page, true);
       await expectNoSidewaysOverflow(page);
       await expectEveryControlReachable(page);
-      for (const name of ["Rate Still", "Not now"]) {
+      for (const name of ["Sign in", "Not now"]) {
         const button = card.getByRole("button", { name });
         await button.scrollIntoViewIfNeeded();
         await expect(button).toBeInViewport({ ratio: 0.99 }); // sub-pixel rounding
@@ -734,7 +732,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
             );
             for (const row of rows) {
               expect(row.switches, `${where}: ${row.name} shows no switch (ISS-0122)`).toBe(0);
-              expect(row.pill, `${where}: ${row.name}`).toBe("Still Pro");
+              expect(row.pill, `${where}: ${row.name}`).toBe("Pro");
               expect(row.nameWidth, `${where}: ${row.name} keeps a readable name`).toBeGreaterThanOrEqual(120);
             }
             locked += rows.length;

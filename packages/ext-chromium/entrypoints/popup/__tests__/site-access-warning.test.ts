@@ -212,7 +212,7 @@ describe("the V3 settings page's site access warning", () => {
 });
 
 describe("the popup's one invitation while the warning shows", () => {
-  it("is held, never committed, so a rating or sync ask is not spent while Still cannot work", async () => {
+  it("is held, never committed, so a sync ask is not spent while Still cannot work", async () => {
     installBrowser(false);
     const { props } = await popupFixture();
     const commit = vi.fn(async () => true);
@@ -221,7 +221,7 @@ describe("the popup's one invitation while the warning shows", () => {
       await new Promise((r) => setTimeout(r, 20));
       return {
         installation: "install-1",
-        reservation: { kind: "rating" as const, opening: "opening-1", generation: 1 },
+        reservation: { kind: "sync" as const, opening: "opening-1", generation: 1 },
       };
     });
     configurePopupInvitationHost({

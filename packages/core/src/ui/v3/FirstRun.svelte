@@ -2,6 +2,8 @@
   import { WORDMARK_DATA_URL } from "../assets/wordmark.js";
   import type { FirstRunProps } from "./first-run-presentation.js";
   import type { OperationStatus } from "./extension-settings-presentation.js";
+  import TrialStatusCard from "./TrialStatusCard.svelte";
+  import { observePopupOffer } from "./popup-offer.js";
   import SharingCard from "./SharingCard.svelte";
   import Glyph from "./Glyph.svelte";
   import "./design/styles.css";
@@ -13,11 +15,17 @@
     setupDescription,
     pin,
     sync,
+    plans,
+    onOfferShown,
     consent,
     privacyActions,
     settings,
     privacy,
   }: FirstRunProps = $props();
+  let root = $state<HTMLElement>();
+  $effect(() => {
+    if (plans) return observePopupOffer(root, onOfferShown);
+  });
   let browserName = $derived(browser === "chrome" ? "Chrome" : "Firefox");
   let allowed = $derived(permission.verified && permission.state === "granted");
   let ready = $derived(allowed && blocking.verified && blocking.state === "on");
@@ -85,7 +93,7 @@
   </div>
 {/snippet}
 
-<main class="still-ui fr">
+<main class="still-ui fr" bind:this={root}>
   <div class="fr-col">
     <div class="still-logo" role="img" aria-label="Still" translate="no">
       <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"
@@ -179,8 +187,7 @@
                 : 2}{/if}</span
           >
           <span class="t"
-            >Settings sync<span class="access-tag boxed">Optional</span
-            >{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
+            >Settings sync{#if signedIn}<span class="sr-only">Done.</span>{/if}</span
           >
           <span class="b"
             >{signedIn
@@ -201,6 +208,11 @@
         </li>
       </ol>
     </section>
+    {#if plans}
+      <section class="card card-stack pro-entry">
+        <TrialStatusCard placement="setup" host="browser" model={plans} />
+      </section>
+    {/if}
     {#if consent}
       {#if consent.status === "saved"}
         <section class="card card-stack">

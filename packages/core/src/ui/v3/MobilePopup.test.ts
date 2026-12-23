@@ -574,7 +574,7 @@ describe("controlled D02 mobile presentation", () => {
 });
 
 function invitationSpecimen(
-  kind: "rating" | "sync" | "link" = "rating",
+  kind: "sync" | "link" = "sync",
   surface = "chrome",
 ): import("./invitation-presentation.js").PopupInvitationPresentation {
   const identity = {
@@ -589,22 +589,6 @@ function invitationSpecimen(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "specimen-admission",
-        identity: { ...identity },
-      },
-    },
     accept: {
       verified: true,
       status: "ready",
@@ -621,15 +605,12 @@ function invitationSpecimen(
 }
 
 describe("optional D28 mobile invitation", () => {
-  it("never draws a browser rating in Safari and keeps optional free sync available", async () => {
+  it("keeps optional free sync available", async () => {
     const { props, storage } = await fixture();
     const saved = await storage.get();
-    props.invitation = invitationSpecimen("rating", "safari");
     props.channelReady = true;
-    const view = render(MobilePopup, { props });
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
     props.invitation = invitationSpecimen("sync", "safari");
-    await view.rerender(props);
+    render(MobilePopup, { props });
     const card = screen.getByRole("region", {
       name: "Settings sync",
     });
@@ -644,33 +625,33 @@ describe("optional D28 mobile invitation", () => {
   it("requires the illustrative Firefox channel, current surface and setup/error-free opening", async () => {
     const { props } = await fixture();
     props.host = "firefox";
-    props.invitation = invitationSpecimen("rating", "firefox-android");
+    props.invitation = invitationSpecimen("sync", "firefox-android");
     const view = render(MobilePopup, { props });
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
     props.channelReady = true;
     await view.rerender(props);
-    expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Settings sync" })).toBeTruthy();
     props.setup = {};
     await view.rerender(props);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
     props.setup = undefined;
     props.account = {
       address: "specimen@still.test",
       status: { tone: "failed", text: "Current sync failed" },
     };
     await view.rerender(props);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
     props.account = undefined;
     props.invitation = invitationSpecimen();
     await view.rerender(props);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
   });
 
-  it("preserves saved settings and one open site while a higher-priority link invitation replaces rating", async () => {
+  it("preserves saved settings and one open site while a higher-priority link invitation replaces sync", async () => {
     const { props, storage, settled } = await fixture();
     props.host = "firefox";
     props.channelReady = true;
-    props.invitation = invitationSpecimen("rating", "firefox-android");
+    props.invitation = invitationSpecimen("sync", "firefox-android");
     const view = render(MobilePopup, { props });
     const saved = await storage.get();
     await fireEvent.click(
@@ -681,7 +662,7 @@ describe("optional D28 mobile invitation", () => {
     );
     props.invitation = invitationSpecimen("link", "firefox-android");
     await view.rerender(props);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
     expect(document.querySelectorAll(".service-options.open")).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "Link" }));
     expect(props.invitation.accept!.request).toHaveBeenCalledOnce();
@@ -698,12 +679,12 @@ describe("issued invitation across actual host sync suppression", () => {
       const { props, storage } = await fixture();
       props.host = "firefox";
       props.channelReady = true;
-      const p = invitationSpecimen("rating", "firefox-android");
+      const p = invitationSpecimen("sync", "firefox-android");
       props.invitation = p;
       const saved = await storage.get();
       const view = render(MobilePopup, { props });
       const name = (choice: "accept" | "dismiss") =>
-        choice === "accept" ? "Rate Still" : "Not now";
+        choice === "accept" ? "Sign in" : "Not now";
       const opposite = first === "accept" ? "dismiss" : "accept";
       await fireEvent.click(screen.getByRole("button", { name: name(first) }));
       expect(p[first]!.request).toHaveBeenCalledOnce();
@@ -712,7 +693,7 @@ describe("issued invitation across actual host sync suppression", () => {
         status: { tone: "pending", text: "Current sync pending" },
       };
       await view.rerender(props);
-      expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
       props.account = undefined;
       await view.rerender(props);
       expect(props.invitation).toBe(p);
@@ -722,7 +703,7 @@ describe("issued invitation across actual host sync suppression", () => {
       );
       expect(p[first]!.request).toHaveBeenCalledOnce();
       expect(p[opposite]!.request).not.toHaveBeenCalled();
-      expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+      expect(screen.getByRole("region", { name: "Settings sync" })).toBeTruthy();
       expect(await storage.get()).toEqual(saved);
       expect(props.onGlobalChange).not.toHaveBeenCalled();
       expect(props.onServiceChange).not.toHaveBeenCalled();
@@ -732,14 +713,13 @@ describe("issued invitation across actual host sync suppression", () => {
 });
 
 describe("per-issued invitation claims through MobilePopup", () => {
-  const title = (kind: "rating" | "sync" | "link") =>
+  const title = (kind: "sync" | "link") =>
     ({
-      rating: "Enjoying Still?",
       sync: "Settings sync",
       link: "Link Still Pro to your account",
     })[kind];
   const control = (
-    kind: "rating" | "sync" | "link",
+    kind: "sync" | "link",
     choice: "accept" | "dismiss",
   ) =>
     within(screen.getByRole("region", { name: title(kind) })).getByRole(
@@ -748,11 +728,11 @@ describe("per-issued invitation claims through MobilePopup", () => {
         name:
           choice === "dismiss"
             ? "Not now"
-            : { rating: "Rate Still", sync: "Sign in", link: "Link" }[kind],
+            : { sync: "Sign in", link: "Link" }[kind],
       },
     );
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).flatMap((first) =>
         (["missing", "unready"] as const).map(
           (unavailable) => [kind, first, unavailable] as const,
@@ -795,7 +775,7 @@ describe("per-issued invitation claims through MobilePopup", () => {
     },
   );
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).map((first) => [kind, first] as const),
     ),
   )(
@@ -837,7 +817,7 @@ describe("informational Firefox destination without a payment channel", () => {
     props.host = "firefox";
     props.channelReady = false;
     props.onSeePro = vi.fn();
-    props.invitation = invitationSpecimen("rating", "firefox-android");
+    props.invitation = invitationSpecimen("sync", "firefox-android");
     const saved = await storage.get();
     const view = render(MobilePopup, { props });
     await fireEvent.click(screen.getByRole("button", { name: "YouTube Blocker" }));
@@ -849,7 +829,7 @@ describe("informational Firefox destination without a payment channel", () => {
     expect(props.onSeePro).toHaveBeenCalledOnce();
     // Get Still Pro is navigation to Settings too, so it needs no payment channel (ISS-0032).
     expect(screen.getByRole("button", { name: "Get Still Pro" })).toBeVisible();
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Settings sync" })).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(await storage.get()).toEqual(saved);
     const delivered = () => lock.dispatchEvent(new MouseEvent("click", { bubbles: true }));

@@ -1,7 +1,7 @@
-// D28 rating prompt: ui_kits/still-app/d28-rating.html + Rating.babel (review.babel Device).
+// Legacy D28 reference: ui_kits/still-app/d28-rating.html + Rating.babel (review.babel Device).
 // The invitation is the real PopupInvitation inside the merged DesktopPopup (invitationVariant
-// "d28") or MobilePopup (Firefox Android). Fixture observations admit exactly the invitation the
-// reference frame shows; the caller-owned eligibility facts are test values, not product state.
+// "d28") or MobilePopup (Firefox Android). Historical review prompts now exercise the remaining
+// link invitation. The reference images predate the retirement of browser review prompts.
 import OwnerAllowanceSpecimen from "../OwnerAllowanceSpecimen.svelte";
 import DesktopPopup from "../../../../packages/core/src/ui/v3/DesktopPopup.svelte";
 import MobilePopup from "../../../../packages/core/src/ui/v3/MobilePopup.svelte";
@@ -15,7 +15,7 @@ import { OWNER_SETUP_HEADER_COPY, OWNER_SYNC_COPY, STILL_PRO_TAG } from "./share
 const screen = "d28-rating-prompt";
 
 function invitation(
-  kind: "rating" | "sync",
+  kind: "link" | "sync",
   surface: "chrome" | "firefox" | "firefox-android",
 ): PopupInvitationPresentation {
   const identity = {
@@ -36,22 +36,6 @@ function invitation(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "visual-admission",
-        identity: { ...identity },
-      },
-    },
     accept: { ...port, identity: { ...identity } },
     dismiss: { ...port, identity: { ...identity } },
   };
@@ -89,23 +73,23 @@ const cases: VisualCase[] = [
     ...base,
     id: "d28-01",
     reference: "01-chrome-popup-380-600.png",
-    caption: "Chrome popup",
+    caption: "Chrome popup · link invitation",
     theme: "light",
     frame: popover,
-    render: desktop({ invitation: invitation("rating", "chrome") }),
+    render: desktop({ invitation: invitation("link", "chrome") }),
     deviations: [OWNER_SYNC_COPY],
   },
   {
     ...base,
     id: "d28-02",
     reference: "02-firefox-popup-380-600.png",
-    caption: "Firefox popup",
+    caption: "Firefox popup · link invitation",
     theme: "dark",
     frame: popover,
     render: desktop({
       browser: "Firefox",
       access: accessAll("purchased"),
-      invitation: invitation("rating", "firefox"),
+      invitation: invitation("link", "firefox"),
     }),
     deviations: [OWNER_SYNC_COPY, STILL_PRO_TAG],
   },
@@ -140,7 +124,7 @@ const cases: VisualCase[] = [
         onFeatureChange: noop,
         onSignIn: noop,
         onSettings: noop,
-        invitation: invitation("rating", "firefox-android"),
+        invitation: invitation("link", "firefox-android"),
       } satisfies MobilePopupProps,
     }),
     deviations: [OWNER_SYNC_COPY],
@@ -217,7 +201,7 @@ const cases: VisualCase[] = [
     theme: "light",
     textScale: 1.5,
     frame: { ...popover, scale: 1.5 },
-    render: desktop({ invitation: invitation("rating", "chrome") }),
+    render: desktop({ invitation: invitation("link", "chrome") }),
     deviations: [OWNER_SYNC_COPY],
   },
 ];

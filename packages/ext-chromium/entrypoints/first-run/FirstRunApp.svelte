@@ -1,15 +1,19 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import type { UiController } from "@still/core/ui";
-  import type {
-    CommittedPopupBinding,
-    LegacyPopupAuthority,
+  import {
+    SignInSheet,
+    type UiController,
+    type UiAnalytics,
+    type CommittedPopupBinding,
+    type LegacyPopupAuthority,
   } from "@still/core/ui";
-  import { DEFAULT_SETTINGS } from "@still/shared-types";
+  import { browserTrialOffer } from "../../lib/browser-trial-offer.svelte.js";
+  import { browserOfferExperiment } from "../../lib/trial-start.js";
+  import { openBrowserPro } from "../../lib/pro-navigation.js";
+  import { DEFAULT_SETTINGS, PAID_TIER_ENABLED, type BenefitAccessSnapshot } from "@still/shared-types";
   import FirstRun from "@still/core/ui/v3/FirstRun.svelte";
   import Toggle from "@still/core/ui/v3/Toggle.svelte";
   import { USAGE_SWITCH_COPY } from "@still/core/ui/v3/usage-copy";
-  import SignInSheet from "@still/core/ui/components/SignInSheet.svelte";
   import {
     firstRunHostProps,
     type FirstRunBrowser,
@@ -26,6 +30,7 @@
   // whether or not this tab is ever looked at, and nothing here is a precondition for anything.
   let {
     controller: c,
+    analytics,
     browser,
     binding,
     legacy,
@@ -37,6 +42,7 @@
     onOpenPrivacy,
   }: {
     controller: UiController;
+    analytics?: UiAnalytics;
     browser: FirstRunBrowser;
     /** The committed settings view (modern atomic builds); otherwise the legacy read is used. */
     binding?: CommittedPopupBinding;
@@ -70,6 +76,7 @@
     );
     const stopChoices = binding
       ? binding.subscribe((state) => {
+          accessSnapshot = state.access;
           choices = state.settings
             ? {
                 globalOn: state.settings.globalOn,
@@ -100,9 +107,43 @@
       ? { globalOn: saved.globalOn, services: { ...saved.services } }
       : null;
   }
+  let accessSnapshot = $state.raw<BenefitAccessSnapshot>();
   onDestroy(observe());
 
-  let props = $derived(
+  function setupOffer() {
+    if (!PAID_TIER_ENABLED || !binding || !toolbar || !analytics || !c.canSignIn) return;
+    return browserTrialOffer(c, analytics, "setup");
+  }
+  const trial = setupOffer();
+  let variant = $state.raw<Awaited<ReturnType<typeof browserOfferExperiment>>>();
+  let exposed = false;
+  let offer = $derived(trial && accessSnapshot ? trial.present(accessSnapshot, () => void openBrowserPro("setup_card")) : undefined);
+  let eligible = $derived(offer && offer.plans.offer.state !== "unknown" && offer.plans.offer.state !== "owned_lifetime");
+  $effect(() => {
+    if (!eligible || variant) return;
+    let current = true;
+    void browserOfferExperiment("E1").then(value => { if (current) variant = value; });
+    return () => { current = false; };
+  });
+  function expose() {
+    if (variant && !exposed) {
+      exposed = true;
+      void variant.exposed();
+    }
+  }
+  // Withdrawing consent restores the standard screen immediately. The worker validates the
+  // observation again before sending either exposure or usage data.
+  let heldOut = $derived(variant?.variant === "holdout" && c.usageSharing !== false);
+  $effect(() => {
+    if (!eligible || !heldOut) return;
+    const report = () => { if (document.visibilityState === "visible") expose(); };
+    report();
+    document.addEventListener("visibilitychange", report);
+    return () => document.removeEventListener("visibilitychange", report);
+  });
+  let visible = $derived(eligible && variant && !heldOut ? offer : undefined);
+
+  let firstRunProps = $derived(
     firstRunHostProps({
       browser,
       siteAccess,
@@ -146,7 +187,8 @@
   {/if}
 {/snippet}
 
-<FirstRun {...props} privacyActions={usageActions} />
+<FirstRun {...firstRunProps} privacyActions={usageActions} plans={visible?.plans}
+  onOfferShown={() => { expose(); visible?.onOfferShown(); }} />
 
 {#if c.signInOpen && (c.popupState === "signed-out" || c.popupState === "pro-no-account")}
   <SignInSheet controller={c} onDismiss={() => c.dismissSignIn()} />

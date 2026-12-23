@@ -276,7 +276,7 @@ jobs:
               STILL_EXPECT_MODERN_SIGN_IN=1 pnpm exec playwright test --project=fixtures \
                 tests/playwright/settings-restore.spec.ts tests/playwright/sync-invitation.spec.ts \
                 tests/playwright/sign-in-sheet-dismiss.spec.ts tests/playwright/text-scale.spec.ts \
-                tests/playwright/pro-access-signed-out.spec.ts ;;
+                tests/playwright/pro-access-signed-out.spec.ts tests/playwright/browser-trial-offers.spec.ts ;;
             paid-tier)
               export STILL_TEST_PAID_TIER=true
               export STILL_CHROMIUM_EXTENSION=.output/test-paid-tier/chrome

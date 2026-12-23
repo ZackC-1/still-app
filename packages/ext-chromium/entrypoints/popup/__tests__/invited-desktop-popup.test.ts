@@ -7,8 +7,6 @@ import type {
 } from "../../../../core/src/ui/v3/popup-invitation-flow.js";
 import { configurePopupInvitationHost } from "../../../lib/invitation-popup-host.js";
 import InvitedDesktopPopup from "../InvitedDesktopPopup.svelte";
-import { CHROME_WEB_STORE_REVIEW_URL } from "../../../../core/src/ui/config.js";
-
 afterEach(() => {
   cleanup();
   configurePopupInvitationHost(null);
@@ -140,61 +138,17 @@ describe("the invitation wrapper around the V3 popup", () => {
     expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
   });
 
-  describe("the rating card (U13-P3)", () => {
-    const RATE = "Rate Still";
-    const CARD = "Enjoying Still?";
-    const rating: PopupInvitationReservation = {
-      installation: "install-1",
-      reservation: { kind: "rating", opening: "opening-1", generation: 7 },
-    };
-
-    it("renders only after the commit, and Rate Still opens the store review page", async () => {
-      const { props } = await fixture();
-      const create = vi.fn(async () => ({}));
-      vi.stubGlobal("chrome", { tabs: { create } });
-      const commit = deferred<boolean>();
-      let cardAtCommit: boolean | null = null;
-      host({
-        present: async () => rating,
-        commit: () => { cardAtCommit = screen.queryByRole("region", { name: CARD }) !== null; return commit.promise; },
-      });
-      render(InvitedDesktopPopup, { props });
-      await waitFor(() => expect(cardAtCommit).toBe(false));
-      expect(screen.queryByRole("region", { name: CARD })).toBeNull();
-      commit.resolve(true);
-      const card = await screen.findByRole("region", { name: CARD });
-      expect(within(card).getByText("A rating helps other people find Still.")).toBeTruthy();
-      await fireEvent.click(within(card).getByRole("button", { name: RATE }));
-      expect(create).toHaveBeenCalledWith({ url: CHROME_WEB_STORE_REVIEW_URL });
-      await waitFor(() => expect(screen.queryByRole("region", { name: CARD })).toBeNull());
-    });
-
-    it("Not now closes it and opens nothing; a rejected commit shows nothing", async () => {
-      const { props } = await fixture();
-      const create = vi.fn(async () => ({}));
-      vi.stubGlobal("chrome", { tabs: { create } });
-      host({ present: async () => rating, commit: async () => true }, "user-1");
-      render(InvitedDesktopPopup, { props });
-      // Signed in is fine for rating: it is not the sync card.
-      const card = await screen.findByRole("region", { name: CARD });
-      await fireEvent.click(within(card).getByRole("button", { name: "Not now" }));
-      await waitFor(() => expect(screen.queryByRole("region", { name: CARD })).toBeNull());
-      expect(create).not.toHaveBeenCalled();
-      cleanup();
-      const commit = vi.fn(async () => false);
-      host({ present: async () => rating, commit });
-      render(InvitedDesktopPopup, { props });
-      await waitFor(() => expect(commit).toHaveBeenCalledOnce());
-      await new Promise(r => setTimeout(r, 20));
-      expect(screen.queryByRole("region", { name: CARD })).toBeNull();
-    });
+  it("ignores a stale rating reservation returned by an older worker", async () => {
+    const { props } = await fixture();
+    const commit = vi.fn(async () => true);
+    host({ present: async () => ({ ...reserved, reservation: { ...reserved.reservation, kind: "rating" } }), commit });
+    render(InvitedDesktopPopup, { props });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(commit).not.toHaveBeenCalled();
+    expect(screen.queryByText("Rate Still")).toBeNull();
   });
 
   describe("readiness is checked again right before the commit", () => {
-    const rating: PopupInvitationReservation = {
-      installation: "install-1",
-      reservation: { kind: "rating", opening: "opening-1", generation: 7 },
-    };
     it.each(["pending", "failed", "caution"] as const)(
       "an account status (%s) that arrives after mount stops the commit, and nothing shows",
       async (tone) => {
@@ -204,10 +158,10 @@ describe("the invitation wrapper around the V3 popup", () => {
         host({ present: () => present.promise, commit });
         const view = render(InvitedDesktopPopup, { props });
         await view.rerender({ ...props, account: { address: "specimen@still.test", status: { tone, text: "Checking" } } });
-        present.resolve(rating);
+        present.resolve(reserved);
         await new Promise(r => setTimeout(r, 30));
         expect(commit).not.toHaveBeenCalled();
-        expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+        expect(screen.queryByRole("region", { name: CARD })).toBeNull();
       },
     );
     it("still commits and shows when nothing changed meanwhile", async () => {
@@ -217,8 +171,8 @@ describe("the invitation wrapper around the V3 popup", () => {
       const commit = vi.fn(async () => true);
       host({ present: () => present.promise, commit });
       render(InvitedDesktopPopup, { props });
-      present.resolve(rating);
-      expect(await screen.findByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+      present.resolve(reserved);
+      expect(await screen.findByRole("region", { name: CARD })).toBeTruthy();
       expect(commit).toHaveBeenCalledOnce();
     });
   });

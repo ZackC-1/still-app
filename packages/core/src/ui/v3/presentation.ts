@@ -153,7 +153,7 @@ export interface DesktopPopupProps {
    * The popup's Still Pro card also waits for a clear setup and account state (as the sync
    * invitation does) and for `proOfferReady`.
    */
-  onSeePro?: () => void;
+  onSeePro?: (feature?: FeatureId) => void;
   /**
    * The host's Get Still Pro, lock and Sign in actions hand off to the Still app (Safari on Mac,
    * iPhone and iPad: Apple purchases and the account live in the app). The popup then says

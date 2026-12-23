@@ -344,19 +344,16 @@ function sources(dir: string): string[] {
 }
 
 describe("dormant, background-only and never on a free path", () => {
-  it("has only background-owned rating and paid-build checkout consumers", () => {
+  it("has only a background-owned paid-build checkout consumer", () => {
     const users = [...sources(join(root, "entrypoints")), ...sources(join(root, "lib"))]
       .filter(path => !path.endsWith("product-policy-runtime.ts"))
       .filter(path => /product-policy|ProductPolicy|evaluateSalesPolicy|evaluateRatingPolicy/.test(readFileSync(path, "utf8")))
       .map(path => relative(root, path));
-    expect(users).toEqual(["entrypoints/background.ts", "lib/rating-invitation.ts"]);
+    expect(users).toEqual(["entrypoints/background.ts"]);
     const background = readFileSync(join(root, "entrypoints", "background.ts"), "utf8");
     expect(background).toContain('canCreateCheckout: PAID_TIER_ENABLED ? async () =>');
     expect(background).toContain('policy.freshCheck("sales")');
-    const allowance = readFileSync(join(root, "lib", "rating-invitation.ts"), "utf8");
-    expect(allowance.match(/\.freshCheck\([^)]*\)/g)).toEqual(['.freshCheck("rating")']);
-    // A cached allowance is never consulted: no ordinary-cache read, no sales, no evaluator.
-    expect(allowance).not.toMatch(/\.ordinary\b|"sales"|evaluate(Sales|Rating)Policy/);
+    expect(background).not.toContain('freshCheck("rating")');
   });
 
   it("schedules nothing and reads no identity", () => {

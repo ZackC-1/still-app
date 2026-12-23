@@ -93,7 +93,6 @@
     invitation?.identity.surface ===
       (host === "safari" ? "safari" : "firefox-android") &&
       (host !== "firefox" || channelReady) &&
-      !(host === "safari" && invitation?.kind === "rating") &&
       !setup &&
       !["pending", "failed", "caution"].includes(account?.status?.tone ?? ""),
   );

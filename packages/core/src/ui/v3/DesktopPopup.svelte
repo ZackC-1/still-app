@@ -1,7 +1,7 @@
 <script lang="ts">
   import SiteAccessCard from "./SiteAccessCard.svelte";
   import { untrack } from "svelte";
-  import type { ServiceId } from "@still/shared-types";
+  import type { FeatureId, ServiceId } from "@still/shared-types";
   import {
     createProOfferLatch,
     proAccessChecking,
@@ -80,8 +80,10 @@
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
-  function openPro() {
-    if (proDestinationReady) onSeePro?.();
+  function openPro(feature?: FeatureId) {
+    if (!proDestinationReady) return;
+    if (feature && plans) onSeePro?.(feature);
+    else onSeePro?.();
   }
   // A normal settings refresh does not change Pro access. Keep its offer mounted while syncing;
   // setup and sync failures still take priority, and the destination checks sales readiness.
@@ -301,7 +303,7 @@
                       onLock={proDestinationReady
                   ? () => {
                       proInterest?.lockTapped(row.id, !plans);
-                      openPro();
+                      openPro(row.id);
                     }
                   : undefined}
                     />

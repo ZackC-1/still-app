@@ -21,9 +21,7 @@ import { isFirefoxAndroid, runtimePlatformFor, type RuntimePlatform } from "../.
 // The D14 first-run page. The background opens it once, on a brand-new install; Settings → Setup
 // guide reopens it. It is a thin host over the same pieces the popup and settings page use: the
 // shared UI controller (existing optional sign-in, existing usage-sharing switch) and the committed
-// settings view. It adds no events: the analytics closed schema has no "first-run" surface, so this
-// page records nothing and keeps only the usage-sharing switch and account attribution that the
-// existing sign-in and switch already carry.
+// settings view. The optional setup offer uses the consent-aware page analytics port.
 
 function init(isFirefox: boolean, platform: RuntimePlatform): void {
   const settingsRuntime = modernSettingsRuntime(
@@ -33,9 +31,10 @@ function init(isFirefox: boolean, platform: RuntimePlatform): void {
   );
   let binding: CommittedPopupBinding | undefined;
   let legacy: LegacyPopupAuthority | undefined;
+  const analytics = createPageAnalytics(isFirefox);
   const controller = createExtensionUiController(extensionPurchaseDeps(), {
     emailConsent,
-    analytics: firstRunAnalytics(createPageAnalytics(isFirefox)),
+    analytics: firstRunAnalytics(analytics),
     onCommittedPopupBinding: settingsRuntime.atomicLocal
       ? (committed) => {
           binding = committed;
@@ -67,6 +66,7 @@ function init(isFirefox: boolean, platform: RuntimePlatform): void {
     target: document.getElementById("app")!,
     props: {
       controller,
+      analytics,
       browser: isFirefox ? "firefox" : "chrome",
       binding,
       legacy,
