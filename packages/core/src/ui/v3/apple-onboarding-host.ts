@@ -88,10 +88,11 @@ export interface AppleOnboardingHost {
 
 type Platform = AppleOnboardingProps["platform"];
 
-/** Shared with the Settings Help sheet. iOS 18 moved Safari's settings under Apps. */
+/** iOS 18 moved Safari under Apps. The Settings card only appears on iOS 26.2+
+ * or macOS. Onboarding passes the actual version for older iPhones and iPads. */
 export function setupSteps(
   platform: Platform,
-  osMajorVersion: number,
+  osMajorVersion = 18,
 ): readonly string[] {
   if (platform === "mac")
     return [
