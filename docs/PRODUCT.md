@@ -110,7 +110,7 @@ extras and monthly and yearly subscriptions beside lifetime, which the offer rec
 come from each store, never from app code. When a trial or subscription ends, the Pro extras turn
 off and free blocking and sync keep working. Past buyers keep lifetime access to every Pro feature
 and are never offered a subscription. Behavior per surface, server changes and rollout:
-[the Still Pro offer plan](plans/2026-12-21-002-feat-still-pro-trial-and-plans-plan.md). This
+[the Still Pro build plan](plans/2026-12-22-1432-feat-still-pro-offer-build-plan.md). The trial follows the signed-in account and ends without charging. Apple purchase and Restore remain available without sign-in under [ADR 0008](adr/0008-account-trial-and-subscriptions.md). This
 section becomes the shipped description only when those builds are released.
 
 Apple purchase and sign-in (V3, [ADR 0005](adr/0005-apple-still-pro-purchase-starts-with-sign-in.md)):

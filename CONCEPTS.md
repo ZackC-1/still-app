@@ -33,7 +33,7 @@ V3 sells it as a one-time lifetime purchase. From the owner decision of 21 Dec 2
 as monthly and yearly subscriptions after a 30-day **Still Pro trial**; the offer recommends
 lifetime. Every way of holding Still Pro grants the same extras.
 
-A **Still Pro trial** is time-limited Still Pro access to the extras, at most once per person, that
+A **Still Pro trial** is time-limited Still Pro access to the extras, at most once per account, that
 ends on its own. Ending a trial or a subscription turns off only the Pro extras; free blocking and
 sync never depend on either. A lifetime right is never shortened or replaced by a trial or
 subscription. *Avoid:* "free plan" for the trial (the free plan is free Still, with no time limit).
@@ -43,6 +43,12 @@ an account, while an account carries entitlement between supported surfaces. On 
 Still Pro offers sign-in first, skippable with "Buy without an account", and a purchase started
 signed in is linked to that account; Restore never needs sign-in (ADR 0005). Shipped 2.x access
 requires neither form of entitlement, and free blocking and sync never require Pro.
+
+### Term
+
+How long an access right lasts. A trial ends 30 days after the server starts it. A subscription
+grants monthly or yearly access through the paid period and may renew. Lifetime has no end date.
+Overlapping rights keep their own terms. See [ADR 0008](docs/adr/0008-account-trial-and-subscriptions.md).
 
 ### Entitlement
 The fact that Pro is unlocked, together with where that fact came from.

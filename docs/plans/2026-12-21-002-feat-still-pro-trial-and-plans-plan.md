@@ -1,12 +1,14 @@
 ---
 title: "Still Pro gains a 30-day trial and monthly, yearly and lifetime plans, with lifetime as the clear choice"
-status: draft (mockups with the owner for review; no build work starts before approval)
+status: superseded by the approved build plan
 date: 2026-12-21
 owner: "Claude (owner: Zack)"
 branch: "claude/pro-offer-plan"
 ---
 
 # Still Pro gains a 30-day trial and monthly, yearly and lifetime plans
+
+Implementation follows the [approved build plan](2026-12-22-1432-feat-still-pro-offer-build-plan.md). This document preserves the original decisions.
 
 ## Outcome
 

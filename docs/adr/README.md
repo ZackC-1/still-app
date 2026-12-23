@@ -10,6 +10,7 @@ lives in [ARCHITECTURE.md](../ARCHITECTURE.md); implementation plans live in `do
 | [0003: Receipt and server entitlement](0003-entitlement-authority-receipt-and-server.md) | Preserve distinct device/account authorities and stamp policy. |
 | [0004: First-party usage analytics](0004-first-party-usage-analytics.md) | A closed event schema, no browsing data, no fingerprinting, consent per device. |
 | [0005: Apple purchase starts with sign-in](0005-apple-still-pro-purchase-starts-with-sign-in.md) | Sign-in offered before an Apple Still Pro purchase, always skippable; Restore never needs it. |
+| [0008. Account trials and subscriptions](0008-account-trial-and-subscriptions.md) | One trial per account, independent paid rights and lifetime protection. |
 
 Add a numbered, descriptive Markdown file for a new accepted decision. Include date, status,
 context, decision, consequences and links to relevant evidence. When superseding a decision,
