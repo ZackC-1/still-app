@@ -40,7 +40,8 @@ async function trialBackend(context: BrowserContext, grant?: "matching" | "other
     } });
     if (url.pathname === "/auth/v1/user") return route.fulfill({ json: user });
     if (grant && url.pathname === grantPath && request.method() === "POST") {
-      return route.fulfill({ json: { started: true, access: {
+      // The sandbox returns a signed grant but never counts a production trial start.
+      return route.fulfill({ json: { started: false, access: {
         schema: 2, environment: "sandbox", status: "verified", issuer_time: vectors.verifiedAt, revocations: [],
         proofs: [vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope],
         offer: { trial: "running", subscription: null, apple_backup_trial_enabled: false },

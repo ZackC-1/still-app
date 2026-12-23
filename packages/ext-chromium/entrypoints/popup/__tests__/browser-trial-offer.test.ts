@@ -18,17 +18,17 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function page(userId: string | null) {
-  const send = vi.fn(async (message: { action: string }) =>
+function page(userId: string | null, surface: "setup" | "popup" = "popup") {
+  const send = vi.fn(async (message: { action: string }): Promise<unknown> =>
     message.action === "startTrial" ? { status: "active" } : true);
   const set = vi.fn(async () => {});
   vi.stubGlobal("chrome", {
     runtime: { sendMessage: send, openOptionsPage: vi.fn() },
     storage: { session: { set } },
   });
-  const controller = { userId, openSignIn: vi.fn() };
+  const controller = { userId, accountRevision: 0, openSignIn: vi.fn(), recheckAccess: vi.fn() };
   const analytics = { track: vi.fn(), identify: vi.fn(), reset: vi.fn() } satisfies UiAnalytics;
-  const trial = browserTrialOffer(controller, analytics, "popup");
+  const trial = browserTrialOffer(controller, analytics, surface);
   configurePopupInvitationHost({
     opening: "opening", started: false, surface: "firefox", controller, trial,
     port: { present: async () => null, commit: async () => false },
@@ -64,6 +64,54 @@ describe("browser popup trial actions", () => {
     expect(ask).not.toHaveBeenCalled();
     expect(controller.openSignIn).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith({ kind: "still:pro-offer", action: "startTrial", accountId: "account" });
+  });
+
+  it.each(["setup", "popup"] as const)("%s stops offering a used trial until the account changes", async surface => {
+    const { props } = await fixture("locked");
+    const { controller, send, trial } = page("account", surface);
+    const snapshot = { ...props.access, offer: { trial: "never" as const, apple_backup_trial_enabled: false, subscription: null } };
+    const openPlans = vi.fn();
+    send.mockResolvedValueOnce(true).mockResolvedValueOnce({ status: "failed", reason: "already_used" });
+    controller.recheckAccess.mockResolvedValue({ outcome: "not-entitled", access: snapshot });
+    const card = trial.present(snapshot, openPlans);
+    await card.plans.onTrial?.();
+    const refused = trial.present(snapshot, openPlans).plans;
+    expect(refused.offer).toEqual({ state: "plans_only", reason: "used" });
+    expect(refused.onTrial).toBeUndefined();
+    expect(controller.recheckAccess).toHaveBeenCalledOnce();
+    expect(controller.openSignIn).not.toHaveBeenCalled();
+    expect(openPlans).not.toHaveBeenCalled();
+    await card.plans.onTrial?.();
+    expect(send).toHaveBeenCalledTimes(2);
+    controller.accountRevision++;
+    expect(trial.present(snapshot, openPlans).plans.offer.state).toBe("trial_available");
+  });
+
+  it("rechecks an ineligible account without treating refusal as proof of ownership", async () => {
+    const { props } = await fixture("locked");
+    const { controller, send, trial } = page("account");
+    const snapshot = { ...props.access, offer: { trial: "never" as const, apple_backup_trial_enabled: false, subscription: null } };
+    send.mockResolvedValueOnce(true).mockResolvedValueOnce({ status: "failed", reason: "not_eligible" });
+    controller.recheckAccess.mockRejectedValue(new Error("offline"));
+    await trial.present(snapshot, vi.fn()).plans.onTrial?.();
+    expect(controller.recheckAccess).toHaveBeenCalledOnce();
+    expect(trial.present(snapshot, vi.fn()).plans.offer.state).toBe("unknown");
+    const { props: owned } = await fixture("purchased");
+    expect(trial.present(owned.access, vi.fn()).plans.offer.state).toBe("owned_lifetime");
+  });
+
+  it("keeps transient errors retryable without asking for a second code", async () => {
+    const { props } = await fixture("locked");
+    const { controller, send, trial } = page("account");
+    const snapshot = { ...props.access, offer: { trial: "never" as const, apple_backup_trial_enabled: false, subscription: null } };
+    send.mockResolvedValueOnce(true).mockResolvedValueOnce({ status: "failed", reason: "network" });
+    await trial.present(snapshot, vi.fn()).plans.onTrial?.();
+    const retry = trial.present(snapshot, vi.fn()).plans;
+    expect(retry.trial).toBe("failed");
+    await retry.onTrial?.();
+    expect(controller.openSignIn).not.toHaveBeenCalled();
+    expect(send.mock.calls.filter(([m]) => m.action === "startTrial")).toHaveLength(2);
+    expect(controller.recheckAccess).not.toHaveBeenCalled();
   });
 
   it("routes plans and a locked feature to their distinct sources without a premature paywall event", async () => {

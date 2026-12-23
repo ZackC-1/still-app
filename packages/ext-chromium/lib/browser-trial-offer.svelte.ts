@@ -6,7 +6,7 @@ import { dataPermission } from "./data-permission.js";
 import { manageBrowserSubscription, prepareBrowserTrial, startBrowserTrial } from "./trial-start.js";
 
 type Plans = Omit<NonNullable<DesktopPopupProps["plans"]>, "card">;
-type Controller = Pick<UiController, "userId" | "openSignIn" | "onTrialVerified">;
+type Controller = Pick<UiController, "userId" | "accountRevision" | "openSignIn" | "onTrialVerified" | "recheckAccess">;
 const dismissalKey = "still:trial-ending-dismissed";
 
 /** One per page. A verified trial-purpose code can complete after the sign-in sheet replaces
@@ -17,7 +17,10 @@ export function browserTrialOffer(c: Controller, analytics: UiAnalytics, surface
     read: () => localStorage.getItem(dismissalKey),
     write: value => localStorage.setItem(dismissalKey, value),
   });
-  let trial = $state<Plans["trial"]>("idle");
+  type Attempt = { account: string; revision: number; status: "busy" | "failed" | "already_used" | "not_eligible" };
+  let attempt = $state.raw<Attempt>();
+  const currentAttempt = () => attempt && attempt.account === c.userId && attempt.revision === c.accountRevision
+    ? attempt.status : "idle";
   let dismissed = $state<number>();
   let manageFailedFor = $state<string>();
   const shown: string[] = [];
@@ -26,10 +29,19 @@ export function browserTrialOffer(c: Controller, analytics: UiAnalytics, surface
   };
 
   async function start(account: string) {
-    if (trial === "busy" || account !== c.userId) return;
-    trial = "busy";
+    const status = currentAttempt();
+    if (account !== c.userId || (status !== "idle" && status !== "failed")) return;
+    const revision = c.accountRevision;
+    attempt = { account, revision, status: "busy" };
     const outcome = await startBrowserTrial(account);
-    trial = account === c.userId && outcome.status === "failed" ? "failed" : "idle";
+    if (account !== c.userId || revision !== c.accountRevision) return;
+    if (outcome.status === "failed" && (outcome.reason === "already_used" || outcome.reason === "not_eligible")) {
+      // A definitive refusal closes this attempt. Only the verified access read can show ownership.
+      attempt = { account, revision, status: outcome.reason };
+      await c.recheckAccess?.().catch(() => {});
+    } else {
+      attempt = outcome.status === "failed" ? { account, revision, status: "failed" } : undefined;
+    }
   }
   c.onTrialVerified = start;
 
@@ -39,7 +51,14 @@ export function browserTrialOffer(c: Controller, analytics: UiAnalytics, surface
     },
     present(access: DesktopPopupProps["access"], openPlans: () => void) {
       const account = c.userId;
-      const offer = proOfferState(access, account, Date.now());
+      const revision = c.accountRevision;
+      const status = currentAttempt();
+      const trial = status === "busy" || status === "failed" ? status : "idle";
+      let offer = proOfferState(access, account, Date.now());
+      if (offer.state === "trial_available") {
+        if (status === "already_used") offer = { state: "plans_only", reason: "used" };
+        if (status === "not_eligible") offer = { state: "unknown" };
+      }
       const eligible = offer.state === "trial_available" || offer.state === "trial_available_signed_out";
       const ending = offer.state === "trial_ending" && dismissed !== offer.endsAt && !dismissal.dismissed(offer.endsAt);
       const placement = ending ? "trial_ending" : offer.state === "trial_ended" ? "trial_ended" : surface;
@@ -53,13 +72,14 @@ export function browserTrialOffer(c: Controller, analytics: UiAnalytics, surface
           dismissed = offer.endsAt;
         } : undefined,
         onTrial: eligible ? async () => {
-          if (account !== c.userId || trial === "busy") return;
+          const current = currentAttempt();
+          if (account !== c.userId || revision !== c.accountRevision || (current !== "idle" && current !== "failed")) return;
           tap("start_trial");
           void prepareBrowserTrial();
           if (account) return start(account);
           // Firefox's permission request must begin before the click loses activation.
           if (dataPermission && !await dataPermission.ask("email")) return;
-          if (c.userId === null) c.openSignIn("trial");
+          if (c.userId === null && revision === c.accountRevision) c.openSignIn("trial");
         } : undefined,
         onPlans: () => { tap("see_plans"); openPlans(); },
         managementFailed: manageFailedFor === account,
