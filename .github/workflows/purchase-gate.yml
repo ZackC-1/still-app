@@ -37,6 +37,11 @@ on:
         required: false
         default: true
         type: boolean
+      before_catalog:
+        description: "Check existing buyers before provisioning, without generating a release receipt"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       surface:
@@ -91,7 +96,10 @@ jobs:
           retention-days: 90
 
   providers:
-    name: Stripe and RevenueCat catalog (read-only)
+    name: ${{ inputs.before_catalog && 'Before provisioning only (no release receipt)' || 'Stripe and RevenueCat catalog (read-only)' }}
+    env:
+      BEFORE_CATALOG: ${{ inputs.before_catalog && github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+      REQUESTED_SURFACE: ${{ inputs.surface }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -124,7 +132,12 @@ jobs:
           REVENUECAT_PROJECT_ID: ${{ vars.REVENUECAT_PROJECT_ID }}
         run: |
           mkdir -p "$RUNNER_TEMP/purchase-gate"
-          node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --fail-skipped --receipt "$RUNNER_TEMP/purchase-gate/providers.json"
+          if [ "$BEFORE_CATALOG" = true ]; then
+            test "$REQUESTED_SURFACE" = server
+            node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --catalog-bootstrap --fail-skipped
+          else
+            node scripts/release/purchase-gate.mjs check --only stripe,revenuecat --fail-skipped --receipt "$RUNNER_TEMP/purchase-gate/providers.json"
+          fi
       - name: Keep this part of the closing record
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -203,7 +216,7 @@ jobs:
   receipt:
     name: Closing record
     needs: [gate, providers, apple]
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/main' && !inputs.before_catalog
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

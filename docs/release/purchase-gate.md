@@ -50,6 +50,21 @@ absent prints `SKIPPED` with the reason and does not fail the gate, unless `--fa
 switch, turns every failure into a warning: nothing may keep sales running once the owner turns them
 off. Fix the cause, never the gate.
 
+### First deployment before catalog creation
+
+Use the manual command below only for the server deployment that precedes catalog creation.
+Keep both production trial switches off. The workflow checks existing lifetime products, all
+shipped clients, Apple and checkout, then starts the six database and function rehearsals.
+Verify each rehearsal separately. The workflow cannot certify a store release in this mode.
+
+```sh
+gh workflow run purchase-gate.yml --ref main -f surface=server -f before_catalog=true
+```
+
+After provisioning, run the default workflow. Require its combined receipt and verify the
+monthly and yearly prices and their separate RevenueCat entitlement before enabling sales.
+Recurring products must stay out of the lifetime access mapping.
+
 ## What each check proves
 
 ### `sales-list`

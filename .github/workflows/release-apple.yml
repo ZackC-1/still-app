@@ -14,7 +14,9 @@ name: Apple App Store release
 #                 processed and not expired, and still_pro_v3 is APPROVED; then creates or reuses the
 #                 version, sets What's New in every language, attaches the build, sets the release
 #                 (iOS phased after approval; Mac manual or automatic), submits, and reads it back.
-#   iap-plan      read-only: lists the in-app purchases and runs the customer-protection check on a plan.
+#   iap-plan      read-only: checks the registry and prints a digest of missing catalog entries.
+#   iap           rechecks that digest and creates only the missing group, subscriptions and backup.
+#                 The first iOS submission includes both subscription versions. The backup stays out.
 #   build-upload  experimental, macOS runner: builds the web bundles with no key anywhere on the
 #                 machine, then archives, exports and uploads with archive.sh and the key (cloud
 #                 signing), writing the key file just before xcodebuild and removing it after each
@@ -25,13 +27,13 @@ name: Apple App Store release
 #                 apps build and sign on the macOS runner: the build-upload steps without the upload.
 #                 As in any cloud build, xcodebuild may register a signing certificate and profiles.
 #
-# Never: changes an in-app purchase, price or availability, cancels a review, releases an approved
+# Never: changes an existing in-app purchase, price or availability, cancels a review, releases an approved
 # version, or retries a write. See docs/release/01-apple-app-store.md.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "status reads; submit sends a version for review; iap-plan checks a purchase plan (no writes); build-upload archives and uploads (experimental); abilities proves the key and signing, uploads nothing"
+        description: "status reads; submit sends a version for review; iap-plan previews catalog creation, iap applies the matching digest; build-upload archives and uploads (experimental); abilities proves the key and signing, uploads nothing"
         required: true
         default: status
         type: choice
@@ -39,6 +41,7 @@ on:
           - status
           - submit
           - iap-plan
+          - iap
           - build-upload
           - abilities
       version:
@@ -79,7 +82,7 @@ on:
         default: ""
         type: string
       iap_plan:
-        description: "Only for iap-plan: a customer-protection plan as JSON (optional)"
+        description: "For iap enter the SHA-256 from iap-plan. Leave blank to plan catalog creation. Optional JSON is for read-only protection checks."
         required: false
         default: ""
         type: string
@@ -140,9 +143,11 @@ jobs:
       - name: Refuse a submission while anything would stop purchases (purchase gate, no secret)
         if: inputs.mode == 'submit'
         run: node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe --surface "apple=$RELEASE_VERSION" --apple-platforms "$RELEASE_PLATFORMS"
-      # still_pro_v3 must be APPROVED: one read-only App Store Connect GET, the only gate step with the key.
-      - name: Refuse a submission while Still Pro is not approved (purchase gate, read-only)
-        if: inputs.mode == 'submit'
+      - name: Refuse catalog creation if shipped clients cannot buy (no secret)
+        if: inputs.mode == 'iap'
+        run: node scripts/release/purchase-gate.mjs check --only sales-list,shipped-grammars,access-mappings,checkout-probe
+      - name: Check Apple purchases before catalog creation or submission (read-only)
+        if: inputs.mode == 'submit' || inputs.mode == 'iap'
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -169,6 +174,13 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: node scripts/release/apple-release.mjs iap-plan --dir "$RUNNER_TEMP/apple-release"
+      - name: Apply the verified catalog creation plan and read back each item
+        if: inputs.mode == 'iap'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node scripts/release/apple-release.mjs iap --dir "$RUNNER_TEMP/apple-release"
       - name: Submit for App Review and read back
         if: inputs.mode == 'submit'
         env:

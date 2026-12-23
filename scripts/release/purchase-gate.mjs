@@ -48,7 +48,8 @@
 //                     Stripe price and every retired one is attached to its entitlement, and proposed
 //                     mapping product IDs match RevenueCat's.
 //   apple-iap         read-only, needs ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY: still_pro_v3 is
-//                     APPROVED in App Store Connect.
+//                     APPROVED. Pending subscriptions must share the iOS version submission and
+//                     every submitted product must have a server-side App Review route.
 //   checkout-probe    an unauthenticated POST to the production create-web-checkout route answers 401
 //                     (the route is deployed and refuses anonymous callers; nothing is written).
 //
@@ -67,7 +68,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PRODUCTION_SUPABASE_ORIGIN } from "./access-trust.mjs";
-import { APP, checkKeyValues, createAscClient, makeToken, pickIap, PLATFORMS, SALES_SURFACE } from "./apple-store.mjs";
+import { acceptsAppleProduct, isAppleSubscription } from "../../supabase/functions/_shared/apple-products.ts";
+import { APP, checkKeyValues, createAscClient, makeToken, PLATFORMS, SALES_SURFACE, summarizeSubmission, summarizeVersion } from "./apple-store.mjs";
+import { APPLE_BACKUP_ID, APPLE_SUBSCRIPTION_IDS, firstReviewItems, readAppleCatalog, readAppleSubmission } from "./apple-catalog.mjs";
 import { checkEnvironmentProtection, EXPECTED as REPOSITORY } from "./chrome-release.mjs";
 import { checkCoverage, identifiersFromSources, identifiersFromTemplates, loadRegistry, templateFiles } from "./customer-protection.mjs";
 import { BUILD_PATTERN, describeMissing, liveListedReport, liveSalesProblems, missingFrom, POLICY_PATH } from "./sales-admission.mjs";
@@ -427,7 +430,10 @@ export function readGrammarRevisions(root = ROOT) {
 // ── c. Access mappings ─────────────────────────────────────────────────────────────────────────
 
 /** Proposed values from a JSON file or from PREFIX<NAME> environment variables. Never printed. */
+const RECURRING_NAMES = ["STRIPE_MONTHLY_PRICE_ID", "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR",
+  "STRIPE_YEARLY_PRICE_ID", "STRIPE_YEARLY_PRICE_AMOUNT_MINOR"];
 export const MAPPING_NAMES = Object.freeze([
+  ...RECURRING_NAMES,
   "ACCESS_PROVIDER_PRODUCTS_JSON",
   "ACCESS_APPLE_PRODUCTS_JSON",
   "STRIPE_PRICE_ID",
@@ -531,7 +537,9 @@ export function unmappedRegistered(registry, mappingText, priceId, retired = [])
   const pairs = new Set(entries.map((e) => `${String(e?.store ?? "")} ${String(e?.store_identifier ?? "")}`));
   const stripeCount = (id) => entries.filter((e) => e?.store === "stripe" && e?.store_identifier === id).length;
   const missing = [];
-  for (const item of registry.items) {
+  // Only perpetual products belong in the lifetime issuer's mapping. Subscription
+  // prices and Apple periods are checked independently against the live catalog.
+  for (const item of lifetimeRegistry(registry).items) {
     if (item.provider !== "revenuecat" || item.kind !== "product") continue;
     if (item.identifier) {
       for (const store of item.stores ?? []) if (!pairs.has(`${store} ${item.identifier}`)) missing.push(`${item.identifier} on ${store}`);
@@ -599,12 +607,13 @@ export function webPriceLabelCheck(amountText, label, priceSwitch = null) {
  * product needs the mapping and both IDs in the same proposal: the server binds the mapping's Stripe
  * entry to the price, and a value not proposed here cannot be read.
  */
-export async function checkAccessMappings({ registry, coverage, proposed, runParsers, webPriceLabel = () => webPriceLabelAmount(), priceSwitch = null }) {
+export async function checkAccessMappings({ registry, coverage, proposed, runParsers, sandbox = false, webPriceLabel = () => webPriceLabelAmount(), priceSwitch = null }) {
   const problems = [];
   const notes = [];
   const missing = coverage();
   for (const m of missing) problems.push(problem("coverage-missing", `${m.identifier} (${m.field} in ${m.source}) is not in config/protected-purchases.json`));
   if (!missing.length) notes.push("every product the server and apps recognise is registered");
+  if (!proposed && sandbox) return skipped("access-mappings", "no sandbox price proposal");
   if (!proposed) {
     notes.push("no proposed mapping values; the server parsers were not dry-run");
     return result("access-mappings", problems, notes);
@@ -612,12 +621,22 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   const hasMapping = Boolean(proposed.ACCESS_PROVIDER_PRODUCTS_JSON);
   const hasPrice = Boolean(proposed.STRIPE_PRICE_ID);
   const hasProduct = Boolean(proposed.STRIPE_PRODUCT_ID);
-  if ((hasPrice || hasProduct) && !(hasMapping && hasPrice && hasProduct))
+  const recurring = RECURRING_NAMES.some((name) => proposed[name]);
+  if (recurring && (!hasPrice || !hasProduct || !RECURRING_NAMES.every((name) => proposed[name]) ||
+    proposed.STRIPE_MONTHLY_PRICE_AMOUNT_MINOR !== "99" || proposed.STRIPE_YEARLY_PRICE_AMOUNT_MINOR !== "599")) {
+    problems.push(problem("recurring-configuration-invalid", "stage both approved recurring prices with the lifetime product and price"));
+  }
+  if (sandbox && (hasMapping || !hasPrice || !hasProduct || !proposed.STRIPE_PRICE_AMOUNT_MINOR))
+    problems.push(problem("sandbox-price-proposal-invalid", "the sandbox gate accepts an isolated Stripe price proposal"));
+  if (!sandbox && (hasPrice || hasProduct) && !(hasMapping && hasPrice && hasProduct))
     problems.push(problem("mapping-pair-incomplete", "a changed STRIPE_PRICE_ID or STRIPE_PRODUCT_ID needs ACCESS_PROVIDER_PRODUCTS_JSON and both IDs proposed together: the server binds the mapping to the price, and a value not proposed here cannot be read"));
   else if (hasMapping && !hasPrice) notes.push("a mapping-only proposal: its Stripe entry is not compared with a configured price here");
   let checks = [];
   try {
-    checks = await runParsers(proposed);
+    checks = await runParsers(sandbox ? { ...proposed, sandboxPriceCheck: "true" } :
+      { ...proposed, sandboxPriceCheck: "false" });
+    if ((recurring || sandbox) && !checks.some(({ name }) => name === "checkout-bindings"))
+      problems.push(problem("recurring-parser-unavailable", "the checkout parser did not verify the staged prices"));
   } catch (error) {
     problems.push(problem("mapping-dry-run-unavailable", `${error.message}; the proposed values cannot be shown to parse`));
   }
@@ -629,7 +648,7 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
   // The retired list a full proposal stages; absent means none. A mapping-only proposal does not
   // stage it, so only the registry's retired prices are required there.
   const proposedRetired = listOf(proposed.STRIPE_RETIRED_PRICE_IDS);
-  if (hasPrice) {
+  if (hasPrice && !sandbox) {
     const listed = new Set(proposedRetired);
     const unlisted = retiredStripePrices(registry, [], proposed.STRIPE_PRICE_ID).filter((id) => !listed.has(id));
     if (unlisted.length)
@@ -643,7 +662,7 @@ export async function checkAccessMappings({ registry, coverage, proposed, runPar
     notes.push("each mapping's product_id is compared with RevenueCat by the revenuecat check, in a run that has its key");
   }
   if (checks.length) notes.push(`server parsers: ${checks.map((c) => `${c.name} ${c.pass ? "accepts" : "refuses"}`).join(", ")}`);
-  if (proposed.STRIPE_PRICE_AMOUNT_MINOR) {
+  if (proposed.STRIPE_PRICE_AMOUNT_MINOR && !sandbox) {
     const label = webPriceLabelCheck(proposed.STRIPE_PRICE_AMOUNT_MINOR, webPriceLabel(), priceSwitch);
     problems.push(...label.problems);
     notes.push(...label.notes);
@@ -685,6 +704,10 @@ async function readJson(fetcher, url, headers) {
  * STRIPE_LIVE_PRODUCT_ID and STRIPE_RETIRED_PRICE_IDS (payments-catalog environment); the production
  * deploy holds the same values as its PROD_* staged secrets, which only that workflow may name.
  */
+export function lifetimeRegistry(registry) {
+  return { ...registry, items: registry.items.filter((item) => item.term === "lifetime") };
+}
+
 export function liveStripeIds(env) {
   const pick = (...names) => names.map((n) => String(env[n] ?? "").trim()).find(Boolean) ?? "";
   return {
@@ -735,8 +758,9 @@ export async function checkStripe({ env, fetcher, registry, stripeVersion }) {
   if (productRead.missing) problems.push(problem("stripe-product-missing", "the configured product does not exist"));
   else if (productRead.error) problems.push(problem("stripe-unreadable", `the configured product could not be read (${productRead.error})`));
   else if (productRead.body?.object !== "product" || productRead.body.active !== true) problems.push(problem("stripe-product-inactive", "the configured product is not active"));
-  const priceItem = registry.items.find((i) => i.provider === "stripe" && i.kind === "price");
-  const productItem = registry.items.find((i) => i.provider === "stripe" && i.kind === "product");
+  const lifetime = lifetimeRegistry(registry);
+  const priceItem = lifetime.items.find((i) => i.provider === "stripe" && i.kind === "price");
+  const productItem = lifetime.items.find((i) => i.provider === "stripe" && i.kind === "product");
   const products = new Set([product, ...(productItem?.retired_live_ids ?? [])]);
   const retired = [...new Set([...(priceItem?.retired_live_ids ?? []), ...retiredFromEnv])].filter((id) => id !== price);
   for (const [index, id] of retired.entries()) {
@@ -778,7 +802,7 @@ async function rcList(fetcher, path, headers) {
  * GET /v2/projects/{id}/entitlements/{id}/products). Needs the project_configuration
  * projects:read and entitlements:read permissions.
  */
-export async function checkRevenueCat({ env, fetcher, registry, mapping = null }) {
+export async function checkRevenueCat({ env, fetcher, registry, mapping = null, subscriptionPrices = {} }) {
   const key = String(env.REVENUECAT_CATALOG_KEY ?? "").trim();
   if (!key) return skipped("revenuecat", "REVENUECAT_CATALOG_KEY is not set");
   const headers = { Authorization: `Bearer ${key}` };
@@ -794,13 +818,26 @@ export async function checkRevenueCat({ env, fetcher, registry, mapping = null }
   if (entitlements.error) return result("revenuecat", [problem("revenuecat-unreadable", `entitlements could not be listed (${entitlements.error})`)]);
   const { price: stripePrice, retired: retiredFromEnv } = liveStripeIds(env);
   const attached = new Map();
+  const expectedTerms = new Map();
+  const recurringIds = new Map([
+    ["PROD_STRIPE_MONTHLY_PRICE_ID", subscriptionPrices.monthly],
+    ["PROD_STRIPE_YEARLY_PRICE_ID", subscriptionPrices.yearly],
+  ]);
   let checked = 0;
   for (const item of registry.items) {
     if (item.provider !== "revenuecat" || item.kind !== "product") continue;
-    const lookup = registry.items.find((e) => e.provider === "revenuecat" && e.kind === "entitlement" && e.benefit === item.benefit)?.identifier;
-    const ids = item.identifier ? [item.identifier] : [...new Set([...(stripePrice ? [stripePrice] : []), ...(item.retired_live_ids ?? []), ...retiredFromEnv])];
-    const label = (id) => (item.identifier ? id : `${item.logical_name}${id === stripePrice ? "" : " (retired)"}`);
-    if (!item.identifier && !stripePrice) problems.push(problem("revenuecat-config-missing", `${item.logical_name} cannot be checked: STRIPE_LIVE_PRICE_ID is not set`));
+    const lookup = registry.items.find((e) => e.provider === "revenuecat" && e.kind === "entitlement" && e.benefit === item.benefit && e.term === item.term)?.identifier;
+    const recurring = item.term === "subscription";
+    const liveId = recurring ? recurringIds.get(item.live_id_secret) : stripePrice;
+    const retired = recurring ? [] : [...(item.retired_live_ids ?? []), ...retiredFromEnv];
+    const ids = item.identifier ? [item.identifier] : [...new Set([liveId, ...retired].filter(Boolean))];
+    const label = (id) => item.identifier ?? (item.logical_name + (id === liveId ? "" : " (retired)"));
+    if (!item.identifier && !STRIPE_ID.price.test(liveId ?? "")) problems.push(problem("revenuecat-config-missing", `${item.logical_name} cannot be checked without a valid price`));
+    for (const id of ids) {
+      if (expectedTerms.has(id) && expectedTerms.get(id) !== item.term)
+        problems.push(problem("revenuecat-term-conflict", "one store identifier has more than one access term"));
+      expectedTerms.set(id, item.term);
+    }
     if (!lookup) {
       problems.push(problem("revenuecat-entitlement-missing", `no registered entitlement for benefit ${item.benefit}`));
       continue;
@@ -822,6 +859,14 @@ export async function checkRevenueCat({ env, fetcher, registry, mapping = null }
     for (const id of ids) {
       checked += 1;
       if (!entry.ids.has(id)) problems.push(problem("revenuecat-product-detached", `${label(id)} is not attached to entitlement ${lookup}`));
+    }
+  }
+  // A correct attachment does not rule out a second attachment granting lifetime to a subscriber.
+  for (const [key, entry] of attached) {
+    const entitlement = registry.items.find((e) => e.provider === "revenuecat" && e.kind === "entitlement" && e.identifier === key);
+    for (const id of entry.ids ?? []) {
+      if ((expectedTerms.has(id) && expectedTerms.get(id) !== entitlement.term) || id === APPLE_BACKUP_ID)
+        problems.push(problem("revenuecat-term-conflict", `entitlement ${key} contains a product with the wrong term`));
     }
   }
   const notes = [`${checked} registered product(s) checked against their entitlements`];
@@ -886,6 +931,36 @@ function dedupe(problems) {
   return problems.filter((p) => !seen.has(`${p.code} ${p.detail}`) && seen.add(`${p.code} ${p.detail}`));
 }
 
+// A workflow retry knows the requested marketing version and build. A scheduled check
+// has no release inputs and must find a unique waiting iOS version for this app.
+async function appleSubscriptionsTogether(client, catalog, env, plans) {
+  const submit = env.RELEASE_MODE === "submit";
+  const waiting = plans.some(s => s.state === "WAITING_FOR_REVIEW");
+  if (!submit && !waiting) return true;
+  if (submit && !waiting) {
+    // The release job attaches these draft revisions, then calls readAppleSubmission again after sending.
+    const platforms = env.RELEASE_PLATFORMS === "macos" ? [PLATFORMS.macos] : [PLATFORMS.ios];
+    if (!(await firstReviewItems(client, catalog, platforms))?.length) return true;
+  }
+  const { data, included } = await client.list(`/v1/apps/${APP.id}/appStoreVersions`, {
+    "filter[platform]": PLATFORMS.ios, include: "build", limit: 200,
+  });
+  const versions = data.map(row => summarizeVersion(row, included)).filter(v => v.platform === PLATFORMS.ios &&
+    (submit ? v.versionString === env.RELEASE_VERSION : v.state === "WAITING_FOR_REVIEW"));
+  if (!waiting) return versions.every(v => !["WAITING_FOR_REVIEW", "IN_REVIEW"].includes(v.state));
+  const [version] = versions;
+  if (versions.length !== 1 || !version.id || !version.buildNumber || version.state !== "WAITING_FOR_REVIEW" ||
+      (submit && version.buildNumber !== env.RELEASE_BUILD)) return false;
+  const submissions = (await client.list("/v1/reviewSubmissions", {
+    "filter[app]": APP.id, "filter[platform]": PLATFORMS.ios, "filter[state]": "WAITING_FOR_REVIEW",
+    include: "appStoreVersionForReview", limit: 50,
+  })).data.map(summarizeSubmission).filter(s => s.platform === PLATFORMS.ios && s.state === "WAITING_FOR_REVIEW" &&
+    s.versionForReviewId === version.id && s.submittedDate);
+  if (submissions.length !== 1 || !submissions[0].id) return false;
+  const review = await readAppleSubmission(client, catalog, submissions[0].id);
+  return !review.missing.length && review.versionIds.length === 1 && review.versionIds[0] === version.id;
+}
+
 /** https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-inapppurchasesv2 */
 export async function checkAppleIap({ env, fetcher, now = Date.now }) {
   if (!env.ASC_ISSUER_ID || !env.ASC_KEY_ID || !env.ASC_PRIVATE_KEY) return skipped("apple-iap", "ASC_ISSUER_ID, ASC_KEY_ID and ASC_PRIVATE_KEY are not all set");
@@ -893,12 +968,32 @@ export async function checkAppleIap({ env, fetcher, now = Date.now }) {
     checkKeyValues({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY });
     const tokenFor = () => makeToken({ issuerId: env.ASC_ISSUER_ID, keyId: env.ASC_KEY_ID, privateKey: env.ASC_PRIVATE_KEY, now: now() });
     const client = createAscClient({ fetchImpl: fetcher, tokenFor, readOnly: true });
-    const { data } = await client.list(`/v1/apps/${APP.id}/inAppPurchasesV2`, { "filter[productId]": APP.iapProductId, limit: 200 });
-    const iap = pickIap(data, APP.iapProductId);
-    if (iap.state !== "APPROVED") return result("apple-iap", [problem("apple-iap-not-approved", `${APP.iapProductId} is ${iap.state}, not APPROVED; a release now could ship without a purchasable Still Pro`)]);
-    return result("apple-iap", [], [`${APP.iapProductId} is APPROVED`]);
+    const catalog = await readAppleCatalog(client);
+    const lifetime = catalog.iaps.filter(i => i.productId === APP.iapProductId);
+    if (lifetime.length !== 1 || lifetime[0].state !== "APPROVED" || lifetime[0].type !== "NON_CONSUMABLE")
+      return result("apple-iap", [problem("apple-iap-not-approved", `Expected one approved non-consumable ${APP.iapProductId}`)]);
+    const products = [...catalog.iaps, ...catalog.subscriptions];
+    const expected = [...APPLE_SUBSCRIPTION_IDS, APPLE_BACKUP_ID];
+    const pending = p => ["WAITING_FOR_REVIEW", "IN_REVIEW"].includes(p.state);
+    if (!acceptsAppleProduct(APP.iapProductId, 1, "device") || !acceptsAppleProduct(APP.iapProductId, 2, "device") ||
+        !acceptsAppleProduct(APPLE_BACKUP_ID, 2, "backup") ||
+        APPLE_SUBSCRIPTION_IDS.some(id => !acceptsAppleProduct(id, 2, "device")) ||
+        catalog.subscriptions.some(p => pending(p) && !isAppleSubscription(p.productId)) ||
+        catalog.iaps.some(p => pending(p) && (p.type !== "NON_CONSUMABLE" || isAppleSubscription(p.productId) ||
+          !acceptsAppleProduct(p.productId, 2, p.productId === APPLE_BACKUP_ID ? "backup" : "device"))))
+      return result("apple-iap", [problem("apple-sandbox-unsupported", "A product has no compatible App Review route")]);
+    const plans = catalog.subscriptions.filter(s => APPLE_SUBSCRIPTION_IDS.includes(s.productId));
+    if (!await appleSubscriptionsTogether(client, catalog, env, plans))
+      return result("apple-iap", [problem("apple-submission-mismatch", "Both subscriptions must be waiting with the exact iOS version and build")]);
+    const notes = [`${APP.iapProductId} is APPROVED`];
+    for (const id of expected) {
+      const item = products.find(p => p.productId === id);
+      notes.push(item ? `${id} is ${item.state}` : `${id} is planned and missing from the Apple catalog`);
+    }
+    return result("apple-iap", [], notes);
   } catch (error) {
-    return result("apple-iap", [problem("apple-unreadable", `App Store Connect could not confirm ${APP.iapProductId} (${error.code ?? "error"})`)]);
+    if (error.code === "apple-catalog") return result("apple-iap", [problem("apple-submission-mismatch", "Apple catalog or first review revisions are incomplete")]);
+    return result("apple-iap", [problem("apple-unreadable", `App Store Connect could not confirm the Still Pro catalog (${error.code ?? "error"})`)]);
   }
 }
 
@@ -994,12 +1089,19 @@ export function parseArgs(argv) {
     } else if (flag === "--receipt") {
       options.receipt = value(i, flag);
       i += 1;
-    } else if (flag === "--offline") options.offline = true;
+    } else if (flag === "--catalog-bootstrap") options.catalogBootstrap = true;
+    else if (flag === "--offline") options.offline = true;
     else if (flag === "--live-body-advisory") options.liveBodyAdvisory = true;
     else if (flag === "--fail-skipped") options.failSkipped = true;
     else throw new UsageError(`unknown option ${flag}`);
   }
   for (const name of [...(options.only ?? []), ...options.advisory]) if (!CHECKS.includes(name)) throw new UsageError(`unknown check ${name} (${CHECKS.join(", ")})`);
+  if (options.proposedMappingsEnv === "QA_STAGE_" &&
+      (options.only?.join(",") !== "access-mappings" || options.receipt || !options.failSkipped || options.advisory.length))
+    throw new UsageError("sandbox prices require the isolated access-mappings check without a release receipt");
+  if (options.catalogBootstrap && (options.salesMode !== "on" || options.salesSource !== "live" || options.only?.join(",") !== "stripe,revenuecat" || !options.failSkipped ||
+    options.receipt || options.offline || options.advisory.length || options.surfaces.length || options.proposedMappings || options.proposedMappingsEnv))
+    throw new UsageError("--catalog-bootstrap requires --only stripe,revenuecat --fail-skipped and cannot certify a release");
   if (options.proposedMappings && options.proposedMappingsEnv) throw new UsageError("use --proposed-mappings or --proposed-mappings-env, not both");
   if (options.salesMode === "off" && options.salesSource !== "proposed") throw new UsageError("--sales-mode off describes a proposed sales policy: use it with --sales-source proposed");
   if (applePlatforms !== null && !options.surfaces.some(({ surface }) => surface === "apple")) throw new UsageError("--apple-platforms needs --surface apple[=<version>]");
@@ -1012,7 +1114,8 @@ export async function runGate(options, deps = {}) {
   const env = deps.env ?? process.env;
   const root = deps.root ?? ROOT;
   const fetcher = cachingPolicyFetch(deps.fetch ?? fetch);
-  const registry = deps.registry ?? loadRegistry();
+  const registered = deps.registry ?? loadRegistry();
+  const registry = options.catalogBootstrap ? lifetimeRegistry(registered) : registered;
   const selected = (name) => !options.only || options.only.includes(name);
   const versions = deps.versions ?? readVersions(root);
   const surfaces = options.surfaces.filter(({ surface }) => surface !== "server");
@@ -1089,10 +1192,25 @@ export async function runGate(options, deps = {}) {
       registry,
       coverage: deps.coverage ?? defaultCoverage(root),
       proposed: readProposed(),
+      sandbox: options.proposedMappingsEnv === "QA_STAGE_",
       runParsers: deps.runParsers ?? denoParsers(root),
     }));
-  await guard("stripe", () => checkStripe({ env, fetcher, registry, stripeVersion: deps.stripeVersion ?? serverStripeVersion(root) }));
-  await guard("revenuecat", () => checkRevenueCat({ env, fetcher, registry, mapping: readProposed()?.ACCESS_PROVIDER_PRODUCTS_JSON ?? null }));
+  let prices;
+  const readPrices = async () => {
+    if (!registry.items.some((item) => item.provider === "stripe" && item.term === "subscription")) return {};
+    const reader = deps.readSubscriptionPrices ?? (await import("./payments-catalog.mjs")).readSubscriptionPrices;
+    prices ??= reader({ env, fetcher, stripeVersion: deps.stripeVersion ?? serverStripeVersion(root) });
+    return prices;
+  };
+  await guard("stripe", async () => {
+    const report = await checkStripe({ env, fetcher, registry, stripeVersion: deps.stripeVersion ?? serverStripeVersion(root) });
+    if (report.status === "pass") await readPrices();
+    return report;
+  });
+  await guard("revenuecat", async () => checkRevenueCat({
+    env, fetcher, registry, mapping: readProposed()?.ACCESS_PROVIDER_PRODUCTS_JSON ?? null,
+    subscriptionPrices: env.REVENUECAT_CATALOG_KEY ? await readPrices() : {},
+  }));
   await guard("apple-iap", () => checkAppleIap({ env, fetcher, now: deps.now }));
   await guard("checkout-probe", () =>
     checkCheckoutProbe({ fetcher, origin: deps.origin, configText: deps.configText ?? readFileSync(join(root, "supabase/config.toml"), "utf8") }));

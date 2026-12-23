@@ -137,6 +137,110 @@
       "benefit": "still_pro_v3",
       "term": "lifetime",
       "note": "Before the active price changes, append the outgoing price ID to the PROD_STRIPE_RETIRED_PRICE_IDS secret (never to this file), so its buyers stay protected and recognised."
+    },
+    {
+      "provider": "apple",
+      "kind": "product",
+      "identifier": "still_pro_monthly",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "apple",
+      "kind": "product",
+      "identifier": "still_pro_yearly",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "apple",
+      "kind": "product",
+      "identifier": "still_pro_trial_30d",
+      "benefit": "still_pro_v3",
+      "term": "trial"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "entitlement",
+      "identifier": "still_pro_subscription",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "stripe",
+      "kind": "price",
+      "identifier": null,
+      "logical_name": "still_pro_monthly_stripe_price",
+      "live_id_secret": "PROD_STRIPE_MONTHLY_PRICE_ID",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "product",
+      "identifier": "still_pro_monthly",
+      "stores": [
+        "app_store"
+      ],
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "product",
+      "identifier": null,
+      "logical_name": "still_pro_monthly_stripe_price_in_revenuecat",
+      "live_id_secret": "PROD_STRIPE_MONTHLY_PRICE_ID",
+      "stores": [
+        "stripe"
+      ],
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "package",
+      "identifier": "$rc_monthly",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "stripe",
+      "kind": "price",
+      "identifier": null,
+      "logical_name": "still_pro_yearly_stripe_price",
+      "live_id_secret": "PROD_STRIPE_YEARLY_PRICE_ID",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "product",
+      "identifier": "still_pro_yearly",
+      "stores": [
+        "app_store"
+      ],
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "product",
+      "identifier": null,
+      "logical_name": "still_pro_yearly_stripe_price_in_revenuecat",
+      "live_id_secret": "PROD_STRIPE_YEARLY_PRICE_ID",
+      "stores": [
+        "stripe"
+      ],
+      "benefit": "still_pro_v3",
+      "term": "subscription"
+    },
+    {
+      "provider": "revenuecat",
+      "kind": "package",
+      "identifier": "$rc_annual",
+      "benefit": "still_pro_v3",
+      "term": "subscription"
     }
   ]
 }

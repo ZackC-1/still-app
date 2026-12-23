@@ -52,7 +52,8 @@ import {
 import { MAX_SALES_BUILDS, PRODUCTION_SALES_BUILDS } from "./sales-list.mjs";
 import { isShallow, ROOT } from "./version.mjs";
 
-const registry = loadRegistry();
+const fullRegistry = loadRegistry();
+const registry = { ...fullRegistry, items: fullRegistry.items.filter((i) => i.term === "lifetime") };
 const ORIGIN = "https://example-project.supabase.co";
 const TS_SOURCE = readFileSync(join(ROOT, GRAMMAR_PATHS.ts), "utf8");
 const SWIFT_SOURCE = readFileSync(join(ROOT, GRAMMAR_PATHS.swift), "utf8");
@@ -521,6 +522,7 @@ function rcRoute({ attached = {}, projects = [{ id: "proj1" }], entitlements, ap
     { id: "entl_sync", lookup_key: "still_sync", state: "active" },
   ];
   const products = {
+    entl_subscription: attached.entl_subscription ?? [],
     entl_pro: attached.entl_pro ?? ["still_pro_v3", "price_Live1"],
     entl_sync: attached.entl_sync ?? ["still_sync", "still_sync_web"],
   };
@@ -597,17 +599,85 @@ test("revenuecat surfaces a proposed mapping whose product_id is not RevenueCat'
 const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const ascEnv = { ASC_ISSUER_ID: "11111111-2222-4333-8444-555555555555", ASC_KEY_ID: "ABCDEFGHIJ", ASC_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }) };
 const ascRoute = (state) => (url) => {
+  if (new URL(url).pathname.endsWith("/subscriptionGroups")) return { body: { data: [] } };
   assert.match(url, /^https:\/\/api\.appstoreconnect\.apple\.com\/v1\/apps\/\d+\/inAppPurchasesV2\?/);
-  return { body: { data: [{ type: "inAppPurchases", id: "1", attributes: { productId: "still_pro_v3", state } }] } };
+  return { body: { data: [{ type: "inAppPurchases", id: "1", attributes: { productId: "still_pro_v3", state, inAppPurchaseType: "NON_CONSUMABLE" } }] } };
 };
 
 test("apple-iap is skipped without the key and passes only when still_pro_v3 is APPROVED", async () => {
   assert.equal((await checkAppleIap({ env: {}, fetcher: fakeFetch(ascRoute("APPROVED")) })).status, "skipped");
   const fetcher = fakeFetch(ascRoute("APPROVED"));
-  assert.equal((await checkAppleIap({ env: ascEnv, fetcher })).status, "pass");
+  const before = await checkAppleIap({ env: ascEnv, fetcher });
+  assert.equal(before.status, "pass");
+  for (const product of ["still_pro_monthly", "still_pro_yearly", "still_pro_trial_30d"])
+    assert.ok(before.notes.some(note => note.includes(product) && note.includes("planned")));
   assert.ok(fetcher.calls.every((c) => c.init.method === "GET"));
   assert.deepEqual(codes(await checkAppleIap({ env: ascEnv, fetcher: fakeFetch(ascRoute("WAITING_FOR_REVIEW")) })), ["apple-iap-not-approved"]);
   assert.deepEqual(codes(await checkAppleIap({ env: ascEnv, fetcher: fakeFetch(() => ({ status: 401, body: {} })) })), ["apple-unreadable"]);
+});
+
+// Apple marks a submitted item READY_FOR_REVIEW. Its subscription and subscription
+// version, the containing submission and the exact app version must all be WAITING_FOR_REVIEW.
+const submitEnv = { ...ascEnv, RELEASE_MODE: "submit", RELEASE_VERSION: "3.2.0", RELEASE_BUILD: "19", RELEASE_PLATFORMS: "both" };
+function appleReviewWorld(options = {}) {
+  const waiting = "WAITING_FOR_REVIEW";
+  const { states = [waiting, waiting], version = "3.2.0", build = "19", appState = waiting, linkedVersion = "v19",
+    submissionVersion = "v19", revisionState = waiting, missing, sent = true, extra = [], itemState = "READY_FOR_REVIEW" } = options;
+  const item = (name, id) => ({ attributes: { state: itemState }, relationships: { [name]: { data: { id, type: name + "s" } } } });
+  return fakeFetch((url, init) => {
+    assert.equal(init.method, "GET");
+    const { pathname: path } = new URL(url);
+    const rows = (data, included = []) => ({ body: { data, included } });
+    if (path.endsWith("/inAppPurchasesV2")) return rows([
+      ...ascRoute("APPROVED")(url).body.data,
+      { id: "old", attributes: { productId: "still_sync", state: "DEVELOPER_REMOVED_FROM_SALE", inAppPurchaseType: "NON_CONSUMABLE" } },
+      { id: "trial", attributes: { productId: "still_pro_trial_30d", state: "MISSING_METADATA", familySharable: false, inAppPurchaseType: "NON_CONSUMABLE" } },
+      ...extra,
+    ]);
+    if (path.endsWith("/subscriptionGroups")) return rows([{ id: "group", attributes: { referenceName: "Still Pro" } }]);
+    if (path.endsWith("/group/subscriptions")) return rows(states.map((state, i) => ({ id: i ? "year" : "month", attributes: {
+      productId: i ? "still_pro_yearly" : "still_pro_monthly", subscriptionPeriod: i ? "ONE_YEAR" : "ONE_MONTH", familySharable: false, state,
+    } })));
+    if (path.endsWith("/appStoreVersions")) return rows([{ id: "v19", attributes: { versionString: version, platform: "IOS", appVersionState: appState },
+      relationships: { build: { data: { id: "build19" } } } }], [{ type: "builds", id: "build19", attributes: { version: build } }]);
+    if (path === "/v1/reviewSubmissions") return rows([{ id: "review19", attributes: { platform: "IOS", state: waiting,
+      submittedDate: sent ? "2026-12-23T00:00:00Z" : null }, relationships: { appStoreVersionForReview: { data: { id: submissionVersion } } } }]);
+    if (path === "/v1/reviewSubmissions/review19/items") return rows([
+      item("appStoreVersion", linkedVersion), ...["month", "year"].filter(id => id !== missing).map(id => item("subscriptionVersion", id + "-revision")),
+    ]);
+    if (path.endsWith("/versions")) return rows([{ id: path.split("/")[3] + "-revision", attributes: { state: revisionState } }]);
+    throw new Error("Unexpected Apple read");
+  });
+}
+
+test("apple-iap matches the submitted iOS build, version and two subscription revisions in one submission", async () => {
+  for (const env of [submitEnv, ascEnv]) {
+    const report = await checkAppleIap({ env, fetcher: appleReviewWorld() });
+    assert.equal(report.status, "pass");
+    assert.match(report.notes.join(" "), /WAITING_FOR_REVIEW/);
+  }
+  for (const wrong of [{ version: "3.1.2" }, { build: "18" }, { appState: "READY_FOR_REVIEW" },
+    { linkedVersion: "different" }, { submissionVersion: "different" }, { missing: "year" }, { sent: false },
+    { itemState: "REMOVED" }, { revisionState: "READY_FOR_REVIEW" }, { states: ["WAITING_FOR_REVIEW", "READY_TO_SUBMIT"] },
+    { states: ["READY_TO_SUBMIT", "READY_TO_SUBMIT"] }, { states: ["WAITING_FOR_REVIEW"] }]) {
+    const report = await checkAppleIap({ env: submitEnv, fetcher: appleReviewWorld(wrong) });
+    assert.deepEqual(codes(report), ["apple-submission-mismatch"], JSON.stringify(wrong));
+  }
+});
+
+test("apple-iap permits prepared products before sending and requires sandbox support for any submitted product", async () => {
+  const before = appleReviewWorld({ states: ["READY_TO_SUBMIT", "READY_TO_SUBMIT"], appState: "PREPARE_FOR_SUBMISSION",
+    revisionState: "PREPARE_FOR_SUBMISSION" });
+  assert.equal((await checkAppleIap({ env: submitEnv, fetcher: before })).status, "pass");
+  assert.equal(before.calls.some(c => c.url.includes("/reviewSubmissions")), false);
+  const unsupported = { id: "future", attributes: { productId: "future", state: "WAITING_FOR_REVIEW", inAppPurchaseType: "NON_CONSUMABLE" } };
+  for (const productId of ["future", "still_pro_monthly"]) {
+    const extra = [{ ...unsupported, attributes: { ...unsupported.attributes, productId } }];
+    assert.deepEqual(codes(await checkAppleIap({ env: ascEnv, fetcher: appleReviewWorld({ extra }) })), ["apple-sandbox-unsupported"]);
+  }
+  const approved = appleReviewWorld({ states: ["APPROVED", "APPROVED"] });
+  assert.equal((await checkAppleIap({ env: submitEnv, fetcher: approved })).status, "pass");
+  assert.equal(approved.calls.some(c => c.url.includes("/reviewSubmissions")), false);
 });
 
 // ── e. checkout probe ───────────────────────────────────────────────────────────────────────────
@@ -846,9 +916,10 @@ test("the receipt holds names, outcomes and codes only", async () => {
   assert.match(render([]), /passed/);
 });
 
-test("the gate script stays within Node built-ins and the release scripts", () => {
+test("the gate imports only Node built-ins, release scripts and the pure Apple product guard", () => {
   const text = readFileSync(join(ROOT, "scripts/release/purchase-gate.mjs"), "utf8");
-  for (const [, spec] of text.matchAll(/^import .* from "([^"]+)";$/gm)) assert.ok(spec.startsWith("node:") || spec.startsWith("./"), spec);
+  for (const [, spec] of text.matchAll(/^import .* from "([^"]+)";$/gm)) assert.ok(spec.startsWith("node:") || spec.startsWith("./") || spec === "../../supabase/functions/_shared/apple-products.ts", spec);
+  assert.doesNotMatch(readFileSync(join(ROOT, "supabase/functions/_shared/apple-products.ts"), "utf8"), /^(?:import|export .* from )/m);
   assert.ok(!/console\.log\(.*(?:KEY|SECRET)/.test(text));
   execFileSync(process.execPath, ["--check", join(ROOT, "scripts/release/purchase-gate.mjs")]);
 });
@@ -887,4 +958,73 @@ test("revenuecat store coverage reports which stores carry each registered produ
   assert.match(noMac.notes.join("\n"), /still_sync is on no store; registry expects app_store; not in RevenueCat: app_store/);
   assert.match(notes, /still_sync_web is on rc_billing; registry expects rc_billing(?!;)/);
   assert.ok(!r.problems.some((p) => p.code.includes("store")), "coverage is a report, never a refusal");
+});
+
+test("catalog bootstrap checks both lifetime providers and cannot issue a release receipt", async () => {
+  const flags = ["check", "--catalog-bootstrap", "--only", "stripe,revenuecat", "--fail-skipped"];
+  const options = parseArgs(flags);
+  assert.equal(options.catalogBootstrap, true);
+  for (const args of [flags.slice(0, 2), flags.slice(0,-1), [...flags,"--receipt","bad.json"], [...flags,"--advisory","stripe"], [...flags,"--offline"]]) {
+    assert.throws(() => parseArgs(args), UsageError);
+  }
+  const results = await runGate(options, {
+    env: {...stripeEnv, ...rcEnv},
+    registry: fullRegistry,
+    fetch: fakeFetch((url) => url.startsWith("https://api.stripe.com/") ? stripeRoute()(url) : rcRoute()(url)),
+  });
+  assert.deepEqual(results.map((r) => [r.name, r.status]), [["stripe","pass"],["revenuecat","pass"]]);
+});
+
+const recurring = { monthly: "price_Month", yearly: "price_Year" };
+const subscriptionProducts = ["still_pro_monthly", "still_pro_yearly", recurring.monthly, recurring.yearly];
+function subscriptionRead({ products = subscriptionProducts, lifetime = ["still_pro_v3", "price_Live1"], prices = recurring } = {}) {
+  const fetcher = fakeFetch(rcRoute({
+    entitlements: [
+      { id: "entl_sync", lookup_key: "still_sync" },
+      { id: "entl_pro", lookup_key: "still_pro_v3" },
+      { id: "entl_subscription", lookup_key: "still_pro_subscription" },
+    ],
+    attached: { entl_subscription: products, entl_pro: lifetime },
+  }));
+  return checkRevenueCat({ env: rcEnv, fetcher, registry: fullRegistry, subscriptionPrices: prices });
+}
+
+test("RevenueCat separates subscription and lifetime products even for the same benefit", async () => {
+  assert.equal((await subscriptionRead()).status, "pass");
+  for (const product of subscriptionProducts) {
+    const detached = await subscriptionRead({ products: subscriptionProducts.filter((p) => p !== product) });
+    assert.deepEqual(codes(detached), ["revenuecat-product-detached"]);
+    const leaked = await subscriptionRead({ lifetime: ["still_pro_v3", "price_Live1", product] });
+    assert.ok(codes(leaked).includes("revenuecat-term-conflict"));
+    assert.ok(!JSON.stringify(leaked).includes("price_"));
+  }
+  assert.ok(codes(await subscriptionRead({ products: [...subscriptionProducts, "still_pro_v3"] })).includes("revenuecat-term-conflict"));
+  assert.ok(codes(await subscriptionRead({ prices: { monthly: "price_Live1", yearly: recurring.yearly } })).includes("revenuecat-term-conflict"));
+});
+
+test("subscription prices use separate bindings and cannot grant lifetime access", { skip: NO_DENO }, async () => {
+  const recurring = {
+    STRIPE_MONTHLY_PRICE_ID: "price_Month1", STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+    STRIPE_YEARLY_PRICE_ID: "price_Year1", STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+  };
+  const entries = Object.fromEntries(Object.entries(recurring).map(([k, v]) => ["PROD_" + k, v]));
+  assert.deepEqual(proposedFromEnv(entries, "PROD_"), recurring);
+  const run = (values, sandbox = false) => checkAccessMappings({
+    registry: fullRegistry, coverage: () => [], proposed: values, sandbox, runParsers: denoParsers(ROOT),
+  });
+  const full = proposed(recurring);
+  assert.equal((await run(full)).status, "pass");
+  assert.equal((await run(proposed())).status, "pass");
+  const { ACCESS_PROVIDER_PRODUCTS_JSON: _mapping, ...qa } = full;
+  assert.equal((await run(qa, true)).status, "pass");
+  assert.equal((await run(qa)).status, "fail");
+  for (const patch of [{ STRIPE_YEARLY_PRICE_ID: "" }, { STRIPE_MONTHLY_PRICE_ID: qa.STRIPE_PRICE_ID },
+    { STRIPE_YEARLY_PRICE_ID: recurring.STRIPE_MONTHLY_PRICE_ID }, { STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "599" },
+    { STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "99" }, { STRIPE_MONTHLY_PRICE_ID: "invalid" }]) {
+    for (const sandbox of [false, true]) {
+      const result = await run({ ...(sandbox ? qa : full), ...patch }, sandbox);
+      assert.equal(result.status, "fail");
+      assert.doesNotMatch(JSON.stringify(result), /price_(Month1|Year1|Live1)/);
+    }
+  }
 });
