@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { firstRunAnalytics, firstRunPinApi, observePinned } from "../first-run-ports.js";
 
@@ -49,7 +50,7 @@ describe("pinned observer", () => {
 });
 
 describe("first-run analytics", () => {
-  it("records the sign-in funnel, suppresses opens and keeps the existing sharing switch and attribution", async () => {
+  it("tracks trial sign-in only in paid builds, suppresses opens and keeps sharing and attribution", async () => {
     const page = {
       track: vi.fn(),
       identify: vi.fn(),
@@ -62,7 +63,11 @@ describe("first-run analytics", () => {
     analytics.track("opened", { where: "options" });
     expect(page.track).not.toHaveBeenCalled();
     analytics.track("sign_in_opened", { purpose: "trial" });
-    expect(page.track).toHaveBeenCalledWith("sign_in_opened", { purpose: "trial" });
+    if (PAID_TIER_ENABLED) {
+      expect(page.track).toHaveBeenCalledExactlyOnceWith("sign_in_opened", { purpose: "trial" });
+    } else {
+      expect(page.track).not.toHaveBeenCalled();
+    }
     analytics.identify("u1");
     expect(page.identify).toHaveBeenCalledWith("u1");
     expect(await analytics.sharing!()).toEqual({ enabled: true, noticeNeeded: true });
