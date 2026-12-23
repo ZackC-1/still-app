@@ -62,7 +62,17 @@ const GATE_ONLY = [
   "REVENUECAT_PROJECT_ID",
   "WEB_RETURN_ORIGIN",
   "WEB_RETURN_PATHS_JSON",
+  "STRIPE_MONTHLY_PRICE_ID",
+  "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR",
+  "STRIPE_YEARLY_PRICE_ID",
+  "STRIPE_YEARLY_PRICE_AMOUNT_MINOR",
 ].map((name) => `PROD_${name}`);
+const QA_GATE_ONLY = [
+  "STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_PRODUCT_ID", "STRIPE_API_VERSION", "STRIPE_ACCOUNT_ID",
+  "STRIPE_MONTHLY_PRICE_ID", "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR", "STRIPE_YEARLY_PRICE_ID", "STRIPE_YEARLY_PRICE_AMOUNT_MINOR",
+].map((name) => `QA_STAGE_${name}`);
+const QA_GATE_STEP = "Purchase gate on the staged QA prices (read-only)";
+const QA_GATE_IF = "inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable'";
 const GATE_STEP = "Purchase gate before a purchase or sales-policy change (read-only, no secret)";
 const GATE_IF =
   "inputs.operation == 'production-sales-policy' || inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
@@ -181,6 +191,7 @@ test("only the approved apply job is bound to the environment and sees only the 
     [...text.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]),
     [
       ...GATE_ONLY,
+      ...QA_GATE_ONLY,
       "SUPABASE_PRODUCTION_DB_URL",
       "SUPABASE_PRODUCTION_ACCESS_TOKEN",
       "QA_SANDBOX_SUBJECT_EMAILS_JSON",
@@ -191,7 +202,7 @@ test("only the approved apply job is bound to the environment and sees only the 
   const allSecretSteps = apply.steps.filter((s) =>
     JSON.stringify(s).includes("secrets."),
   );
-  assert.equal(allSecretSteps.length, 2);
+  assert.equal(allSecretSteps.length, 3);
   // The purchase gate's grammar part runs historical code from git, so it holds no secret at all.
   const gate = apply.steps.find((s) => s.name === GATE_STEP);
   assert.equal(gate.if, GATE_IF);
@@ -217,14 +228,22 @@ test("only the approved apply job is bound to the environment and sees only the 
   assert.doesNotMatch(JSON.stringify(values), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
   assert.equal(values.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env PROD_");
   assert.equal(apply.steps.indexOf(gate), apply.steps.indexOf(values) - 1, "the secret-free part runs first");
-  const secretSteps = allSecretSteps.slice(1);
+  const qaValues = allSecretSteps[1];
+  assert.equal(qaValues.name, QA_GATE_STEP);
+  assert.equal(qaValues.if, QA_GATE_IF);
+  assert.deepEqual(qaValues.env, Object.fromEntries(QA_GATE_ONLY.map((name) => [name, `\${{ secrets.${name} }}`])));
+  for (const name of QA_GATE_ONLY) assert.ok(SECRETS_ONLY.includes(name), name);
+  assert.doesNotMatch(JSON.stringify(qaValues), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
+  assert.equal(qaValues.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env QA_STAGE_ --fail-skipped");
+  assert.equal(apply.steps.indexOf(values), apply.steps.indexOf(qaValues) - 1);
+  const secretSteps = allSecretSteps.slice(2);
   const applyStep = apply.steps.find((s) => s.id === "apply");
   assert.equal(
     secretSteps[0],
     applyStep,
     "every other secret reaches only the apply step",
   );
-  assert.equal(apply.steps.indexOf(values), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
+  assert.equal(apply.steps.indexOf(qaValues), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
   assert.equal(applyStep["timeout-minutes"], "10");
   assert.match(
     applyStep.run,
@@ -262,8 +281,8 @@ test("only the approved apply job is bound to the environment and sees only the 
     ),
     GH_TOKEN: "${{ github.token }}",
   });
-  assert.equal(SECRETS_ONLY.length, 21);
-  assert.equal(PURCHASE_ONLY.length, 24);
+  assert.equal(SECRETS_ONLY.length, 27);
+  assert.equal(PURCHASE_ONLY.length, 30);
   // review-signin-function checks its secrets on the hosted project by name; no value of them
   // (or any REVIEW_SIGNIN_* name) is ever handed to the workflow.
   assert.doesNotMatch(text, /REVIEW_SIGNIN_/);
@@ -361,11 +380,39 @@ test("the plan digest binds the workflow and every deploy tool", async () => {
     await readFile(new URL(`../../../${path}`, import.meta.url));
 });
 
-test("no other workflow can reach the production database environment or its secret", async () => {
+test("only deployment and the protected read-only server abilities check can use the production environment", async () => {
   for (const name of await readdir(WORKFLOWS)) {
     if (name === DEPLOY || !/\.ya?ml$/.test(name)) continue;
     const { text, workflow } = await load(name);
-    for (const job of Object.values(workflow.jobs ?? {})) {
+    const allowed = new Set();
+    for (const [id, job] of Object.entries(workflow.jobs ?? {})) {
+      if (name === "abilities-check.yml" && id === "server") {
+        assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
+        assert.equal(job.if, "github.ref == 'refs/heads/main'");
+        assert.equal(job.environment, ENVIRONMENT_NAME);
+        assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
+        assert.equal(job.steps.length, 4);
+        const [checkout, setup, protection, check] = job.steps;
+        assert.match(checkout.uses, /^actions\/checkout@[0-9a-f]{40}$/);
+        assert.equal(checkout.with.ref, "${{ github.sha }}");
+        assert.equal(checkout.with["persist-credentials"], "false");
+        assert.match(setup.uses, /^actions\/setup-node@[0-9a-f]{40}$/);
+        assert.equal(protection.if, undefined);
+        assert.equal(protection["continue-on-error"], undefined);
+        assert.equal(protection.run, "node scripts/release/purchase-gate.mjs protection --environment supabase-production");
+        assert.equal(check.if, undefined);
+        assert.equal(check.run, "node scripts/release/abilities-check.mjs check --part server");
+        for (const input of ["PROD_STRIPE_SECRET_API_KEY", "QA_STAGE_STRIPE_SECRET_API_KEY",
+          "SUPABASE_PRODUCTION_ACCESS_TOKEN", "SUPABASE_QA_SECRETS_ACCESS_TOKEN", "SUPABASE_PRODUCTION_DB_URL"]) {
+          allowed.add(input);
+          assert.equal(check.env[input], "${{ secrets." + input + " }}");
+          // The only two mentions are the environment key and its matching secret in this step.
+          assert.equal(text.split(input).length, 3);
+        }
+        assert.deepEqual(Object.keys(check.env), [...allowed, "SUPABASE_PRODUCTION_PROJECT_REF"]);
+        assert.equal(check.env.SUPABASE_PRODUCTION_PROJECT_REF, "${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}");
+        continue;
+      }
       const environment =
         typeof job.environment === "object"
           ? job.environment?.name
@@ -383,7 +430,7 @@ test("no other workflow can reach the production database environment or its sec
       ...SECRETS_ONLY,
       ...PURCHASE_ONLY,
     ])
-      assert.ok(!text.includes(secret), name);
+      if (!allowed.has(secret)) assert.ok(!text.includes(secret), name);
   }
 });
 
@@ -447,7 +494,8 @@ test("every operation retains authority checks and uses only its fixed rehearsal
     const expected = new Map([
       [
         "denoland/setup-deno",
-        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'",
+        "inputs.operation == 'qa-sandbox-functions' || startsWith(inputs.operation, 'analytics-') || startsWith(inputs.operation, 'purchase-functions') || inputs.operation == 'purchase-secrets' || inputs.operation == 'review-signin-function'" +
+          (jobName === "apply" ? " || (inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable')" : ""),
       ],
       [
         "Install pinned Supabase CLI (checksum verified)",
@@ -475,6 +523,7 @@ test("every operation retains authority checks and uses only its fixed rehearsal
             ],
             [GATE_STEP, GATE_IF],
             [GATE_VALUES_STEP, GATE_VALUES_IF],
+            [QA_GATE_STEP, QA_GATE_IF],
           ]),
     ]);
     assert.equal(conditionals.length, expected.size);

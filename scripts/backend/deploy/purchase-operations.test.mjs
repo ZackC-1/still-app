@@ -80,7 +80,7 @@ async function put(root, path, bytes) {
   await writeFile(join(root, path), bytes);
 }
 
-const MIGRATIONS = ["0023_qa_settings_notifications", "0024_legacy_settings_guard_non_retryable"];
+const MIGRATIONS = ["0023_qa_settings_notifications", "0024_legacy_settings_guard_non_retryable", "0031_access_right_terms"];
 
 /** A throwaway repository with the real tooling and placeholder migrations. */
 async function repo(t, { migrations = MIGRATIONS } = {}) {
@@ -151,7 +151,7 @@ function refusesSync(fn, category, codes) {
 }
 
 /** The hosted history the read-only gate sees. */
-function database({ history = ["0023", "0024"], unadopted = 0, swept = true } = {}) {
+function database({ history = ["0023", "0024", "0031"], unadopted = 0, swept = true } = {}) {
   const state = { history, files: [], unadopted, swept };
   const exec = async (cmd, args, opts) => {
     if (cmd !== "psql") return defaultExec(cmd, args, opts);
@@ -269,6 +269,12 @@ test("the operations, secret names and groups are closed lists with no QA or pla
       ["REVENUECAT_STRIPE_PUBLIC_API_KEY", true],
       ["WEB_RETURN_ORIGIN", true],
       ["WEB_RETURN_PATHS_JSON", true],
+      ["TRIAL_ENABLED", false],
+      ["APPLE_BACKUP_TRIAL_ENABLED", false],
+      ["STRIPE_MONTHLY_PRICE_ID", false],
+      ["STRIPE_MONTHLY_PRICE_AMOUNT_MINOR", false],
+      ["STRIPE_YEARLY_PRICE_ID", false],
+      ["STRIPE_YEARLY_PRICE_AMOUNT_MINOR", false],
     ],
   );
   for (const { name, from } of STAGED_SECRETS) assert.equal(from, `${STAGE_PREFIX}${name}`);
@@ -307,6 +313,8 @@ test("every staged name is one the production routes actually read", async () =>
     "supabase/functions/product-policy/index.ts",
     "supabase/functions/sync-settings/index.ts",
     "supabase/functions/review-signin/index.ts",
+    "supabase/functions/start-trial/index.ts",
+    "supabase/functions/start-trial/runtime.ts",
   ].map(real))).join("\n");
   for (const name of [...WRITABLE_SECRETS, ...SHARED_SECRETS, ...PRESENCE_ONLY_SECRETS]) {
     assert.ok(sources.includes(`"${name}"`), `${name} is read by a production purchase route`);
@@ -339,7 +347,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   assert.equal(functions.kind, PURCHASE_KIND);
   assert.equal(functions.revision, head);
   assert.deepEqual(functions.bundles.functions.map((f) => [f.name, f.verifyJwt]), PURCHASE_FUNCTIONS.map((f) => [f.name, f.verifyJwt]));
-  assert.deepEqual(functions.migrations, ["0023", "0024"]);
+  assert.deepEqual(functions.migrations, ["0023", "0024", "0031"]);
   assert.deepEqual(functions.requiredSecrets, [...ROUTE_SECRETS[FUNCTIONS_OP]]);
   assert.equal(functions.secrets, null);
   for (const path of PURCHASE_TOOLING) assert.ok(functions.files.some((f) => f.path === path), path);
@@ -349,7 +357,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   const review = (await plan(t, root, head, { operation: REVIEW_OP })).plan;
   assert.deepEqual(review.bundles.functions.map((f) => [f.name, f.verifyJwt]), [["review-signin", false]]);
   assert.equal(review.bundles.kind, REVIEW_SIGNIN_BUNDLE_SET.kind);
-  assert.deepEqual(review.migrations, ["0023", "0024"]);
+  assert.deepEqual(review.migrations, ["0023", "0024", "0031"]);
   assert.deepEqual(review.requiredSecrets, [...ROUTE_SECRETS[REVIEW_OP]]);
   assert.equal(review.secrets, null);
   assert.equal((await plan(t, root, head, { operation: REVIEW_OP, mode: "plan-only" })).plan.mode, "plan-only");
@@ -363,7 +371,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   assert.equal(again.digest, functions.digest);
 });
 
-test("the plan refuses unknown operations, wrong modes and inputs, a commit off main and a missing 0024", async (t) => {
+test("the plan refuses unknown operations, wrong modes and inputs, a commit off main and missing route migrations", async (t) => {
   const { root, head } = await repo(t);
   await refuses(plan(t, root, head, { operation: "purchase-other" }), "purchase-operation-unknown");
   await refuses(plan(t, root, head, { mode: "rotate" }), "purchase-input-invalid");
@@ -390,6 +398,10 @@ test("the plan refuses unknown operations, wrong modes and inputs, a commit off 
   const side = git(root, "rev-parse", "HEAD");
   git(root, "checkout", "-q", "main");
   await refuses(plan(t, root, side), "purchase-commit-not-on-main");
+  const preTrial = await repo(t, { migrations: MIGRATIONS.slice(0, -1) });
+  for (const operation of [FUNCTIONS_OP, REVIEW_OP]) {
+    await refuses(plan(t, preTrial.root, preTrial.head, { operation }), "purchase-prerequisite-history-missing");
+  }
   const old = await repo(t, { migrations: ["0023_qa_settings_notifications"] });
   await refuses(plan(t, old.root, old.head), "purchase-prerequisite-history-missing");
   await refuses(plan(t, old.root, old.head, { operation: SYNC_OP }), "purchase-prerequisite-history-missing");
@@ -421,9 +433,13 @@ test("purchase-functions deploys exactly its routes in order with their verify_j
   assert.deepEqual(deployed.steps.map((s) => [s.name, s.outcome]), [
     ["product-policy", "created"],
     ["export-user-data", "deployed"],
+    ["retry-web-cancellations", "created"],
+    ["delete-user", "deployed"],
     ["verify-apple-access", "created"],
     ["link-apple-access", "created"],
     ["reconcile-entitlement", "deployed"],
+    ["start-trial", "created"],
+    ["manage-web-subscription", "created"],
     ["complete-web-checkout", "created"],
     ["revenuecat-webhook", "deployed"],
     ["stripe-webhook", "created"],
@@ -451,10 +467,11 @@ test("every function step refuses before any write without its migrations, live 
   const pending = await h.run(FUNCTIONS_OP);
   assert.equal(pending.status, "stopped-before-write");
   assert.ok(pending.issues.includes("purchase-gate-failed"));
+  assert.ok(pending.issues.includes("history_missing:0031"));
   assert.ok(pending.issues.includes(`history_missing:${SYNC_GUARD_MIGRATION}`));
   const pendingSync = await h.run(SYNC_OP);
   assert.ok(pendingSync.issues.includes(`history_missing:${SYNC_GUARD_MIGRATION}`));
-  h.db.state.history = ["0023", "0024"];
+  h.db.state.history = ["0023", "0024", "0031"];
   h.api.secrets.delete("PRODUCT_POLICY_READER_DB_URL");
   h.api.secrets.delete("SETTINGS_WRITER_DB_URL");
   const noReader = await h.run(FUNCTIONS_OP);
@@ -477,6 +494,7 @@ test("every function step refuses before any write without its migrations, live 
   for (const edit of [
     { requiredSecrets: [] },
     { migrations: ["0023"] },
+    { migrations: ["0023", "0024"] },
     { secrets: {} },
     { bundles: { ...p.bundles, kind: SYNC_SETTINGS_BUNDLE_SET.kind } },
   ]) {
@@ -504,7 +522,7 @@ test("a bad readback stops the run; later routes are never attempted and the rec
   const receipt = await h.run(FUNCTIONS_OP, {}, { fetchImpl: broken });
   assert.equal(receipt.status, "outcome-unknown");
   assert.deepEqual(receipt.steps.map((s) => s.outcome), [
-    "created", "deployed", "outcome-unknown", ...Array(6).fill("not-attempted"),
+    "created", "deployed", "created", "deployed", "outcome-unknown", ...Array(8).fill("not-attempted"),
   ]);
   assert.equal(h.api.functions.get("revenuecat-webhook").version, 3);
   assert.match(receipt.recovery, /never blindly retry/);
@@ -590,8 +608,8 @@ test("review-signin-function refuses before any write without its migrations, a 
   const values = reviewValues();
   for (const [name, value] of Object.entries(values)) h.api.secrets.set(name, value);
   const pending = await h.run(REVIEW_OP);
-  assert.deepEqual(pending.issues, ["purchase-gate-failed", `history_missing:${SYNC_GUARD_MIGRATION}`]);
-  h.db.state.history = ["0023", "0024"];
+  assert.deepEqual(pending.issues, ["purchase-gate-failed", `history_missing:${SYNC_GUARD_MIGRATION}`, "history_missing:0031"]);
+  h.db.state.history = ["0023", "0024", "0031"];
   const missing = [];
   for (const name of ROUTE_SECRETS[REVIEW_OP]) {
     const kept = h.api.secrets.get(name);
@@ -624,6 +642,7 @@ test("review-signin-function refuses before any write without its migrations, a 
     { bundles: { ...p.bundles, kind: SYNC_SETTINGS_BUNDLE_SET.kind } },
     { requiredSecrets: ["ENTITLEMENT_WRITER_DB_URL"] },
     { migrations: ["0023"] },
+    { migrations: ["0023", "0024"] },
   ]) {
     const edited = { ...p, ...edit };
     const receipt = await runPurchaseOperation({ plan: edited, env: context(edited), platform: "linux",
@@ -1018,4 +1037,36 @@ test("the retired price list only grows: a rotation can append, never drop or re
     ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry("price_SyntheticOldest", "rc-oldest"), stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) })), []);
   // A first install of the list has nothing to preserve.
   assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), []);
+});
+
+test("optional offer inputs default off, preserve omitted live settings and protect lifetime prices", () => {
+  const offer = {
+    PROD_TRIAL_ENABLED: "true", PROD_APPLE_BACKUP_TRIAL_ENABLED: "false",
+    PROD_STRIPE_MONTHLY_PRICE_ID: "price_FakeMonthly", PROD_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+    PROD_STRIPE_YEARLY_PRICE_ID: "price_FakeYearly", PROD_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+  };
+  const staged = readStaged(offer);
+  validateStaged(staged);
+  const empty = readStaged(Object.fromEntries(Object.keys(offer).map(key => [key, ""])));
+  assert.equal(empty.size, 0);
+  const live = current(Object.fromEntries(staged));
+  for (const [name] of staged) {
+    const action = (digest, values) => decideSecrets("apply", digest, values).find(i => i.name === name).action;
+    assert.equal(action(current(), empty), "absent");
+    assert.equal(action(current(), staged), "install");
+    assert.equal(action(live, empty), "keep");
+  }
+  for (const patch of [
+    { PROD_TRIAL_ENABLED: "1" }, { PROD_APPLE_BACKUP_TRIAL_ENABLED: "TRUE" },
+    { PROD_STRIPE_YEARLY_PRICE_ID: "" }, { PROD_STRIPE_MONTHLY_PRICE_ID: "not-a-price" },
+    { PROD_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "100" }, { PROD_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "0599" },
+    { PROD_STRIPE_MONTHLY_PRICE_ID: offer.PROD_STRIPE_YEARLY_PRICE_ID },
+    { PROD_STRIPE_PRICE_ID: offer.PROD_STRIPE_MONTHLY_PRICE_ID },
+    { PROD_STRIPE_RETIRED_PRICE_IDS: offer.PROD_STRIPE_YEARLY_PRICE_ID },
+  ]) assert.throws(() => validateStaged(readStaged({ ...offer, ...patch })), /purchase-stage-/);
+  assert.throws(() => decideSecrets("apply", current(), readStaged({ ...offer, PROD_STRIPE_MONTHLY_PRICE_ID: OLD_PRICE })), /purchase-price-switch-unsafe/);
+  assert.throws(() => decideSecrets("apply", current({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE }), staged), /purchase-price-switch-unsafe/);
+  assert.throws(() => decideSecrets("rotate", live, switchTo({ STRIPE_PRICE_ID: offer.PROD_STRIPE_YEARLY_PRICE_ID,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(offer.PROD_STRIPE_YEARLY_PRICE_ID, "rc-new")]) })),
+    /purchase-price-switch-unsafe/);
 });

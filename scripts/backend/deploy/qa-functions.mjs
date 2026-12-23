@@ -1,4 +1,4 @@
-// One protected operation: deploy the eight sealed sandbox functions. No migrations,
+// One protected operation: deploy the fixed set of sealed sandbox functions. No migrations,
 // secrets, provider settings, registry rows or production function bodies are written.
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -250,7 +250,7 @@ export async function createQaFunctionPlan({
   if (!same(history, await migrationsAt(git, workflowRevision))) {
     refuse("qa-history-differs");
   }
-  for (const version of ["0015", "0016", "0019", "0020", "0021"]) {
+  for (const version of ["0015", "0016", "0019", "0020", "0021", "0031"]) {
     if (!history.some((item) => item.version === version)) {
       refuse("qa-prerequisite-history-missing");
     }
@@ -714,7 +714,7 @@ export async function runQaFunctionOperation({
 export function renderQaPlan(plan) {
   return `## Fixed sandbox function ${plan.mode} plan\n\n` +
     `- Commit: \`${plan.revision}\`; digest: \`${plan.digest}\`.\n` +
-    `- Exactly eight sealed QA uploads; production functions, SQL, secrets and registry unchanged.\n` +
+    `- Deploy ${plan.bundles.functions.length} sealed QA uploads. Production functions, SQL, secrets and registry stay unchanged.\n` +
     `- Approved baseline: \`${
       plan.baselineSha256 ??
         "not supplied; read-only baseline operation required"

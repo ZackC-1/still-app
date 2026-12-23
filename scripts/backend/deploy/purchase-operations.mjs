@@ -5,11 +5,10 @@
 //
 //   1. purchase-functions                (mode apply)
 //      Deploys exactly the routes in PURCHASE_FUNCTIONS (qa-function-bundles.mjs), in that order:
-//      product-policy, export-user-data, verify-apple-access, link-apple-access,
-//      reconcile-entitlement, create-web-checkout, complete-web-checkout, revenuecat-webhook,
-//      then stripe-webhook. Each is a sealed
-//      single-file bundle built from the planned commit and read back byte for byte; a route
-//      already at that source is left alone.
+//      policy and export, the cancellation worker and account deletion, Apple verification,
+//      account access, trial and subscription management, then completion and both webhooks
+//      before the checkout writer. Each sealed bundle comes from the planned commit and is
+//      read back byte for byte. A route already at that source is left alone.
 //   2. purchase-functions-sync-settings  (mode apply)
 //      The same, for sync-settings alone. It serves the released 2.x apps' free sync, so it is a
 //      separate run with its own plan. Its gate also requires migration 0024 (the
@@ -81,7 +80,7 @@ import {
   readback,
   secretInventory,
 } from "./qa-functions.mjs";
-import { cleanEdges, managementApi } from "./qa-secrets.mjs";
+import { cleanEdges, managementApi, OFFER_INPUTS, offerValueIssues, RECURRING_PRICE_INPUTS } from "./qa-secrets.mjs";
 
 export const PURCHASE_KIND = "supabase-purchase-operations";
 export const FUNCTIONS_OP = "purchase-functions";
@@ -118,6 +117,11 @@ export const isPurchaseOperation = (name) =>
 
 /** The released-app settings guard every route operation needs in the hosted history first. */
 export const SYNC_GUARD_MIGRATION = "0024";
+
+function hasRouteMigrations(operation, versions) {
+  return Array.isArray(versions) && versions.includes(SYNC_GUARD_MIGRATION) &&
+    (operation === SYNC_OP || versions.includes("0031"));
+}
 
 /**
  * Required secrets must exist before any route is deployed. Checked by name only; the runtime
@@ -171,6 +175,7 @@ export const STAGED_SECRETS = Object.freeze([
   staged("REVENUECAT_STRIPE_PUBLIC_API_KEY", true),
   staged("WEB_RETURN_ORIGIN", true),
   staged("WEB_RETURN_PATHS_JSON", true),
+  ...OFFER_INPUTS.map((name) => staged(name, false)),
 ]);
 /** Written by the operation itself with a fixed, nonsecret value; never staged. */
 export const FIXED_SECRETS = Object.freeze([
@@ -195,6 +200,7 @@ export const SECRET_GROUPS = Object.freeze([
     "ACCESS_PROOF_PUBLIC_KEY_HEX",
   ]),
   Object.freeze(["APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_PRIVATE_KEY"]),
+  RECURRING_PRICE_INPUTS,
 ]);
 const JSON_LISTS = ["ACCESS_APPLE_PRODUCTS_JSON", "ACCESS_PROVIDER_PRODUCTS_JSON"];
 /** The only function secrets purchase-secrets ever writes. */
@@ -328,7 +334,7 @@ export async function createPurchasePlan({
     refuse("purchase-commit-not-on-main");
   }
   const versions = (await migrationsAt(git, revision)).map((item) => item.version);
-  if (spec.set && !versions.includes(SYNC_GUARD_MIGRATION)) {
+  if (spec.set && !hasRouteMigrations(operation, versions)) {
     refuse("purchase-prerequisite-history-missing");
   }
   if (!sourceDir || (spec.set && !artifactDir)) {
@@ -448,7 +454,7 @@ export function validateStaged(values) {
     }
   }
   if (incomplete.length) refuse("purchase-stage-group-incomplete", incomplete);
-  const invalid = [];
+  const invalid = offerValueIssues((name) => values.get(name)).map(from);
   const publicHex = values.get("ACCESS_PROOF_PUBLIC_KEY_HEX");
   const publicOk = publicHex === undefined || /^[0-9a-f]{64}$/.test(publicHex);
   if (!publicOk) invalid.push(from("ACCESS_PROOF_PUBLIC_KEY_HEX"));
@@ -552,6 +558,21 @@ export function priceSwitchIssues(digest, values) {
     digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
   const retiredText = values.get("STRIPE_RETIRED_PRICE_IDS");
   const retired = retiredText === undefined ? null : retiredPriceIds(retiredText, values.get("STRIPE_PRICE_ID"));
+  // Prices omitted from this run still participate in the collision check. A digest of a CSV
+  // cannot prove non-membership, so require the retired list when installing a new recurring ID.
+  for (const name of ["STRIPE_MONTHLY_PRICE_ID", "STRIPE_YEARLY_PRICE_ID"]) {
+    const id = values.get(name);
+    const recurring = id === undefined ? digest.get(name) : sha256(id);
+    if (!recurring) continue;
+    if (recurring === digest.get("STRIPE_PRICE_ID") ||
+        (values.has("STRIPE_PRICE_ID") && recurring === sha256(values.get("STRIPE_PRICE_ID"))) ||
+        retired?.some((price) => recurring === sha256(price))) {
+      issues.push("price-switch-recurring-lifetime-overlap");
+    }
+    if (id !== undefined && recurring !== digest.get(name) && digest.has("STRIPE_RETIRED_PRICE_IDS") && !retiredText) {
+      issues.push("price-switch-needs:PROD_STRIPE_RETIRED_PRICE_IDS");
+    }
+  }
   if (priceChanges) {
     for (const name of ["STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRICE_AMOUNT_MINOR", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
       if (!values.has(name)) issues.push(`price-switch-needs:${STAGE_PREFIX}${name}`);
@@ -726,7 +747,7 @@ function assertPlanShape(plan) {
     (spec.set
       ? plan.secrets !== null ||
         !same(plan.requiredSecrets, ROUTE_SECRETS[plan.operation]) ||
-        !Array.isArray(plan.migrations) || !plan.migrations.includes(SYNC_GUARD_MIGRATION) ||
+        !hasRouteMigrations(plan.operation, plan.migrations) ||
         plan.bundles.kind !== spec.set.kind ||
         // Exactly the operation's closed routes and verify_jwt: no added, dropped or moved route.
         !same(
@@ -1093,7 +1114,7 @@ export function rehearsalApi(projectRef) {
   for (const [slug, version, verifyJwt] of [
     ["reconcile-entitlement", 5, true], ["create-web-checkout", 2, true],
     ["export-user-data", 4, true], ["revenuecat-webhook", 3, false], ["sync-settings", 7, true],
-    ["review-signin", 9, false],
+    ["review-signin", 9, false], ["delete-user", 18, true],
   ]) {
     functions.set(slug, {
       id: `rehearsal-${nextId++}`, slug, name: slug, status: "ACTIVE", version, verify_jwt: verifyJwt,
@@ -1394,6 +1415,7 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     deployed.status === "verified" && deployed.steps.map((s) => s.name).join(",") === order.join(",") &&
       api.calls.deploys === order.length && version("sync-settings") === 7 &&
       version("reconcile-entitlement") === 6 && version("product-policy") === 1 &&
+      version("delete-user") === 19 && version("retry-web-cancellations") === 1 &&
       PURCHASE_BUNDLE_SET.routes.every((route) => api.functions.get(route.name)?.verify_jwt === route.verifyJwt) &&
       (await operate(functionsPlan)).status === "no-change",
     issues(deployed),

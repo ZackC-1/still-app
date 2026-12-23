@@ -120,19 +120,30 @@ test("passwords are 32 random bytes as hex; URLs use the direct host and the exa
 
 // ── Allowlist and pinned SQL ───────────────────────────────────────────────────────────────────
 
-test("the writable names are exactly REQUIRED_SECRETS; staged names map QA_STAGE_<SUFFIX>", () => {
+const offerInputs = {
+  QA_STAGE_TRIAL_ENABLED: "true",
+  QA_STAGE_APPLE_BACKUP_TRIAL_ENABLED: "false",
+  QA_STAGE_STRIPE_MONTHLY_PRICE_ID: "price_QAMonthly",
+  QA_STAGE_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+  QA_STAGE_STRIPE_YEARLY_PRICE_ID: "price_QAYearly",
+  QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+};
+const optionalNames = Object.keys(offerInputs).map(name => name.replace("QA_STAGE_", "STILL_QA_SANDBOX_"));
+const writableNames = [...REQUIRED_SECRETS, ...optionalNames];
+
+test("the writable names are required secrets and optional offer inputs; staged names map QA_STAGE_<SUFFIX>", () => {
   const generated = QA_ROLE_LOGINS.map((item) => item.secret);
   assert.deepEqual(
     [...generated, ...STAGED_SECRETS.map((item) => item.name)].sort(),
-    [...REQUIRED_SECRETS].sort(),
+    [...writableNames].sort(),
   );
-  assert.equal(STAGED_SECRETS.length, 20);
+  assert.equal(STAGED_SECRETS.length, 26);
   for (const { name, from } of STAGED_SECRETS) {
     assert.equal(name, `STILL_QA_SANDBOX_${from.slice("QA_STAGE_".length)}`);
   }
   assert.deepEqual(
     DISABLE_SECRETS,
-    REQUIRED_SECRETS.filter((name) => name.startsWith("STILL_QA_SANDBOX_")),
+    writableNames.filter((name) => name.startsWith("STILL_QA_SANDBOX_")),
   );
   assert.ok(!DISABLE_SECRETS.includes("SETTINGS_WRITER_DB_URL"));
   assert.ok(!DISABLE_SECRETS.includes("PRODUCT_POLICY_READER_DB_URL"));
@@ -297,6 +308,7 @@ function stagedValues() {
   for (const { from } of STAGED_SECRETS) {
     values[from] = `SENTINEL${sha256(from).slice(0, 32)}`;
   }
+  Object.assign(values, offerInputs);
   values.QA_STAGE_STRIPE_SECRET_API_KEY = fakeStripeKey();
   values.QA_STAGE_APP_STORE_SERVER_PRIVATE_KEY =
     "-----BEGIN PRIVATE KEY-----\nSENTINELPEMBODY\n-----END PRIVATE KEY-----";
@@ -623,8 +635,8 @@ test("apply installs every secret in one POST, then sets three SCRAM logins and 
   assert.equal(receipt.status, "verified", receipt.issues.join());
   assert.equal(receipt.writeAttempted, true);
   assert.equal(h.calls.posts.length, 1);
-  assert.deepEqual([...h.calls.posts[0]].sort(), [...REQUIRED_SECRETS].sort());
-  assert.deepEqual(receipt.counts.secrets, { installed: 23 });
+  assert.deepEqual([...h.calls.posts[0]].sort(), [...writableNames].sort());
+  assert.deepEqual(receipt.counts.secrets, { installed: 29 });
   assert.deepEqual(receipt.counts.roles, { "login-set": 3 });
   for (const { role, secret } of QA_ROLE_LOGINS) {
     const url = new URL(h.store.get(secret));
@@ -671,7 +683,7 @@ test("re-running apply after success writes nothing and reports unchanged", asyn
       .length,
     writes,
   );
-  assert.deepEqual(again.counts.secrets, { unchanged: 23 });
+  assert.deepEqual(again.counts.secrets, { unchanged: 29 });
   assert.deepEqual(again.counts.roles, { unchanged: 3 });
 });
 
@@ -982,7 +994,7 @@ test("a role failure after the secrets were written is outcome-unknown with rota
     const receipt = await h.run();
     assert.equal(receipt.status, "outcome-unknown", issue);
     assert.equal(receipt.issues[0], issue);
-    assert.deepEqual(receipt.counts.secrets, { installed: 23 });
+    assert.deepEqual(receipt.counts.secrets, { installed: 29 });
     assert.ok(
       receipt.roles.every((item) => item.outcome === "outcome-unknown"),
     );
@@ -1025,7 +1037,7 @@ test("rotate replaces every role URL and password and only differing staged valu
     assert.ok(verifierAccepts(h.roles.get(role).verifier, password));
   }
   assert.deepEqual(receipt.counts.roles, { "password-rotated": 3 });
-  assert.deepEqual(receipt.counts.secrets, { replaced: 4, unchanged: 19 });
+  assert.deepEqual(receipt.counts.secrets, { replaced: 4, unchanged: 25 });
   assert.equal(
     outcomes(receipt.secrets).STILL_QA_SANDBOX_STRIPE_PRICE_ID,
     "replaced",
@@ -1207,7 +1219,7 @@ test("disable switches the QA writer off first, then deletes only QA-prefixed se
   ];
   assert.deepEqual(order, ["writing-role", "deleting-secrets"]);
   assert.deepEqual(receipt.connections, { closed: 1, remaining: 0 });
-  assert.deepEqual(receipt.counts.secrets, { deleted: 21, kept: 2 });
+  assert.deepEqual(receipt.counts.secrets, { deleted: 27, kept: 2 });
   assert.deepEqual(outcomes(receipt.roles, "role"), {
     still_policy_reader: "kept",
     still_settings_writer: "kept",
@@ -1218,7 +1230,7 @@ test("disable switches the QA writer off first, then deletes only QA-prefixed se
 
   const again = await h.run();
   assert.equal(again.status, "no-change");
-  assert.deepEqual(again.counts.secrets, { absent: 21, kept: 2 });
+  assert.deepEqual(again.counts.secrets, { absent: 27, kept: 2 });
   assert.equal(h.calls.deletes.length, 1);
 });
 
@@ -1362,4 +1374,50 @@ test("closing records without a receipt or after an interrupted write say outcom
   });
   assert.match(text, /status: outcome-unknown/);
   assert.match(text, /rotate/);
+});
+
+test("optional offer settings preserve existing QA values and allow staging before provisioning", async (t) => {
+  const env = Object.fromEntries(Object.keys(offerInputs).map(key => [key, ""]));
+  const fresh = await harness(t, { env });
+  assert.deepEqual((await fresh.run()).counts.secrets, { installed: 23, absent: 6 });
+  for (const mode of ["apply", "rotate"]) {
+    const h = await harness(t, { mode, env, roles: allLoggedIn(), secrets: fullStore() });
+    const result = await h.run();
+    assert.equal(result.status, mode === "apply" ? "no-change" : "verified");
+    assert.equal(result.counts.secrets.kept, 6);
+    for (const name of optionalNames) assert.equal(h.store.get(name), fullStore()[name]);
+  }
+});
+
+test("optional offer settings reject invalid QA switches and partial or overlapping prices before writes", async (t) => {
+  for (const env of [
+    { QA_STAGE_TRIAL_ENABLED: "yes" },
+    { QA_STAGE_APPLE_BACKUP_TRIAL_ENABLED: "1" },
+    { QA_STAGE_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "" },
+    { QA_STAGE_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "599" },
+    { QA_STAGE_STRIPE_PRICE_ID: offerInputs.QA_STAGE_STRIPE_MONTHLY_PRICE_ID },
+    { QA_STAGE_STRIPE_YEARLY_PRICE_ID: offerInputs.QA_STAGE_STRIPE_MONTHLY_PRICE_ID },
+  ]) {
+    const h = await harness(t, { env });
+    const result = await h.run();
+    assert.equal(result.status, "stopped-before-write");
+    assert.equal(result.issues[0], "qa-stage-value-invalid");
+    assert.equal(h.calls.posts.length, 0);
+  }
+});
+
+test("QA rotation cannot repurpose a retained subscription ID or an outgoing lifetime price", async (t) => {
+  const omitted = Object.fromEntries(Object.keys(offerInputs).map(key => [key, ""]));
+  for (const env of [
+    { ...omitted, QA_STAGE_STRIPE_PRICE_ID: offerInputs.QA_STAGE_STRIPE_MONTHLY_PRICE_ID },
+    { QA_STAGE_STRIPE_PRICE_ID: "price_next", QA_STAGE_STRIPE_MONTHLY_PRICE_ID: "price_original" },
+  ]) {
+    const h = await harness(t, {
+      mode: "rotate", env, roles: allLoggedIn(), secrets: fullStore({ STILL_QA_SANDBOX_STRIPE_PRICE_ID: "price_original" }),
+    });
+    const result = await h.run();
+    assert.equal(result.issues[0], "qa-stage-value-invalid");
+    assert.equal(result.writeAttempted, false);
+    assert.equal(h.calls.posts.length, 0);
+  }
 });
