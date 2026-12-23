@@ -80,7 +80,7 @@ async function stripeAbilities({ env, environment, keyName, mode = "live", fetch
   const stored = valueAbility(keyName, key, `${environment}, secret ${keyName}`);
   if (!key) return [stored];
   if (!new RegExp(`^(?:rk|sk)_${mode}_`).test(key)) return [ability(keyName, "missing", `not a ${mode}-mode key`, `Store the ${mode} restricted key in ${ENVIRONMENT_PAGE}, ${environment}, secret ${keyName}.`)];
-  const step = (permission) => `In the Stripe dashboard, Developers, API keys, edit the restricted key stored as ${keyName} and set ${permission}.`;
+  const step = (permission) => `In the Stripe dashboard${mode === "test" ? ", in the test account" : ""}, Developers, API keys, edit the restricted key stored as ${keyName} and set ${permission}.`;
   const headers = { Authorization: `Bearer ${key}`, "Stripe-Version": version };
   const asked = [
     ...reads.map(([name, path, permission]) => request(fetcher, "GET", `${STRIPE_API}${path}`, headers).then((r) => readOutcome(`${keyName}: ${name}`, r, step(permission)))),
