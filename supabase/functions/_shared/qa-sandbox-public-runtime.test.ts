@@ -431,3 +431,27 @@ Deno.test("QA free sync permits shared hosted asymmetric auth configuration with
   });
   assertEquals(fx.connections, [SETTINGS_DB]);
 });
+
+Deno.test("QA price read is anonymous, never borrows production, and needs no policy connection", async () => {
+  const settings: Record<string, string> = {
+    STRIPE_MONTHLY_PRICE_ID: "price_Month",
+    STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "199",
+    STRIPE_YEARLY_PRICE_ID: "price_Year",
+    STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "1499",
+    STRIPE_PRICE_ID: "price_Lifetime",
+    STRIPE_PRICE_AMOUNT_MINOR: "2999",
+  };
+  const fx = policyFixture(settings);
+  const request = { namespace: "web-plan-prices", environment: "sandbox" };
+  assertEquals((await fx.handler(post({ ...request, environment: "production" }))).status, 400);
+  assertEquals((await fx.handler(post(request))).status, 503);
+  for (const [key, value] of Object.entries(settings)) settings["STILL_QA_SANDBOX_" + key] = value;
+  const response = await fx.handler(post(request));
+  assertEquals(response.status, 200);
+  assertEquals(await response.json(), {
+    schema: 1, environment: "sandbox", currency: "usd", prices: { monthly: 199, yearly: 1499, lifetime: 2999 },
+  });
+  assertEquals(fx.connections, []);
+  assertEquals(fx.calls, []);
+  assert(fx.environment.reads.slice(1).every((key) => key.startsWith("STILL_QA_SANDBOX_STRIPE_")));
+});

@@ -19,14 +19,14 @@
 // Import contract: https://www.revenuecat.com/docs/web/integrations/stripe/track-external-purchases
 // Session managed_payments.enabled: official stripe-java Session at
 // ce9777b6af496ae8b7251c04597bd89209fbb140. Version: https://docs.stripe.com/changelog/endive
+import { MAX_PRICE_AMOUNT_MINOR } from "./web-plan-prices.ts";
 import { StripeSubscriptions, subscriptionId, customerId, type WebBinding } from "./stripe-subscriptions.ts";
 
 export const STRIPE_API_VERSION = "2026-09-30.endive";
 const STRIPE = "https://api.stripe.com/v1/checkout/sessions";
 const RECEIPTS = "https://api.revenuecat.com/v1/receipts";
 const MAX_RESPONSE_BYTES = 64 * 1024;
-/** Largest accepted one-time amount in minor units, a sanity bound on configuration only. */
-export const MAX_PRICE_AMOUNT_MINOR = 100_000_000;
+export { MAX_PRICE_AMOUNT_MINOR } from "./web-plan-prices.ts";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 type CheckoutEnvironment = "sandbox" | "production";
 const MODES = Object.freeze({
@@ -84,7 +84,13 @@ export interface CheckoutOperation {
    * before prices were recorded: its Session must then carry the active or a retired Price. */
   readonly price?: CheckoutPrice | null;
 }
-export type CheckoutCreated = { readonly status: "created"; readonly sessionId: string; readonly checkoutUrl: string };
+export type CheckoutCreated = {
+  readonly status: "created";
+  readonly sessionId: string;
+  readonly checkoutUrl: string;
+  /** Verified USD subtotal of the single Price line. Excludes any tax the provider adds. */
+  readonly subtotalMinor: number;
+};
 export type CheckoutRecovered = {
   readonly status: "recovered";
   readonly sessionId: string;
@@ -408,7 +414,7 @@ export class ManagedCheckout {
 
   private recovery(row: JsonObject): SessionRecovery {
     if (row.status === "open" && row.payment_status === "unpaid" && checkoutUrl(row.url, row.id as string)) {
-      return { status: "created", sessionId: row.id as string, checkoutUrl: row.url };
+      return { status: "created", sessionId: row.id as string, checkoutUrl: row.url, subtotalMinor: row.amount_subtotal as number };
     }
     const paymentState = row.status === "complete" && row.payment_status === "paid" ? "paid" :
       row.status === "expired" && row.payment_status === "unpaid" ? "expired_unpaid" :

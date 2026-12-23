@@ -48,6 +48,7 @@ export function createQaSandboxPolicyHandler(
   } catch { /* unavailable */ }
   return (request) =>
     handleProductPolicyRead(request, {
+      webPrices: { environment: "sandbox", read },
       reader: {
         read: (namespace, environment) => {
           if (environment !== "sandbox" || !reader) {

@@ -49,7 +49,7 @@ function fixture(options: {
 
 Deno.test("managed creation checks canonical account, session and sole expanded price before returning URL", async () => {
   const { client, calls } = fixture();
-  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
   // #612: the Session and its expanded line items are verified from the create reply; no read-backs.
   assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions"]);
   for (const call of calls) {
@@ -66,7 +66,7 @@ Deno.test("managed creation checks canonical account, session and sole expanded 
 });
 Deno.test("a create reply without expanded line items falls back to exactly one line-item read", async () => {
   const { client, calls } = fixture({ unexpanded: true });
-  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
   assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions",
     `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
 });
@@ -304,7 +304,7 @@ Deno.test("valid 999-cent inclusive or 1087-cent exclusive totals do not require
     const line = (lines().data as Record<string, unknown>[])[0]!;
     const items = { ...lines(), data: [{ ...line, amount_total }] };
     assertEquals(await fixture({ items, session: { ...checkout(), amount_total } }).client.createCheckout(OP, Date.now()),
-      { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
+      { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
     assertEquals(await fixture({ items, session: { ...checkout(true), amount_total } }).client.trackCompletedPurchase(OP, ID), { status: "tracked" });
   }
 });
@@ -346,7 +346,7 @@ Deno.test("rotated account, Price or product fails closed for a previously bound
 
 Deno.test("known Session recovery is strictly GET-only for open, paid, pending and expired canonical state", async () => {
   for (const [status, payment_status, expected] of [
-    ["open", "unpaid", { status: "created", sessionId: ID, checkoutUrl: checkout().url }],
+    ["open", "unpaid", { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url }],
     ["complete", "paid", { status: "recovered", sessionId: ID, paymentState: "paid" }],
     ["complete", "unpaid", { status: "recovered", sessionId: ID, paymentState: "payment_pending" }],
     ["expired", "unpaid", { status: "recovered", sessionId: ID, paymentState: "expired_unpaid" }],

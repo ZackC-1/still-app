@@ -21,3 +21,17 @@ Deno.test("shipped schema 1 checkout requests retain lifetime defaults, schema 2
     }
   }
 });
+
+Deno.test("displayed cents are only meaningful with an explicit schema 2 term at creation", async () => {
+  for (const environment of ["sandbox", "production"] as const) {
+    const admission = environment === "production" ? { surface: "chrome_desktop", build: "3.2.0" } : {};
+    const body = { ...admission, access_schema: 2, displayed_amount_minor: 1299 };
+    assertEquals(await parseCheckoutRequest(req(body), false, environment), null);
+    const valid = { ...body, term: "yearly" };
+    assertEquals((await parseCheckoutRequest(req(valid), false, environment))?.displayedAmount, 1299);
+    assertEquals(await parseCheckoutRequest(req({ ...valid, operation_id: op }), true, environment), null);
+    for (const amount of [0, -1, null, "1299", 12.99, 100000001]) {
+      assertEquals(await parseCheckoutRequest(req({ ...valid, displayed_amount_minor: amount }), false, environment), null);
+    }
+  }
+});
