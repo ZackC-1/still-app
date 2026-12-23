@@ -1,7 +1,7 @@
 <script lang="ts">
   import SiteAccessCard from "./SiteAccessCard.svelte";
   import { untrack } from "svelte";
-  import type { FeatureId, ServiceId } from "@still/shared-types";
+  import { PAID_TIER_ENABLED, type FeatureId, type ServiceId } from "@still/shared-types";
   import {
     createProOfferLatch,
     proAccessChecking,
@@ -82,7 +82,7 @@
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
   function openPro(feature?: FeatureId) {
     if (!proDestinationReady) return;
-    if (feature && plans) onSeePro?.(feature);
+    if (PAID_TIER_ENABLED && feature && plans) onSeePro?.(feature);
     else onSeePro?.();
   }
   // A normal settings refresh does not change Pro access. Keep its offer mounted while syncing;
@@ -96,7 +96,7 @@
   );
   let popupRoot = $state<HTMLDivElement>();
   $effect(() => {
-    if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+    if (PAID_TIER_ENABLED && proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
   });
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
@@ -302,7 +302,7 @@
                       host={appHandoff ? "safari" : "browser"}
                       onLock={proDestinationReady
                   ? () => {
-                      proInterest?.lockTapped(row.id, !plans);
+                      proInterest?.lockTapped(row.id, !PAID_TIER_ENABLED || !plans);
                       openPro(row.id);
                     }
                   : undefined}

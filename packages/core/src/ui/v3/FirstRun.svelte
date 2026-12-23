@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { PAID_TIER_ENABLED } from "@still/shared-types";
   import { WORDMARK_DATA_URL } from "../assets/wordmark.js";
   import type { FirstRunProps } from "./first-run-presentation.js";
   import type { OperationStatus } from "./extension-settings-presentation.js";
@@ -201,7 +202,7 @@
         </li>
       </ol>
     </section>
-    {@render offer?.()}
+    {#if PAID_TIER_ENABLED}{@render offer?.()}{/if}
     {#if consent}
       {#if consent.status === "saved"}
         <section class="card card-stack">

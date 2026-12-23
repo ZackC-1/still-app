@@ -72,7 +72,7 @@
 </script>
 
 <section class="card card-stack" aria-label="Still Pro">
-  {#if plans && plans.offer.state !== "unknown" && !restoreHeld && state === "idle" &&
+  {#if PAID_TIER_ENABLED && plans && plans.offer.state !== "unknown" && !restoreHeld && state === "idle" &&
       (ownership === "owned" || ownership === "none") && !accessHeld && !accessChecking && !accessVerify && (ownership === "owned" || knownMissing) && channel !== "offline"}
     <plans.card model={plans} placement="settings" host="browser" />
     {#if ownership === "none" && onRestore}

@@ -256,7 +256,7 @@
     {unsupportedText}
     {proInterest}
     onProAction={proActionReady
-      ? (onOpenLockedPro ?? revealPro)
+      ? (PAID_TIER_ENABLED ? onOpenLockedPro ?? revealPro : revealPro)
       : handoffReady
         ? openHandoff
         : undefined}
@@ -289,7 +289,7 @@
       : undefined}
   />
   <!-- Owned cards carry plan status and subscription management when supplied by the host. -->
-  {#if pro && (pro.ownership !== "owned" || pro.plans) && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
+  {#if pro && ((PAID_TIER_ENABLED && pro.plans) || pro.ownership !== "owned") && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
     <div class="pro-slot" bind:this={proSection} style="display:contents;">
       <ProOfferCard
         {...pro}

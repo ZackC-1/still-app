@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { PAID_TIER_ENABLED } from "@still/shared-types";
   // The popup's compact Still Pro card (ISS-0032, owner-approved design, 12 Oct 2026): one line of
   // value and Get Still Pro, under the site list and above Settings sync. The popup renders it only
   // while access is conclusively locked and the host supplied a real destination. It never starts a
@@ -36,7 +37,7 @@
       </div>
     </div>
   </section>
-{:else if plans}
+{:else if PAID_TIER_ENABLED && plans}
   {#if plans.offer.state !== "owned_lifetime" && plans.offer.state !== "unknown"}
     <section class="card card-stack pro-entry" aria-label="Still Pro">
       <plans.card model={plans} placement="popup" host={appHandoff ? "safari" : "browser"} />

@@ -5,7 +5,7 @@
   import type {
     CommittedPopupBinding,
   } from "@still/core/ui";
-  import { PAID_TIER_ENABLED, SERVICE_IDS, type FeatureId, type ServiceId } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, SERVICE_IDS, type FeatureId, type ServiceId } from "@still/shared-types";
   import {
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
@@ -39,7 +39,7 @@
           if (browserProPage) browserProPage.openPlans(trigger, feature);
           else pendingPlans = { trigger, feature };
         }
-      : undefined);
+      : undefined, FEATURE_REGISTRY);
   });
 
   // An extension page like the popup, so it gets the same purchase-spine injection (plan U6):

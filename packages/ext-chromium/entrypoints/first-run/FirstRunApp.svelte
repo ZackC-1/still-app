@@ -73,7 +73,7 @@
     );
     const stopChoices = binding
       ? binding.subscribe((state) => {
-          accessSnapshot = state.access;
+          if (PAID_TIER_ENABLED) accessSnapshot = state.access;
           choices = state.settings
             ? {
                 globalOn: state.settings.globalOn,

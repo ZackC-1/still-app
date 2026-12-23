@@ -1,4 +1,4 @@
-import { FEATURE_REGISTRY, type FeatureId } from "@still/shared-types";
+import type { FEATURE_REGISTRY, FeatureId } from "@still/shared-types";
 
 /** Presentation navigation only. No account, purchase, settings or browsing data is stored. */
 export const PRO_NAVIGATION_KEY = "still:pro-navigation";
@@ -8,13 +8,15 @@ const REQUEST_LIFETIME_MS = 30_000;
 export type ProNavigationTrigger = "setup_card" | "popup_card" | "locked_switch";
 type Request = { target: "pro"; token: string; expiresAt: number; trigger?: ProNavigationTrigger; feature?: FeatureId };
 
-function readRequest(value: unknown): Request | null {
+// Only the plan-capable receiver needs the registry. A lock request with no
+// matching paid feature is invalid and must never become a generic visit.
+function readRequest(value: unknown, features?: typeof FEATURE_REGISTRY): Request | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const request = value as Record<string, unknown>;
   const now = Date.now();
   return Object.keys(request).length === 3 + Number("trigger" in request) + Number("feature" in request) &&
     (!("feature" in request) || request.trigger === "locked_switch" &&
-      FEATURE_REGISTRY.some(row => row.id === request.feature && row.tier === "pro")) &&
+      features?.some(row => row.id === request.feature && row.tier === "pro")) &&
     (!("trigger" in request) || request.trigger === "setup_card" || request.trigger === "popup_card" || request.trigger === "locked_switch") &&
     request.target === "pro" &&
     typeof request.token === "string" &&
@@ -105,7 +107,11 @@ export async function openBrowserPro(trigger?: ProNavigationTrigger, feature?: F
 }
 
 /** Consume navigation once, including a request made before this lazy options host existed. */
-export function bindProOptionsNavigation(root: HTMLElement, openPlans?: (trigger?: ProNavigationTrigger, feature?: FeatureId) => void): () => void {
+export function bindProOptionsNavigation(
+  root: HTMLElement,
+  openPlans?: (trigger?: ProNavigationTrigger, feature?: FeatureId) => void,
+  features?: typeof FEATURE_REGISTRY,
+): () => void {
   let stopped = false;
   let readRevision = 0;
   let lastToken: string | null = null;
@@ -174,7 +180,7 @@ export function bindProOptionsNavigation(root: HTMLElement, openPlans?: (trigger
     timer = setTimeout(cancelFocus, Math.max(0, expiresAt - Date.now()));
   }
   function accept(value: unknown) {
-    const request = readRequest(value);
+    const request = readRequest(value, features);
     if (stopped || !request || request.token === lastToken) return;
     lastToken = request.token;
     window.history.replaceState(null, "", PRO_OPTIONS_HASH);
