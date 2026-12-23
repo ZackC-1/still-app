@@ -486,6 +486,7 @@ Waits on: nothing.
 ### U8. Deletion and export
 
 - **Goal:** delete the trial with the account, stop web renewals, and export every right.
+- **Follow-up on 23 December:** Both retry readers could keep returning the same 50 failed requests while skipping newer cancellations. Migration 0034 gives each environment an independent turn through the pending batches. It preserves timestamps, urgency and acknowledgement matching. The retry schedule requires the new catalog checks. A local PostgreSQL 17 rehearsal preserved outstanding requests and verified that an interrupted migration rolled back the readers and privileges. The full chain used a simulated Realtime interface for migration 0023. The protected workflow still needs to verify the hosted history and run the migration before schedule activation.
 - **Requirements:** R22, R24.
 - **Dependencies:** U3, U7.
 - **Files:** `supabase/functions/delete-user/handler.ts`, `supabase/functions/export-user-data/handler.ts`, `export-adapter.test.ts`, `__tests__/delete-user-outcome.test.ts`.
