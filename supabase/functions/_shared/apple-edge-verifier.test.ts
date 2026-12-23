@@ -267,3 +267,48 @@ Deno.test("the Edge verifier authenticates signed renewal info without a bundle 
   assertEquals((await verifier(c).verifyAndDecodeRenewalInfo(await signed("still_pro_yearly"))).productId, "still_pro_yearly");
   await assertRejects(async () => await verifier(c).verifyAndDecodeRenewalInfo(await signed("still_pro_v3")));
 });
+
+Deno.test("signed restored subscriptions follow the latest matching period, cancellation and billing retry", async () => {
+  const { VerifiedAppleAccessClient } = await import("./apple-access.ts");
+  const c = await chain();
+  const originalTransactionId = "900719925474099312345";
+  const subscriptionGroupIdentifier = "713";
+  const purchase = {
+    type: "Auto-Renewable Subscription", productId: "still_pro_monthly", subscriptionGroupIdentifier,
+    purchaseDate: now - 900_000, originalPurchaseDate: now - 900_000, expiresDate: now - 400_000,
+    signedDate: now - 900_000, price: 990, currency: "USD",
+  };
+  const period = { ...purchase, productId: "still_pro_yearly", transactionId: "900719925474099312346",
+    transactionReason: "RENEWAL", purchaseDate: now - 400_000, expiresDate: now + 100_000, signedDate: now };
+  const renewal = { productId: period.productId, bundleId: undefined, type: undefined, autoRenewStatus: 0 };
+  const item = { originalTransactionId, status: 1, signedTransactionInfo: await transaction(c, period),
+    signedRenewalInfo: await transaction(c, renewal) };
+  const product = { bundleId: bundle, appAppleId: 1234, productId: "still_pro_v3" as const };
+  const client = new VerifiedAppleAccessClient("sandbox", [product], new Map([[bundle, {
+    verifier: verifier(c),
+    api: {
+      getTransactionInfo: () => Promise.reject(new Error("unexpected transaction lookup")),
+      getAllSubscriptionStatuses: () => Promise.resolve({ bundleId: bundle, environment: Environment.SANDBOX,
+        data: [{ subscriptionGroupIdentifier, lastTransactions: [item] }] }),
+    },
+  }]]), () => now);
+  const restored = await client.authenticate({ bundleId: bundle, productId: purchase.productId, signedTransaction: await transaction(c, purchase) });
+  assertEquals(restored?.subscription, undefined);
+  const paid = await client.refresh(restored!);
+  assertEquals([paid?.key, paid?.productId, paid?.active, paid?.subscription?.autoRenew, paid?.subscription?.expiresAt],
+    [restored?.key, period.productId, true, false, period.expiresDate]);
+  item.status = 3;
+  item.signedTransactionInfo = await transaction(c, { ...period, expiresDate: now });
+  item.signedRenewalInfo = await transaction(c, { ...renewal, autoRenewStatus: 1, isInBillingRetryPeriod: true });
+  const overdue = await client.refresh(restored!);
+  assertEquals([overdue?.active, overdue?.subscription?.billingRetry], [false, true]);
+  item.status = 4;
+  item.signedRenewalInfo = await transaction(c, { ...renewal, autoRenewStatus: 1, isInBillingRetryPeriod: true, gracePeriodExpiresDate: now + 1_000 });
+  assertEquals((await client.refresh(restored!))?.active, true);
+  item.status = 1;
+  item.signedTransactionInfo = await transaction(c, period);
+  for (const mismatch of [{ originalTransactionId: "2" }, { productId: purchase.productId }, { signedDate: now - 300_001 }]) {
+    item.signedRenewalInfo = await transaction(c, { ...renewal, ...mismatch });
+    assertEquals(await client.refresh(restored!), null);
+  }
+});
