@@ -137,3 +137,12 @@
     />
   {/if}
 </div>
+
+<!-- @still-paid -->
+<style>
+  /* Leave room for the browser to round fractional scroll positions to whole pixels. */
+  div :global(.restore-card .status-line) {
+    scroll-margin-block: 1px;
+  }
+</style>
+<!-- @still-fallback -->

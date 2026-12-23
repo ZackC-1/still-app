@@ -63,6 +63,8 @@ A [trial sign-in race](../solutions/logic-errors/keep-a-deliberate-request-acros
 
 The unconfigured browser run passed 409 of 458 cases with 49 profile skips. Reproducible packaging passed on rerun with the correct offline package store, bringing release coverage to 454 passing tests across the two runs. An additional 115 checks passed, including 21 QA catalog cases. These results cover local code and fixtures. Hosted grants, checkout, provider delivery, physical devices and the owner's review remain open.
 
+Of the 49 browser profile skips, 17 passed on separate runs and 29 matched previous passes with identical package hashes and unchanged tests. Three paid-disabled 900 × 480 Restore checks also failed on the baseline. They remain open. In the paid Chrome profile a separate failure message ended 0.219 px below the viewport. A one-pixel scroll margin in the paid settings view kept the entire line visible. Success, no purchase and unavailable with retry all passed at the original tolerance. All 128 focused option and transform tests passed. The 82 reference files and 50 additional disabled Chrome files matched exactly. Firefox had a build comparison only. The Apple accessibility changes remain separate pending an owner decision.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
