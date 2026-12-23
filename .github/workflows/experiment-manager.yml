@@ -1,0 +1,78 @@
+name: Weekly Still Pro experiments
+
+on:
+  schedule:
+    - cron: "17 16 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview the next action or run the released experiments
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+permissions: {}
+
+concurrency:
+  group: posthog-configuration
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    if: >-
+      github.repository == 'ZackC-1/still-app' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.STILL_PRO_EXPERIMENT_RELEASE_SHA != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: posthog-config
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    env:
+      STILL_PRO_EXPERIMENT_RELEASE_SHA: ${{ vars.STILL_PRO_EXPERIMENT_RELEASE_SHA }}
+      APPLY: ${{ github.event_name == 'schedule' || inputs.mode == 'apply' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Confirm main-only environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment posthog-config
+      - name: Verify decisions and recovery on synthetic data
+        run: node --test scripts/analytics/{posthog-config,experiment-report,experiment-manager}.test.mjs
+      - name: Check the released revision and current main before writing
+        if: env.APPLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$STILL_PRO_EXPERIMENT_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$STILL_PRO_EXPERIMENT_RELEASE_SHA...$GITHUB_SHA" --jq .merge_base_commit.sha)
+          test "$base" = "$STILL_PRO_EXPERIMENT_RELEASE_SHA"
+      - name: Preview or update the private experiment project
+        id: weekly
+        env:
+          POSTHOG_CONFIG_KEY: ${{ secrets.POSTHOG_CONFIG_KEY }}
+        run: |
+          if [ "$APPLY" = true ]; then
+            status=$(node scripts/analytics/experiment-manager.mjs apply)
+            case "$status" in
+              setup|paywall|complete) printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT" ;;
+              *) exit 1 ;;
+            esac
+          else
+            node scripts/analytics/experiment-manager.mjs plan
+          fi
+      - name: Update the public status without figures
+        if: env.APPLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPERIMENT_STATUS: ${{ steps.weekly.outputs.status }}
+        run: node scripts/analytics/experiment-manager.mjs status
