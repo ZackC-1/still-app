@@ -233,7 +233,7 @@
         {setup.detail}
       </p>
       <ol
-        style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
+        style="margin:0;padding-inline-start:calc(20px * var(--text-scale, 1));display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
       >
         {#each setup.steps as step, index (index)}<li>{step}</li>{/each}
       </ol>

@@ -227,3 +227,19 @@
     </div>
   </div>
 </main>
+
+<style>
+  /* Keep the visible link spacing while giving touch users the full tap target. */
+  @media (any-pointer: coarse) {
+    :is(.ob-top, .ob-actions) > .link {
+      position: relative;
+    }
+    :is(.ob-top, .ob-actions) > .link::before {
+      content: "";
+      position: absolute;
+      inset: min(0px, calc((100% - var(--tap-target)) / 2));
+      min-inline-size: var(--tap-target);
+      min-block-size: var(--tap-target);
+    }
+  }
+</style>
