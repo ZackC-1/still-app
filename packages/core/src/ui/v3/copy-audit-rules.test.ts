@@ -205,7 +205,7 @@ describe("the sign-in sheet says what opened it (ISS-0123, owner ruling P2-19)",
     // sits on the email step. Restore keeps its step and these words.
     expect("purchaseOptInTitle" in STRINGS.emailConsent).toBe(false);
     expect(STRINGS.emailConsent.purchaseNotice).toBe(
-      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+      "By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync.",
     );
     expect(STRINGS.emailConsent.purchaseAgree).toBe(
       "I agree to share my email for sign-in, Still Pro and settings sync.",

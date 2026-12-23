@@ -102,7 +102,7 @@ export const SESSION_PROTOCOL = {
         readonly pending: {
           readonly email: string;
           readonly requestedAt: number;
-          readonly purpose?: "sync" | "purchase" | "restore" | "link";
+          readonly purpose?: "sync" | "purchase" | "restore" | "link" | "trial";
         } | null;
       },
     ) => {
@@ -161,14 +161,14 @@ function isPendingOtp(
 ): value is {
   readonly email: string;
   readonly requestedAt: number;
-  readonly purpose?: "sync" | "purchase" | "restore" | "link";
+  readonly purpose?: "sync" | "purchase" | "restore" | "link" | "trial";
 } {
   const purpose = (value as { purpose?: unknown } | null)?.purpose;
   return typeof value === "object" && value !== null &&
     typeof (value as { email?: unknown }).email === "string" &&
     typeof (value as { requestedAt?: unknown }).requestedAt === "number" &&
     (purpose === undefined || purpose === "sync" || purpose === "purchase" || purpose === "restore" ||
-      purpose === "link");
+      purpose === "link" || purpose === "trial");
 }
 
 function isCheckoutPending(value: unknown): value is CheckoutPendingRecord {

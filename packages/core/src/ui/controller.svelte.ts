@@ -77,7 +77,7 @@ export type DeleteFlow = "idle" | "confirming" | "deleting" | "error";
 
 /** What opened the sign-in sheet (ISS-0123): Get Still Pro, Restore purchase signed out, the Apple
  * app's "Link Still Pro to your account", or anything else (settings sync). */
-export type SignInPurpose = "sync" | "purchase" | "restore" | "link";
+export type SignInPurpose = "sync" | "purchase" | "restore" | "link" | "trial";
 
 /**
  * Chrome and Firefox Settings only (#613 D): the step the sign-in panel turns into when a purchase
@@ -414,6 +414,8 @@ export class UiController {
   signInPurpose = $state<SignInPurpose>("sync");
   /** Where the price step comes from (#613 D): set only by the browser options page's Pro flow. */
   priceStepPort = $state.raw<PriceStepPort | undefined>(undefined);
+  /** Resume only the trial requested on this code flow, scoped to the verified account. */
+  onTrialVerified?: (holder: string) => void;
   /** The step is on show, for this account: set when a purchase sign-in completes on a page whose
    * port offers a step. A sign-out or another account closes it. */
   priceStepFor = $state<string | null>(null);
@@ -799,10 +801,10 @@ export class UiController {
     return this.emailConsent !== "none" && !this.emailConsentGiven && !this.emailNoticeOnEmailStep;
   }
 
-  /** Chrome and Firefox purchase sign-in (#613 C): the store-required notice is drawn on the email
+  /** Chrome and Firefox purchase or trial sign-in: the store-required notice is drawn on the email
    * step, between the field and Send code, instead of on a separate step. */
   get emailNoticeOnEmailStep(): boolean {
-    return this.emailConsent !== "none" && this.signInPurpose === "purchase";
+    return this.emailConsent !== "none" && (this.signInPurpose === "purchase" || this.signInPurpose === "trial");
   }
 
   /** The host learned that the email permission was withdrawn (Firefox's add-on manager) and the
@@ -1349,6 +1351,7 @@ export class UiController {
     const asked = this.host.dataPermission?.ask("email");
     this.authFlow = "verifying";
     this.codeErrorKind = null;
+    const purpose = this.signInPurpose;
     const expired = this.codeIsExpired(); // judged against the request time, pre-await
     const gen = this.authFlowGeneration;
     const email = this.codeEmail;
@@ -1379,7 +1382,8 @@ export class UiController {
       this.track("signed_in", {});
       this.clearCodeFlow();
       this.authFlow = "idle";
-      const continueToPaywall = this.purchaseIntent;
+      const trial = purpose === "trial" && this.signInPurpose === "trial";
+      const continueToPaywall = !trial && this.purchaseIntent;
       // Chrome and Firefox Settings (#613 D): a purchase sign-in turns the same panel into the
       // price step, in this same update, so the panel never closes and reopens. Restore and sync
       // sign-ins close on success as before.
@@ -1392,7 +1396,8 @@ export class UiController {
       // sheet. Hosts that reconcile entitlement inside the awaited verifyCode (the Apple host's
       // onCodeVerified) have `entitled` settled here; hosts whose reconcile lands later still
       // open the paywall, and the entitled flip converts it to the payoff (justUnlocked).
-      if (continueToPaywall && !this.entitled) this.openPaywall();
+      if (trial) this.onTrialVerified?.(outcome.userId);
+      else if (continueToPaywall && !this.entitled) this.openPaywall();
       // Re-sign-in with a live checkout-pending flag (the U4 auth-required path): resume the
       // pending presentation — a fresh poll window, or the stale state if it decayed meanwhile.
       if (this.checkoutPending !== null)
@@ -1484,13 +1489,13 @@ export class UiController {
       this.codeErrorKind = "expired";
       this.authFlow = "code-error";
     }
-    this.purchaseIntent = pending.purchaseIntent === true; // already persisted — no seam echo
+    this.purchaseIntent = pending.purpose !== "trial" && pending.purchaseIntent === true; // already persisted — no seam echo
     // A pending code means an address was already collected, with consent, before the popup died.
     // Asking again here would be theatre, and it would sit in front of the code the person is
     // holding in their other hand.
     this.emailConsentGiven = true;
     this.signInPurpose =
-      pending.purpose === "purchase" || pending.purpose === "restore" || pending.purpose === "link"
+      pending.purpose === "purchase" || pending.purpose === "restore" || pending.purpose === "link" || pending.purpose === "trial"
         ? pending.purpose
         : this.purchaseIntent
           ? "purchase"

@@ -115,7 +115,7 @@ describe("Firefox purchase sign-in and price step (#613 C and D)", () => {
     const dialog = await screen.findByRole("dialog", { name: "Sign In to get Still Pro" });
     expect(screen.queryByText("Share your email to get Still Pro?")).toBeNull();
     expect(within(dialog).queryByRole("checkbox")).toBeNull();
-    expect(within(dialog).getByText(/^By sending the code you agree/)).toBeTruthy();
+    expect(within(dialog).getByText(/^By sending the code, you agree/)).toBeTruthy();
     await fireEvent.input(within(dialog).getByLabelText("Email address"), { target: { value: "fixture@still.test" } });
     expect(f.actions()).not.toContain("requestCode");
     expect(requested(f.request, "personallyIdentifyingInfo")).toBe(0);
@@ -134,7 +134,7 @@ describe("Firefox purchase sign-in and price step (#613 C and D)", () => {
     await fireEvent.click(within(dialog).getByRole("button", { name: "Send code" }));
     await within(dialog).findByText("Sign in needs permission to send your email address. Your settings stay on this device.");
     expect(f.actions()).not.toContain("requestCode");
-    expect(within(dialog).getByText(/^By sending the code you agree/)).toBeTruthy();
+    expect(within(dialog).getByText(/^By sending the code, you agree/)).toBeTruthy();
   });
 
   it("Restore purchase keeps its separate opt-in step", async () => {

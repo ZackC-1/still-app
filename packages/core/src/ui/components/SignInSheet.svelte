@@ -71,24 +71,21 @@
         c.authFlow === "verifying" ||
         c.authFlow === "code-error"),
   );
-  // Get Still Pro, a signed-out Restore purchase or the Apple app's link opened the sheet
-  // (ISS-0123): that sign-in's words (owner rulings P2-19 and C, lead ruling on linking), never
-  // "Sign-in is optional", because each of them needs the account. Only the Apple apps link, and
-  // they have no consent step; a browser link would get the Still Pro consent body.
+  const isTrial = $derived(c.signInPurpose === "trial");
+  const copyByPurpose = {
+    trial: STRINGS.trialAuth,
+    purchase: STRINGS.purchaseAuth,
+    restore: STRINGS.restoreAuth,
+    link: STRINGS.linkAuth,
+    sync: undefined,
+  };
   const stillPro: { title: string; prompt: string; note?: string } | undefined = $derived(
-    c.signInPurpose === "purchase"
-      ? STRINGS.purchaseAuth
-      : c.signInPurpose === "restore"
-        ? STRINGS.restoreAuth
-        : c.signInPurpose === "link"
-          ? STRINGS.linkAuth
-          : undefined,
+    copyByPurpose[c.signInPurpose],
   );
-  const heading = $derived(title ?? stillPro?.title ?? STRINGS.auth.title);
-  const emailPrompt = $derived(
-    prompt ?? stillPro?.prompt ?? STRINGS.auth.prompt,
-  );
-  const addedNote = $derived(note ?? stillPro?.note);
+  // A trial always requires sign-in, even if a host also offers anonymous Apple purchases.
+  const heading = $derived((isTrial ? undefined : title) ?? stillPro?.title ?? STRINGS.auth.title);
+  const emailPrompt = $derived((isTrial ? undefined : prompt) ?? stillPro?.prompt ?? STRINGS.auth.prompt);
+  const addedNote = $derived((isTrial ? undefined : note) ?? stillPro?.note);
   /** The consent step's own title, which differs in voice: Chrome states a fact, Firefox asks. A
    * purchase sign-in has no consent step (#613 C): its notice is on the email step. */
   const consentTitle = $derived(
@@ -103,7 +100,7 @@
   const cancelAfterLink = $derived(
     !priceStep &&
       !c.needsEmailConsent &&
-      (inCodeEntry || c.authFlow === "sent" || Boolean(skip)),
+      (inCodeEntry || c.authFlow === "sent" || Boolean(skip && !isTrial)),
   );
   const emailDescribedBy = $derived(
     [
@@ -426,7 +423,7 @@
         <p class="hint" role="status">{DATA_PERMISSION_COPY.email}</p>
       {/if}
 
-      {#if skip && !inCodeEntry}
+      {#if skip && !isTrial && !inCodeEntry}
         <button type="button" class="link" onclick={skip.onSkip}
           >{skip.label}</button
         >
@@ -613,6 +610,9 @@
     font-weight: 600;
   }
   .primary {
+    box-sizing: border-box;
+    inline-size: 100%;
+    text-align: center;
     /* Above the links' invisible hit areas: where a fractional layout leaves Cancel's area a
        fraction into the main button's edge, the button keeps the click. */
     position: relative;

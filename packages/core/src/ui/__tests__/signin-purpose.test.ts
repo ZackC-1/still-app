@@ -32,7 +32,7 @@ function controller(emailConsent: EmailConsent) {
   return new UiController({ cache, host: { canPurchase: false, emailConsent }, auth: auth() });
 }
 
-async function open(c: UiController, purpose?: "purchase" | "restore" | "sync") {
+async function open(c: UiController, purpose?: "purchase" | "restore" | "sync" | "trial") {
   render(App, { props: { controller: c } });
   if (purpose) c.openSignIn(purpose);
   else c.openSignIn();
@@ -66,7 +66,7 @@ describe("purchase sign-in copy (owner ruling P2-19)", () => {
     // No way to buy without an account on a browser.
     expect(within(sheet).queryByRole("button", { name: "Buy without an account" })).toBeNull();
     const notice = within(sheet).getByText(
-      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+      "By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync.",
     );
     // Order: grip, heading, prompt, label, field, the notice, Send code, Cancel.
     const order = [...sheet.querySelectorAll("h2, p, label, input, button")].map(
@@ -184,5 +184,44 @@ describe("settings-sync sign-in keeps its own copy", () => {
     c.rehydrateCodeEntry({ email: "fixture@still.test", requestedAt: Date.now() });
     await tick();
     expect(screen.getByRole("heading", { name: STRINGS.auth.title })).toBeTruthy();
+  });
+});
+
+describe("trial sign-in", () => {
+  it.each(["disclosure", "opt-in", "none"] as const)("shows the trial terms and requires an account on %s", async (consent) => {
+    const c = controller(consent);
+    const sheet = within(await open(c, "trial"));
+    expect(sheet.getByRole("heading", { name: "Sign In to try Still Pro for free" })).toBeTruthy();
+    expect(sheet.getByText(`Enter your email to get a 6${NBH}digit code. No account yet? This creates one.`)).toBeTruthy();
+    expect(sheet.getByText("Your free trial works on every device where you sign in.")).toBeTruthy();
+    expect(sheet.queryByRole("button", { name: "Buy without an account" })).toBeNull();
+    expect(sheet.getByLabelText(STRINGS.auth.emailLabel)).toBeTruthy();
+    expect(Boolean(sheet.queryByText(STRINGS.emailConsent.purchaseNotice))).toBe(consent !== "none");
+  });
+
+  it("a restored code starts only the requested trial once for the verified account", async () => {
+    const c = controller("disclosure");
+    const grants: string[] = [];
+    c.onTrialVerified = holder => { grants.push(holder); };
+    c.rehydrateCodeEntry({ email: "fixture@still.test", requestedAt: Date.now(), purpose: "trial", purchaseIntent: true });
+    expect(c.signInPurpose).toBe("trial");
+    await Promise.all([c.verifyCode("123456"), c.verifyCode("123456")]);
+    expect(grants).toEqual(["u"]);
+    expect(c.signInOpen).toBe(false);
+    expect(c.purchaseIntent).toBe(false);
+    expect(c.priceStep).toBeNull();
+  });
+
+  it("abandoning a trial never starts it during a later sync sign-in", async () => {
+    const c = controller("none");
+    const grants: string[] = [];
+    c.onTrialVerified = holder => { grants.push(holder); };
+    c.rehydrateCodeEntry({ email: "fixture@still.test", requestedAt: Date.now(), purpose: "trial" });
+    c.dismissSignIn();
+    c.openSignIn();
+    await c.signIn("fixture@still.test");
+    await c.verifyCode("123456");
+    expect(c.userId).toBe("u");
+    expect(grants).toEqual([]);
   });
 });

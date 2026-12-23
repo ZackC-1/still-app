@@ -97,14 +97,14 @@ export interface PendingOtpRecord {
   readonly email: string;
   readonly requestedAt?: number;
   readonly purchaseIntent?: boolean;
-  /** Present only when Get Still Pro or Restore purchase opened the sign-in (ISS-0123): a restored
+  /** Present for an explicit Still Pro action: a restored
    * code entry keeps that sheet's words. Separate from purchaseIntent, which reopens the legacy
    * paywall. */
-  readonly purpose?: "purchase" | "restore" | "link";
+  readonly purpose?: "purchase" | "restore" | "link" | "trial";
 }
 
 /** What the page says opened the sign-in; absent on the background's own requestCode write. */
-export type PendingOtpPurpose = "sync" | "purchase" | "restore" | "link";
+export type PendingOtpPurpose = "sync" | "purchase" | "restore" | "link" | "trial";
 
 /** The persisted checkout-pending record (U4/R3), written by the popup controller BEFORE it opens
  * the checkout tab. `startedAt` is optional only on the read side: a garbage timestamp is dropped
@@ -376,7 +376,7 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
         email,
         requestedAt,
         ...(intent ? { purchaseIntent: true } : {}),
-        ...(kept === "purchase" || kept === "restore" || kept === "link" ? { purpose: kept } : {}),
+        ...(kept === "purchase" || kept === "restore" || kept === "link" || kept === "trial" ? { purpose: kept } : {}),
       }),
     );
   };
@@ -860,7 +860,7 @@ function parsePendingOtp(value: unknown): PendingOtpRecord | null {
     // the resend-cooldown restoration is lost.
     ...(isFiniteNumber(v.requestedAt) ? { requestedAt: v.requestedAt } : {}),
     ...(v.purchaseIntent === true ? { purchaseIntent: true } : {}),
-    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link"
+    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link" || v.purpose === "trial"
       ? { purpose: v.purpose }
       : {}),
   };

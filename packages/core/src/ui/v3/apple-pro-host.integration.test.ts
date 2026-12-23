@@ -1250,7 +1250,7 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     expect(within(sheet).getByRole("textbox", { name: STRINGS.auth.emailLabel })).toBeVisible();
     // The Apple apps never show the browsers' notice (#613 C), and the email step's order is
     // heading, prompt, label, field, Send code, Buy without an account, Cancel (#613 B6).
-    expect(within(sheet).queryByText(/^By sending the code you agree/)).toBeNull();
+    expect(within(sheet).queryByText(/^By sending the code, you agree/)).toBeNull();
     expect(
       [...sheet.querySelectorAll("h2, p, label, input, button")].map((el) => el.textContent?.trim() || el.tagName),
     ).toEqual([
