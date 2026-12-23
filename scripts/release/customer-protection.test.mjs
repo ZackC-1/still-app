@@ -261,6 +261,23 @@ test("the registry covers every product the access code, the Apple catalog and t
   assert.deepEqual(checkCoverage(registry, [...sources, ...templates]), []);
 });
 
+test("Swift catalog constants are checked against the provider of the field that uses them", () => {
+  const catalog = `
+    static let sharedID = "still_pro_subscription"
+    static let unknownID = "still_unregistered"
+    static let unrelatedID = "still_unlisted_product"
+    let monthly = ApplePurchaseProduct(productID: "still_pro_monthly", entitlementID: sharedID)
+    let yearly = ApplePurchaseProduct(productID: "still_pro_yearly", entitlementID: unknownID)
+  `;
+  const scan = (text) => identifiersFromSources((path) => path.endsWith("ApplePurchaseCatalog.swift") ? text : "");
+  const found = scan(catalog);
+  assert.deepEqual(checkCoverage(registry, found).map((f) => [f.field, f.identifier]), [
+    ["entitlementID", "still_unregistered"], ["literal", "still_unlisted_product"],
+  ]);
+  const wrongKind = scan(catalog.replace('productID: "still_pro_monthly"', "productID: sharedID"));
+  assert.ok(checkCoverage(registry, wrongKind).some((f) => f.field === "productID" && f.identifier === "still_pro_subscription"));
+});
+
 test("the coverage check reports a product the registry does not list", () => {
   const found = identifiersFromTemplates([
     ["example.env", 'ACCESS_PROVIDER_PRODUCTS_JSON=[{"product_id":"p","app_id":"a","store_identifier":"still_pro_yearly","entitlement_lookup_key":"still_pro_v3","store":"app_store"}]'],
