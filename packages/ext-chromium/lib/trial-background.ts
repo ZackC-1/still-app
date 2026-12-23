@@ -5,11 +5,15 @@ import { backendRouteEnvironmentMatches, backendRoutes, createSupabaseTrialStart
 import { isExtensionPageSender, type SessionMessageListener, type SessionMessageSender } from "./session-messages.js";
 import { TRIAL_MESSAGE, type ManagementOutcome, type ManagementReason, type OfferRequest } from "./trial-start.js";
 
+type BrowserAnalytics = Pick<AnalyticsClient, "captureObservation" | "track" | "accountConfirmed" |
+  "accountInForce" | "lettingGoOfNobody" | "isCurrent">;
+type OfferAnalytics = BrowserAnalytics & Pick<AnalyticsClient, "trackTrialStarted" | "assignedVariant">;
+
 interface BrowserTrialDeps extends Pick<TrialStarterDeps, "epoch" | "trust" | "routeProfile" | "build" | "install"> {
   readonly client: SupabaseClient;
   readonly surface: Promise<string | null>;
-  readonly analytics: Pick<AnalyticsClient, "captureObservation" | "track" | "trackTrialStarted" | "assignedVariant" |
-    "accountConfirmed" | "accountInForce" | "lettingGoOfNobody" | "isCurrent">;
+  // A trial can still start when the host has no offer analytics.
+  readonly analytics: BrowserAnalytics | OfferAnalytics;
   readonly purchaseAllowed: () => Promise<boolean>;
   readonly open: (url: string) => Promise<{ id?: number }>;
   readonly close: (id: number) => Promise<void>;
@@ -145,7 +149,7 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
         await prior.exposed();
         return true;
       }
-      if (!await starter || !current()) return false;
+      if (!await starter || !current() || !("assignedVariant" in deps.analytics)) return false;
       const result = await deps.analytics.assignedVariant(message.experiment);
       if (!current()) return false;
       const ticket = crypto.randomUUID();
@@ -177,7 +181,7 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
         bounded(async () => grantObservation(deps.analytics, account, await entry.tap))]);
       if (!current()) return { status: "stale" };
       if (!start) return { status: "failed", reason: "not_available" };
-      return start({ accountId: account, ...(observation
+      return start({ accountId: account, ...(observation && "trackTrialStarted" in deps.analytics
         ? { measurement: { client: deps.analytics, observation, where: page.where } } : {}) });
     })().finally(() => {
       if (starts.get(page.key)?.result === result) starts.delete(page.key);

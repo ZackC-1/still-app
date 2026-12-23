@@ -127,6 +127,18 @@ describe("session protocol registry", () => {
     }
   });
 
+  it("keeps a trial sign-in purpose on the trusted page channel only", async () => {
+    const session = sessionStub();
+    const router = createSessionMessageRouter(session, "still", "chrome-extension://still/");
+    const pending = { email: "a@example.com", requestedAt: 2, purpose: "trial" } as const;
+    const request = { kind: SESSION_MESSAGE_KIND, action: "setPendingOtp", pending } as const;
+    expect(isSessionRequest({ ...request, pending: { ...pending, purpose: "other" } })).toBe(false);
+    await expect(sendThrough(router, request, { id: "still", url: "https://www.youtube.com/" })).resolves.toBeUndefined();
+    expect(session.setPendingOtp).not.toHaveBeenCalled();
+    await expect(sendThrough(router, request)).resolves.toBe("ok");
+    expect(session.setPendingOtp).toHaveBeenCalledWith(pending);
+  });
+
   it("rejects unknown and malformed actions before privileged dispatch", () => {
     expect(isSessionRequest({ kind: SESSION_MESSAGE_KIND, action: "futureAction" })).toBe(false);
     expect(isSessionRequest({ kind: SESSION_MESSAGE_KIND, action: "requestCode" })).toBe(false);

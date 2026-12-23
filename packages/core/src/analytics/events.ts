@@ -72,7 +72,6 @@ export function isDeviceClass(value: unknown): value is AnalyticsDevice {
  * iPhone has). */
 export const SETUP_STEPS = ["app_opened", "extension_enabled"] as const;
 
-const BASE_TRIGGERS = ["locked_switch", "upgrade_button"] as const;
 const OFFER_PLACEMENTS = ["setup", "popup", "settings", "locked_control", "trial_ending", "trial_ended"] as const;
 const PAID_TERMS = ["lifetime", "monthly", "yearly"] as const;
 export type AnalyticsTerm = (typeof PAID_TERMS)[number] | "trial";
@@ -167,11 +166,11 @@ const BASE_EVENTS = {
     where: ["popup", "options", "app"],
   },
   paywall_viewed: {
-    trigger: [...BASE_TRIGGERS, "settings_card"],
+    trigger: ["locked_switch", "upgrade_button", "settings_card"],
     where: ["popup", "options", "app"],
   },
   paywall_dismissed: {
-    trigger: BASE_TRIGGERS,
+    trigger: ["locked_switch", "upgrade_button"],
     where: ["popup", "options", "app"],
   },
   purchase_started: {
@@ -270,7 +269,7 @@ const BASE_EVENTS = {
 /** The complete producer catalogue. A dormant host admits only the base events, including
  * when validating a queue left behind by a newer version immediately before delivery. */
 function offerCatalogue() {
-  const PAYWALL_TRIGGERS = [...BASE_TRIGGERS, "setup_card", "popup_card", "trial_ending", "trial_ended"] as const;
+  const PAYWALL_TRIGGERS = [...BASE_EVENTS.paywall_dismissed.trigger, "setup_card", "popup_card", "trial_ending", "trial_ended"] as const;
   return {
     ...BASE_EVENTS,
     sign_in_opened: { purpose: [...BASE_EVENTS.sign_in_opened.purpose, "trial"] },

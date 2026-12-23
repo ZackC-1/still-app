@@ -1,4 +1,4 @@
-import type { AnalyticsClient, AnalyticsConfig } from "./client.js";
+import type { AnalyticsQueue, AnalyticsConfig } from "./client.js";
 import { originProof } from "./derive.js";
 
 export interface PurchaseAnalyticsContext {
@@ -14,7 +14,7 @@ export interface PurchaseAnalyticsContext {
 /** Captures only an already-confirmed signed-in subject. No new identity, permission or history
  * is created here. A device's origin never leaves this function; its proof cannot erase it. */
 export function purchaseAnalyticsContext(
-  client: AnalyticsClient,
+  client: AnalyticsQueue,
   config: AnalyticsConfig,
   channel?: "release" | "dev" | "test",
 ) {

@@ -1,6 +1,7 @@
 import type { AnalyticsPermission, AnalyticsPrivacyPolicy } from "./consent.js";
 import {
   AnalyticsClient,
+  AnalyticsQueue,
   type AnalyticsConfig,
   type AnalyticsClientDeps,
   type TrackOptions,
@@ -119,7 +120,7 @@ export interface ExtensionAnalyticsHostDeps {
 }
 
 export interface ExtensionAnalyticsHost {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   /** runtime.onInstalled: `installed` for a new install, `updated` for an update. */
   onInstalled(
     details: { reason: string; previousVersion?: string },
@@ -254,7 +255,7 @@ function subjectReply(value: unknown, account: string): SubjectReply | null {
 
 /** Shared by the extension host and the Apple app. */
 export function createAccountIdentifier(deps: {
-  readonly client: AnalyticsClient;
+  readonly client: AnalyticsQueue;
   readonly local: AnalyticsKeyValue;
   readonly consent: () => Promise<boolean>;
   readonly identifyOnServer?: (signal?: AbortSignal) => Promise<void>;
@@ -563,7 +564,7 @@ export function createExtensionAnalyticsHost(
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const uuid = deps.uuid ?? (() => crypto.randomUUID());
   const now = deps.now ?? Date.now;
-  const client = new AnalyticsClient({
+  const client = new (OFFER_ANALYTICS_ENABLED ? AnalyticsClient : AnalyticsQueue)({
     config: deps.config,
     get surface() {
       return deps.surface;
@@ -1003,7 +1004,7 @@ function parsePageRequest(m: Record<string, unknown>): PageRequest | null {
     case "track": {
       const event = canonicalEvent(m.name, m.props);
       // Only a one-shot ticket can close a page visit, never an independently supplied event.
-      if (!event || event.name === "paywall_dismissed" || !isAppClientEvent(event.name)) return null;
+      if (!event || (OFFER_ANALYTICS_ENABLED && event.name === "paywall_dismissed") || !isAppClientEvent(event.name)) return null;
       if (OFFER_ANALYTICS_ENABLED && m.pairDismissal !== undefined) {
         if (m.pairDismissal !== true || event.name !== "paywall_viewed" || event.props.trigger === "settings_card" ||
             m.expectedPermissionOrigin !== undefined) return null;

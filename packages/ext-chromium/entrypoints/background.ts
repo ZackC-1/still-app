@@ -641,7 +641,7 @@ function createSessionSpine(
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
   currentOffer?: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
-  registerTrialActions?: (analytics: import("@still/core/analytics").AnalyticsClient) => void;
+  registerTrialActions?: (analytics: import("@still/core/analytics").AnalyticsQueue) => void;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
   setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
@@ -807,7 +807,7 @@ function createSessionSpine(
     : created;
   return { session, client,
     ...(PAID_TIER_ENABLED && scoped ? {
-      registerTrialActions: (analytics: import("@still/core/analytics").AnalyticsClient) => {
+      registerTrialActions: (analytics: import("@still/core/analytics").AnalyticsQueue) => {
         chrome.runtime.onMessage.addListener(createBrowserTrialRouter({
           client, analytics, surface: checkoutSurface, routeProfile, trust: accessTrust,
           build: browser.runtime.getManifest().version, epoch: () => accessEpoch, install: scoped.installTrial,

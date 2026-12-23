@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { createAppAnalytics } from "../apple-app.js";
 import { AnalyticsClient, QUEUE_KEY } from "../client.js";
-import { createPageAnalytics } from "../extension-host.js";
+import { createExtensionAnalyticsHost, createPageAnalytics } from "../extension-host.js";
 import { isAppClientEvent, validateEvent } from "../events.js";
 import { readAppleCanonicalReceipt } from "../apple-canonical-receipt.js";
 import { TEST_PRIVACY } from "./privacy-fixture.js";
@@ -18,7 +18,7 @@ function harness(surface: "chrome" | "firefox" = "chrome") {
     batches.push(JSON.parse(String(init?.body)).batch);
     return new Response("{}", { status: 200 });
   });
-  const client = new AnalyticsClient({
+  const deps = {
     ...TEST_PRIVACY,
     config: { key: "phc_test", host: "https://metrics.invalid" },
     surface,
@@ -37,9 +37,21 @@ function harness(surface: "chrome" | "firefox" = "chrome") {
     now: Date.now,
     uuid: () => crypto.randomUUID(),
     schedule: () => {},
-  });
-  return { client, fetch, data, batches };
+  } satisfies ConstructorParameters<typeof AnalyticsClient>[0];
+  return { client: new AnalyticsClient(deps), fetch, data, batches, deps };
 }
+
+it("installs no offer methods in a dormant extension worker", () => {
+  const { deps } = harness();
+  const host = createExtensionAnalyticsHost({
+    ...deps,
+    local: deps.store,
+    noticeApplies: false,
+    isTrustedPage: () => true,
+  });
+  expect(host.client).not.toHaveProperty("assignedVariant");
+  expect(host.client).not.toHaveProperty("trackTrialStarted");
+});
 
 it("keeps legacy usage working without evaluating offers, starting trial reporting or pairing dismissals", async () => {
   const { client, fetch, data } = harness();
@@ -89,6 +101,17 @@ it("admits old usage but rejects offer and management events at admission and af
   expect(data.get(QUEUE_KEY)).toEqual([]);
 });
 
+it("removes a queued paid plan when a downgraded Firefox host lacks the permission reader", async () => {
+  const { client, data, batches } = harness("firefox");
+  await client.confirm(null);
+  await client.track("active", {});
+  const [event] = data.get(QUEUE_KEY) as { properties: Record<string, unknown> }[];
+  data.set(QUEUE_KEY, [{ ...event, properties: { ...event!.properties, plan: "pro" } }]);
+  await client.flush();
+  expect(batches.flat().map(row => row.event)).toEqual(["active"]);
+  expect(batches.flat()[0]?.properties).not.toHaveProperty("plan");
+});
+
 it("keeps schema-one Apple receipts and rejects term-bearing receipts in a dormant client", () => {
   const receipt = {
     uuid: crypto.randomUUID(), event: "purchase_recorded", timestamp: new Date().toISOString(),
@@ -96,6 +119,9 @@ it("keeps schema-one Apple receipts and rejects term-bearing receipts in a dorma
   };
   expect(readAppleCanonicalReceipt(receipt, 1)).toEqual(receipt);
   expect(readAppleCanonicalReceipt(receipt, 2)).toBeNull();
+  const refund = { ...receipt, event: "purchase_refunded" };
+  expect(readAppleCanonicalReceipt(refund, 1)).toEqual(refund);
+  expect(readAppleCanonicalReceipt(refund, 2)).toBeNull();
   const newer = { ...receipt, properties: { ...receipt.properties, term: "monthly" } };
   expect(readAppleCanonicalReceipt(newer)).toBeNull();
   expect(readAppleCanonicalReceipt(newer, 2)).toBeNull();

@@ -1,4 +1,4 @@
-import { validateEvent, type AnalyticsEventProps } from "./events.js";
+import { OFFER_ANALYTICS_ENABLED, validateEvent, type AnalyticsEventProps } from "./events.js";
 
 /** Server-authored facts only. These are never accepted by ordinary track()/message producers. */
 export interface AppleCanonicalReceipt {
@@ -11,10 +11,7 @@ export interface AppleCanonicalReceipt {
     readonly term?: NonNullable<AnalyticsEventProps<"purchase_recorded">["term"]>;
   };
 }
-export function readAppleCanonicalReceipt(
-  value: unknown,
-  schema?: 1 | 2,
-): AppleCanonicalReceipt | null {
+export function readAppleCanonicalPayload(value: unknown): AppleCanonicalReceipt | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   if (
@@ -34,10 +31,20 @@ export function readAppleCanonicalReceipt(
     return null;
   const p = v.properties as Record<string, unknown>;
   if (
-    !validateEvent(v.event, p) ||
-    (schema !== undefined && v.event === "purchase_recorded" && Object.hasOwn(p, "term") !== (schema === 2)) ||
+    (OFFER_ANALYTICS_ENABLED
+      ? !validateEvent(v.event, p)
+      : Object.keys(p).sort().join(",") !== "product,purchase_origin" || p.product !== "still-pro-v3") ||
     !["app_store", "mac_app_store"].includes(p.purchase_origin as string)
   )
     return null;
   return value as AppleCanonicalReceipt;
+}
+
+/** A schema belongs to the enclosing response. Retries receive an already-unwrapped event. */
+export function readAppleCanonicalReceipt(value: unknown, schema?: 1 | 2): AppleCanonicalReceipt | null {
+  if (schema === 2 && !OFFER_ANALYTICS_ENABLED) return null;
+  const receipt = readAppleCanonicalPayload(value);
+  if (schema !== undefined && receipt?.event === "purchase_recorded" &&
+      Object.hasOwn(receipt.properties, "term") !== (schema === 2)) return null;
+  return receipt;
 }

@@ -169,7 +169,7 @@ function isPendingOtp(
     typeof (value as { email?: unknown }).email === "string" &&
     typeof (value as { requestedAt?: unknown }).requestedAt === "number" &&
     (purpose === undefined || purpose === "sync" || purpose === "purchase" || purpose === "restore" ||
-      purpose === "link" || (PAID_TIER_ENABLED && purpose === "trial"));
+      (PAID_TIER_ENABLED && purpose === "trial") || purpose === "link");
 }
 
 function isCheckoutPending(value: unknown): value is CheckoutPendingRecord {
