@@ -72,7 +72,13 @@ const QA_GATE_ONLY = [
   "STRIPE_MONTHLY_PRICE_ID", "STRIPE_MONTHLY_PRICE_AMOUNT_MINOR", "STRIPE_YEARLY_PRICE_ID", "STRIPE_YEARLY_PRICE_AMOUNT_MINOR",
 ].map((name) => `QA_STAGE_${name}`);
 const QA_GATE_STEP = "Purchase gate on the staged QA prices (read-only)";
-const QA_GATE_IF = "inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable'";
+const QA_GATE_IF = "inputs.operation == 'qa-sandbox-secrets' && inputs.mode != 'disable' && inputs.qa_stripe_setup == ''";
+const SETUP_STEP = "Verify or install only the QA sandbox prices and trial switches";
+const SETUP_IF = "inputs.operation == 'qa-sandbox-secrets' && inputs.qa_stripe_setup != '' && (inputs.mode == 'plan-only' || inputs.mode == 'apply')";
+const SETUP_ONLY = [
+  QA_SECRETS_TOKEN_ENV, "QA_STAGE_ACCESS_PROOF_KEY_ID", "QA_STAGE_ACCESS_PROOF_PUBLIC_KEY_HEX",
+  "QA_STAGE_STRIPE_SECRET_API_KEY", ...QA_GATE_ONLY,
+];
 const GATE_STEP = "Purchase gate before a purchase or sales-policy change (read-only, no secret)";
 const GATE_IF =
   "inputs.operation == 'production-sales-policy' || inputs.operation == 'purchase-secrets' || startsWith(inputs.operation, 'purchase-functions')";
@@ -137,6 +143,7 @@ test("deploy workflow runs only on manual dispatch, serialized, with read-only t
     "operation",
     "policy_expected_revision",
     "policy_mode",
+    "qa_stripe_setup",
     "subjects_sha256",
   ]);
   assert.equal(workflow.on.workflow_dispatch.inputs.mode.default, "plan-only");
@@ -192,6 +199,7 @@ test("only the approved apply job is bound to the environment and sees only the 
     [
       ...GATE_ONLY,
       ...QA_GATE_ONLY,
+      ...SETUP_ONLY,
       "SUPABASE_PRODUCTION_DB_URL",
       "SUPABASE_PRODUCTION_ACCESS_TOKEN",
       "QA_SANDBOX_SUBJECT_EMAILS_JSON",
@@ -202,7 +210,7 @@ test("only the approved apply job is bound to the environment and sees only the 
   const allSecretSteps = apply.steps.filter((s) =>
     JSON.stringify(s).includes("secrets."),
   );
-  assert.equal(allSecretSteps.length, 3);
+  assert.equal(allSecretSteps.length, 4);
   // The purchase gate's grammar part runs historical code from git, so it holds no secret at all.
   const gate = apply.steps.find((s) => s.name === GATE_STEP);
   assert.equal(gate.if, GATE_IF);
@@ -236,14 +244,24 @@ test("only the approved apply job is bound to the environment and sees only the 
   assert.doesNotMatch(JSON.stringify(qaValues), /TOKEN|SECRET_API_KEY|PRIVATE_KEY|WEBHOOK|DB_URL/);
   assert.equal(qaValues.run, "node scripts/release/purchase-gate.mjs check --only access-mappings --surface server --proposed-mappings-env QA_STAGE_ --fail-skipped");
   assert.equal(apply.steps.indexOf(values), apply.steps.indexOf(qaValues) - 1);
-  const secretSteps = allSecretSteps.slice(2);
+  const setup = allSecretSteps[2];
+  assert.equal(setup.name, SETUP_STEP);
+  assert.equal(setup.if, SETUP_IF);
+  assert.deepEqual(setup.env, {
+    GH_TOKEN: "${{ github.token }}",
+    ...Object.fromEntries(SETUP_ONLY.map(name => [name, `\${{ secrets.${name} }}`])),
+  });
+  assert.equal(setup.run, 'node scripts/release/qa-stripe-setup.mjs run "$RUNNER_TEMP/deploy-plan.json"');
+  assert.equal(apply.steps.indexOf(setup), apply.steps.indexOf(qaValues) + 1);
+  const secretSteps = allSecretSteps.slice(3);
   const applyStep = apply.steps.find((s) => s.id === "apply");
   assert.equal(
     secretSteps[0],
     applyStep,
     "every other secret reaches only the apply step",
   );
-  assert.equal(apply.steps.indexOf(qaValues), apply.steps.indexOf(applyStep) - 1, "the gate runs just before the apply");
+  assert.equal(apply.steps.indexOf(setup), apply.steps.indexOf(applyStep) - 1);
+  assert.equal(applyStep.if, "inputs.qa_stripe_setup == ''");
   assert.equal(applyStep["timeout-minutes"], "10");
   assert.match(
     applyStep.run,
@@ -252,7 +270,7 @@ test("only the approved apply job is bound to the environment and sees only the 
   // The always-run closing record follows it, holds no secret and reads only the receipt.
   const closing = apply.steps.at(-1);
   assert.equal(apply.steps.indexOf(applyStep), apply.steps.length - 2);
-  assert.equal(closing.if, "always()");
+  assert.equal(closing.if, "always() && inputs.qa_stripe_setup == ''");
   assert.deepEqual(closing.env, {
     APPLY_OUTCOME: "${{ steps.apply.outcome }}",
     JOB_STATUS: "${{ job.status }}",
@@ -485,11 +503,11 @@ test("every operation retains authority checks and uses only its fixed rehearsal
   assert.doesNotMatch(plan.if, /operation/);
   assert.equal(
     apply.if,
-    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && ((inputs.mode == 'plan-only' && inputs.operation == 'qa-sandbox-secrets' && inputs.qa_stripe_setup == 'preview') || inputs.mode == 'apply' || (inputs.mode == 'baseline-only' && (inputs.operation == 'qa-sandbox-functions' || inputs.operation == 'purchase-retry-schedule')) || ((inputs.mode == 'rotate' || inputs.mode == 'disable') && inputs.operation == 'qa-sandbox-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'analytics-subjects-secrets') || (inputs.mode == 'rotate' && inputs.operation == 'purchase-secrets')) && needs.plan.outputs.environment-ready == 'true'",
   );
   for (const [jobName, job] of Object.entries({ plan, apply })) {
     const conditionals = job.steps.filter((step) =>
-      /operation/.test(step.if ?? ""),
+      /operation|qa_stripe_setup/.test(step.if ?? ""),
     );
     const expected = new Map([
       [
@@ -524,6 +542,9 @@ test("every operation retains authority checks and uses only its fixed rehearsal
             [GATE_STEP, GATE_IF],
             [GATE_VALUES_STEP, GATE_VALUES_IF],
             [QA_GATE_STEP, QA_GATE_IF],
+            [SETUP_STEP, SETUP_IF],
+            ["Apply exactly the planned migrations or operation, then verify read-only", "inputs.qa_stripe_setup == ''"],
+            ["Closing record (always; no secret)", "always() && inputs.qa_stripe_setup == ''"],
           ]),
     ]);
     assert.equal(conditionals.length, expected.size);
@@ -555,10 +576,19 @@ test("every operation retains authority checks and uses only its fixed rehearsal
       "${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}",
     );
     assert.equal(job.env.DEPLOY_MODE, "${{ inputs.mode }}");
+    assert.equal(job.env.QA_STRIPE_SETUP, "${{ inputs.qa_stripe_setup }}");
   }
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.qa_stripe_setup, {
+    description: "qa-sandbox-secrets only. Use preview with plan-only or the approved preview digest with apply. Sets sandbox trial on, Apple backup off. Leave empty for ordinary operations.",
+    required: "false", default: "", type: "string",
+  });
+  const bind = plan.steps.find(s => s.id === "plan").run;
+  assert.ok(bind.includes('if [ -n "$QA_STRIPE_SETUP" ]; then\n  node scripts/release/qa-stripe-setup.mjs validate'));
+  assert.match(bind, /qa-stripe-prices\.test\.mjs scripts\/release\/qa-stripe-setup\.test\.mjs/);
+  assert.ok(bind.indexOf("qa-stripe-setup.mjs validate") < bind.indexOf("deploy.mjs plan --out"));
   const protection = plan.steps.find((s) => s.id === "protection");
   // Every mode but plan-only needs the protected environment ready before approval is requested.
-  assert.match(protection.run, /if \[ "\$DEPLOY_MODE" != plan-only \]; then/);
+  assert.match(protection.run, /if \[ "\$DEPLOY_MODE" != plan-only \] \|\| \[ -n "\$QA_STRIPE_SETUP" \]; then/);
   assert.match(protection.run, /protection --phase plan --require/);
   const qaRehearsal = plan.steps.findIndex(
     (s) =>

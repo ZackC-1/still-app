@@ -99,6 +99,42 @@ protected `main` with CI green, its row is blocked.
 | F. Test accounts | `qa-sandbox-subjects` mode `enable` (*planned*) makes the enabled memberships exactly the designated QA accounts (any other enabled member is switched off, never deleted), bound by `subjects_sha256` (see below) | Protected run | The plan shows the approved account count and it matches the QA accounts file; closing record `admitted` equals that count; non-member, expired-Auth and production-RPC negatives refused |
 | G. Test sales on | Website return pages `/qa/success` and `/qa/cancel` answer 200; then `qa-sandbox-sales-policy` mode `on` (*planned*) | Protected run | Public sandbox policy read shows the new revision; cutoff row for sandbox only; production unchanged |
 
+### Add the trial and recurring prices to an existing sandbox
+
+Use the protected Supabase deployment workflow on the current `main` commit. This path assumes
+the QA database roles and credentials already exist. It cannot provision or rotate them.
+
+1. Select `qa-sandbox-secrets` with `mode=plan-only` and `qa_stripe_setup=preview`. Leave all
+   other operation inputs at their defaults. This preview uses protected credentials for reads.
+   Check the test account, product, $9.99 lifetime price and the proposed monthly and yearly
+   actions. Compare `trustSha256` with the candidate's sandbox trust fingerprint. Stop on a mismatch.
+2. On the same commit, set `mode=apply` and supply the preview digest as `qa_stripe_setup`.
+   This can add $0.99 monthly and $5.99 yearly Stripe test prices. It verifies the mapping,
+   writes only the five sandbox price fields and two sandbox trial switches, and checks the
+   resulting secret inventory. The account trial is on and the Apple backup is off in QA.
+   Never leave the setup input blank for this operation. A blank input selects the general
+   installer, which has separate authority over database logins and credentials.
+3. Require a verified receipt. If interrupted, inspect the test catalog and run a fresh
+   preview before retrying. Preserve existing prices. Keep provider identifiers and credentials
+   out of logs. Run a new `qa-sandbox-functions` baseline and verify the sandbox policy and
+   designated accounts before testing. Prove a signed grant, expiry, and an actual sandbox
+   purchase separately. The public trust comparison alone cannot prove those outcomes.
+
+### Verify RevenueCat tracking for the two test subscriptions
+
+Use the `payments-catalog` environment and the `revenuecat-qa` operation. The QA Stripe
+setup returns `qaPricesSha256` after verified readback. Pin that value as
+`QA_STRIPE_PRICES_SHA256`. Independently verify the Still App project, Still Payments QA app,
+its existing lifetime product and the Stripe test catalog. The protected JSON input
+`QA_REVENUECAT_CATALOG_PINS` contains only `projectId`, `appId`, `lifetimeProductId`,
+`stripeAccountId`, `stripeProductId`, `lifetimePriceId`, `monthlyPriceId` and `yearlyPriceId`.
+Never include an API key or a buyer identifier.
+
+Run `plan` on current main and review both actions. Use `apply` with that exact
+`plan_sha256` on the same commit. After a partial write, obtain a fresh plan. The only permitted
+additions are the two QA Stripe receipt products. Keep offerings, packages and entitlements
+unchanged. Verify receipt delivery and access separately with Stripe test mode.
+
 ### Offline secret bundle check
 
 Before staging any value, run the [offline bundle check](../../scripts/backend/qa-secret-bundle-check.ts)
@@ -133,6 +169,18 @@ The sandbox sales bodies list one build id per surface (`QA_SANDBOX_SALES_BUILDS
 `scripts/backend/deploy/operations.mjs`). Extensions present their manifest version, unique per QA
 test set (for test set 7, `2.1.1.351`). The Apple id `2.1.0` is not specific to one test set: every sandbox-routed Apple build at marketing version 2.1.0 matches it (Apple QA builds keep MARKETING_VERSION; the build number is not presented). The public App Store build is excluded because it reads the production policy environment, never this sandbox body. A new test set needs a reviewed change to those ids and
 a new sandbox sales revision.
+
+### Still Pro QA build admission after the production cutoff
+
+For the QA branch based on `bd959e6a`, pin `VITE_QA_BUILD_SEQUENCE=1524`. Chrome desktop,
+Firefox desktop and Firefox Android must present `3.1.2.1524`. Both Apple hosts must present
+`3.1.0`. Apple admission covers all sandbox builds with that marketing version.
+
+Use [the protected QA operation](../../scripts/backend/README.md#qa-sandbox-sales-switch-and-test-accounts-owner-approved-operations)
+`qa-sandbox-admit-builds` with `policy_mode=none` and `policy_expected_revision=20`. Verify that
+revision 21 retains the 17 existing entries in order and adds only these five. The old QA sales
+switches remain blocked. Never increment the sequence or change the expected revision to get
+past a refusal.
 
 ### Building the test-account list
 

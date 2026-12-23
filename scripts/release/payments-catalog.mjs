@@ -94,7 +94,7 @@ export async function readSubscriptionPrices(options) {
   return prices;
 }
 
-function revenueCatApi({ env, fetcher }) {
+export function revenueCatApi({ env, fetcher }) {
   requireThat(env.REVENUECAT_CATALOG_KEY, "revenuecat-catalog-config");
   const headers = { Authorization: "Bearer " + env.REVENUECAT_CATALOG_KEY, "Content-Type": "application/json" };
   const call = (path, data) => request(fetcher, "https://api.revenuecat.com" + path, headers, data && JSON.stringify(data));
