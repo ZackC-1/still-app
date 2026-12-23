@@ -8,7 +8,7 @@ import { mintEs256, mintHs256, TEST_EXPECTED_CLAIMS } from "../_shared/test-help
 import type { RateLimiter } from "../_shared/rate-limit.ts";
 import type { EntitlementStore } from "../_shared/store.ts";
 import type { RevenueCatClient, RcSubscriber } from "../_shared/revenuecat.ts";
-import type { AccessRightStore, AccessSigner, CommittedAccess } from "../_shared/access-issuer.ts";
+import { createAccessSigner, type AccessRightStore, type AccessSigner, type CommittedAccess } from "../_shared/access-issuer.ts";
 import { HttpRevenueCatAccessClient } from "../_shared/revenuecat-access.ts";
 
 const SECRET = "test-jwt-secret-at-least-32-characters-long!!";
@@ -226,6 +226,31 @@ Deno.test("scoped opt-in begins before canonical lookup and binds only verified 
   assertEquals(calls, [`begin:${A}:sandbox`, `provider:${A}`, `commit:${A}:sandbox`, "sign", "confirm"]);
 });
 
+Deno.test("schema 1 preserves the exact lifetime response bytes for shipped clients", async () => {
+  // Same public RFC 8032 test vector as access-issuer.test.ts. The ledger fixture fixes
+  // verified_at and issuer_time at 1000 so the real signer produces a deterministic proof.
+  const seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+  const pkcs8 = ("302e020100300506032b657004220420" + seed).match(/../g)!;
+  const signer = await createAccessSigner({
+    environment: "sandbox",
+    kid: "synthetic-access",
+    privateKeyPkcs8Base64: btoa(pkcs8.map(byte => String.fromCharCode(parseInt(byte, 16))).join("")),
+    publicKeyHex: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  });
+  if (!signer) throw new Error("Failed to import the public test vector");
+  const { access } = scopedAccess();
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const res = await handleReconcile(req(jwt, { access_schema: 1 }), {
+    jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store,
+    rc: mockRc({ [A]: activeV3Sub }), limiter: allowAll, access: { ...access, signer },
+  });
+  assertEquals(res.status, 200);
+
+  // Captured from c3420c1a before schema 2. Never build the expected bytes with the current issuer.
+  const expected = String.raw`{"still_sync":true,"access":{"status":"verified","environment":"sandbox","proofs":["{\"payload\":\"eyJzY2hlbWEiOjEsImlzc3VlciI6InN0aWxsLWFjY2VzcyIsImVudmlyb25tZW50Ijoic2FuZGJveCIsImF1ZGllbmNlIjoic3RpbGwtYXBwIiwia2luZCI6InBhaWRfYWNjb3VudCIsInByb3ZlbmFuY2UiOiJwcm92aWRlcl92ZXJpZmllZCIsInJpZ2h0IjoiNDQ0NDQ0NDQtNDQ0NC00NDQ0LTQ0NDQtNDQ0NDQ0NDQ0NDQ0IiwiaG9sZGVyIjoiMTExMTExMTEtMTExMS0xMTExLTExMTEtMTExMTExMTExMTExIiwicHJvZHVjdCI6InN0aWxsLXByby12MyIsImJlbmVmaXRzIjpbImZhY2Vib29rLnNwb25zb3JlZCIsImZhY2Vib29rLnN0b3JpZXMiLCJmYWNlYm9vay52aWRlb3MiLCJpbnN0YWdyYW0uZXhwbG9yZSIsImluc3RhZ3JhbS5zdG9yaWVzIiwiaW5zdGFncmFtLnN1Z2dlc3RlZCIsImluc3RhZ3JhbS50aHJlYWRzIiwieW91dHViZS5hdXRvcGxheSIsInlvdXR1YmUuY29tbWVudHMiLCJ5b3V0dWJlLmVuZHNjcmVlbiIsInlvdXR1YmUubGl2ZWNoYXQiLCJ5b3V0dWJlLnJlbGF0ZWQiXSwib3duZXJzaGlwX3JldmlzaW9uIjoxLCJ2ZXJpZmllZF9hdCI6MTAwMCwiZXhwaXJlc19hdCI6MjU5MjAwMTAwMH0\",\"kid\":\"synthetic-access\",\"alg\":\"ed25519\",\"signature\":\"56MeKcvslZEsfOSroSjn5mtMRIJqL61yXY5Ca0ZLxijOoNEdXl-elkMh7fepSTcwhxuKSC_-hFbjj6uP6nEoDg\"}"],"revocations":[],"issuer_time":1000}}`;
+  assertEquals(new Uint8Array(await res.arrayBuffer()), new TextEncoder().encode(expected));
+});
+
 Deno.test("ordinary callers retain exact legacy response and do not touch scoped ledger", async () => {
   const { store } = mockStore(); const { access, calls } = scopedAccess();
   const jwt = await mintHs256({ sub: A }, SECRET);
@@ -259,9 +284,15 @@ Deno.test("conclusive absence carries specific revision revocations; conflict st
   }
 });
 
-Deno.test("schema cannot carry client-selected holder, environment or product", async () => {
+Deno.test("unsupported schemas and client-selected access fields are rejected before reconciliation", async () => {
   const { store, writes } = mockStore(); const { access, calls } = scopedAccess(); const jwt = await mintHs256({ sub: A }, SECRET);
-  for (const body of [{ access_schema: 1, holder: B }, { access_schema: 1, environment: "production" }, { access_schema: 2 }]) {
+  for (const body of [
+    { access_schema: 1, holder: B },
+    { access_schema: 1, environment: "production" },
+    { access_schema: 1, product: "still_pro_v3" },
+    { access_schema: 2 },
+    { access_schema: 3 },
+  ]) {
     const res = await handleReconcile(req(jwt, body), { jwtSecret: SECRET, expected: EXPECTED, store, rc: mockRc({ [A]: activeSub }), limiter: allowAll, access });
     assertEquals(res.status, 400);
   }
