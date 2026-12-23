@@ -188,7 +188,7 @@ export function createApplePurchaseAuthority(deps: ApplePurchaseAuthorityDeps) {
     // Restore can still independently verify a local Apple purchase.
     if (!current() || ack.accountStatus === "unavailable" ||
       (ack.accountStatus === "conflict" && ack.proofIdentities.length === 0)) throw unavailable();
-    return snapshot;
+    return ack.offer && ack.accountStatus !== "conflict" ? { ...snapshot, offer: ack.offer } : snapshot;
   }
 
   const purchaseLink: ApplePurchaseLinkAuthority = {

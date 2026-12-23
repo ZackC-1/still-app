@@ -1,4 +1,3 @@
-import type { BenefitAccessSnapshot } from "@still/shared-types";
 import type { PriceStepPort, ProInterestReporter, SignInPriceStep, UiController } from "@still/core/ui";
 import type { RestoreStatusCardProps } from "@still/core/ui/v3/extension-settings-presentation";
 import { browserProOwnership, proAccessVerdict } from "@still/core/ui/v3/pro-access-verdict";
@@ -9,7 +8,7 @@ import {
   type BrowserProDeps,
   type BrowserProState,
 } from "./browser-pro.js";
-import { browserOfferVerdict, type BrowserOfferActions, type BrowserOfferVerdict } from "./browser-offer-verdict.js";
+import { browserOfferState, browserOfferVerdict, type BrowserOfferActions, type BrowserOfferVerdict } from "./browser-offer-verdict.js";
 import { stillProPriceAmount, stillProPriceLine } from "./still-pro-price.js";
 
 // The Chrome and Firefox Settings page's browser Pro flow (#625), created once per options page
@@ -23,10 +22,10 @@ import { stillProPriceAmount, stillProPriceLine } from "./still-pro-price.js";
 export interface BrowserAccessSource {
   /** OptionsApp's committedPopupBinding. current() reads the state now (it works even after the
    * binding stopped). */
-  current(): { readonly access: Pick<BenefitAccessSnapshot, "states"> };
+  current(): { readonly access: Parameters<typeof browserOfferState>[0] };
   /** Calls the listener on each change. A stopped binding returns a no-op and never calls it, so
    * the page seeds from current() first. */
-  subscribe(listener: (state: { readonly access: Pick<BenefitAccessSnapshot, "states"> }) => void): () => void;
+  subscribe(listener: (state: { readonly access: Parameters<typeof browserOfferState>[0] }) => void): () => void;
 }
 
 export type BrowserProPageController = BrowserProController &
@@ -47,6 +46,7 @@ export interface BrowserProPage {
   attach(): void;
   /** Reactive. Before the first attach() it is computed as if the page had no flow. */
   readonly verdict: BrowserOfferVerdict;
+  readonly offerState: ReturnType<typeof browserOfferState>;
   /** Reactive: the Restore status card under the Still Pro card (the flow's `restore`). */
   readonly restore: RestoreStatusCardProps | undefined;
   /** Reactive: the sign-in panel shows the price step. */
@@ -153,6 +153,9 @@ export function createBrowserProPage(options: BrowserProPageOptions): BrowserPro
     attach,
     get verdict() {
       return verdict;
+    },
+    get offerState() {
+      return browserOfferState(access, controller.userId, observedUserId, Date.now());
     },
     get restore() {
       return flowState.restore;

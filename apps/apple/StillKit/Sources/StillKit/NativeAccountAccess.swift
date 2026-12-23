@@ -1,10 +1,10 @@
 import Foundation
 
-public struct AccountOfferFacts: Decodable, Equatable {
-  public enum Trial: String, Decodable { case never, running, used, unavailable }
-  public struct Subscription: Decodable, Equatable {
-    public enum Store: String, Decodable { case apple, web }
-    public enum Term: String, Decodable { case monthly, yearly }
+public struct AccountOfferFacts: Codable, Equatable {
+  public enum Trial: String, Codable { case never, running, used, unavailable }
+  public struct Subscription: Codable, Equatable {
+    public enum Store: String, Codable { case apple, web }
+    public enum Term: String, Codable { case monthly, yearly }
     public let store: Store
     public let term: Term
     public let expires_at: Int
@@ -14,6 +14,15 @@ public struct AccountOfferFacts: Decodable, Equatable {
   public let trial: Trial
   public let apple_backup_trial_enabled: Bool
   public let subscription: Subscription?
+
+  private enum CodingKeys: String, CodingKey { case trial, apple_backup_trial_enabled, subscription }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(trial, forKey: .trial)
+    try c.encode(apple_backup_trial_enabled, forKey: .apple_backup_trial_enabled)
+    try c.encode(subscription, forKey: .subscription)
+  }
 
   static func parse(_ raw: Any?) throws -> Self {
     guard let value = raw as? [String: Any],
@@ -86,6 +95,7 @@ public struct NativeAccountAccessCommit: Codable {
   public let sessionId: String
   public let issuerTime: Int
   public let proofIdentities: [String]
+  public let offer: AccountOfferFacts?
 }
 
 /// Only complete code-signed trust/Auth/profile configuration creates a network consumer.

@@ -116,6 +116,7 @@ final class NativeAccountAccessTests: XCTestCase {
     let ack = try store.installAccountAccess(snapshot([], removals: [["right": f.right, "revision": 2]], status: "unavailable"),
       session: session, expectedGeneration: generation, wall: f.now)
     let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ack)) as? [String: Any])
+    XCTAssertNil(wire["offer"])
     XCTAssertEqual(wire["accountStatus"] as? String, "unavailable")
     XCTAssertEqual(wire["status"] as? String, "committed")
     let reopened = SharedEntitlementStore(backing: backing, trust: f.trust)
@@ -223,7 +224,11 @@ extension NativeAccountAccessTests {
     let store = SharedEntitlementStore(backing: InMemoryBacking(), trust: f.trust)
     let session = try f.verifiedSession()
     let generation = try store.prepareAccountAccess(session, expectedGeneration: 0)
-    _ = try store.installAccountAccess(reply, session: session, expectedGeneration: generation, wall: f.now)
+    let commit = try store.installAccountAccess(reply, session: session, expectedGeneration: generation, wall: f.now)
+    let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(commit)) as? [String: Any])
+    let published = try XCTUnwrap(wire["offer"] as? NSDictionary)
+    XCTAssertEqual(published, offer as NSDictionary)
+    XCTAssertTrue(published["subscription"] is NSNull)
     XCTAssertEqual(try store.observeAccess(wall: end - 1).1.first?.validPaid, true)
     XCTAssertEqual(try store.observeAccess(wall: end).1.first?.validPaid, false)
     _ = try store.changeAccessAccount(nil)
@@ -235,8 +240,98 @@ extension NativeAccountAccessTests {
     XCTAssertThrowsError(try parse(changed, trial))
     changed = offer
     changed["subscription"] = ["store": "apple", "term": "monthly", "auto_renew": true, "billing_retry": false, "expires_at": end] as [String: Any]
-    XCTAssertEqual(try parse(changed, trial).offer?.subscription?.term, .monthly)
+    let withSubscription = try XCTUnwrap(parse(changed, trial).offer)
+    XCTAssertEqual(withSubscription.subscription?.term, .monthly)
+    XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(withSubscription)) as? NSDictionary, changed as NSDictionary)
     changed["private"] = true
     XCTAssertThrowsError(try parse(changed, trial))
+  }
+}
+
+extension NativeAccountAccessTests {
+  private var trialEnd: Int { f.now + 12 * 86_400_000 }
+  private var trialContext: NativeAccessContext {
+    NativeAccessContext(paidMode: true, supported: NativeAppleAccessCapabilities.supported(paidMode: true, platform: .mac),
+      accountId: f.account, sessionId: f.sessionID, sessionKnown: true, evidenceStatus: "none")
+  }
+
+  private func accountStore(_ terms: [AccessTerm]) throws -> SharedEntitlementStore {
+    let store = SharedEntitlementStore(backing: InMemoryBacking(), trust: f.trust)
+    let generation = try store.prepareAccountAccess(f.verifiedSession(), expectedGeneration: 0)
+    for (index, term) in terms.enumerated() {
+      let id = String(format: "dddddddd-dddd-4ddd-8ddd-%012d", index)
+      let kind: AccessKind = term == .lifetime ? .paidAccount : term == .trial ? .trialAccount : .subscriptionAccount
+      let claims = AccessClaims(schema: 2, issuer: "still-access", environment: "sandbox", audience: "still-app",
+        kind: kind, provenance: term == .trial ? .serverTrial : .providerVerified, right: id, holder: f.account,
+        product: "still-pro-v3", benefits: stillProV3Benefits, ownership_revision: 1, verified_at: f.now,
+        expires_at: term == .lifetime ? f.now + paidAccessWindowMilliseconds : trialEnd, term: term)
+      let proof = try VerifiedAccessProof.verify(f.envelope(claims.canonical(), domain: "still-access-proof-v2\n"), trust: f.trust)
+      _ = try store.installAccess(proof, generation: generation, issuerNow: f.now, wall: f.now, localRights: [])
+    }
+    return store
+  }
+
+  func testResolvedTermsMatchSharedLiteralSnapshots() throws {
+    var root = URL(fileURLWithPath: #filePath)
+    for _ in 0..<6 { root.deleteLastPathComponent() }
+    let data = try Data(contentsOf: root.appendingPathComponent("tests/access-proof/benefit-snapshots.json"))
+    let expected = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [NSDictionary])
+    let cases: [([AccessTerm], Int)] = [([.lifetime], f.now), ([.trial], f.now), ([.subscription], f.now),
+      ([], f.now), ([.trial], trialEnd), ([.subscription], trialEnd)]
+    XCTAssertEqual(expected.count, cases.count)
+    for ((terms, wall), literal) in zip(cases, expected) {
+      let snapshot = try accountStore(terms).observeBenefits(wall: wall, context: trialContext).1
+      let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? NSDictionary)
+      XCTAssertEqual(encoded, literal)
+    }
+  }
+
+  func testPrecedenceAndLiveDeadlineCrossings() throws {
+    for terms: [AccessTerm] in [[.subscription, .trial, .lifetime], [.lifetime, .trial, .subscription]] {
+      let held = try accountStore(terms).observeBenefits(wall: f.now, context: trialContext).1
+      XCTAssertEqual(held.term, .lifetime)
+      XCTAssertNil(held.endsAt)
+    }
+    for terms: [AccessTerm] in [[.trial, .subscription], [.subscription, .trial]] {
+      let held = try accountStore(terms).observeBenefits(wall: f.now, context: trialContext).1
+      XCTAssertEqual(held.term, .subscription)
+      XCTAssertEqual(held.endsAt, trialEnd)
+    }
+    let store = try accountStore([.trial])
+    let day27 = trialEnd - 4 * 86_400_000
+    XCTAssertEqual(try store.observeBenefits(wall: day27 - 23, context: trialContext).1.refreshAfterMs, 23)
+    XCTAssertEqual(try store.observeBenefits(wall: day27, context: trialContext).1.refreshAfterMs, 60_000)
+    XCTAssertEqual(try store.observeBenefits(wall: trialEnd - 1, context: trialContext).1.refreshAfterMs, 1)
+    let ended = try store.observeBenefits(wall: trialEnd, context: trialContext).1
+    XCTAssertEqual(ended.term, .trial)
+    XCTAssertEqual(ended.endsAt, trialEnd)
+    XCTAssertFalse(ended.states.values.contains("purchased"))
+    XCTAssertEqual(ended.states["youtube.shorts"], "free")
+    XCTAssertFalse(ended.accountHoldsPro)
+    XCTAssertNil(try accountStore([.lifetime]).observeBenefits(wall: f.now + paidAccessWindowMilliseconds,
+      context: trialContext).1.term)
+  }
+
+  func testDisplayFactsRespectSessionRevocationAndClockUncertainty() throws {
+    let store = try accountStore([.trial])
+    for displayed: AccountSyncStatusStore.DisplayedAccount in [.signedOut, .unreadable, .account(f.right)] {
+      let snapshot = try store.observeBoundBenefits(wall: f.now, displayed: displayed, paidMode: true)
+      XCTAssertNil(snapshot.term)
+      XCTAssertNil(snapshot.endsAt)
+      XCTAssertFalse(snapshot.accountHoldsPro)
+    }
+    let mine = try store.observeBoundBenefits(wall: f.now, displayed: .account(f.account), paidMode: true)
+    XCTAssertEqual(mine.term, .trial)
+    _ = try store.changeAccessSession(accountId: f.account, sessionId: f.right)
+    XCTAssertNil(try store.observeBoundBenefits(wall: f.now, displayed: .account(f.account), paidMode: true).term)
+    let revoked = try accountStore([.subscription])
+    let cached = try revoked.observeAccess(wall: f.now)
+    let proof = try XCTUnwrap(cached.1.first?.proof)
+    _ = try revoked.revokeAccess(right: proof.claims.right, revision: 1, generation: cached.0.generation)
+    XCTAssertNil(try revoked.observeBenefits(wall: f.now, context: trialContext).1.term)
+    XCTAssertNil(try revoked.observeBenefits(wall: trialEnd, context: trialContext).1.term)
+    let paused = try accountStore([.trial])
+    XCTAssertNil(try paused.observeBenefits(wall: f.now - 1, context: trialContext).1.term)
+    XCTAssertNil(try paused.observeBenefits(wall: trialEnd, context: trialContext).1.term)
   }
 }

@@ -192,12 +192,14 @@ public struct PaidAccessClock: Codable, Equatable {
       expired: issuerNow >= expiry, revoked: false, paused: false)
   }
 
+  fileprivate func matches(_ proof: VerifiedAccessProof) -> Bool {
+    [verifiedAt, expiresAt, issuerTimeAtReceipt, wallAtReceipt, highWater, lastWall].allSatisfy(accessInteger) &&
+      proofIdentity == proof.identity && verifiedAt == proof.claims.verified_at && expiresAt == proof.claims.expires_at &&
+      proof.claims.validExpiry && issuerTimeAtReceipt >= verifiedAt && highWater >= issuerTimeAtReceipt && lastWall >= wallAtReceipt
+  }
+
   public mutating func observe(_ proof: VerifiedAccessProof, wall: Int, runningEstimate: Int? = nil) -> Bool {
-    guard [verifiedAt, expiresAt, issuerTimeAtReceipt, wallAtReceipt, highWater, lastWall].allSatisfy(accessInteger),
-      proofIdentity == proof.identity, verifiedAt == proof.claims.verified_at, expiresAt == proof.claims.expires_at,
-      proof.claims.validExpiry,
-      issuerTimeAtReceipt >= verifiedAt, highWater >= issuerTimeAtReceipt, lastWall >= wallAtReceipt,
-      !expired, !revoked, !paused else { return false }
+    guard matches(proof), !expired, !revoked, !paused else { return false }
     guard accessInteger(wall), wall >= lastWall, runningEstimate.map(accessInteger) ?? true else { paused = true; return false }
     // All operands are safe JS integers; their sum remains within Int64. Reject an unsafe result.
     let effective = max(highWater, issuerTimeAtReceipt + wall - wallAtReceipt, runningEstimate ?? 0)
@@ -369,6 +371,9 @@ public struct BenefitAccessSnapshot: Encodable {
   public let states: [String: String]
   public let refreshAfterMs: Int?
   public let independentProtection: [String]
+  /// Display only. An expired trial or subscription keeps its signed end and grants no benefits.
+  public let term: AccessTerm?
+  public let endsAt: Int?
   /// ISS-0105 (owner, 22 Oct), display only: it authorizes nothing. True only when the record's
   /// signed-in account itself holds Still Pro (`accountHoldsStillPro`), so the Safari popup and
   /// Settings page read "Still Pro User" rather than "Still Pro on this device".
@@ -378,16 +383,16 @@ public struct BenefitAccessSnapshot: Encodable {
   /// reader shows the tag only when this equals the account it displays: the answer can never
   /// outlive its account.
   public let accountHoldsProFor: String?
-  init(generation: Int, states: [String: String], refreshAfterMs: Int?, independentProtection: [String], heldBy holder: String? = nil) {
+  init(generation: Int, states: [String: String], refreshAfterMs: Int?, independentProtection: [String],
+       heldBy holder: String?, term: AccessTerm?, endsAt: Int?) {
     self.generation = generation; self.states = states; self.refreshAfterMs = refreshAfterMs
     self.independentProtection = independentProtection
     self.accountHoldsPro = holder != nil; self.accountHoldsProFor = holder
+    self.term = term; self.endsAt = endsAt
   }
-  /// The same answer without account provenance (for a reader showing a different account).
-  func withoutAccountProvenance() -> BenefitAccessSnapshot {
-    BenefitAccessSnapshot(generation: generation, states: states, refreshAfterMs: refreshAfterMs, independentProtection: independentProtection)
+  private enum CodingKeys: String, CodingKey {
+    case schema, generation, states, refreshAfterMs, independentProtection, accountHoldsPro, accountHoldsProFor, term, endsAt
   }
-  private enum CodingKeys: String, CodingKey { case schema, generation, states, refreshAfterMs, independentProtection, accountHoldsPro, accountHoldsProFor }
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(schema, forKey: .schema); try c.encode(generation, forKey: .generation)
@@ -395,6 +400,7 @@ public struct BenefitAccessSnapshot: Encodable {
     try c.encode(independentProtection, forKey: .independentProtection)
     try c.encode(accountHoldsPro, forKey: .accountHoldsPro)
     try c.encode(accountHoldsProFor, forKey: .accountHoldsProFor)
+    try c.encode(term, forKey: .term); try c.encode(endsAt, forKey: .endsAt)
   }
 }
 
@@ -421,8 +427,37 @@ func accountHoldsStillPro(_ record: AccessCacheRecord, evidence: [ScopedAccessEv
   }
 }
 
+private struct DisplayedAccess {
+  let term: AccessTerm
+  let clock: PaidAccessClock
+  var endsAt: Int? { term == .lifetime ? nil : clock.expiresAt }
+
+  private var priority: Int {
+    if clock.expired { return 0 }
+    switch term { case .lifetime: return 3; case .subscription: return 2; case .trial: return 1 }
+  }
+
+  static func strongest(_ record: AccessCacheRecord, evidence: [ScopedAccessEvidence], account: String?,
+                        localRights: Set<String>, wall: Int) -> Self? {
+    record.rights.compactMap { cached -> Self? in
+      guard let clock = cached.clock, !clock.paused, !clock.revoked,
+        let item = evidence.first(where: { $0.proof.envelope == cached.envelope }), !item.revoked,
+        item.proof.matchesHolder(accountId: account, localRights: localRights),
+        item.proof.claims.isPaid, clock.matches(item.proof), wall >= clock.lastWall,
+        !item.proof.claims.isAccount || cached.accountGeneration == record.generation
+      else { return nil }
+      let term = item.proof.claims.term ?? .lifetime
+      if clock.expired {
+        guard term != .lifetime, clock.highWater >= clock.expiresAt else { return nil }
+      } else if !item.validPaid { return nil }
+      return Self(term: term, clock: clock)
+    }.max { ($0.priority, $0.clock.expiresAt) < ($1.priority, $1.clock.expiresAt) }
+  }
+}
+
 /// `wall` is the observation's wall clock; without it there is no account provenance.
-func resolveAccessSnapshot(_ record: AccessCacheRecord, evidence: [ScopedAccessEvidence], context: NativeAccessContext, wall: Int? = nil) -> BenefitAccessSnapshot {
+func resolveAccessSnapshot(_ record: AccessCacheRecord, evidence: [ScopedAccessEvidence], context: NativeAccessContext,
+                           wall: Int? = nil, includeAccountMetadata: Bool = true) -> BenefitAccessSnapshot {
   let matchingSession = context.sessionKnown && context.accountId == record.accountId && context.sessionId == record.sessionId
   let status = record.localProtectionUnavailable || evidence.count != record.rights.count ? "unknown" : context.evidenceStatus
   var states: [String: String] = [:]
@@ -450,8 +485,18 @@ func resolveAccessSnapshot(_ record: AccessCacheRecord, evidence: [ScopedAccessE
       paidMode: true, supported: context.supported.contains(benefit), free: false, accountId: nil,
       localRights: context.localRights, evidenceStatus: "unknown", localProtection: record.localProtection) == .protected
   }
-  let accountHoldsPro = context.paidMode && matchingSession &&
-    wall.map { accountHoldsStillPro(record, evidence: evidence, wall: $0) } == true
+  let showAccount = context.paidMode && matchingSession && includeAccountMetadata
+  let accountHoldsPro = showAccount && wall.map { accountHoldsStillPro(record, evidence: evidence, wall: $0) } == true
+  var displayed: DisplayedAccess?
+  if context.paidMode, let wall, accessInteger(wall) {
+    displayed = DisplayedAccess.strongest(record, evidence: evidence, account: showAccount ? record.accountId : nil,
+      localRights: context.localRights, wall: wall)
+    if let displayed, displayed.term == .trial {
+      let untilDay27 = displayed.clock.expiresAt - 4 * 86_400_000 - displayed.clock.highWater
+      if untilDay27 > 0 { delay = min(delay ?? 60_000, untilDay27) }
+    }
+  }
   return BenefitAccessSnapshot(generation: record.generation, states: states, refreshAfterMs: delay,
-    independentProtection: independent, heldBy: accountHoldsPro ? record.accountId : nil)
+    independentProtection: independent, heldBy: accountHoldsPro ? record.accountId : nil,
+    term: displayed?.term, endsAt: displayed?.endsAt)
 }

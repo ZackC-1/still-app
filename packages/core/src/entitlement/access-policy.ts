@@ -1,6 +1,7 @@
+import { readOffer } from "./account-offer.js";
 import type { AccessCacheRecord } from "./access-record.js";
 import { parseLocalProtection } from "./local-protection.js";
-import { type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
+import { type AccessTerm, type AccountOfferFacts, type AccessState, type BenefitAccessSnapshot, type SettingsV2, FEATURE_IDS, FEATURE_REGISTRY, PAID_TIER_ENABLED, type LocalProtectionRecord, type BenefitId, type FeatureId, type PaidAccessClock } from "@still/shared-types";
 import { isAccountAccess, validPaidWindow, isAccessUUID, isPaidAccess, isSafeAccessInteger, isVerifiedAccessProof, type VerifiedAccessProof } from "./access-proof.js";
 
 export interface AccessObservation {
@@ -90,6 +91,7 @@ export function resolveBenefitAccess(benefit: BenefitId, evidence: readonly Scop
 /** Host-only context. Runtime request bodies cannot choose any of these fields. Undefined
  * session means verification unavailable; null means authoritative local teardown/sign-out. */
 export interface TrustedAccessContext {
+  readonly offer?: AccountOfferFacts;
   readonly paidMode: boolean;
   readonly supported: ReadonlySet<BenefitId>;
   readonly session?: { readonly userId: string; readonly sessionId: string } | null;
@@ -242,7 +244,16 @@ export function parseBenefitAccessSnapshot(value: unknown): BenefitAccessSnapsho
   // only the Boolean (an earlier QA build), seven with the Boolean and the account it is about.
   // Only the seven-key form can say "the account's": a true without its account, or one whose
   // account is malformed or disagrees with the Boolean, is unreadable or reads as false.
-  const keys = Object.keys(snapshot).length;
+  const dated = Object.hasOwn(snapshot, "term") || Object.hasOwn(snapshot, "endsAt");
+  const { term, endsAt } = snapshot;
+  if (dated && (!Object.hasOwn(snapshot, "term") || !Object.hasOwn(snapshot, "endsAt") ||
+      !(((term === "lifetime" || term === null) && endsAt === null) ||
+        ((term === "trial" || term === "subscription") && isSafeAccessInteger(endsAt) && endsAt > 0 && endsAt <= 8_640_000_000_000_000)))) {
+    throw new Error("Unreadable benefit deadline");
+  }
+  const offer = readOffer(snapshot.offer);
+  if (Object.hasOwn(snapshot, "offer") && !offer) throw new Error("Unreadable account offer");
+  const keys = Object.keys(snapshot).length - (dated ? 2 : 0) - (offer ? 1 : 0);
   const held = snapshot.accountHoldsPro, holder = snapshot.accountHoldsProFor;
   if (keys < 5 || keys > 7 ||
       (keys >= 6 && (!Object.hasOwn(snapshot, "accountHoldsPro") || typeof held !== "boolean")) ||
@@ -257,8 +268,33 @@ export function parseBenefitAccessSnapshot(value: unknown): BenefitAccessSnapsho
       new Set(snapshot.independentProtection).size !== snapshot.independentProtection.length ||
       !snapshot.independentProtection.every(benefit => ACCESS_BENEFITS.includes(benefit) && ["purchased", "protected"].includes(states[benefit] as string))) throw new Error("Unreadable independent protection");
   return Object.freeze({ schema: 1, generation: snapshot.generation,
+    ...(dated ? { term: term as AccessTerm | null, endsAt: endsAt as number | null } : {}), ...(offer ? { offer } : {}),
     states: Object.freeze({ ...states }) as Readonly<Record<BenefitId, AccessState>>, refreshAfterMs: snapshot.refreshAfterMs as number | null, independentProtection: Object.freeze([...snapshot.independentProtection]),
     accountHoldsPro: keys === 7 && held === true, accountHoldsProFor: keys === 7 && held === true ? holder as string : null });
+}
+
+/** Only a consumed, verified clock can distinguish an expired trial from a failed lookup. */
+function displayTerm(record: AccessCacheRecord, evidence: readonly ScopedAccessEvidence[], accountId: string | null,
+  localRights: ReadonlySet<string>) {
+  let term: AccessTerm | null = null;
+  let endsAt: number | null = null;
+  let rank = 0;
+  for (const item of evidence) {
+    const { proof } = item;
+    if (item.revoked || !accessProofMatchesHolder(proof, { accountId, localRights }) || !isPaidAccess(proof.claims)) continue;
+    const clock = record.rights.find(r => r.clock?.proofIdentity === proof.identity)?.clock;
+    if (!clock || !validPaidClock(clock, proof) || clock.paused || clock.revoked) continue;
+    const candidate = proof.claims.schema === 2 ? proof.claims.term : "lifetime";
+    const valid = item.paidState === "valid" && !clock.expired && clock.highWater < clock.expiresAt;
+    if (!valid && (candidate === "lifetime" || !clock.expired || clock.highWater < clock.expiresAt)) continue;
+    const score = !valid ? 1 : candidate === "lifetime" ? 4 : candidate === "subscription" ? 3 : 2;
+    if (score > rank || (score === rank && clock.expiresAt > (endsAt ?? 0))) {
+      rank = score;
+      term = candidate;
+      endsAt = candidate === "lifetime" ? null : clock.expiresAt;
+    }
+  }
+  return { term, endsAt };
 }
 
 /** Resolve exactly once per committed host observation. Never interpret a raw envelope as
@@ -272,11 +308,17 @@ export function resolveAccessSnapshot(record: AccessCacheRecord, evidence: reado
     accountId: matchingSession ? context.session!.userId : null, localRights: context.localRights,
     localProtection: record.localProtection, evidenceStatus,
   })])) as Record<BenefitId, AccessState>;
+  const display = context.paidMode
+    ? displayTerm(record, evidence, matchingSession ? context.session!.userId : null, context.localRights)
+    : { term: null, endsAt: null };
   let refreshAfterMs: number | null = context.paidMode ? 60_000 : null;
   for (const right of record.rights) {
     const clock = right.clock;
     if (context.paidMode && clock && !clock.expired && !clock.paused && !clock.revoked && isSafeAccessInteger(clock.highWater) && isSafeAccessInteger(clock.expiresAt)) {
-      refreshAfterMs = Math.min(refreshAfterMs ?? 60_000, Math.max(1, clock.expiresAt - clock.highWater));
+      const remaining = Math.max(1, clock.expiresAt - clock.highWater);
+      const nextChange = display.term === "trial" && clock.expiresAt === display.endsAt
+        ? 1 + ((remaining - 1) % 86_400_000) : remaining;
+      refreshAfterMs = Math.min(refreshAfterMs ?? 60_000, nextChange);
     }
   }
   const independentProtection = ACCESS_BENEFITS.filter(benefit => ["purchased", "protected"].includes(states[benefit]) &&
@@ -285,6 +327,7 @@ export function resolveAccessSnapshot(record: AccessCacheRecord, evidence: reado
       localRights: context.localRights, localProtection: record.localProtection, evidenceStatus: "unknown",
     }) === "protected");
   return Object.freeze({ schema: 1, generation: record.generation, states: Object.freeze(states), refreshAfterMs,
+    ...display, ...(matchingSession && context.offer && context.paidMode ? { offer: context.offer } : {}),
     independentProtection: Object.freeze(independentProtection) });
 }
 

@@ -610,6 +610,13 @@ extension AppleRightBindingTests {
       let active = try store.observeAppleAccess(wall: now)
       XCTAssertEqual(active.schema, 2)
       XCTAssertEqual(active.rights.first?.linkedAccount, account)
+      let linked = try store.observeBoundBenefits(wall: now, displayed: .account(account), paidMode: true)
+      XCTAssertEqual(linked.term, .subscription)
+      XCTAssertEqual(linked.endsAt, now + paidAccessWindowMilliseconds)
+      let deviceOnly = try store.observeBoundBenefits(wall: now, displayed: .signedOut, paidMode: true)
+      XCTAssertFalse(deviceOnly.accountHoldsPro)
+      XCTAssertEqual(deviceOnly.term, .subscription)
+      XCTAssertEqual(deviceOnly.endsAt, end)
       let evidence = try store.observeAccess(wall: end).1
       XCTAssertEqual(evidence.first { $0.proof.claims.kind == .subscriptionAppleLocal }?.validPaid, false)
       XCTAssertEqual(evidence.first { $0.proof.claims.kind == .subscriptionAccount }?.validPaid, true)

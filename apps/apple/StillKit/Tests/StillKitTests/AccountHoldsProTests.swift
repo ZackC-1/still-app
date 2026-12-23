@@ -64,7 +64,7 @@ final class AccountHoldsProTests: XCTestCase {
     }
   }
 
-  func testTheWireSnapshotHasExactlyTheSharedSixKeys() throws {
+  func testWireSnapshotAddsTermAndEndToAccountProvenance() throws {
     let v = try vectors()
     XCTAssertEqual(Set(v.snapshotKeys), Set(v.legacySnapshotKeys + ["accountHoldsPro", "accountHoldsProFor"]))
     let account = try XCTUnwrap(v.cases.first { $0.accountHoldsPro })
@@ -73,7 +73,9 @@ final class AccountHoldsProTests: XCTestCase {
     let bridge = EntitlementBridge(store: try store(account.record, trust: trust(account.trust, v)), now: { v.wall }, accessContext: { context })
     let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(bridge.handle(.getBenefitAccess).utf8)) as? [String: Any])
     let snapshot = try XCTUnwrap(reply["snapshot"] as? [String: Any])
-    XCTAssertEqual(Set(snapshot.keys), Set(v.snapshotKeys))
+    XCTAssertEqual(Set(snapshot.keys), Set(v.snapshotKeys + ["term", "endsAt"]))
+    XCTAssertEqual(snapshot["term"] as? String, "lifetime")
+    XCTAssertTrue(snapshot["endsAt"] is NSNull)
     XCTAssertEqual(snapshot["accountHoldsPro"] as? Bool, true)
     XCTAssertEqual(snapshot["accountHoldsProFor"] as? String, account.record.accountId)
     // A JSON Boolean, never 1/0.
@@ -85,7 +87,9 @@ final class AccountHoldsProTests: XCTestCase {
     let free = try SharedEntitlementStore(backing: InMemoryBacking(), coordinationAvailable: false).observeBenefits(wall: 1, context: paidOff).1
     XCTAssertFalse(free.accountHoldsPro)
     let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(free)) as? [String: Any])
-    XCTAssertEqual(Set(encoded.keys), Set(v.snapshotKeys))
+    XCTAssertEqual(Set(encoded.keys), Set(v.snapshotKeys + ["term", "endsAt"]))
+    XCTAssertTrue(encoded["term"] is NSNull)
+    XCTAssertTrue(encoded["endsAt"] is NSNull)
     XCTAssertTrue(encoded["accountHoldsProFor"] is NSNull)
   }
 

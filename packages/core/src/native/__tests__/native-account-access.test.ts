@@ -33,3 +33,17 @@ describe("native account-only reconciliation", () => {
     await expect(host(reply).bridge.reconcileAccountAccess("transient-token")).rejects.toThrow();
   });
 });
+
+describe("schema-2 offer readback", () => {
+  it("checks the same trial and subscription shape as the signed-in web client", async () => {
+    const offer = { trial:"used", apple_backup_trial_enabled:false,
+      subscription:{ store:"apple", term:"yearly", expires_at:1800000000000, auto_renew:true, billing_retry:false } };
+    const valid = { ...ack, offer };
+    expect(await host(valid).bridge.reconcileAccountAccess("token")).toEqual(valid);
+    for (const malformed of [{ ...offer, trial:"yes" }, { ...offer, subscription:null, extra:1 },
+      { ...offer, subscription:{ ...offer.subscription, term:"lifetime" } },null]) {
+      await expect(host({ ...ack, offer:malformed }).bridge.reconcileAccountAccess("token")).rejects.toThrow();
+    }
+    await expect(host({ ...valid, accountStatus:"unavailable", proofIdentities:[] }).bridge.reconcileAccountAccess("token")).rejects.toThrow();
+  });
+});

@@ -161,12 +161,16 @@ export class EntitlementCache {
       if (epoch === this.accessEpoch) {
         const deadline = value.refreshAfterMs === null ? Infinity : startedWall + value.refreshAfterMs;
         if (Date.now() < startedWall || Date.now() >= deadline) throw new Error("Access observation expired");
+        // A minute-aligned countdown can cross a day with an otherwise identical snapshot.
+        const trialDayChanged = value.term === "trial" && value.endsAt != null &&
+          this.accessSnapshot.term === "trial" && this.accessSnapshot.endsAt === value.endsAt &&
+          Math.ceil((value.endsAt - startedWall) / 86_400_000) !== Math.ceil((value.endsAt - this.accessObservedWall) / 86_400_000);
         this.accessObservedWall = startedWall;
         this.accessRefreshDeadline = deadline;
         this.accessRetryDelay = null;
         this.accessFailures = 0;
         this.accessObserved = true;
-        this.applyAccess(value);
+        this.applyAccess(value, trialDayChanged);
       }
       return this.accessSnapshot;
     }).catch(() => {
@@ -224,15 +228,16 @@ export class EntitlementCache {
     const states = Object.fromEntries(Object.entries(this.accessSnapshot.states).map(([key, value]) => [key,
       value === "free" || value === "unsupported" ? value : preserveIndependent && this.accessSnapshot.independentProtection.includes(key as BenefitId) ? "protected" : "verification_required",
     ])) as BenefitAccessSnapshot["states"];
-    this.applyAccess({ ...this.accessSnapshot, states,
+    const { term: _term, endsAt: _endsAt, offer: _offer, ...held } = this.accessSnapshot;
+    this.applyAccess({ ...held, states,
       independentProtection: preserveIndependent ? this.accessSnapshot.independentProtection : [],
       // A held answer is not an observation: whose Still Pro it is waits for the next one.
       accountHoldsPro: false,
       accountHoldsProFor: null,
     });
   }
-  private applyAccess(snapshot: BenefitAccessSnapshot): void {
-    if (JSON.stringify(snapshot) === JSON.stringify(this.accessSnapshot)) return;
+  private applyAccess(snapshot: BenefitAccessSnapshot, trialDayChanged = false): void {
+    if (!trialDayChanged && JSON.stringify(snapshot) === JSON.stringify(this.accessSnapshot)) return;
     this.accessSnapshot = parseBenefitAccessSnapshot(snapshot);
     for (const listener of [...this.accessListeners]) listener(this.accessSnapshot);
   }

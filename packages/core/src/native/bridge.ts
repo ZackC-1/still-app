@@ -1,4 +1,5 @@
-import type { BenefitAccessSnapshot } from "@still/shared-types";
+import { readOffer } from "../entitlement/account-offer.js";
+import type { AccountOfferFacts, BenefitAccessSnapshot } from "@still/shared-types";
 import { boundedAccessRead, parseBenefitAccessSnapshot } from "../entitlement/access-policy.js";
 import type { AccountSyncStatus } from "../sync/account-status.js";
 import type { StillBridgeWindow, StillMessagePort } from "../storage/wkwebview-adapter.js";
@@ -99,6 +100,7 @@ export interface NativeAppleAccessInstall {
   readonly accessToken?: string;
 }
 export interface NativeAccountAccessCommit {
+  readonly offer?: AccountOfferFacts;
   readonly schema: 1;
   readonly status: "committed";
   readonly accountStatus: "verified" | "none" | "conflict" | "unavailable";
@@ -806,8 +808,11 @@ export class NativeBridge {
     const result = asObject(await boundedNativeRead(
       () => this.post({ kind: "reconcileAccountAccess", accessToken }), null, 30_000,
     ));
-    if (!result || Array.isArray(result) || Object.keys(result).sort().join(",") !==
-      "accountId,accountStatus,generation,issuerTime,proofIdentities,schema,sessionId,status" || result.schema !== 1 ||
+    const offer = readOffer(result?.offer);
+    const keys = offer ? "accountId,accountStatus,generation,issuerTime,offer,proofIdentities,schema,sessionId,status"
+      : "accountId,accountStatus,generation,issuerTime,proofIdentities,schema,sessionId,status";
+    if (!result || Array.isArray(result) || Object.keys(result).sort().join(",") !== keys ||
+      (offer && result.accountStatus === "unavailable") || result.schema !== 1 ||
       result.status !== "committed" || !isSafeAccessInteger(result.generation) ||
       !["verified", "none", "conflict", "unavailable"].includes(result.accountStatus as string) ||
       !isSafeAccessInteger(result.issuerTime) || !isAccessUUID(result.accountId) || !isAccessUUID(result.sessionId) ||
@@ -818,7 +823,7 @@ export class NativeBridge {
       (["none", "unavailable"].includes(result.accountStatus as string) && result.proofIdentities.length !== 0)) {
       throw new Error("Native account access requires verification");
     }
-    return result as unknown as NativeAccountAccessCommit;
+    return { ...result, ...(offer ? { offer } : {}) } as unknown as NativeAccountAccessCommit;
   }
 
   async installAppleAccess(value: NativeAppleAccessInstall): Promise<NativeAppleAccessCommit> {

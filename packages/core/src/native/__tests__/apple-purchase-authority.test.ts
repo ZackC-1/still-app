@@ -274,6 +274,15 @@ describe("Apple account-only authority composition", () => {
     expect(h.deps.fulfillLink).not.toHaveBeenCalled();
     expect(h.bridge.installAppleAccess).not.toHaveBeenCalled();
   });
+  it("carries offer facts only with a conclusive refresh of the same account", async () => {
+    const h = await setup();
+    const offer = { trial: "never" as const, subscription: null, apple_backup_trial_enabled: false };
+    const commit = { ...await h.bridge.reconcileAccountAccess(), offer };
+    h.bridge.reconcileAccountAccess.mockResolvedValue(commit);
+    expect(await h.authority.refreshAccountAccess()).toEqual({ ...h.snapshot, offer });
+    h.bridge.reconcileAccountAccess.mockResolvedValue({ ...commit, accountStatus: "conflict" });
+    expect(await h.authority.refreshAccountAccess()).toBe(h.snapshot);
+  });
   it("an empty committed account result observes independent accepted local benefits", async () => {
     const h = await setup();
     h.bridge.reconcileAccountAccess.mockResolvedValue({...await h.bridge.reconcileAccountAccess(), accountStatus: "none", proofIdentities: []});

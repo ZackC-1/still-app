@@ -176,6 +176,7 @@ export default defineBackground(() => {
       return order(() => super.mutateLocalProtection(mutation));
     }
   }
+  let scopedOffer: ((session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined) | null = null;
   let scopedAccountEvidence: ((session: TrustedAccessContext["session"]) => "absent" | "unknown") | null = null;
   let verifiedAccessSession: (() => Promise<TrustedAccessContext["session"]>) | null = null;
   let scopedEvidenceDeadline: (() => number | null) | null = null;
@@ -199,8 +200,9 @@ export default defineBackground(() => {
       : signInUnavailable && await persistedAuthAbsent() ? null : undefined;
     // Signed out is absent (mirrors the reconciler's evidenceStatus(null)), also in a build
     // without the account reconciler, where there is no account lane at all.
-    return { ...context, session: verified, evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
-      evidenceDeadline: scopedEvidenceDeadline?.() ?? null };
+    const facts = scopedOffer?.(verified);
+    return { ...context, session: verified, ...(facts ? { offer: facts.offer } : {}), evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
+      evidenceDeadline: facts?.deadline ?? scopedEvidenceDeadline?.() ?? null };
   }, evidenceDeadline: () => scopedEvidenceDeadline?.() ?? null });
   chrome.runtime.onMessage.addListener(createEntitlementMessageRouter(entitlements, chrome.runtime.id, chrome.runtime.getURL("")));
   const refreshRuleSet = createRuleSetRefresher({
@@ -244,6 +246,7 @@ export default defineBackground(() => {
   const session = spine?.session ?? null;
   signInUnavailable = spine === null;
   scopedAccountEvidence = spine?.accessEvidence ?? null;
+  scopedOffer = spine?.currentOffer ?? null;
   scopedEvidenceDeadline = spine?.accessEvidenceDeadline ?? null;
   // Sync invitation ledger (U13-P2): every ledger transaction runs in this worker's serialized
   // queue; popup and options only send messages. The inline build-time check can only narrow to
@@ -656,6 +659,7 @@ function createSessionSpine(
   settingsRuntime: ReturnType<typeof modernSettingsRuntime>,
   accessTrust: import("@still/core/entitlement").AccessTrust,
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
+  currentOffer: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
   setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
@@ -831,5 +835,6 @@ function createSessionSpine(
       }) };
     },
     accessEvidence: verified => scoped?.evidenceStatus(verified) ?? "unknown",
+    currentOffer: verified => scoped?.currentOffer(verified),
     accessEvidenceDeadline: () => scoped?.evidenceDeadline() ?? null };
 }

@@ -338,7 +338,7 @@ public final class SharedEntitlementStore {
       record.accountEvidence = OwnershipEvidence(none: snapshot.accountStatus == "none" && snapshot.proofs.isEmpty,
         observedAt: wall, holder: session.accountId, generation: record.generation)
       return NativeAccountAccessCommit(accountStatus: snapshot.accountStatus, generation: record.generation, accountId: session.accountId, sessionId: session.sessionId,
-        issuerTime: snapshot.issuerTime, proofIdentities: snapshot.proofs.map { $0.identity })
+        issuerTime: snapshot.issuerTime, proofIdentities: snapshot.proofs.map { $0.identity }, offer: snapshot.offer)
     }
   }
 
@@ -453,11 +453,9 @@ public final class SharedEntitlementStore {
         accountId: record.accountId, sessionId: record.sessionId, sessionKnown: true,
         localRights: Set(verifiedAppleBindings(record).map { $0.1.claims.right }),
         evidenceStatus: recorded.map { Self.recordedOwnershipStatus(record, wall: wall, displayed: $0) } ?? ownership.evidenceStatus)
-      let snapshot = resolveAccessSnapshot(record, evidence: evidence, context: context, wall: wall)
-      // Safari's lane shows the account the app published; account provenance belongs to that
-      // account only, never to a record bound to another one or to no displayed account at all.
-      if let recorded, recorded != .account(record.accountId ?? "") { return snapshot.withoutAccountProvenance() }
-      return snapshot
+      let matchingDisplay = recorded.map { $0 == .account(record.accountId ?? "") } ?? true
+      return resolveAccessSnapshot(record, evidence: evidence, context: context, wall: wall,
+        includeAccountMetadata: matchingDisplay)
     }
   }
 
