@@ -69,6 +69,12 @@ The owner approved larger Apple onboarding touch areas and large-text list spaci
 
 The short-window Restore regression failed on the earlier paid browser build with 99.631% of the message visible and passed after the fix, including focus and a successful retry. Firefox displayed the entire Restore button. Its real permission prompt prevented automated verification of the signed-in retry.
 
+The private 1532 integration at `88df7bca` matches the runtime in client review [#679](https://github.com/ZackC-1/still-app/pull/679). The initial combined web receipt named Apple resources that the subsequent native builds regenerated. Building the browsers separately produced identical files and consistent receipts. All six package checks, 150 web file comparisons and 121 packet checksums passed. Temporary, offline browser profiles verified signed-out use. The [sandbox admission change](https://github.com/ZackC-1/still-app/pull/678) passed 38 checks. The [rehearsal](https://github.com/ZackC-1/still-app/actions/runs/51408607939) matched the existing sandbox policy with exactly three browser additions.
+
+Two CI assertions needed correction. The paid layout test now waits for its first control before counting rows. Ten repeated runs and four adjacent cases passed. The Apple bundle check accepts only one shared transport projection per file and still rejects browser prices and checkout calls. Five intentionally altered bundles failed as expected. Neither change alters the packaged client.
+
+The approved US English group and product localizations are saved as drafts. Readback confirmed both subscription prices, Family Sharing disabled for subscriptions and enabled for the approved lifetime product. Availability and review screenshots remain outstanding for both subscriptions. The sandbox Stripe endpoint covers all ten required events. RevenueCat keeps subscription terms separate from lifetime. Catalog and simulator checks do not prove delivery, signed purchase, device Restore or owner acceptance.
+
 Keep trial issuance disabled for the first server deployment. Confirm each provider and the restricted login before enabling the new offer. The owner tests the candidate without a live payment and approves the publishing packet before store submission.
 
 ## Goal Capsule
