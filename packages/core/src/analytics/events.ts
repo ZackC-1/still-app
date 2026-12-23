@@ -69,6 +69,10 @@ export function isDeviceClass(value: unknown): value is AnalyticsDevice {
  * iPhone has). */
 export const SETUP_STEPS = ["app_opened", "extension_enabled"] as const;
 
+const OFFER_PLACEMENTS = ["setup", "popup", "settings", "locked_control", "trial_ending", "trial_ended"] as const;
+const PAID_TERMS = ["lifetime", "monthly", "yearly"] as const;
+export type AnalyticsTerm = (typeof PAID_TERMS)[number] | "trial";
+
 type Spec = "boolean" | "version" | readonly string[];
 
 /** The single closed catalogue. Producer authority is checked separately from property grammar. */
@@ -88,7 +92,7 @@ export const EVENT_SCHEMA = {
     step: ["app_opened", "extension_enabled"],
   },
   setup_completed: {},
-  sign_in_opened: { purpose: ["sync", "purchase", "restore", "link"] },
+  sign_in_opened: { purpose: ["sync", "purchase", "restore", "link", "trial"] },
   code_requested: {},
   code_failed: {
     reason: ["wrong", "expired", "rate_limited", "network"],
@@ -159,8 +163,28 @@ export const EVENT_SCHEMA = {
     ],
     where: ["popup", "options", "app"],
   },
+  offer_shown: {
+    placement: OFFER_PLACEMENTS,
+    offer: ["trial", "plans", "lifetime"],
+    where: OPENED_WHERE,
+  },
+  offer_tapped: {
+    placement: OFFER_PLACEMENTS,
+    action: ["start_trial", "see_plans", "get_lifetime", "not_now"],
+    where: OPENED_WHERE,
+  },
+  plan_selected: { term: PAID_TERMS, where: OPENED_WHERE },
+  trial_started: { where: OPENED_WHERE },
+  trial_start_failed: {
+    reason: ["already_used", "not_eligible", "confirmed_account_required", "not_available", "rate_limited", "network"],
+  },
+  manage_subscriptions_opened: {
+    reason: ["manage", "lifetime_purchase", "account_deletion", "multiple_subscriptions"],
+    where: OPENED_WHERE,
+  },
+  experiment_exposed: { experiment: ["E1", "E2"], variant: ["control", "holdout", "lifetime_first"] },
   paywall_viewed: {
-    trigger: ["locked_switch", "upgrade_button", "settings_card"],
+    trigger: ["locked_switch", "upgrade_button", "settings_card", "setup_card", "popup_card", "trial_ending", "trial_ended"],
     where: ["popup", "options", "app"],
   },
   paywall_dismissed: {
@@ -202,6 +226,7 @@ export const EVENT_SCHEMA = {
     outcome: ["restored", "nothing_to_restore", "failed", "pending"],
   },
   purchase_recorded: {
+    term: PAID_TERMS,
     purchase_origin: ["app_store", "mac_app_store", "web"],
     product: ["still-pro-v3"],
   },
@@ -280,19 +305,24 @@ export type AnalyticsEventProps<E extends AnalyticsEventName> = E extends "servi
     ? Record<string, never>
     : E extends "paywall_viewed" | "paywall_dismissed"
       ? { readonly where: AnalyticsWhere } & (
-          | { readonly trigger: "upgrade_button" }
-          | (E extends "paywall_viewed" ? { readonly trigger: "settings_card" } : never)
+          | { readonly trigger: Exclude<ValueOf<(typeof EVENT_SCHEMA)[E]["trigger"]>, "locked_switch"> }
           | {
               readonly trigger: "locked_switch";
               readonly site: ValueOf<typeof EVENT_SCHEMA.locked_switch_tapped.site>;
               readonly switch: ValueOf<typeof EVENT_SCHEMA.locked_switch_tapped.switch>;
             }
         )
-      : E extends CanonicalAnalyticsEventName
+      : E extends "purchase_recorded"
         ? {
-            readonly [K in keyof (typeof EVENT_SCHEMA)[E]]: ValueOf<(typeof EVENT_SCHEMA)[E][K]>;
+            readonly product: ValueOf<typeof EVENT_SCHEMA.purchase_recorded.product>;
+            readonly purchase_origin: ValueOf<typeof EVENT_SCHEMA.purchase_recorded.purchase_origin>;
+            readonly term?: ValueOf<typeof PAID_TERMS>;
           }
-        : never;
+        : E extends CanonicalAnalyticsEventName
+          ? {
+              readonly [K in keyof (typeof EVENT_SCHEMA)[E]]: ValueOf<(typeof EVENT_SCHEMA)[E][K]>;
+            }
+          : never;
 const VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
 export function isVersion(value: unknown): value is string {
   return typeof value === "string" && VERSION.test(value);
@@ -312,7 +342,7 @@ export function buildChannelEnvelope(value: unknown): { readonly build_channel: 
 export function serverIdentifyFor<T>(envelope: { readonly build_channel?: string } | undefined, identifyOnServer: T): T | undefined {
   return envelope?.build_channel === "test" ? undefined : identifyOnServer;
 }
-export const ANALYTICS_PLANS = ["free", "pro", "grandfathered"] as const;
+export const ANALYTICS_PLANS = ["free", "pro", "grandfathered", "trial", "monthly", "yearly"] as const;
 export type AnalyticsPlan = (typeof ANALYTICS_PLANS)[number];
 
 /** Server canonical sales/account creation and independently consented website events cannot
@@ -342,6 +372,10 @@ export function validateEvent(name: unknown, props: unknown): Record<string, boo
     spec.site = EVENT_SCHEMA.locked_switch_tapped.site;
     spec.switch = EVENT_SCHEMA.locked_switch_tapped.switch;
   }
+  // Schema-1 canonical receipts have no term. The old descriptor remains valid in flight.
+  if (name === "purchase_recorded" && !Object.hasOwn(input, "term")) delete spec.term;
+  if (name === "experiment_exposed" && input.variant !== "control" &&
+      input.variant !== (input.experiment === "E1" ? "holdout" : "lifetime_first")) return null;
   const entries = Object.entries(input);
   if (entries.length !== Object.keys(spec).length) return null;
   const out: Record<string, boolean | string> = {};

@@ -26,3 +26,13 @@ describe("analytics plan from the access verdict", () => {
     expect(analyticsPlanForAccess({ states })).toBeUndefined();
   });
 });
+
+it("uses the verified winning term only for unambiguous access", () => {
+  const states = { ...absent.states, "youtube.related": "purchased" } as const;
+  for (const term of ["trial", "monthly", "yearly"] as const) {
+    expect(analyticsPlanForAccess({ states }, term)).toBe(term);
+    expect(analyticsPlanForAccess({ states: { ...states, "youtube.autoplay": "checking" } }, term)).toBeUndefined();
+    expect(analyticsPlanForAccess({ states: { ...states, "youtube.related": "locked" } }, term)).toBe("free");
+  }
+  expect(analyticsPlanForAccess({ states }, "lifetime")).toBe("pro");
+});

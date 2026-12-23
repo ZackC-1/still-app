@@ -1107,8 +1107,8 @@ describe("observation and transport authority", () => {
 });
 
 describe("closed V3 catalogue", () => {
-  it("contains exactly 44 declared events and one canonical master producer", () => {
-    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(44);
+  it("contains exactly 51 declared events and one canonical master producer", () => {
+    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(51);
     expect(
       validateEvent("service_toggled", {
         service: "youtube",
@@ -1153,7 +1153,7 @@ describe("closed V3 catalogue", () => {
     },
   );
   it("accepts only the closed sign-in purposes and no page-supplied plan", () => {
-    for (const purpose of ["sync", "purchase", "restore", "link"]) {
+    for (const purpose of ["sync", "purchase", "restore", "link", "trial"]) {
       expect(validateEvent("sign_in_opened", { purpose })).toEqual({ purpose });
     }
     expect(validateEvent("sign_in_opened", {})).toBeNull();

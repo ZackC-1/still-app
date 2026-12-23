@@ -14,6 +14,7 @@ import {
   type AnalyticsEventProps,
   type AnalyticsDevice,
   type AnalyticsSurface,
+  type AnalyticsWhere,
 } from "./events.js";
 import {
   isAnalyticsId,
@@ -39,10 +40,10 @@ import { readAppleCanonicalReceipt } from "./apple-canonical-receipt.js";
 //     never to record browsing history.
 //   * It has to run in an MV3 service worker, which has no DOM and no localStorage.
 //
-// So this client does one thing: it queues events from the fixed schema in `events.ts`, persists the
+// This client queues events from the fixed schema in `events.ts`, persists the
 // queue so a sleeping worker or a closed popup loses nothing, and posts batches to PostHog's
-// `/batch/` endpoint. Nothing is queued or sent while the person has analytics turned off, and an
-// unconfigured build (no key) sends nothing at all.
+// `/batch/` endpoint. The same consent gates the two fixed experiment flags. Nothing is queued
+// or sent while the person has analytics turned off. Unconfigured builds send nothing.
 //
 // One operation chain owns queue/account writes. Request-time stamps and abort signals fence
 // asynchronous work immediately when permission or the confirmed account changes. A failed
@@ -387,6 +388,26 @@ export interface ConfirmOptions {
   readonly accountId?: string;
 }
 
+const FLAG_KEYS = { E1: "still-pro-setup-offer", E2: "still-pro-paywall-emphasis" } as const;
+type Experiment = keyof typeof FLAG_KEYS;
+type Variant = AnalyticsEventProps<"experiment_exposed">["variant"];
+interface Assignment {
+  readonly variant: Variant;
+  /** Call after the surface applies this assignment, including an intentional holdout. */
+  exposed(): Promise<void>;
+}
+const CONTROL: Assignment = Object.freeze({ variant: "control", exposed: async () => {} });
+
+function newProductionTrial(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { started, access } = value as { started?: unknown; access?: {
+    schema?: unknown; environment?: unknown; status?: unknown;
+    offer?: { trial?: unknown; subscription?: unknown };
+  } };
+  return started === true && access?.schema === 2 && access.environment === "production" &&
+    access.status === "verified" && access.offer?.trial === "running" && access.offer.subscription === null;
+}
+
 export class AnalyticsClient {
   private readonly configured: boolean;
   private chain: Promise<unknown> = Promise.resolve();
@@ -490,6 +511,73 @@ export class AnalyticsClient {
     });
   }
 
+  /** The trial host supplies its verified start reply and the observation from before the request.
+   * A successful reread returns started=false and must never count as a second grant. */
+  async trackTrialStarted(reply: unknown, where: AnalyticsWhere, observation: AnalyticsObservation | null): Promise<void> {
+    if (!observation || !newProductionTrial(reply) || this.deps.envelope?.build_channel === "test") return;
+    await this.trackMarked("trial_started", null, "trial_started", { where }, { observation });
+  }
+
+  /** Read only the requested flag. No network wait holds the queue or the account switch. */
+  async assignedVariant(experiment: Experiment): Promise<Assignment> {
+    if (!this.configured || !this.confirmed || this.deps.envelope?.build_channel === "test" ||
+        !Object.hasOwn(FLAG_KEYS, experiment)) return CONTROL;
+    const observation = await this.captureObservation();
+    if (!observation) return CONTROL;
+    const subject = await this.run(async () => {
+      if (!this.confirmed || !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission))) return;
+      const state = await this.read();
+      const id = state?.userId ?? state?.anonId;
+      if (!state || !isAnalyticsId(id) || (state.userId === null && state.anonIndex === null) ||
+          state.accountRef === id.toLowerCase() || state.forgotten.length || state.heldFor !== null) return;
+      return id;
+    });
+    if (!subject || !(await this.observationCurrent(observation)) || !this.confirmed) return CONTROL;
+
+    const key = FLAG_KEYS[experiment];
+    const host = this.deps.config.host!.trim().replace(/\/+$/, "");
+    const scope = this.cancellationSignal();
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    scope.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 1500);
+    const aborted = new Promise<never>((_, reject) =>
+      controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
+    );
+    try {
+      const request = this.deps.fetch(`${host}/flags?v=2`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+        body: JSON.stringify({
+          api_key: this.deps.config.key!.trim(), distinct_id: subject,
+          flag_keys_to_evaluate: [key], geoip_disable: true,
+        }),
+        signal: controller.signal,
+      });
+      const response = await Promise.race([request, aborted]);
+      if (!response.ok) return CONTROL;
+      const body = await Promise.race([response.json(), aborted]);
+      const flag = body?.flags?.[key];
+      const variant: unknown = flag?.variant;
+      if (body?.errorsWhileComputingFlags !== false || flag?.enabled !== true ||
+          !validateEvent("experiment_exposed", { experiment, variant }) ||
+          !(await this.observationCurrent(observation)) || !this.confirmed || controller.signal.aborted) return CONTROL;
+      const props = { experiment, variant: variant as Variant };
+      return {
+        variant: props.variant,
+        exposed: async () => {
+          await this.trackMarked(`experiment:${experiment}`, null, "experiment_exposed", props, { observation });
+        },
+      };
+    } catch {
+      return CONTROL;
+    } finally {
+      clearTimeout(timer);
+      scope.removeEventListener("abort", abort);
+    }
+  }
+
   // ── Recording ────────────────────────────────────────────────────────────────────────────────
 
   /** Queue one event. Invalid events and events while analytics is off are dropped silently. */
@@ -507,6 +595,7 @@ export class AnalyticsClient {
     props: unknown,
     options: TrackOptions = {},
   ): Promise<void> {
+    if (name === "trial_started" || name === "experiment_exposed") return Promise.resolve();
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -1139,11 +1228,13 @@ export class AnalyticsClient {
 
   private trackMarked<E extends AnalyticsEventName>(
     marker: string,
-    value: string,
+    value: string | null,
     name: E,
     props: AnalyticsEventProps<E>,
     options: TrackOptions,
   ): Promise<string | undefined> {
+    // Only the dedicated producers can request a per-account marker.
+    if (value !== null && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve(undefined);
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -1160,7 +1251,11 @@ export class AnalyticsClient {
       )
         return;
       const state = await this.read();
-      if (!state || state.daily[marker] === value) return;
+      if (!state) return;
+      if (value === null && (!this.confirmed || (name === "trial_started" && !state.userId))) return;
+      // Reuse durable markers without retaining a person or account identifier.
+      const mark = value ?? String(state.accountGeneration);
+      if (state.daily[marker] === mark) return;
       // The event first, the marker only once it is safely queued: a marker must never stand for
       // an event that was lost, and a host clears its own record (a pending install) on the marker.
       const timestamp = await this.enqueue(event.name, event.props, options, requested, permission);
@@ -1170,7 +1265,7 @@ export class AnalyticsClient {
       if (latest && this.isCurrent(requested) && (await this.allowed(permission)))
         await this.write({
           ...latest,
-          daily: { ...latest.daily, [marker]: value },
+          daily: { ...latest.daily, [marker]: mark },
         });
       return timestamp;
     });
@@ -1786,7 +1881,11 @@ export class AnalyticsClient {
           event: event.event,
           uuid: event.uuid,
           timestamp: event.timestamp,
-          properties: props,
+          // PostHog reads a custom exposure's arm from $feature/<flag>. Derive it only
+          // after the closed event has passed validation, never from a producer key.
+          properties: event.event === "experiment_exposed"
+            ? { ...props, [`$feature/${FLAG_KEYS[specific.experiment as Experiment]}`]: specific.variant }
+            : props,
         },
       ];
     });

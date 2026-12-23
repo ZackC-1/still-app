@@ -111,3 +111,47 @@ it("accepts only fixed handoff stages without checkout details", () => {
   expect(validateEvent("checkout_handoff", { stage: "https://example.invalid" })).toBeNull();
   expect(validateEvent("checkout_handoff", { stage: "tab_opened", operation: "synthetic" })).toBeNull();
 });
+
+describe("Still Pro event contracts", () => {
+  it.each([
+    ["offer_shown", { placement: "settings", offer: "trial", where: "options" }],
+    ["offer_tapped", { placement: "trial_ending", action: "see_plans", where: "app" }],
+    ["plan_selected", { term: "monthly", where: "app" }],
+    ["trial_started", { where: "app" }],
+    ["trial_start_failed", { reason: "already_used" }],
+    ["manage_subscriptions_opened", { reason: "lifetime_purchase", where: "app" }],
+    ["experiment_exposed", { experiment: "E1", variant: "holdout" }],
+    ["experiment_exposed", { experiment: "E2", variant: "lifetime_first" }],
+    ["sign_in_opened", { purpose: "trial" }],
+  ] as const)("admits only the fixed %s fields", (event, props) => {
+    expect(validateEvent(event, props)).toEqual(props);
+    expect(validateEvent(event, { ...props, plan: "yearly" })).toBeNull();
+    for (const key of Object.keys(props)) {
+      expect(validateEvent(event, { ...props, [key]: "https://private.invalid" })).toBeNull();
+    }
+  });
+
+  it("limits each experiment to its own arms", () => {
+    expect(validateEvent("experiment_exposed", { experiment: "E1", variant: "lifetime_first" })).toBeNull();
+    expect(validateEvent("experiment_exposed", { experiment: "E2", variant: "holdout" })).toBeNull();
+  });
+
+  it("keeps legacy queued sale descriptors and accepts a closed term only for a recorded purchase", () => {
+    const legacy = { product: "still-pro-v3", purchase_origin: "app_store" };
+    expect(validateEvent("purchase_recorded", legacy)).toEqual(legacy);
+    for (const term of ["lifetime", "monthly", "yearly"]) {
+      expect(validateEvent("purchase_recorded", { ...legacy, term })).toEqual({ ...legacy, term });
+      expect(validateEvent("purchase_refunded", { ...legacy, term })).toBeNull();
+      expect(validateEvent("purchase_started", { ...legacy, term })).toBeNull();
+    }
+    expect(validateEvent("purchase_recorded", { ...legacy, term: "trial" })).toBeNull();
+  });
+
+  it("accepts the old Settings trigger and each new plans entry point", () => {
+    for (const trigger of ["settings_card", "setup_card", "popup_card", "trial_ending", "trial_ended"]) {
+      const props = { trigger, where: "app" };
+      expect(validateEvent("paywall_viewed", props)).toEqual(props);
+      expect(validateEvent("paywall_dismissed", props)).toBeNull();
+    }
+  });
+});

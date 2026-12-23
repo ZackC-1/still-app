@@ -484,3 +484,190 @@ describe("quiet flush alarm", () => {
     expect(created).toEqual([[QUIET_FLUSH_ALARM, 210]]);
   });
 });
+
+describe("Still Pro reporting", () => {
+  const trial = {
+    started: true,
+    access: { schema: 2, status: "verified", environment: "production", offer: { trial: "running", subscription: null } },
+  };
+  const flags = (key: string, variant: string) => Response.json({
+    errorsWhileComputingFlags: false, flags: { [key]: { enabled: true, variant } },
+  });
+
+  it("reports a newly committed account trial once, without the response or private identifiers", async () => {
+    const h = harness({ envelope: {}, surface: "app-ios", plan: () => "trial" });
+    await h.client.confirm(U1, { accountId: U2 });
+    const observation = await h.client.captureObservation();
+    await Promise.all([1, 2].map(() => h.client.trackTrialStarted(trial, "app", observation)));
+    await h.client.flush();
+    expect(h.bodies.flatMap(b => b.batch)).toMatchObject([
+      { event: "trial_started", properties: { where: "app", plan: "trial", distinct_id: U1 } },
+    ]);
+    expect(JSON.stringify(h.bodies)).not.toContain(U2);
+    expect(JSON.stringify(h.bodies)).not.toContain("environment");
+  });
+
+  it("ignores replays, sandbox, test channels, unsigned observations, and stale or missing consent", async () => {
+    const h = harness({ envelope: {} });
+    const unsigned = await h.client.captureObservation();
+    await h.client.trackTrialStarted(trial, "options", unsigned);
+    await h.client.confirm(U1, { accountId: U2 });
+    const obs = await h.client.captureObservation();
+    for (const reply of [
+      null, {}, { ...trial, started: false }, { ...trial, started: 1 },
+      { ...trial, access: { ...trial.access, environment: "sandbox" } },
+      { ...trial, access: { ...trial.access, schema: 1 } },
+      { ...trial, access: { ...trial.access, status: "conflict" } },
+      { ...trial, access: { ...trial.access, offer: { trial: "used" } } },
+    ]) await h.client.trackTrialStarted(reply, "options", obs);
+    await h.client.trackTrialStarted(trial, "options", null);
+    await h.client.trackUnchecked("trial_started", { where: "options" });
+    await h.client.trackOnce("untrusted", "trial_started", { where: "options" });
+    await h.client.confirm(U2, { accountId: U1 });
+    await h.client.trackTrialStarted(trial, "options", obs);
+    const next = await h.client.captureObservation();
+    h.setConsent(false);
+    await h.client.trackTrialStarted(trial, "options", next);
+    expect(h.queue()).toEqual([]);
+    expect(h.fetch).not.toHaveBeenCalled();
+    const qa = harness();
+    await qa.client.confirm(U1, { accountId: U2 });
+    await qa.client.trackTrialStarted(trial, "app", await qa.client.captureObservation());
+    expect(qa.queue()).toEqual([]);
+  });
+
+  it("keeps inline impressions separate from paywall views, and event terms separate from the envelope", async () => {
+    const h = harness({ plan: () => "yearly" });
+    await h.client.track("offer_shown", { placement: "settings", offer: "plans", where: "options" });
+    await h.client.track("plan_selected", { term: "lifetime", where: "options" });
+    await h.client.trackUnchecked("plan_selected", { plan: "monthly", where: "options" });
+    await h.client.trackUnchecked("purchase_recorded", { product: "still-pro-v3", purchase_origin: "web", term: "yearly" });
+    await h.client.flush();
+    expect(h.bodies[0]?.batch).toMatchObject([
+      { event: "offer_shown", properties: { placement: "settings", plan: "yearly" } },
+      { event: "plan_selected", properties: { term: "lifetime", plan: "yearly" } },
+    ]);
+  });
+
+  it("fetches only the named flag with the analytics subject, and records only a displayed assignment once per scope", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => flags("still-pro-setup-offer", "holdout"));
+    const h = harness({ envelope: {}, fetch: fetch as unknown as typeof globalThis.fetch });
+    await h.client.confirm(U1, { accountId: U2 });
+    const first = await h.client.assignedVariant("E1");
+    expect(first.variant).toBe("holdout");
+    expect(h.queue()).toEqual([]);
+    expect(fetch.mock.calls[0]![0]).toBe("https://us.i.posthog.com/flags?v=2");
+    const init = fetch.mock.calls[0]![1];
+    expect(init).toMatchObject({ credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" });
+    expect(JSON.parse(String(init.body))).toEqual({
+      api_key: "phc_test", distinct_id: U1, geoip_disable: true, flag_keys_to_evaluate: ["still-pro-setup-offer"],
+    });
+    const rerender = await h.client.assignedVariant("E1");
+    await Promise.all([first.exposed(), first.exposed(), rerender.exposed()]);
+    expect(h.queue()).toMatchObject([{ event: "experiment_exposed", properties: { variant: "holdout", experiment: "E1" } }]);
+    await h.client.confirm(U2, { accountId: U1, quiet: true });
+    await first.exposed();
+    await (await h.client.assignedVariant("E1")).exposed();
+    expect(h.queue().filter(e => e.properties.distinct_id === U2)).toHaveLength(1);
+  });
+
+  it("reports a genuine control arm but never a fallback or producer-selected arm", async () => {
+    const fetch = vi.fn(async () => flags("still-pro-paywall-emphasis", "control"));
+    const h = harness({ envelope: {}, fetch: fetch as unknown as typeof globalThis.fetch });
+    await h.client.trackUnchecked("experiment_exposed", { experiment: "E2", variant: "control" });
+    await h.client.trackOnce("injected", "experiment_exposed", { experiment: "E2", variant: "control" });
+    for (const response of [
+      new Response("", { status: 500 }), new Response("invalid"), flags("still-pro-paywall-emphasis", "holdout"),
+      Response.json({ flags: { "still-pro-paywall-emphasis": { enabled: false, variant: "lifetime_first" } } }),
+      Response.json({ errorsWhileComputingFlags: true, flags: { "still-pro-paywall-emphasis": { enabled: true, variant: "control" } } }),
+    ]) {
+      fetch.mockResolvedValueOnce(response);
+      const assignment = await h.client.assignedVariant("E2");
+      expect(assignment.variant).toBe("control");
+      await assignment.exposed();
+    }
+    expect(h.queue()).toEqual([]);
+    const control = await h.client.assignedVariant("E2");
+    expect(control.variant).toBe("control");
+    await control.exposed();
+    expect(h.queue()).toMatchObject([{ event: "experiment_exposed", properties: { experiment: "E2", variant: "control" } }]);
+  });
+
+  it("makes no request without fresh usage permission, including the Firefox technicalAndInteraction gate", async () => {
+    for (const over of [
+      { surface: "firefox" as const, consent: async () => false },
+      { consent: async () => false },
+      { permission: async () => null },
+      { startsUnconfirmed: true },
+      { config: {} },
+      { envelope: { build_channel: "test" as const } },
+    ]) {
+      const h = harness({ envelope: {}, ...over });
+      const assignment = await h.client.assignedVariant("E1");
+      expect(assignment.variant).toBe("control");
+      await assignment.exposed();
+      expect(h.fetch).not.toHaveBeenCalled();
+      expect(h.queue()).toEqual([]);
+    }
+  });
+
+  it("abandons a stalled flag request as soon as the permission changes", async () => {
+    let requested!: () => void;
+    const pending = new Promise<void>(resolve => { requested = resolve; });
+    const fetch = vi.fn(async () => {
+      requested();
+      return await new Promise<Response>(() => {});
+    });
+    const h = harness({ envelope: {}, fetch: fetch as unknown as typeof globalThis.fetch });
+    const assignment = h.client.assignedVariant("E2");
+    await pending;
+    h.client.permissionChanged();
+    const result = await assignment;
+    expect(result.variant).toBe("control");
+    await result.exposed();
+    expect(h.queue()).toEqual([]);
+  });
+
+  it("discards a response after revocation and cannot expose an earlier assignment after an account switch", async () => {
+    const fetch = vi.fn(async () => flags("still-pro-paywall-emphasis", "lifetime_first"));
+    const h = harness({ envelope: {}, fetch: fetch as unknown as typeof globalThis.fetch });
+    const first = await h.client.assignedVariant("E2");
+    expect(first.variant).toBe("lifetime_first");
+    await h.client.confirm(U1, { accountId: U2 });
+    await first.exposed();
+    fetch.mockImplementationOnce(async () => {
+      h.setConsent(false);
+      return flags("still-pro-paywall-emphasis", "lifetime_first");
+    });
+    const revoked = await h.client.assignedVariant("E2");
+    expect(revoked.variant).toBe("control");
+    await revoked.exposed();
+    expect(h.queue()).toEqual([]);
+  });
+});
+
+it.each([
+  ["E1", "still-pro-setup-offer", "holdout"],
+  ["E2", "still-pro-paywall-emphasis", "lifetime_first"],
+] as const)("derives only the matching PostHog exposure property at transport for %s", async (experiment, key, variant) => {
+  const batches: { event: string; properties: Record<string, unknown> }[] = [];
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/flags?v=2")) {
+      return Response.json({ flags: { [key]: { enabled: true, variant } }, errorsWhileComputingFlags: false });
+    }
+    batches.push(...JSON.parse(String(init.body)).batch);
+    return new Response("{}");
+  });
+  const h = harness({ envelope: {}, fetch: fetch as unknown as typeof globalThis.fetch });
+  const assignment = await h.client.assignedVariant(experiment);
+  await assignment.exposed();
+  await h.client.track("active", {});
+  await h.client.trackUnchecked("active", { [`$feature/${key}`]: variant });
+  expect(JSON.stringify(h.queue())).not.toContain("$feature/");
+  await h.client.flush();
+  expect(batches).toMatchObject([
+    { event: "experiment_exposed", properties: { experiment, variant, [`$feature/${key}`]: variant } },
+    { event: "active" },
+  ]);
+  expect(batches.flatMap(e => Object.keys(e.properties).filter(k => k.startsWith("$feature/")))).toEqual([`$feature/${key}`]);
+});

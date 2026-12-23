@@ -1,3 +1,5 @@
+import { validateEvent, type AnalyticsEventProps } from "./events.js";
+
 /** Server-authored facts only. These are never accepted by ordinary track()/message producers. */
 export interface AppleCanonicalReceipt {
   readonly uuid: string;
@@ -6,10 +8,12 @@ export interface AppleCanonicalReceipt {
   readonly properties: {
     readonly product: "still-pro-v3";
     readonly purchase_origin: "app_store" | "mac_app_store";
+    readonly term?: NonNullable<AnalyticsEventProps<"purchase_recorded">["term"]>;
   };
 }
 export function readAppleCanonicalReceipt(
   value: unknown,
+  schema?: 1 | 2,
 ): AppleCanonicalReceipt | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
@@ -30,8 +34,8 @@ export function readAppleCanonicalReceipt(
     return null;
   const p = v.properties as Record<string, unknown>;
   if (
-    Object.keys(p).sort().join(",") !== "product,purchase_origin" ||
-    p.product !== "still-pro-v3" ||
+    !validateEvent(v.event, p) ||
+    (schema !== undefined && v.event === "purchase_recorded" && Object.hasOwn(p, "term") !== (schema === 2)) ||
     !["app_store", "mac_app_store"].includes(p.purchase_origin as string)
   )
     return null;

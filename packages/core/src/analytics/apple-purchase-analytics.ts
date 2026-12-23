@@ -63,6 +63,7 @@ export function createApplePurchaseAnalytics(deps: {
 }): ApplePurchaseAnalytics {
   let generation = 0;
   let active = false;
+  const committing = new Set<string>();
   let storageChain: Promise<unknown> = Promise.resolve();
   const write = (value: Retained | null) => {
     const pending = storageChain.then(() => deps.store.set(KEY, value));
@@ -135,19 +136,21 @@ export function createApplePurchaseAnalytics(deps: {
     const v = response as Record<string, unknown>;
     if (
       Object.keys(v).sort().join(",") !== "events,schema,status" ||
-      v.schema !== 1 ||
+      (v.schema !== 1 && v.schema !== 2) ||
       v.status !== "canonical" ||
       !Array.isArray(v.events) ||
       v.events.length > 2 ||
       !(await current(c, g))
     )
       return;
-    const receipts = v.events.map(readAppleCanonicalReceipt);
+    const schema = v.schema;
+    const receipts = v.events.map(event => readAppleCanonicalReceipt(event, schema));
     if (
       receipts.some((x) => !x) ||
       (receipts.length === 2 &&
         (receipts[0]!.event !== "purchase_recorded" ||
-          receipts[1]!.event !== "purchase_refunded"))
+          receipts[1]!.event !== "purchase_refunded" ||
+          receipts[0]!.uuid === receipts[1]!.uuid))
     )
       return;
     for (const receipt of receipts) {
@@ -209,6 +212,7 @@ export function createApplePurchaseAnalytics(deps: {
         used = true;
         if (!result.newPurchaseEvidence || result.outcome !== "purchased")
           return;
+        committing.add(r.capability);
         void (async () => {
           if (!(await current(c, g))) return;
           // Retain only after a native actual-purchase completion, never after preparation alone.
@@ -222,13 +226,14 @@ export function createApplePurchaseAnalytics(deps: {
             g,
             {
               action: "commit",
+              access_schema: 2,
               capability: r.capability,
               transaction: result.newPurchaseEvidence,
             },
             8_000,
           );
           await deliver(c, g, r, response);
-        })().catch(() => undefined);
+        })().catch(() => undefined).finally(() => committing.delete(r.capability));
       };
     },
     async observe() {
@@ -239,7 +244,8 @@ export function createApplePurchaseAnalytics(deps: {
           c = await deps.context();
         await storageChain;
         const r = retained(await deps.store.get(KEY));
-        if (!r) return;
+        // A foreground callback can run while the native completion is delivering the same UUID.
+        if (!r || committing.has(r.capability)) return;
         if (!c) return;
         if (
           r.retainUntil <= Date.now() ||
@@ -254,7 +260,7 @@ export function createApplePurchaseAnalytics(deps: {
         const response = await request(
           c,
           g,
-          { action: "observe", capability: r.capability },
+          { action: "observe", access_schema: 2, capability: r.capability },
           8_000,
         );
         await deliver(c, g, r, response);
