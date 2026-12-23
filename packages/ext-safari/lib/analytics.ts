@@ -3,6 +3,7 @@ import {
   ANALYTICS_MESSAGE_KIND,
   OFFER_ANALYTICS_ENABLED,
   createExtensionAnalyticsHost,
+  createLegacyExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   isAnalyticsId,
   isDeviceClass,
@@ -202,7 +203,8 @@ export function createSafariBackgroundAnalytics(
     metadataFlight = flight;
     return flight;
   };
-  const host = createExtensionAnalyticsHost({
+  const createHost = OFFER_ANALYTICS_ENABLED ? createExtensionAnalyticsHost : createLegacyExtensionAnalyticsHost;
+  const host = createHost({
     // The provisional value only classifies this as a Safari host. No observation/admission
     // is allowed until proveMetadata has established the actual emitted surface/device.
     get surface() {
@@ -233,12 +235,7 @@ export function createSafariBackgroundAnalytics(
             after.generation !== before.generation || stopped) return;
         const displayed = accountOf(await deps.sendNative({ kind: "getAccountSyncStatus" }));
         const displayedAccount = displayed === null ? null : displayed?.toLowerCase();
-        if (!stopped && displayedAccount === accountId) {
-          if (!OFFER_ANALYTICS_ENABLED) return analyticsPlanForAccess(access);
-          const term = access.term === "trial" ? "trial" :
-            access.term === "subscription" ? access.offer?.subscription?.term : undefined;
-          return analyticsPlanForAccess(access, term);
-        }
+        if (!stopped && displayedAccount === accountId) return analyticsPlanForAccess(access);
       })) ?? undefined;
     } : undefined,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of
