@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import type {
   AccountSyncStatus,
   VerifiedAccount,
@@ -168,7 +169,7 @@ function isPendingOtp(
     typeof (value as { email?: unknown }).email === "string" &&
     typeof (value as { requestedAt?: unknown }).requestedAt === "number" &&
     (purpose === undefined || purpose === "sync" || purpose === "purchase" || purpose === "restore" ||
-      purpose === "link" || purpose === "trial");
+      purpose === "link" || (PAID_TIER_ENABLED && purpose === "trial"));
 }
 
 function isCheckoutPending(value: unknown): value is CheckoutPendingRecord {

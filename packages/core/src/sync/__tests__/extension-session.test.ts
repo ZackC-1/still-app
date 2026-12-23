@@ -890,7 +890,16 @@ describe("ExtensionSession — requestCode + purchase-intent continuation", () =
     });
   });
 
-  it.each(["purchase", "trial"] as const)("a %s sign-in survives a resend independently of the purchase intent", async (purpose) => {
+  includedAccessIt("a 2.x sign-in never persists or resumes a trial purpose", async () => {
+    const h = harness({ sessionUser: null });
+    await h.session.requestCode("a@still.app");
+    await h.session.setPendingOtp({ email: "a@still.app", requestedAt: T0, purpose: "trial" });
+    expect(h.pendingOtp.value).toEqual({ email: "a@still.app", requestedAt: T0 });
+    await h.session.requestCode("a@still.app");
+    expect((await h.session.getState()).pendingOtp).toEqual({ email: "a@still.app", requestedAt: T0 });
+  });
+
+  it.each(PAID_TIER_ENABLED ? ["purchase", "trial"] as const : ["purchase"] as const)("a %s sign-in survives a resend independently of the purchase intent", async (purpose) => {
     const h = harness({ sessionUser: null });
     // The background's own write after sending the code, then the page's mirror with its purpose.
     await h.session.requestCode("a@still.app");

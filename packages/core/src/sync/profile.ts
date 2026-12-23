@@ -72,7 +72,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
   async reconcileEntitlement(): Promise<void> {
     // The session JWT is attached automatically; the function derives the subject from it (KTD5).
     const { error } = await this.client.functions.invoke(this.routes.reconcile, {
-      body: { access_schema: 2 },
+      body: PAID_TIER_ENABLED ? { access_schema: 2 } : this.sandbox ? { access_schema: 1 } : {},
       signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
     });
     if (error) throw error;
@@ -83,7 +83,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
    * teardown), everything else → unavailable. Mirrors `createWebCheckout`'s mapping below. */
   async reconcileEntitlementChecked(): Promise<ReconcileCallOutcome> {
     const { error } = await this.client.functions.invoke(this.routes.reconcile, {
-      body: { access_schema: 2 },
+      body: PAID_TIER_ENABLED ? { access_schema: 2 } : this.sandbox ? { access_schema: 1 } : {},
       signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
     });
     if (!error) return "ok";
@@ -109,7 +109,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
         body: PAID_TIER_ENABLED && selection
           ? { access_schema: 2, ...admission, term: selection.term, displayed_amount_minor: selection.amountMinor,
             ...(operationId ? { operation_id: operationId } : {}) }
-          : { access_schema: 2, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
+          : { access_schema: PAID_TIER_ENABLED ? 2 : 1, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
         signal,
       });
       if (signal.aborted) return { kind: "unavailable", timedOut: true };
@@ -131,7 +131,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
     if ((!this.sandbox && !admission) || !this.routes.completeCheckout || !isAccessUUID(operationId)) return { kind: "unavailable" };
     try {
       const { data, error } = await this.client.functions.invoke(this.routes.completeCheckout, {
-        body: { access_schema: 2, ...admission, operation_id: operationId }, signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
+        body: { access_schema: PAID_TIER_ENABLED ? 2 : 1, ...admission, operation_id: operationId }, signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
       });
       if (error) return { kind: statusOf(error) === 401 ? "auth-required" : "unavailable" };
       const result = readManagedCheckoutResponse(data, this.sandbox, operationId);

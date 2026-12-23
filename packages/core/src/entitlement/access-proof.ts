@@ -1,7 +1,7 @@
 import * as ed from "@noble/ed25519";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
-  FEATURE_IDS, PAID_ACCESS_WINDOW_MS, STILL_PRO_V3_BENEFITS,
+  PAID_TIER_ENABLED, FEATURE_IDS, PAID_ACCESS_WINDOW_MS, STILL_PRO_V3_BENEFITS,
   type AccessClaims, type AccessClaimsV2, type AccessEnvelope, type AccessEnvironment, type BenefitId,
   type ProtectedBenefitSnapshot,
   canonicalAccessClaims, accessSigningBytes, encodeAccessBase64,
@@ -46,7 +46,8 @@ export function isPaidAppleLocalAccess({ kind }: VerifiedClaims): boolean {
   return kind === "paid_apple_local" || kind === "subscription_apple_local";
 }
 export function isPaidAccess(claims: VerifiedClaims): boolean {
-  return isPaidAccountAccess(claims) || isPaidAppleLocalAccess(claims);
+  return PAID_TIER_ENABLED ? isPaidAccountAccess(claims) || isPaidAppleLocalAccess(claims)
+    : claims.kind === "paid_account" || claims.kind === "paid_apple_local";
 }
 export function isAccountAccess(claims: VerifiedClaims): boolean {
   return isPaidAccountAccess(claims) || claims.kind === "protected_account";
@@ -97,24 +98,25 @@ export async function verifyAccessProof(text: string, trust: AccessTrust): Promi
     const point = ed.Point.fromBytes(publicKey, false);
     if (point.isSmallOrder() || !point.isTorsionFree()) return invalid;
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(payload);
+    if (!PAID_TIER_ENABLED && !(await ed.verifyAsync(signature, accessSigningBytes(decoded), publicKey, { zip215: false }))) return invalid;
     const raw: unknown = JSON.parse(decoded);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid;
     const c = raw as Record<string, unknown>;
-    const domain = c.schema === 2 ? 2 : 1;
-    if (!(await ed.verifyAsync(signature, accessSigningBytes(decoded, domain), publicKey, { zip215: false }))) return invalid;
-    if (isSafeAccessInteger(c.schema) && c.schema > 2) return { status: "unsupported" };
+    const domain = PAID_TIER_ENABLED && c.schema === 2 ? 2 : 1;
+    if (PAID_TIER_ENABLED && !(await ed.verifyAsync(signature, accessSigningBytes(decoded, domain), publicKey, { zip215: false }))) return invalid;
+    if (isSafeAccessInteger(c.schema) && c.schema > (PAID_TIER_ENABLED ? 2 : 1)) return { status: "unsupported" };
     if (c.schema !== domain || c.issuer !== "still-access" || c.environment !== trust.environment || c.audience !== "still-app") return invalid;
-    if (typeof c.kind !== "string" || typeof c.provenance !== "string") return invalid;
-    if (c.schema === 2 ? !validDatedClaims(c) : !PAIRS[c.kind]?.includes(c.provenance)) return invalid;
-    const paid = c.schema === 2 || c.kind === "paid_account" || c.kind === "paid_apple_local";
-    const keys = c.schema === 2 ? [...BASE_KEYS, "term", "expires_at"] : paid ? [...BASE_KEYS, "expires_at"] : BASE_KEYS;
+    if (typeof c.kind !== "string" || typeof c.provenance !== "string" ||
+        (PAID_TIER_ENABLED && c.schema === 2 ? !validDatedClaims(c) : !PAIRS[c.kind]?.includes(c.provenance))) return invalid;
+    const paid = (PAID_TIER_ENABLED && c.schema === 2) || c.kind === "paid_account" || c.kind === "paid_apple_local";
+    const keys = PAID_TIER_ENABLED && c.schema === 2 ? [...BASE_KEYS, "term", "expires_at"] : paid ? [...BASE_KEYS, "expires_at"] : BASE_KEYS;
     if (Object.keys(c).length !== keys.length || !keys.every(k => Object.hasOwn(c, k))) return invalid;
     if (!isAccessUUID(c.right) || !isAccessUUID(c.holder) || !isSafeAccessInteger(c.ownership_revision) || !isSafeAccessInteger(c.verified_at)) return invalid;
-    if (paid && (!isSafeAccessInteger(c.expires_at) || !validPaidWindow(domain, c.verified_at, c.expires_at))) return invalid;
+    if (paid && (!isSafeAccessInteger(c.expires_at) || (PAID_TIER_ENABLED ? !validPaidWindow(domain, c.verified_at, c.expires_at) : c.expires_at !== c.verified_at + PAID_ACCESS_WINDOW_MS))) return invalid;
     if (typeof c.product !== "string" || !ID.test(c.product) || !Array.isArray(c.benefits) || c.benefits.length === 0 || c.benefits.length > 32) return invalid;
     if (!c.benefits.every((b, i, all) => typeof b === "string" && BENEFITS.has(b) && (i === 0 || all[i - 1] < b))) return invalid;
     const claims = c as unknown as VerifiedClaims;
-    if (claims.schema === 2 && isPaidAppleLocalAccess(claims) && claims.holder !== claims.right) return invalid;
+    if (PAID_TIER_ENABLED && claims.schema === 2 && isPaidAppleLocalAccess(claims) && claims.holder !== claims.right) return invalid;
     if (canonicalAccessClaims(claims) !== decoded) return invalid;
     const snapshot = paid ? { product: "still-pro-v3", benefits: STILL_PRO_V3_BENEFITS } : trust.protectedSnapshot;
     if (!snapshot) return { status: "verification_required" };

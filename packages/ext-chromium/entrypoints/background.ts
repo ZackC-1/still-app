@@ -201,6 +201,8 @@ export default defineBackground(() => {
       : signInUnavailable && await persistedAuthAbsent() ? null : undefined;
     // Signed out is absent (mirrors the reconciler's evidenceStatus(null)), also in a build
     // without the account reconciler, where there is no account lane at all.
+    if (!PAID_TIER_ENABLED) return { ...context, session: verified, evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
+      evidenceDeadline: scopedEvidenceDeadline?.() ?? null };
     const facts = scopedOffer?.(verified);
     return { ...context, session: verified, ...(facts ? { offer: facts.offer } : {}), evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
       evidenceDeadline: facts?.deadline ?? scopedEvidenceDeadline?.() ?? null };
@@ -247,7 +249,7 @@ export default defineBackground(() => {
   const session = spine?.session ?? null;
   signInUnavailable = spine === null;
   scopedAccountEvidence = spine?.accessEvidence ?? null;
-  scopedOffer = spine?.currentOffer ?? null;
+  if (PAID_TIER_ENABLED) scopedOffer = spine?.currentOffer ?? null;
   scopedEvidenceDeadline = spine?.accessEvidenceDeadline ?? null;
   // Sync invitation ledger (U13-P2): every ledger transaction runs in this worker's serialized
   // queue; popup and options only send messages. The inline build-time check can only narrow to
@@ -423,7 +425,7 @@ export default defineBackground(() => {
       key: import.meta.env.VITE_POSTHOG_KEY as string | undefined,
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
-    spine.registerTrialActions?.(analytics.client);
+    if (PAID_TIER_ENABLED) spine.registerTrialActions?.(analytics.client);
     spine.setPurchaseAnalytics(capture);
     spine.setCheckoutAnalytics({
       permissionOrigin: async () => (await analytics.client.observeCheckoutMeasurement())?.permission.origin ?? null,
@@ -637,7 +639,7 @@ function createSessionSpine(
   settingsRuntime: ReturnType<typeof modernSettingsRuntime>,
   accessTrust: import("@still/core/entitlement").AccessTrust,
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
-  currentOffer: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
+  currentOffer?: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
   registerTrialActions?: (analytics: import("@still/core/analytics").AnalyticsClient) => void;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
@@ -828,6 +830,6 @@ function createSessionSpine(
       }) };
     },
     accessEvidence: verified => scoped?.evidenceStatus(verified) ?? "unknown",
-    currentOffer: verified => scoped?.currentOffer(verified),
+    ...(PAID_TIER_ENABLED ? { currentOffer: (verified: TrustedAccessContext["session"]) => scoped?.currentOffer(verified) } : {}),
     accessEvidenceDeadline: () => scoped?.evidenceDeadline() ?? null };
 }

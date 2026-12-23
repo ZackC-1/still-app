@@ -378,7 +378,7 @@ export function createExtensionSession(deps: ExtensionSessionDeps): ExtensionSes
         email,
         requestedAt,
         ...(intent ? { purchaseIntent: true } : {}),
-        ...(kept === "purchase" || kept === "restore" || kept === "link" || kept === "trial" ? { purpose: kept } : {}),
+        ...(kept === "purchase" || kept === "restore" || kept === "link" || (PAID_TIER_ENABLED && kept === "trial") ? { purpose: kept } : {}),
       }),
     );
   };
@@ -868,7 +868,7 @@ function parsePendingOtp(value: unknown): PendingOtpRecord | null {
     // the resend-cooldown restoration is lost.
     ...(isFiniteNumber(v.requestedAt) ? { requestedAt: v.requestedAt } : {}),
     ...(v.purchaseIntent === true ? { purchaseIntent: true } : {}),
-    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link" || v.purpose === "trial"
+    ...(v.purpose === "purchase" || v.purpose === "restore" || v.purpose === "link" || (PAID_TIER_ENABLED && v.purpose === "trial")
       ? { purpose: v.purpose }
       : {}),
   };
