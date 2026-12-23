@@ -1,15 +1,21 @@
+import { FEATURE_REGISTRY, type FeatureId } from "@still/shared-types";
+
 /** Presentation navigation only. No account, purchase, settings or browsing data is stored. */
 export const PRO_NAVIGATION_KEY = "still:pro-navigation";
 export const PRO_OPTIONS_HASH = "#still-pro";
 const REQUEST_LIFETIME_MS = 30_000;
 
-type Request = { target: "pro"; token: string; expiresAt: number };
+export type ProNavigationTrigger = "setup_card" | "popup_card" | "locked_switch";
+type Request = { target: "pro"; token: string; expiresAt: number; trigger?: ProNavigationTrigger; feature?: FeatureId };
 
 function readRequest(value: unknown): Request | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const request = value as Record<string, unknown>;
   const now = Date.now();
-  return Object.keys(request).length === 3 &&
+  return Object.keys(request).length === 3 + Number("trigger" in request) + Number("feature" in request) &&
+    (!("feature" in request) || request.trigger === "locked_switch" &&
+      FEATURE_REGISTRY.some(row => row.id === request.feature && row.tier === "pro")) &&
+    (!("trigger" in request) || request.trigger === "setup_card" || request.trigger === "popup_card" || request.trigger === "locked_switch") &&
     request.target === "pro" &&
     typeof request.token === "string" &&
     /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(request.token) &&
@@ -80,12 +86,14 @@ export function canNavigateToPro(): boolean {
 }
 
 /** The browser focuses/reuses its own options page; no tab permission or tab URL read is needed. */
-export async function openBrowserPro(): Promise<void> {
+export async function openBrowserPro(trigger?: ProNavigationTrigger, feature?: FeatureId): Promise<void> {
   if (!canNavigateToPro()) return;
   try {
     await chrome.storage.session.set({
       [PRO_NAVIGATION_KEY]: {
         target: "pro",
+        ...(trigger ? { trigger } : {}),
+        ...(trigger === "locked_switch" && feature ? { feature } : {}),
         token: crypto.randomUUID(),
         expiresAt: Date.now() + REQUEST_LIFETIME_MS,
       } satisfies Request,
@@ -97,7 +105,7 @@ export async function openBrowserPro(): Promise<void> {
 }
 
 /** Consume navigation once, including a request made before this lazy options host existed. */
-export function bindProOptionsNavigation(root: HTMLElement): () => void {
+export function bindProOptionsNavigation(root: HTMLElement, openPlans?: (trigger?: ProNavigationTrigger, feature?: FeatureId) => void): () => void {
   let stopped = false;
   let readRevision = 0;
   let lastToken: string | null = null;
@@ -125,7 +133,7 @@ export function bindProOptionsNavigation(root: HTMLElement): () => void {
   }
   function cancelFocus() {
     stopWatching();
-    clearHash();
+    if (!openPlans) clearHash();
   }
   function reveal() {
     if (Date.now() >= focusDeadline) {
@@ -146,7 +154,13 @@ export function bindProOptionsNavigation(root: HTMLElement): () => void {
     clearHash();
     return true;
   }
-  function requestFocus(expiresAt = Date.now() + REQUEST_LIFETIME_MS) {
+  function requestFocus(expiresAt = Date.now() + REQUEST_LIFETIME_MS, trigger?: ProNavigationTrigger, feature?: FeatureId) {
+    if (openPlans) {
+      openPlans(trigger, feature);
+      // The browser reuses the existing tab only if its address matches exactly.
+      clearHash();
+      return;
+    }
     stopWatching();
     focusDeadline = expiresAt;
     focusedCard = null;
@@ -164,7 +178,7 @@ export function bindProOptionsNavigation(root: HTMLElement): () => void {
     if (stopped || !request || request.token === lastToken) return;
     lastToken = request.token;
     window.history.replaceState(null, "", PRO_OPTIONS_HASH);
-    requestFocus(request.expiresAt);
+    requestFocus(request.expiresAt, request.trigger, request.feature);
   }
   function changed(changes: Record<string, chrome.storage.StorageChange>, area: string) {
     if (area !== "session" || !(PRO_NAVIGATION_KEY in changes)) return;
