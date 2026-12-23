@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
 import { createBrowserTrialRouter } from "../trial-background.js";
-import { manageBrowserSubscription, prepareBrowserTrial, startBrowserTrial, TRIAL_MESSAGE } from "../trial-start.js";
+import { browserOfferExperiment, manageBrowserSubscription, prepareBrowserTrial, startBrowserTrial, TRIAL_MESSAGE } from "../trial-start.js";
 import type { SessionMessageSender } from "../session-messages.js";
 
 const id = "synthetic";
@@ -22,7 +22,7 @@ function fixture(sandbox = false, surface = "firefox_desktop") {
   const purchaseAllowed = vi.fn().mockResolvedValue(true);
   const open = vi.fn().mockResolvedValue({ id: 9 });
   const close = vi.fn().mockResolvedValue(undefined);
-  const analytics = { captureObservation: vi.fn().mockResolvedValue(observation),
+  const analytics = { assignedVariant: vi.fn(), captureObservation: vi.fn().mockResolvedValue(observation),
     track: vi.fn().mockResolvedValue(undefined), trackTrialStarted: vi.fn().mockResolvedValue(undefined) };
   const client = { auth: { getSession, getClaims }, functions: { invoke } } as unknown as SupabaseClient;
   const listener = createBrowserTrialRouter({
@@ -37,6 +37,23 @@ function fixture(sandbox = false, surface = "firefox_desktop") {
 }
 
 describe("browser trial and subscription authority", () => {
+  it.each(["E1", "E2"] as const)("keeps %s assignment and one exposure bound to its page and tab", async experiment => {
+    const h = fixture();
+    const variant = experiment === "E1" ? "holdout" : "lifetime_first";
+    const page = experiment === "E1" ? { ...sender, url: origin + "first-run.html" } : sender;
+    const exposed = vi.fn().mockResolvedValue(undefined);
+    h.analytics.assignedVariant.mockResolvedValue({ variant, exposed });
+    const assignment = await browserOfferExperiment(experiment, message => h.dispatch(message, page));
+    expect(assignment.variant).toBe(variant);
+    expect(exposed).not.toHaveBeenCalled();
+    await assignment.exposed();
+    await assignment.exposed();
+    expect(exposed).toHaveBeenCalledOnce();
+    const fallback = await browserOfferExperiment(experiment, message => h.dispatch(message, { ...sender, url: origin + "popup.html" }));
+    expect(fallback.variant).toBe("control");
+    expect(h.analytics.assignedVariant).toHaveBeenCalledOnce();
+  });
+
   it("only accepts exact messages from regular top-level Still offer pages", async () => {
     const h = fixture();
     for (const page of [{ ...sender, id: "other" }, { ...sender, url: "https://example.test/options.html" },

@@ -6,7 +6,11 @@ import { dataPermission } from "./data-permission.js";
 export const TRIAL_MESSAGE = "still:pro-offer";
 export type ManagementReason = AnalyticsEventProps<"manage_subscriptions_opened">["reason"];
 export type ManagementOutcome = "opened" | "stale" | "permission" | "unavailable";
+type Experiment = "E1" | "E2";
+type Variant = "control" | "holdout" | "lifetime_first";
 export type OfferRequest =
+  | { kind: typeof TRIAL_MESSAGE; action: "assign"; experiment: Experiment }
+  | { kind: typeof TRIAL_MESSAGE; action: "expose"; experiment: Experiment; ticket: string }
   | { kind: typeof TRIAL_MESSAGE; action: "prepareTrial" }
   | { kind: typeof TRIAL_MESSAGE; action: "startTrial"; accountId: string }
   | { kind: typeof TRIAL_MESSAGE; action: "manage"; accountId: string; reason: ManagementReason };
@@ -41,4 +45,19 @@ export async function manageBrowserSubscription(accountId: string, reason: Manag
     if (result === "opened" || result === "permission" || result === "stale") return result;
   } catch { /* No URL or provider error is exposed to the page. */ }
   return "unavailable";
+}
+
+/** The worker keeps the original consent-aware exposure callback. A page can acknowledge
+ * only the assignment it received, never submit its own variant or analytics identity. */
+export async function browserOfferExperiment(experiment: Experiment, dispatch: Send = send):
+  Promise<{ variant: Variant; exposed(): Promise<void> }> {
+  const fallback = { variant: "control" as const, exposed: async () => {} };
+  try {
+    const result = await dispatch({ kind: TRIAL_MESSAGE, action: "assign", experiment }) as { variant?: unknown; ticket?: unknown } | null;
+    const variant = result?.variant, ticket = result?.ticket;
+    if (typeof ticket !== "string" || (variant !== "control" && variant !== (experiment === "E1" ? "holdout" : "lifetime_first"))) return fallback;
+    return { variant, async exposed() {
+      try { await dispatch({ kind: TRIAL_MESSAGE, action: "expose", experiment, ticket }); } catch { /* Optional. */ }
+    } };
+  } catch { return fallback; }
 }

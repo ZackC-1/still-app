@@ -8,7 +8,7 @@ import { TRIAL_MESSAGE, type ManagementOutcome, type ManagementReason, type Offe
 interface BrowserTrialDeps extends Pick<TrialStarterDeps, "epoch" | "trust" | "routeProfile" | "build" | "install"> {
   readonly client: SupabaseClient;
   readonly surface: Promise<string | null>;
-  readonly analytics: Pick<AnalyticsClient, "captureObservation" | "track" | "trackTrialStarted">;
+  readonly analytics: Pick<AnalyticsClient, "captureObservation" | "track" | "trackTrialStarted" | "assignedVariant">;
   readonly purchaseAllowed: () => Promise<boolean>;
   readonly open: (url: string) => Promise<{ id?: number }>;
   readonly close: (id: number) => Promise<void>;
@@ -20,6 +20,11 @@ function request(value: unknown): value is OfferRequest {
   if (m.kind !== TRIAL_MESSAGE) return false;
   const keys = Object.keys(m).sort().join(",");
   if (m.action === "prepareTrial") return keys === "action,kind";
+  if (m.action === "assign" || m.action === "expose") {
+    if (m.experiment !== "E1" && m.experiment !== "E2") return false;
+    return m.action === "assign" ? keys === "action,experiment,kind"
+      : keys === "action,experiment,kind,ticket" && isAccessUUID(m.ticket);
+  }
   if (!isAccessUUID(m.accountId)) return false;
   if (m.action === "startTrial") return keys === "accountId,action,kind";
   return m.action === "manage" && keys === "accountId,action,kind,reason" &&
@@ -32,7 +37,7 @@ function source(sender: SessionMessageSender, id: string, origin: string) {
   if (!isExtensionPageSender(sender, id, origin) || sender.incognito || tab?.incognito || (frame !== undefined && frame !== 0)) return;
   const page = sender.url!.slice(origin.length).split(/[?#]/)[0];
   if (page !== "popup.html" && page !== "options.html" && page !== "first-run.html") return;
-  return { key: `${page}:${tab?.id ?? ""}`, where: page === "popup.html" ? "popup" as const : "options" as const };
+  return { page, key: `${page}:${tab?.id ?? ""}`, where: page === "popup.html" ? "popup" as const : "options" as const };
 }
 
 // A stalled storage or permission read must never leave Try free waiting indefinitely.
@@ -85,6 +90,7 @@ async function manage(deps: BrowserTrialDeps, accountId: string, reason: Managem
  * permission, token or portal URL is sent to a page or persisted across worker restarts. */
 export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: string, origin: string): SessionMessageListener {
   const observations = new Map<string, { expires: number; observation: Promise<AnalyticsObservation | null> }>();
+  const assignments = new Map<string, { ticket: string; exposed(): Promise<void>; expires: number }>();
   const starter = deps.surface.then(surface => {
     if ((surface !== "chrome_desktop" && surface !== "firefox_desktop") ||
         !backendRouteEnvironmentMatches(deps.routeProfile, deps.trust.environment)) return null;
@@ -96,6 +102,23 @@ export function createBrowserTrialRouter(deps: BrowserTrialDeps, runtimeId: stri
     const current = () => epoch === deps.epoch();
     const now = Date.now();
     for (const [key, entry] of observations) if (entry.expires <= now) observations.delete(key);
+    for (const [key, entry] of assignments) if (entry.expires <= now) assignments.delete(key);
+    if (message.action === "assign" || message.action === "expose") {
+      if (deps.routeProfile !== "production" || page.page !== (message.experiment === "E1" ? "first-run.html" : "options.html")) return false;
+      if (message.action === "expose") {
+        const prior = assignments.get(page.key);
+        if (prior?.ticket !== message.ticket) return false;
+        assignments.delete(page.key);
+        await prior.exposed();
+        return true;
+      }
+      if (!await starter || !current()) return false;
+      const result = await deps.analytics.assignedVariant(message.experiment);
+      if (!current()) return false;
+      const ticket = crypto.randomUUID();
+      assignments.set(page.key, { ticket, exposed: result.exposed, expires: now + 60_000 });
+      return { ticket, variant: result.variant };
+    }
     if (message.action === "prepareTrial") {
       observations.set(page.key, { expires: now + 10 * 60_000, observation: capture(deps.analytics) });
       return true;
