@@ -265,3 +265,45 @@ describe("native historical purchase fact (ISS-0132)", () => {
     expect(await host(async () => { throw new Error("refused"); }).bridge.appleHistoricalPurchase()).toBe(false);
   });
 });
+
+describe("Apple plan catalog and receipt binding", () => {
+  const monthly = { ...offer, kind: "monthly", productId: "still_pro_monthly", packageId: "$rc_monthly", price: "0,99 €" } as const;
+  const yearly = { ...offer, kind: "yearly", productId: "still_pro_yearly", packageId: "$rc_annual", price: "5,99 €" } as const;
+  it("reads only a complete catalog of three consistent, correctly paired products", async () => {
+    const { bridge } = host(async () => ({ offers: [yearly, offer, monthly] }));
+    expect(await bridge.proOfferings()).toEqual({ lifetime: offer, monthly, yearly });
+    for (const offers of [[yearly, monthly], [monthly, monthly, offer], [monthly, offer, { ...yearly, currencyCode: "USD" }],
+      [offer, yearly, { ...monthly, packageId: "$rc_annual" }], [offer, yearly, { ...monthly, productId: "still_pro_trial_30d" }]]) {
+      expect(await host(async () => ({ offers })).bridge.proOfferings()).toBeNull();
+    }
+  });
+  it.each([monthly, yearly])("joins the selected $kind product and never counts another receipt as its sale", async selected => {
+    const evidence = { productId: selected.productId, bundleId: "com.chartash.still", signedTransaction: "a.b.c" };
+    const result = { outcome: "purchased", receipt: "entitled", productId: selected.productId, newPurchaseEvidence: evidence };
+    const { bridge, post } = host(async () => result);
+    expect(await bridge.purchasePro(selected, { join: true })).toEqual(result);
+    expect(post).toHaveBeenCalledWith({ kind: "purchasePro", offer: selected, join: true });
+    const other = await bridge.purchasePro(offer);
+    expect(other.outcome).toBe("pending");
+    expect(other.newPurchaseEvidence).toBeUndefined();
+  });
+  it("only forwards the exact zero-price backup evidence for an identified session", async () => {
+    const transaction = { productId: "still_pro_trial_30d", bundleId: "com.chartash.still", signedTransaction: "a.b.c" };
+    const { bridge, post } = host(async () => ({ outcome: "purchased", evidence: transaction }));
+    const account = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    expect(await bridge.purchaseTrial(account, "")).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+    expect(await bridge.purchaseTrial(account, session)).toEqual(transaction);
+    expect(post).toHaveBeenCalledWith({ kind: "purchaseTrial", accountId: account, sessionId: session });
+    const wrong = host(async () => ({ outcome: "purchased", evidence: { ...transaction, productId: "still_pro_v3" } }));
+    expect(await wrong.bridge.purchaseTrial(account, session)).toBeNull();
+  });
+  it("limits the device renewal reminder to display facts about an Apple subscription", async () => {
+    const subscription = { store: "apple", term: "yearly", expires_at: 1800000000000, billing_retry: false, auto_renew: true };
+    expect(await host(async () => ({ subscription })).bridge.appleDeviceSubscription()).toEqual(subscription);
+    for (const invalid of [{ ...subscription, store: "web" }, { ...subscription, transaction: "unexpected" }, { ...subscription, expires_at: -1 }]) {
+      expect(await host(async () => ({ subscription: invalid })).bridge.appleDeviceSubscription()).toBeNull();
+    }
+  });
+});
