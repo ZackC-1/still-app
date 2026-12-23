@@ -273,3 +273,51 @@ grantTest("a valid signed trial for another account does not unlock Pro", async 
   expect(result.snapshot.term).not.toBe("trial");
   await expect(page.getByText(/12 days left/)).toHaveCount(0);
 });
+
+grantTest("a failed Restore and its successful retry stay fully visible in a short Settings window", async ({ context, extensionId }) => {
+  const backend = await trialBackend(context, "matching");
+  let reply: "none" | "unavailable" | "verified" = "none";
+  await context.route("https://still-audit.invalid/functions/v1/qa-sandbox-reconcile-entitlement", (route, request) => {
+    if (request.method() !== "POST") return route.fallback();
+    if (reply === "unavailable") return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: { entitled: reply === "verified", access: {
+      schema: 2, environment: "sandbox", status: reply, issuer_time: vectors.verifiedAt, revocations: [],
+      proofs: reply === "verified" ? [vectors.vectors.find(v => v.name === "lifetime-account-v2")!.envelope] : [],
+      offer: { trial: "used", subscription: null, apple_backup_trial_enabled: false },
+    } } });
+  });
+  const page = await context.newPage();
+  await page.setViewportSize({ width: 900, height: 480 });
+  await page.clock.setFixedTime(vectors.verifiedAt + 1000);
+  await page.goto(`chrome-extension://${extensionId}/options.html`);
+  await page.getByRole("button", { name: /^Sign in/ }).first().click();
+  const consent = page.getByRole("dialog", { name: "Your email is only for sign-in" });
+  await consent.getByRole("button", { name: "Continue" }).click();
+  await page.getByLabel("Email address").fill(email);
+  await page.getByRole("button", { name: "Send code" }).click();
+  await page.getByLabel("6‑digit code").fill("123456");
+  await page.getByRole("button", { name: "Verify code" }).click();
+  await expect(page.getByText(/Sync didn.t finish/)).toBeVisible();
+
+  // Put the link at the bottom edge. Rounding must not make Playwright scroll it to the center.
+  const restore = page.getByRole("button", { name: "Restore purchase", exact: true });
+  await expect(restore).toBeEnabled();
+  await restore.evaluate(node => {
+    node.scrollIntoView({ block: "end" });
+    if (node.getBoundingClientRect().bottom > innerHeight) window.scrollBy(0, 1);
+  });
+  await expect(restore).toBeInViewport({ ratio: 1 });
+  reply = "unavailable";
+  await restore.click();
+  const result = page.locator(".restore-card .status-line");
+  const focus = page.locator(".restore-focus");
+  await expect(result).toContainText("We couldn’t finish checking. Nothing changed.");
+  await expect(result).toBeInViewport({ ratio: 1 });
+  await expect(focus).toBeFocused();
+  reply = "verified";
+  await result.getByRole("button", { name: "Try again" }).click();
+  await expect(result).toContainText("Still Pro is restored on this device.");
+  await expect(result).toBeInViewport({ ratio: 1 });
+  await expect(focus).toBeFocused();
+  expect(backend.requests.some(path => /checkout|start-trial/.test(path))).toBe(false);
+});
