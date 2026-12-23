@@ -18,7 +18,7 @@ The code is `scripts/backend/deploy/purchase-operations.mjs`. The closed route l
 | `purchase-functions` | Deploys exactly these routes, in this order, as sealed single-file bundles built from the planned commit, each read back byte for byte: `product-policy` (verify_jwt false), `export-user-data` (true), `retry-web-cancellations` (false), `delete-user` (true), `verify-apple-access` (false), `link-apple-access` (true), `reconcile-entitlement` (true), `start-trial` (true), `manage-web-subscription` (true), `complete-web-checkout` (true), `revenuecat-webhook` (false), `stripe-webhook` (false), `create-web-checkout` (true). Completion and the webhooks deploy before `create-web-checkout` so a partial run leaves the new checkout writer off until its readers are ready. A route already at the planned source is left alone. Never deploy `create-web-checkout` on its own ahead of `complete-web-checkout` and `stripe-webhook`. | `plan-only`, `apply` |
 | `purchase-functions-sync-settings` | Deploys `sync-settings` (verify_jwt true) alone. It serves the released 2.x apps' free sync, so it is a separate run with its own approval. | `plan-only`, `apply` |
 | `purchase-secrets` | Copies each GitHub environment secret `PROD_<NAME>` to the function secret `<NAME>`, and sets `ACCESS_PROOF_ENVIRONMENT` to `production` itself. `apply` installs absent names and refuses if a name already holds a different value. `rotate` replaces only names that already hold a value. | `plan-only`, `apply`, `rotate` |
-| `purchase-retry-schedule` | Verifies the deployed retry worker and migration 0031, then activates the fixed schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
+| `purchase-retry-schedule` | Verifies migrations 0031 and 0033 and the deployed worker, then activates the fixed private schedule only in apply mode. | `plan-only`, `baseline-only`, `apply` |
 | `review-signin-function` | Deploys `review-signin` (verify_jwt false) alone, the same way as `sync-settings`: a sealed single-file bundle built from the planned commit and read back byte for byte, left alone if already at that source. It serves the App Review sign-in, so it is a separate run with its own approval. It never sets, rotates or changes a secret. | `plan-only`, `apply` |
 
 `policy_mode` is always `none`; `migrations`, `functions`, `policy_expected_revision`,
@@ -59,25 +59,46 @@ Use the protected **Supabase production deploy** workflow on `main` with the sam
 commit as `purchase-functions`. Select `purchase-retry-schedule`, leave `policy_mode` at
 `none` and leave all optional inputs empty, including the QA baseline digest.
 
-1. Run `plan-only` to inspect the worker digest and the proposed 15-minute schedule.
-2. Run `baseline-only`. This checks migration history and the 0031 catalog gate, required secret
-   names, the deployed worker bytes and JWT setting, and the database transport. No write occurs.
-   A `ready` result permits activation. An `active` result means the exact binding already exists.
-3. Run `apply` only for the approved activation. It repeats the checks and binds the verified
-   deployment project to `still-retry-web-cancellations`. The closing record must show the
-   schedule verified or unchanged. A failed readback after activation is an unknown outcome.
-   Stop and run `baseline-only` again before any further change.
+1. Run `plan-only` to inspect the worker digest and proposed 15-minute schedule.
+2. Run `baseline-only` to verify the migration history, 0031 and 0033 catalog checks, secret
+   names, deployed worker bytes and JWT setting. Only `ready` allows activation. An `active`
+   result means that the exact binding already exists. Investigate all other outcomes without
+   changing grants, previous jobs or the existing project binding.
+3. Provision the dedicated relay login only after 0033 verifies. In a private psql session
+   as the migration owner, use verified TLS and a new password from the secret manager.
 
-The runner requires psql 16 or newer, named pg_cron jobs and pg_net. It never installs an
-extension or changes grants. A transport refusal needs a review of the extension and queue
-permissions, including inherited grants. [Supabase documents](https://supabase.com/docs/guides/database/extensions/pg_net)
-that the outgoing queue temporarily holds the request headers. A project or schedule mismatch
-stops the run. The runner never replaces an existing project binding or a different job.
+   ```sql
+   SET password_encryption = 'scram-sha-256';
+   \password still_cancellation_relay
+   ALTER ROLE still_cancellation_relay LOGIN;
+   ```
 
-Only pending work triggers the fixed Edge Function. The database stores one short-lived token
-digest and spends it once. The worker takes no customer or environment input and processes the
-production and sandbox queues through their respective server runtimes. Successful schedule
-verification confirms the binding. Provider-side cancellation still requires confirmation.
+   Store the URL as `STILL_CANCELLATION_RELAY_DB_URL` in the dedicated main-only `cancellation-relay`
+   environment. Use the production session pooler on port 5432 with database `postgres`, user
+   `still_cancellation_relay.<project-ref>` and a percent-encoded password. Never put it on
+   the command line. The pinned public CA in `scripts/backend/certs/supabase-root-2021.crt`
+   matches the [Supabase CLI](https://github.com/supabase/cli/blob/develop/apps/cli/src/command-internal/supabase-ca-templates/prod-ca-2021.ts).
+   Run **Web cancellation relay** manually to check TLS and login permissions without redeeming a slot.
+4. Run the protected `purchase-retry-schedule` operation in `apply` mode. It repeats the checks,
+   then binds the deployment project to `still-retry-web-cancellations`. The closing record must
+   show the schedule verified or unchanged. If readback fails, run `baseline-only` before
+   any other change. Set repository variable `STILL_CANCELLATION_RELAY_ENABLED` to `true` only
+   after the protected checks pass. To pause the relay, set that variable to `false` and
+   disable its login with `ALTER ROLE still_cancellation_relay NOLOGIN PASSWORD NULL;`.
+
+The runner requires psql 16 or newer and named pg_cron jobs. The database authorizes at most
+one attempt per quarter-hour with pending work. The protected runner redeems that slot over
+verified TLS and passes a two-minute, single-use credential to the fixed Edge Function.
+The worker checks both queues. A missed run leaves the pending work for a later slot.
+Provider confirmation is required to close the cancellation.
+
+Treat the relay login as a sensitive database credential. Its single explicit application grant
+does not remove any permissions the hosting provider gives to PUBLIC roles. Keep its secret
+separate from analytics, development clients and provider keys.
+
+The direct pg_net path remains inactive. The [outgoing request queue](https://supabase.com/docs/guides/database/extensions/pg_net)
+can expose HTTP headers to database roles. Never loosen the 0031 transport check, edit provider-owned
+grants, or send the relay credential through that queue. The two schedules cannot be active together.
 
 ## Secret names the owner creates
 
