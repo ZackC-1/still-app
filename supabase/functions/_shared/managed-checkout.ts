@@ -19,14 +19,14 @@
 // Import contract: https://www.revenuecat.com/docs/web/integrations/stripe/track-external-purchases
 // Session managed_payments.enabled: official stripe-java Session at
 // ce9777b6af496ae8b7251c04597bd89209fbb140. Version: https://docs.stripe.com/changelog/endive
+import { MAX_PRICE_AMOUNT_MINOR } from "./web-plan-prices.ts";
 import { StripeSubscriptions, subscriptionId, customerId, type WebBinding } from "./stripe-subscriptions.ts";
 
 export const STRIPE_API_VERSION = "2026-09-30.endive";
 const STRIPE = "https://api.stripe.com/v1/checkout/sessions";
 const RECEIPTS = "https://api.revenuecat.com/v1/receipts";
 const MAX_RESPONSE_BYTES = 64 * 1024;
-/** Largest accepted one-time amount in minor units, a sanity bound on configuration only. */
-export const MAX_PRICE_AMOUNT_MINOR = 100_000_000;
+export { MAX_PRICE_AMOUNT_MINOR } from "./web-plan-prices.ts";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 type CheckoutEnvironment = "sandbox" | "production";
 const MODES = Object.freeze({

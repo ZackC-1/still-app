@@ -1,4 +1,5 @@
-import { ManagedCheckout, MAX_PRICE_AMOUNT_MINOR, STRIPE_API_VERSION, type ManagedCheckoutConfig } from "./managed-checkout.ts";
+import { parsePriceAmountMinor } from "./web-plan-prices.ts";
+import { ManagedCheckout, STRIPE_API_VERSION, type ManagedCheckoutConfig } from "./managed-checkout.ts";
 import { checkAccessProductMappings, checkRetiredStripePriceIds, checkStripeMappings } from "./revenuecat-access.ts";
 import type { CheckoutEnvironment } from "./purchase-operation-store.ts";
 
@@ -13,12 +14,7 @@ function recurringPrices(get: (suffix: string) => string) {
 
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
-/** STRIPE_PRICE_AMOUNT_MINOR: the active Price's unit amount in minor units (cents), digits only. */
-export function parsePriceAmountMinor(text: string): number | null {
-  if (typeof text !== "string" || !/^[1-9][0-9]{0,8}$/.test(text)) return null;
-  const amount = Number(text);
-  return Number.isSafeInteger(amount) && amount <= MAX_PRICE_AMOUNT_MINOR ? amount : null;
-}
+export { parsePriceAmountMinor } from "./web-plan-prices.ts";
 
 /** Why a checkout configuration is refused: a fixed code naming the setting and the rule, never a
  * value. Logged once per composition so a misconfiguration is visible instead of a silent "off". */

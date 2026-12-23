@@ -3,7 +3,8 @@
 // purchase may start or a review prompt may be requested.
 //
 // Request: POST {"namespace":"sales"|"rating","environment":"sandbox"|"production"} and nothing
-// else (no query string, no other key). No account, device, install or analytics identifier is
+// else (no query string, no other key). The separate web-plan-prices namespace returns only
+// the configured display amounts. No account, device, install or analytics identifier is
 // read or needed, and nothing about the request is logged.
 //
 // Response: 200 with exactly the stored policy body (restricted ASCII JSON in the shared grammar)
@@ -17,6 +18,7 @@
 // configuration-signing purpose, separate from the rule key and the paid-proof key, would add one
 // detached signature header over the exact body bytes in `policyResponse`. The body bytes and
 // status codes stay as they are, so clients that do not yet verify keep working.
+import { publicWebPlanPrices, type WebPriceReader } from "../_shared/web-plan-prices.ts";
 import { corsHeaders, optionsResponse } from "../_shared/store.ts";
 import {
   boundedJson,
@@ -40,6 +42,7 @@ export interface PolicyReader {
 
 export interface ProductPolicyDeps {
   readonly reader: PolicyReader;
+  readonly webPrices?: WebPriceReader;
 }
 
 const MAX_REQUEST = 256;
@@ -77,6 +80,15 @@ export async function handleProductPolicyRead(
   if (!exactKeys(request, ["namespace", "environment"])) return empty(400);
   const namespace = request.namespace;
   const environment = request.environment;
+  if (namespace === "web-plan-prices") {
+    if (!deps.webPrices || environment !== deps.webPrices.environment) return empty(400);
+    try {
+      const prices = publicWebPlanPrices(deps.webPrices);
+      return prices === null ? empty(503) : policyResponse(prices);
+    } catch {
+      return empty(503);
+    }
+  }
   if (!isNamespace(namespace) || !isEnvironment(environment)) return empty(400);
   let body: string | null;
   try {

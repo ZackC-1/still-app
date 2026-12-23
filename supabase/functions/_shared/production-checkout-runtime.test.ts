@@ -1073,3 +1073,32 @@ Deno.test("schema 2 subscription admission refuses lifetime and both stores, and
     }
   }
 });
+
+Deno.test("displayed amount can veto but never choose or replace the configured checkout price", async () => {
+  const { state, deps } = setup();
+  const existing = deps.operationStore(ADMISSION);
+  const activePrice = { priceId: "price_Active", amountMinor: 1299, currency: "usd" as const };
+  let verified = 0;
+  const runtime: ManagedCheckoutRequestDeps = { ...deps,
+    operationStore: () => ({ ...existing, claimCreation(...args) {
+      if (args[3] && state.row) state.row = { ...state.row, price: args[3] };
+      return existing.claimCreation(...args);
+    } }),
+    billing: { ...deps.billing, activePrice, verifyActivePrice: () => { verified++; return Promise.resolve(true); } },
+  };
+  const create = async (amount: number, term = "lifetime", operation?: string) => handleProductionCheckout(
+    await request({ access_schema: 2, ...ADMISSION, term, displayed_amount_minor: amount, operation_id: operation }), runtime, false);
+  assertEquals((await create(999)).status, 502);
+  assertEquals((await create(1299, "monthly")).status, 502);
+  assertEquals(state.row, null);
+  assertEquals(verified, 0);
+  assertEquals((await create(1299)).status, 200);
+  assertEquals(state.creates, 1);
+  assertEquals(verified, 1);
+  assertEquals((await create(1299, "lifetime", OP)).status, 200);
+  assertEquals((await create(999, "lifetime", OP)).status, 502);
+  assert(state.row);
+  state.row = { ...state.row, price: { ...activePrice, amountMinor: 1499 } };
+  assertEquals((await create(1299, "lifetime", OP)).status, 502);
+  assertEquals(state.creates, 1);
+});

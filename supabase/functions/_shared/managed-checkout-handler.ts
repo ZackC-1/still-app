@@ -1,3 +1,4 @@
+import { MAX_PRICE_AMOUNT_MINOR } from "./web-plan-prices.ts";
 import { withAuthenticatedUser, accountFence, type AuthDeps, type ConfirmedAccountPort } from "./auth.ts";
 import { scheduleCancellationRetry } from "./web-subscriptions.ts";
 import { isUuid } from "./types.ts";
@@ -44,11 +45,14 @@ export async function checkoutJson(req: Request): Promise<unknown> {
   finally { clearTimeout(timer); reader.releaseLock(); }
 }
 
-export async function parseCheckoutRequest(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ schema: 1 | 2; term?: CheckoutTerm; operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
+export async function parseCheckoutRequest(req: Request, complete: boolean, environment: CheckoutEnvironment): Promise<{ schema: 1 | 2; term?: CheckoutTerm; displayedAmount?: number; operation?: string; admission?: CheckoutAdmission; analytics?: { originProof: string; projectKeySha256: string } } | null> {
   const value = await checkoutJson(req);
   if (!object(value) || (value.access_schema !== 1 && value.access_schema !== 2) || (Object.hasOwn(value,"term") && (value.access_schema !== 2 ||
       (value.term !== "monthly" && value.term !== "yearly" && value.term !== "lifetime"))) ||
-    Object.keys(value).some(key => key !== "term" && !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
+    (Object.hasOwn(value,"displayed_amount_minor") && (complete || value.term === undefined ||
+      typeof value.displayed_amount_minor !== "number" || !Number.isSafeInteger(value.displayed_amount_minor) ||
+      value.displayed_amount_minor <= 0 || value.displayed_amount_minor > MAX_PRICE_AMOUNT_MINOR)) ||
+    Object.keys(value).some(key => key !== "term" && key !== "displayed_amount_minor" && !(environment === "production" ? ["access_schema","operation_id","surface","build","analytics"] : ["access_schema","operation_id"]).includes(key)) ||
     (complete && !Object.hasOwn(value,"operation_id")) ||
     (Object.hasOwn(value,"operation_id") && (typeof value.operation_id !== "string" || !isUuid(value.operation_id)))) return null;
   let admission: CheckoutAdmission | undefined;
@@ -64,7 +68,7 @@ export async function parseCheckoutRequest(req: Request, complete: boolean, envi
     typeof a.originProof === "string" && /^[0-9a-f]{64}$/.test(a.originProof) &&
     typeof a.projectKeySha256 === "string" && /^[0-9a-f]{64}$/.test(a.projectKeySha256)
     ? { originProof: a.originProof, projectKeySha256: a.projectKeySha256 } : undefined;
-  return { schema: value.access_schema, ...(value.term !== undefined ? { term: value.term as CheckoutTerm } : {}), ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
+  return { schema: value.access_schema, ...(typeof value.displayed_amount_minor === "number" ? { displayedAmount: value.displayed_amount_minor } : {}), ...(value.term !== undefined ? { term: value.term as CheckoutTerm } : {}), ...(analytics ? { analytics } : {}), ...(admission ? { admission } : {}), ...(typeof value.operation_id === "string" ? { operation: value.operation_id.toLowerCase() } : {}) };
 }
 function scoped(operation: PurchaseOperation, holder: string, deps: ManagedCheckoutProcessingDeps): boolean {
   return operation.holder === holder && operation.environment === deps.environment && acceptsConfiguration(deps, operation.configuration_hash);
@@ -134,6 +138,15 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
     // The sales gate itself still runs every time.
     if (!await fence.confirm()) return jsonResponse(403,{ error: "confirmed_account_required" });
     try {
+      // An amount from the page may only veto a changed price. It never selects one.
+      if (input.displayedAmount !== undefined) {
+        const selected = input.term === "monthly" || input.term === "yearly"
+          ? deps.billing.priceForTerm?.(input.term) : deps.billing.activePrice;
+        if (selected?.currency !== "usd" || selected.amountMinor !== input.displayedAmount ||
+            !deps.billing.verifyActivePrice) return unavailable();
+      }
+      const matchesDisplay = (row: PurchaseOperation) => input.displayedAmount === undefined ||
+        (row.price?.currency === "usd" && row.price.amountMinor === input.displayedAmount);
       let operation = input.operation ? await deps.operations.read(input.operation,holder) : null;
       if (input.operation && !operation) return jsonResponse(404,{ error: "checkout_operation_not_found" });
       if (!operation) {
@@ -147,6 +160,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         (!input.operation && (input.term ?? "lifetime") !== term)) return jsonResponse(400,{ error: "invalid_checkout_request" });
       if (recurring && (!deps.access || deps.subscriptions?.environment !== deps.environment)) return unavailable();
       if (["refunded","closed_unpaid"].includes(operation.status)) return await confirmedStatus(fence, operation);
+      if ((operation.stripe_session_id || operation.creation_started_at) && !matchesDisplay(operation)) return unavailable();
       let recovery: CheckoutRecovery | { readonly status: "unavailable" };
       if (operation.stripe_session_id) recovery = await deps.billing.recoverCheckout(identity(operation),operation.stripe_session_id);
       else if (operation.creation_started_at) recovery = await deps.billing.recoverUnknownCheckout(identity(operation),Date.parse(operation.creation_started_at));
@@ -184,7 +198,7 @@ function checkout(req: Request, runtime: ManagedCheckoutRequestDeps, complete: b
         const claim = await deps.operations.claimCreation(operation.operation_id,holder,operation.configuration_hash,price);
         if ((claim.operation.term ?? "lifetime") !== term || claim.operation.configuration_hash !== operation.configuration_hash) return unavailable();
         operation = claim.operation;
-        if (!scoped(operation,holder,deps)) return unavailable();
+        if (!scoped(operation,holder,deps) || !matchesDisplay(operation)) return unavailable();
         if (claim.claimed) {
           // Live confirmation immediately before the payment session is created.
           if (!await fence.grant()) return await confirmedStatus(fence, operation);
