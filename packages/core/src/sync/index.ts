@@ -77,3 +77,5 @@ export {
   type SettingsOrderedField,
   type SettingsOrderedFields,
 } from "./field-order.js";
+
+export { createSupabaseTrialStarter } from "./start-trial.js";

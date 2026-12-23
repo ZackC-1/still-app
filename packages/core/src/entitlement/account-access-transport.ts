@@ -1,6 +1,7 @@
 import { readOffer } from "./account-offer.js";
 import type { AccountOfferFacts } from "@still/shared-types";
-import { isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+import type { TrialStarterDeps } from "./start-trial.js";
+import { isVerifiedAccessProof, isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 
 export type AccountAccessResult = {
@@ -91,7 +92,34 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
   // (ISS-0090). A verified reply or a refused session for any request made after it was recorded
   // replaces it, even when a newer request has since replaced that one; so does an auth boundary.
   let absence: { epoch: number; request: number; session: { userId: string; sessionId: string }; observedWall: number } | null = null;
+  // The start response is already signed. Serialize it through the same authority as ordinary
+  // reconciliation and retire any earlier no-right evidence before a storage write can race it.
+  const installTrial: TrialStarterDeps["install"] = async (session, result, requestCurrent) => {
+    const proof = result.proofs[0];
+    if (!requestCurrent()) return "stale";
+    if (!proof || !isVerifiedAccessProof(proof) || proof.claims.kind !== "trial_account" ||
+        proof.claims.holder !== session.userId || proof.claims.environment !== deps.trust.environment ||
+        result.proofs.length !== 1 || result.status !== "verified") return "unavailable";
+    const epoch = deps.epoch();
+    const authEpoch = deps.authEpoch ?? deps.epoch;
+    const authBoundary = authEpoch();
+    const prior = requestGeneration;
+    const active = await deps.readSession();
+    if (!requestCurrent() || deps.epoch() !== epoch || authEpoch() !== authBoundary || requestGeneration !== prior ||
+        active?.userId !== session.userId || active.sessionId !== session.sessionId) return "stale";
+    const request = ++requestGeneration;
+    last = null;
+    absence = null;
+    const current = () => requestCurrent() && deps.epoch() === epoch && authEpoch() === authBoundary && requestGeneration === request;
+    const committed = await deps.commit(session, result, current, () => authEpoch() === authBoundary);
+    if (!current()) return "stale";
+    if (committed !== "committed") return committed;
+    last = { epoch, ...(result.offer ? { offer: result.offer } : {}), status: "verified", hasProofs: true, session, observedWall: deps.now?.() ?? Date.now() };
+    deps.invalidateEvidence?.();
+    return "committed";
+  };
   return {
+    installTrial,
     async reconcile(): Promise<"ok" | "auth-required" | "unavailable"> {
       const epoch = deps.epoch();
       const authEpoch = deps.authEpoch ?? deps.epoch;

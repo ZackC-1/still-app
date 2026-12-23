@@ -20,3 +20,5 @@ export { WKBenefitAccessAdapter, type NativeBenefitSource } from "./wk-benefit-a
 export * from "./account-access-transport.js";
 
 export { packagedAccessTrust } from "./packaged-access-trust.js";
+
+export * from "./start-trial.js";
