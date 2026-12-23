@@ -26,7 +26,7 @@ import AppleSettings from "./AppleSettings.svelte";
 import NativeProOfferCard from "./NativeProOfferCard.svelte";
 import { fixture as desktopFixture } from "./DesktopPopup.fixtures.js";
 import { fixture as settingsFixture } from "./ExtensionSettings.test-fixtures.js";
-import { POPUP_PRO_VALUE, type DesktopPopupProps } from "./presentation.js";
+import { LIFETIME_POPUP_VALUE, type DesktopPopupProps } from "./presentation.js";
 import type { MobilePopupProps } from "./mobile-presentation.js";
 
 afterEach(cleanup);
@@ -92,7 +92,7 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
     expect(card).toBeVisible();
     expect(card).toHaveClass("pro-entry");
     expect(within(card).getByRole("heading", { name: "Still Pro" })).toBeVisible();
-    expect(within(card).getByText(POPUP_PRO_VALUE)).toBeVisible();
+    expect(within(card).getByText(LIFETIME_POPUP_VALUE)).toBeVisible();
     expect(card.textContent).not.toMatch(COUNT);
     expect(card.textContent).not.toMatch(/\d/);
     expect(card.textContent).not.toMatch(PRICE);
@@ -140,7 +140,7 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
           `Included in Still Pro\\. ${surface.appHandoff ? "Open the Still app" : "See Still Pro"}$`,
         ),
       })) {
-        expect(lock).toHaveTextContent("Still Pro");
+        expect(lock).toHaveTextContent(/^Pro$/);
         expect(lock).not.toHaveAttribute("aria-disabled");
         await fireEvent.click(lock);
         chips++;
@@ -168,7 +168,7 @@ describe.each(SURFACES)("$name, paid world", (surface) => {
     await mountPopup(surface, state);
     expect(proCard()).toBeNull();
     expect(screen.queryByText("Get Still Pro")).toBeNull();
-    expect(screen.queryByText(POPUP_PRO_VALUE)).toBeNull();
+    expect(screen.queryByText(LIFETIME_POPUP_VALUE)).toBeNull();
     if (state !== "checking")
       expect(screen.queryByText("Checking your Still Pro access…")).toBeNull();
   });

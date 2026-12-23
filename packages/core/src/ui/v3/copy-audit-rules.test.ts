@@ -236,7 +236,7 @@ describe("house rule: no serial comma", () => {
     );
     expect(SITE_ACCESS_COPY.allowed).toBe("Allowed on Instagram, Facebook, YouTube and TikTok.");
     expect(POPUP_PRO_VALUE).toBe(
-      "Even fewer distractions on Instagram, Facebook and YouTube. One-time purchase.",
+      "Block more on Instagram, Facebook and YouTube. Free for 30 days, no payment required.",
     );
   });
 

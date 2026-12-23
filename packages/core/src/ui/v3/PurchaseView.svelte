@@ -1,4 +1,7 @@
 <script lang="ts">
+  import TrialStatusCard from "./TrialStatusCard.svelte";
+  import PlanPicker from "./PlanPicker.svelte";
+  import { trialAvailable } from "./offer-presentation.js";
   import type { PurchaseViewProps } from "./purchase-presentation.js";
   import type { OperationStatus } from "./extension-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
@@ -78,7 +81,14 @@
       !props.purchase.verificationRequired &&
       (props.purchase.state === "idle" || props.purchase.state === "failed"),
   );
+  let showPlans = $derived(
+    props.plans && props.plans.offer.state !== "unknown" && props.access.verified &&
+      (props.access.state === "none" || owned) &&
+      !props.purchase.verificationRequired && !signInToRestore && !restoreHeld &&
+      props.purchase.state !== "success",
+  );
   let restoreAllowed = $derived(
+    props.plans?.trial !== "busy" && props.purchase.state !== "pending" &&
     !completed &&
       props.purchase.state !== "success" &&
       !restoreHeld &&
@@ -198,7 +208,9 @@
       <h1>Still Pro</h1>
       <!-- The Apple apps (#613 A1, A3; owner, 8 Dec 2026): no intro paragraph, so the list card
         follows the heading, and each list heading is the site's logo, then "{Site} Blocking". -->
-      {#if props.host !== "apple"}<p class="lede">
+      {#if props.host === "browser" && props.plans && trialAvailable(props.plans.offer)}
+        <p class="lede">Free for 30 days. Then monthly, yearly or lifetime.</p>
+      {:else if props.host !== "apple" && !props.plans}<p class="lede">
           More control over Instagram, Facebook and YouTube. One-time purchase.
           Lifetime access. No subscription.
         </p>{/if}
@@ -206,7 +218,7 @@
         <StaticProControlList
           controls={props.controls}
           gap={10}
-          logos={props.host === "apple"}
+          logos={props.host === "apple" || Boolean(props.plans)}
         />
       </section>
       {#if props.purchase.state === "failed"}{@render status(
@@ -241,6 +253,20 @@
           actionLabel: "Verify purchase",
           onAction: props.native.verified ? props.native.onVerify : undefined,
         })}
+      {:else if showPlans && props.plans}
+        {#if props.purchase.state === "pending"}
+          <button type="button" class="primary block" disabled aria-busy="true">{props.host === "apple" ? "Waiting for Apple…" : "Waiting for checkout…"}</button>
+        {:else}
+          <TrialStatusCard model={props.plans} placement="plans" host={props.host}
+            link={props.plans.variant === "lifetime_first"} />
+          {#if trustedRoute && props.channel === "ready"}
+            {#key props.plans.offer.state}
+              <PlanPicker model={props.plans} host={props.host} />
+            {/key}
+          {:else if props.plans.offer.state !== "owned_lifetime"}
+            <p class="caption">Still Pro can’t be bought here yet.</p>
+          {/if}
+        {/if}
       {:else if owned}
         {@render status({
           tone: "success",
@@ -272,7 +298,7 @@
             >Sign in</button
           >
         {:else if props.purchase.state !== "success" && props.access.verified && props.access.state !== "unknown"}
-          {#if !acquisitionAuthority}
+          {#if props.plans || !acquisitionAuthority}
             {@render status({
               tone: "info",
               text: "Still Pro can’t be bought here yet.",
@@ -321,7 +347,7 @@
           disabled={!restoreAvailable}
           onclick={restore}>Restore purchase</button
         >{/if}
-      {#if acquisitionAuthority && !signInToRestore && (canAcquire || props.purchase.state === "pending")}<p
+      {#if !props.plans && acquisitionAuthority && !signInToRestore && (canAcquire || props.purchase.state === "pending")}<p
           class="caption"
           style="text-align:center;"
         >

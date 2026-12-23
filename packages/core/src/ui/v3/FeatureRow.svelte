@@ -94,7 +94,7 @@
       onclick={lockAction
         ? (event) => lockAction?.(event.currentTarget as HTMLElement)
         : undefined}
-      ><Glyph name="lock" size={14} /><span>Still Pro</span></button
+      ><Glyph name="lock" size={14} /><span>{dormant ? "Still Pro" : "Pro"}</span></button
     >
   {/if}
 </div>

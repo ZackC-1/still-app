@@ -423,6 +423,10 @@
         <p class="hint" role="status">{DATA_PERMISSION_COPY.email}</p>
       {/if}
 
+      {#if isTrial}
+        <p class="hint">30 days · No payment required</p>
+        <p class="hint">Free blocking of short video always works for free.</p>
+      {/if}
       {#if skip && !isTrial && !inCodeEntry}
         <button type="button" class="link" onclick={skip.onSkip}
           >{skip.label}</button

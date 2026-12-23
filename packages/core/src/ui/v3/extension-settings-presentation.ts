@@ -69,6 +69,7 @@ export interface SharedDataProps {
 }
 
 export interface ProOfferCardProps {
+  plans?: import("./offer-presentation.js").OfferPresentation;
   /** Descriptive, capability-filtered inventory; no switches, saved-choice changes or authority. */
   controls?: readonly { site: string; label: string }[];
   /**

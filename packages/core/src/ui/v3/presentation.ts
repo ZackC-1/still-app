@@ -42,6 +42,9 @@ export function proRowsDormant(
  * canvas review, 21 Oct 2026.
  */
 export const POPUP_PRO_VALUE =
+  "Block more on Instagram, Facebook and YouTube. Free for 30 days, no payment required.";
+
+export const LIFETIME_POPUP_VALUE =
   "Even fewer distractions on Instagram, Facebook and YouTube. One-time purchase.";
 
 /** Written as what each extra hides, for the settings Still Pro card's by-site list. */

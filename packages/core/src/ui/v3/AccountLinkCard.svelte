@@ -22,7 +22,7 @@
       onclick={onConfirm}>Link to this account</button
     >
     <p class="card-body">
-      You’ll use this account to restore Still Pro in other browsers.
+      Use this account to restore Still Pro in other browsers.
     </p>
     <button
       type="button"

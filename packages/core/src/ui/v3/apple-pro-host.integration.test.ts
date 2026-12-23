@@ -1434,7 +1434,7 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     const card = await screen.findByRole("region", { name: "Link Still Pro" });
     expect(within(card).getByRole("heading", { name: "Link Still Pro to this account?" })).toBeVisible();
     expect(within(card).getByText(ACCOUNT)).toBeVisible();
-    expect(within(card).getByText("You’ll use this account to restore Still Pro in other browsers.")).toBeVisible();
+    expect(within(card).getByText("Use this account to restore Still Pro in other browsers.")).toBeVisible();
     expect(within(card).getByRole("button", { name: "Link to this account" })).toBeVisible();
     expect(within(card).getByRole("button", { name: "Use a different account" })).toBeVisible();
     return card;

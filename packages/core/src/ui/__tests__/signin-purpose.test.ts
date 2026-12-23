@@ -194,6 +194,8 @@ describe("trial sign-in", () => {
     expect(sheet.getByRole("heading", { name: "Sign In to try Still Pro for free" })).toBeTruthy();
     expect(sheet.getByText(`Enter your email to get a 6${NBH}digit code. No account yet? This creates one.`)).toBeTruthy();
     expect(sheet.getByText("Your free trial works on every device where you sign in.")).toBeTruthy();
+    expect(sheet.getByText("30 days · No payment required")).toBeTruthy();
+    expect(sheet.getByText("Free blocking of short video always works for free.")).toBeTruthy();
     expect(sheet.queryByRole("button", { name: "Buy without an account" })).toBeNull();
     expect(sheet.getByLabelText(STRINGS.auth.emailLabel)).toBeTruthy();
     expect(Boolean(sheet.queryByText(STRINGS.emailConsent.purchaseNotice))).toBe(consent !== "none");

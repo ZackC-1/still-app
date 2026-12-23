@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TrialStatusCard from "./TrialStatusCard.svelte";
   import type { ProOfferCardProps } from "./extension-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
   import StaticProControlList from "./StaticProControlList.svelte";
@@ -7,6 +8,7 @@
   import { serviceIconSrc } from "./service-icons.js";
   let {
     ownership,
+    plans,
     controls = [],
     features,
     platformKnown = true,
@@ -71,7 +73,13 @@
 </script>
 
 <section class="card card-stack" aria-label="Still Pro">
-  {#if ownership === "owned"}
+  {#if plans && plans.offer.state !== "unknown" && !restoreHeld && state === "idle" &&
+      (ownership === "owned" || ownership === "none") && !accessHeld && !accessChecking && !accessVerify && (ownership === "owned" || knownMissing) && channel !== "offline"}
+    <TrialStatusCard model={plans} placement="settings" host="browser" />
+    {#if ownership === "none" && onRestore}
+      <button type="button" class="link" disabled={plans.trial === "busy"} onclick={onRestore}>Restore purchase</button>
+    {/if}
+  {:else if ownership === "owned"}
     <div class="offer-head">
       <h2 class="card-title">Still Pro</h2>
       <span class="access-tag boxed success">Still Pro Purchased</span>

@@ -73,7 +73,7 @@ describe("canvas: the locked Still Pro row", () => {
     expect(dormant.container.querySelector(".option-row")).toHaveAttribute("data-inactive", "true");
   });
 
-  it("styles the chip as the canvas pill: 32px, bordered, 13px semibold ink", () => {
+  it("styles the chip as the canvas pill: 32px, bordered, 13px semibold blue", () => {
     const chip = rule(".option-row .lock-pro");
     for (const declaration of [
       "gap: 6px;",
@@ -83,7 +83,7 @@ describe("canvas: the locked Still Pro row", () => {
       "border-radius: 999px;",
       "font-size: calc(13px * var(--text-scale, 1));",
       "font-weight: 600;",
-      "color: var(--ink);",
+      "color: var(--link);",
     ])
       expect(chip).toContain(declaration);
     // The visible pill is 32px; the hit area stays a full tap target without growing the row.

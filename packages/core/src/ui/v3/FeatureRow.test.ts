@@ -201,7 +201,7 @@ describe("latest reference: the locked row's screen-reader label", () => {
     );
     expect(lock).toHaveAccessibleDescription("Comments");
     expect(lock.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
-    expect(lock.textContent).toBe("Still Pro");
+    expect(lock.textContent).toBe("Pro");
     await view.rerender({ ...props, note: "Search stays." });
     expect(lock).toHaveAccessibleDescription("Comments Search stays.");
     view.unmount();
