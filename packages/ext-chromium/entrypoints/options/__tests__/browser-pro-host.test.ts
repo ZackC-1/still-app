@@ -304,6 +304,8 @@ describe("paid-tier browser Still Pro card", () => {
     ]);
     expect(f.messages.filter(message => message.name === "plan_selected").map(message => message.props))
       .toEqual([{ term: "yearly", where: "options" }]);
+    expect(f.messages.filter(message => message.name === "purchase_started").map(message => message.props))
+      .toEqual([{ purchase_origin: "web", product: "still-pro-v3", term: "yearly" }]);
     expect(f.messages.filter(message => message.name === "paywall_viewed").map(message => message.props))
       .toEqual([{ trigger: "upgrade_button", where: "options" }]);
   });

@@ -373,7 +373,7 @@
   let purchaseReturnFocus: HTMLElement | undefined;
   let purchaseReturnScroll = 0;
   $effect(() => {
-    if (!purchaseOpen || platform !== "mac") return;
+    if (!purchaseOpen) return;
     let live = true;
     void tick().then(() => {
       if (!live) return;
@@ -390,15 +390,17 @@
     purchaseReturnScroll = document.scrollingElement?.scrollTop ?? 0;
     proState?.pro?.onBuy?.(lockedFeature);
   }
-  let settingsPro = $derived(platform === "mac" && proState?.pro ? {
+  let settingsPro = $derived(proState?.pro ? {
     ...proState.pro,
     onBuy: proState.pro.onBuy ? openPurchase : undefined,
-  } : proState?.pro);
+  } : undefined);
   async function closePurchase() {
     proHost?.close();
     await tick();
     if (purchaseReturnFocus?.isConnected) purchaseReturnFocus.focus({ preventScroll: true });
     if (document.scrollingElement) document.scrollingElement.scrollTop = purchaseReturnScroll;
+    purchaseReturnFocus = undefined;
+    purchaseReturnScroll = 0;
   }
   function retry(): void {
     if (recovering) return;
@@ -452,7 +454,7 @@
 {#if purchaseOpen && purchaseProps}
   <div bind:this={purchaseScreen}>
     <PurchaseView {...purchaseProps} onPlansVisibility={c.signInOpen ? undefined : purchaseProps.onPlansVisibility}
-      onBack={platform === "mac" ? closePurchase : purchaseProps.onBack} phone={platformKnown && platform === "ios"} />
+      onBack={closePurchase} phone={platformKnown && platform === "ios"} />
   </div>
   {#if canLink && c.userId !== null}<div class="still-ui app" data-host="apple" data-platform={platform}>
       <button
@@ -467,7 +469,6 @@
 {/if}
 <!-- Retain section, focus and settings bindings while inspecting the offer. -->
 <div bind:this={settingsScreen} hidden={purchaseOpen}>
-{#if !purchaseOpen || platform === "mac"}
 {#if view.settings && view.state && view.commands}
   <AppleSettings
     {proInterest}
@@ -520,8 +521,6 @@
     {/if}
     {@render usageActions()}
   </div>
-{/if}
-
 {/if}
 </div>
 

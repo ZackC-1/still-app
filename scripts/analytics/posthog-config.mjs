@@ -173,12 +173,64 @@ const archive = name => `FROM events WHERE event = '${name}' AND distinct_id = '
   AND timestamp >= toStartOfDay(now(), 'UTC') - INTERVAL 90 DAY
   AND timestamp < toStartOfDay(now(), 'UTC') GROUP BY uuid`;
 
+// Signing in changes the reporting identity, so every funnel follows the device.
+const deviceScope = { type: "hogql", key: "properties.$device_id != ''" };
+const step = (name, custom_name, ...properties) => ({ ...event(name, ...properties, deviceScope), name, custom_name });
+function visual(key, name, source) {
+  return { name, description: `${OWNER}/offers/${key}`, query: { kind: "InsightVizNode", source } };
+}
+const byEvent = property => ({ breakdownFilter: { breakdown: property, breakdown_type: "event", breakdown_limit: 15 } });
+const funnelChart = (key, name, series, { breakdown = "surface", days = 1 } = {}) => visual(key, name, {
+  kind: "FunnelsQuery", series, dateRange: { date_from: "-30d" }, ...byEvent(breakdown),
+  funnelsFilter: { funnelVizType: "steps", funnelOrderType: "ordered", funnelWindowInterval: days,
+    funnelWindowIntervalUnit: "day", funnelAggregateByHogQL: "properties.$device_id", breakdownAttributionType: "first_touch" },
+});
+const trendChart = (key, name, series, { breakdown, display = "ActionsBar", interval = "day", range = "-30d" } = {}) =>
+  visual(key, name, { kind: "TrendsQuery", interval, dateRange: { date_from: range },
+    series: series.map(s => ({ ...s, math: "hogql", math_hogql: "count(DISTINCT properties.$device_id)" })),
+    ...(breakdown ? byEvent(breakdown) : {}), trendsFilter: { display } });
+
+const trialTap = step("offer_tapped", "Tapped Try free", filter("action", "start_trial"));
+const plansSeen = step("paywall_viewed", "Saw the plans");
+const buyStarted = step("purchase_started", "Started buying");
+const bought = step("purchase_completed", "Bought");
+
 export const INSIGHTS = [
+  funnelChart("funnel-trial", "Funnel · Offer shown to trial started, by surface", [
+    step("offer_shown", "Saw the trial offer", filter("offer", "trial")), trialTap, step("trial_started", "Trial started")]),
+  funnelChart("funnel-trial-placement", "Funnel · Offer shown to trial started, by placement", [
+    step("offer_shown", "Saw the trial offer", filter("offer", "trial")), trialTap, step("trial_started", "Trial started")],
+  { breakdown: "placement" }),
+  funnelChart("funnel-trial-sign-in", "Funnel · Where signed-out people leave the trial", [trialTap,
+    step("sign_in_opened", "Sign-in opened", filter("purpose", "trial")), step("code_requested", "Asked for a code"),
+    step("signed_in", "Signed in"), step("trial_started", "Trial started")]),
+  funnelChart("funnel-purchase", "Funnel · Plans seen to purchase, by surface", [plansSeen, buyStarted, bought], { days: 7 }),
+  funnelChart("funnel-purchase-entry", "Funnel · Plans seen to purchase, by what opened the plans",
+    [plansSeen, buyStarted, bought], { breakdown: "trigger", days: 7 }),
+  funnelChart("funnel-purchase-term", "Funnel · Started buying to purchase, by plan", [buyStarted, bought], { breakdown: "term" }),
+  funnelChart("funnel-locked", "Funnel · Locked switch to plans to purchase, by switch", [
+    step("locked_switch_tapped", "Tapped a locked switch"),
+    step("paywall_viewed", "Saw the plans", filter("trigger", "locked_switch")), buyStarted, bought], { breakdown: "switch", days: 7 }),
+  funnelChart("funnel-web-checkout", "Funnel · Browser checkout handoff", [
+    step("purchase_started", "Started buying", filter("purchase_origin", "web")),
+    step("checkout_handoff", "Checkout ready", filter("stage", "url_ready")),
+    step("checkout_handoff", "Payment tab opened", filter("stage", "tab_opened")), bought]),
+  funnelChart("funnel-trial-end", "Funnel · Trial ending or ended notice to purchase", [
+    step("offer_shown", "Saw the trial end notice", filter("placement", "trial_ending", "trial_ended")), buyStarted, bought],
+  { breakdown: "placement", days: 14 }),
+  trendChart("trend-trials", "Trials started per day, by surface", [step("trial_started", "Trial started")], { breakdown: "surface" }),
+  trendChart("trend-trial-refusals", "Trial starts refused, by reason", [step("trial_start_failed", "Trial refused")], { breakdown: "reason" }),
+  trendChart("trend-checkout", "What happened at checkout, per day", [buyStarted, bought, step("purchase_cancelled", "Cancelled"),
+    step("purchase_failed", "Failed"), step("purchase_pending", "Waiting for confirmation")]),
+  trendChart("trend-terms", "Plans people try to buy", [buyStarted], { breakdown: "term", display: "ActionsPie" }),
+  trendChart("trend-restores", "Restore results", [step("restore_completed", "Restore finished")], { breakdown: "outcome" }),
+  trendChart("trend-plans", "Active devices each week, by plan", [step("active", "Active device")],
+    { breakdown: "plan", interval: "week", range: "-90d", display: "ActionsAreaGraph" }),
   chart("offer", "Offer funnel by placement and surface · consenting devices · 24h", `SELECT surface, placement, count() AS shown,
-  countIf(tapped > 0) AS tapped, countIf(tapped > 0) / nullIf(count(), 0) AS tap_rate
+  countIf(taps > 0) AS tapped, countIf(taps > 0) / nullIf(count(), 0) AS tap_rate
 FROM (
   SELECT surface, placement, device, countIf(event = 'offer_tapped' AND action != 'not_now'
-    AND timestamp >= first_view AND timestamp < first_view + INTERVAL 24 HOUR) AS tapped
+    AND timestamp >= first_view AND timestamp < first_view + INTERVAL 24 HOUR) AS taps
   FROM (
     SELECT properties.surface AS surface, properties.placement AS placement, properties.$device_id AS device,
       properties.action AS action, event, timestamp,

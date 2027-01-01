@@ -12,21 +12,21 @@ tags: [apple, focus, svelte, navigation]
 
 # Capture focus before hiding native settings for the Pro offer
 
-Mac feature locks open the existing full Still Pro offer through the settings producer's navigation
+Feature locks on Mac, iPhone and iPad open the existing full Still Pro offer through the settings producer's navigation
 callback. That callback opens `PurchaseView`; only its explicit acquisition action starts a purchase.
 
-`AppleSettingsHost.svelte` keeps the Mac settings subtree mounted and hidden while the offer is open.
+`AppleSettingsHost.svelte` keeps the settings subtree mounted and hidden while the offer is open.
 This preserves the expanded service section and the actual initiating lock element. Close reveals
 that subtree, restores focus with `preventScroll`, and restores the prior document scroll position.
-The offer receives focus on Close and starts at the top. The iOS subtree keeps its existing mount
-behavior.
+The offer receives focus on Close and starts at the top. iPhone and iPad originally only scrolled to
+the Still Pro card; they now share this behavior (issue #650).
 
 Capture the initiating element and scroll position synchronously in the navigation callback,
 **before** setting the offer open. A Svelte effect runs after the DOM update: by then a real browser
 may have cleared focus from the newly hidden subtree. jsdom can retain that focus, so an effect-only
 implementation can pass component assertions while failing in a browser.
 
-`apple-pro-host.integration.test.ts` exercises all twelve Mac locks through the actual settings
+`apple-pro-host.integration.test.ts` exercises all twelve Mac locks and the nine iPhone locks through the actual settings
 host, verifies Close focus and section preservation, and commits a free TikTok switch afterward.
 A disposable Chromium run with synthetic native messages also checked all twelve routes, visible
 initial offer heading, exact scroll restoration, and zero purchase calls. Browser geometry checks

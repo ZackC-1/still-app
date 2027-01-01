@@ -514,7 +514,7 @@ describe("Settings events", () => {
     expect(handoff).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["ios", "mac"] as const)("%s Settings reports an app lock and only the Mac opens the offer", async (platform) => {
+  it.each(["ios", "mac"] as const)("%s Settings reports an app lock, then opens the offer", async (platform) => {
     const { props } = await settingsFixture("locked");
     const track = vi.fn();
     const onBuy = vi.fn();
@@ -539,13 +539,8 @@ describe("Settings events", () => {
       ["site_section_opened", { site: "instagram", where: "app" }],
       ["locked_switch_tapped", locked],
     ]);
-    if (platform === "mac") {
-      expect(onBuy).toHaveBeenCalledExactlyOnceWith(locked.switch);
-      expect(track.mock.invocationCallOrder[1]).toBeLessThan(onBuy.mock.invocationCallOrder[0]!);
-    } else {
-      expect(onBuy).not.toHaveBeenCalled();
-      expect(screen.getByRole("region", { name: "Still Pro" })).toHaveFocus();
-    }
+    expect(onBuy).toHaveBeenCalledExactlyOnceWith(locked.switch);
+    expect(track.mock.invocationCallOrder[1]).toBeLessThan(onBuy.mock.invocationCallOrder[0]!);
   });
 });
 

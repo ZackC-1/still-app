@@ -206,7 +206,7 @@ different surfaces, so label every insight with the definition it uses.
 - **Still Pro interest.** `locked_switch_tapped {site, switch, where}` records an available lock
   tap on a Still control. `paywall_viewed {trigger: locked_switch, site, switch, where}` also fires
   when that tap opens a separate offer screen: the browser popup, Safari popup or Settings, and
-  the Mac app. Browser Settings and the iPhone app scroll to the card on a lock tap. Get Still Pro
+  the iPhone, iPad and Mac app. Browser Settings scrolls to the card on a lock tap. Get Still Pro
   taps report `paywall_viewed {trigger: upgrade_button, where}` once, before any sign-in or handoff.
   The browser Settings card's `settings_card` impression remains separate, and Mac dismissals
   carry the trigger from the corresponding opening.
@@ -503,6 +503,15 @@ experiment. A separate weekly job controls launch and shipment. Configuration ca
 dashboard and its charts. It never deletes existing charts. The weekly report edits only the text
 card headed **Still Pro weekly experiment summary** and checks that dashboard sharing is off before
 and after the edit. Keep dashboard access within the private project.
+
+### Reading the funnels and trends
+
+Every chart counts consenting devices by `$device_id`, because signing in changes the person. The
+trial funnels allow one day, the purchase funnels seven and the trial-end funnel fourteen. A funnel
+keeps the surface, placement, switch or plan from its first step. `purchase_started` carries the
+plan as `term` when the plans screen starts it. An older single-price purchase has no term.
+Apple reports `restore_started` and `restore_completed` from this version on, for a Restore tap.
+An unresolved check is `pending`. The trial charts stay empty until a build with trials is released.
 
 ### Reading the tables
 

@@ -110,7 +110,7 @@ describe("real Apple Pro host composition", () => {
     h.host.stop();
   });
 
-  it("prepares analytics during the fresh offering check and dispatches only once both settle", async () => {
+  it("prepares analytics during the fresh offering check and dispatches only once the offering settles", async () => {
     let finishOffer!: (value: NativeLifetimeOffering) => void;
     let finishPreparation!: (value: null) => void;
     const begin = vi.fn(() => new Promise<null>(resolve => { finishPreparation = resolve; }));
@@ -131,15 +131,33 @@ describe("real Apple Pro host composition", () => {
     } finally { h.host.stop(); }
   });
 
-  it("rechecks account and stopped scope after optional analytics preparation before charging", async () => {
+  it("never holds Apple's sheet for a slow measurement service, and still records the sale once it answers", async () => {
+    let finish!: (value: (result: unknown) => void) => void;
+    const begin = vi.fn(() => new Promise<(result: unknown) => void>(resolve => { finish = resolve; }));
+    const observe = vi.fn();
+    const h = await harness({ purchaseAnalytics: { begin } });
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(h.host.props([]).purchase.state).toBe("success"));
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce();
+    expect(observe).not.toHaveBeenCalled();
+    finish(observe);
+    await h.settle();
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: "purchased" }));
+    h.host.stop();
+  });
+
+  it("does not charge when the account changes or the host stops during the offering check", async () => {
     for (const change of ["account", "stop"] as const) {
-      let finish!: (value: null) => void;
-      const begin = vi.fn(() => new Promise<null>(resolve => { finish = resolve; }));
+      let finishOffer!: (value: NativeLifetimeOffering) => void;
+      const begin = vi.fn(async () => null);
       const h = await harness({ purchaseAnalytics: { begin } });
+      vi.mocked(h.deps.bridge.proOffering).mockImplementationOnce(
+        () => new Promise(resolve => { finishOffer = resolve; }),
+      );
       h.host.props([]).native.onBuy?.();
       await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
       if (change === "account") h.setAccount(user); else h.host.stop();
-      finish(null);
+      finishOffer(offer);
       await h.settle();
       expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
       h.host.stop();
@@ -166,7 +184,7 @@ describe("real Apple Pro host composition", () => {
     expect(analytics.track.mock.calls.some(([name]) => name === "purchase_recorded")).toBe(false);
   });
 
-  it("remembers a Mac lock opening as a lock through dismissal", async () => {
+  it("remembers an Apple lock opening as a lock through dismissal", async () => {
     const analytics = { track: vi.fn() };
     const { host } = await harness({ analytics });
     host.settings().pro?.onBuy?.("youtube.related");
@@ -187,8 +205,26 @@ describe("real Apple Pro host composition", () => {
     const { host, settle } = await harness({ analytics });
     host.show(); await settle();
     host.close();
-    host.props([]).native.onRestore?.(); await settle();
     expect(analytics.track).not.toHaveBeenCalled();
+    host.props([]).native.onRestore?.(); await settle();
+    expect(analytics.track.mock.calls.map(([name]) => name)).toEqual(["restore_started", "restore_completed"]);
+  });
+
+  it.each([
+    { reply: { outcome: "restored", receipt: "noSignal" }, verified: access("purchased"), outcome: "restored" },
+    { reply: { outcome: "nothing", receipt: "verifiedNotEntitled" }, verified: access("locked"), outcome: "nothing_to_restore" },
+    { reply: { outcome: "nothing", receipt: "noSignal" }, verified: access("locked"), outcome: "pending" },
+    { reply: { outcome: "failed", receipt: "noSignal" }, verified: access("locked"), outcome: "failed" },
+  ] as const)("reports a Restore that ends $outcome once", async ({ reply, verified, outcome }) => {
+    const analytics = { track: vi.fn() };
+    const { host, deps, settle } = await harness({ analytics });
+    vi.mocked(deps.bridge.restorePro).mockResolvedValueOnce(reply);
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValue(verified);
+    host.props([]).native.onRestore?.(); await settle();
+    expect(analytics.track.mock.calls).toEqual([
+      ["restore_started", { purchase_origin: "unknown" }],
+      ["restore_completed", { purchase_origin: "unknown", outcome }],
+    ]);
   });
 
   it("a failing analytics port cannot prevent purchase, and stopped callbacks report nothing", async () => {
@@ -2847,6 +2883,17 @@ describe("Apple trial and plan controls", () => {
     return { ...h, track, start, manage, exposed, setAccess(next: BenefitAccessSnapshot) { current = next; } };
   }
 
+  it.each(["monthly", "yearly", "lifetime"] as const)("reports %s as the plan a purchase was started for", async term => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onBuyPlan?.(term);
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalled());
+    expect(h.track.mock.calls.filter(([name]) => name === "purchase_started")).toEqual([
+      ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3", term }],
+    ]);
+    h.host.stop();
+  });
   it("keeps Restore success until a signed-out read loses the last right", async () => {
     const h = await setup();
     h.setAccount(user);

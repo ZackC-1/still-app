@@ -188,7 +188,7 @@ export function createApplePurchaseAnalytics(deps: {
         c,
         g,
         { action: "prepare", surface: c.surface, appVersion: c.appVersion },
-        500,
+        5_000,
       );
       if (!reply || typeof reply !== "object" || Array.isArray(reply))
         return null;

@@ -229,6 +229,15 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     else if (outcome === "pending") track("purchase_pending", attempt);
     else track("purchase_failed", { ...attempt, reason: outcome.failed });
   };
+  /** How a Restore ended, as the page shows it. An unresolved check is pending, never a failure. */
+  const reportRestore = () => {
+    const state = restore?.state;
+    track("restore_completed", {
+      purchase_origin: "unknown",
+      outcome: state === "restored" ? "restored" : state === "nothing" ? "nothing_to_restore"
+        : state === "verify" || purchase.state === "pending" ? "pending" : "failed",
+    });
+  };
   function closeOffer() {
     // A dismissed purchase must not start a sheet. Once dispatched, keep listening
     // for the original transaction so a late receipt can still be recovered.
@@ -728,7 +737,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     try {
       return await Promise.race([
         analytics.begin(),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5_000); }),
       ]);
     } catch {
       return null;
@@ -770,6 +779,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     let storeAnswer: NativeProResult["outcome"] | undefined;
     purchase = kind === "buy" ? { state: "pending" } : { state: "idle" };
     restore = kind === "restore" ? { state: "checking" } : undefined;
+    if (kind === "restore") track("restore_started", { purchase_origin: "unknown" });
     changed();
     try {
       const observed = accessEpoch;
@@ -826,19 +836,14 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         purchase = { state: "failed", notCharged: true };
         return;
       }
-      const purchaseObserved = preparation ? await preparation : null;
-      // Analytics preparation is another asynchronous pre-charge boundary.
-      if (stopped || generation !== epoch) return;
-      if (kind === "buy" && (acquisition !== accessEpoch || !permitsPurchase(selected))) {
-        purchase = { state: "idle" };
-        return;
-      }
       preflightGeneration = undefined;
       signInContinuation = undefined;
       nativeAcquisitionGeneration = generation;
       acquisitionStarted = true;
       if (kind === "buy")
-        track("purchase_started", { purchase_origin: "unknown", product: "still-pro-v3" });
+        track("purchase_started", {
+          purchase_origin: "unknown", product: "still-pro-v3", ...(deps.plans ? { term: selected } : {}),
+        });
       let result =
         kind === "buy"
           ? await deps.bridge.purchasePro(fresh!)
@@ -854,8 +859,10 @@ export function createAppleProHost(deps: AppleProHostDeps) {
         result = await deps.bridge.purchasePro(fresh!, { join: true });
       }
       storeAnswer = result.outcome;
-      try { purchaseObserved?.(result); }
-      catch { /* Optional measurement cannot change a completed purchase outcome. */ }
+      // Measurement starts before Apple's sheet but never delays it: the service can take a second
+      // to wake, and the person needs longer than that to confirm.
+      const settled = result;
+      void preparation?.then(observe => observe?.(settled)).catch(() => {});
       if (nativeAcquisitionGeneration === generation)
         nativeAcquisitionGeneration = undefined;
       if (stopped) return;
@@ -1069,6 +1076,7 @@ export function createAppleProHost(deps: AppleProHostDeps) {
     } finally {
       if (!stopped && kind === "buy" && acquisitionStarted && outcome !== undefined)
         reportOutcome(outcome);
+      if (!stopped && kind === "restore" && generation === epoch) reportRestore();
       if (generation === epoch) {
         preflightGeneration = undefined;
         if (signInContinuation === generation) signInContinuation = undefined;

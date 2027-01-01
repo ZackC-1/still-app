@@ -690,7 +690,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     }
     if (!eligible()) return;
     const startedUnsettled = unsettled();
-    track("purchase_started", { purchase_origin: "web", product: "still-pro-v3" });
+    track("purchase_started", {
+      purchase_origin: "web", product: "still-pro-v3", ...(plan ? { term: plan.term } : {}),
+    });
     const requestedAt = now();
     let outcome: Awaited<ReturnType<UiCheckout["createCheckout"]>>;
     try {

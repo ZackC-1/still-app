@@ -142,7 +142,7 @@ test("private dashboard updates only its own drifted chart, refuses foreign or e
 });
 
 test("aggregate charts select one latest revision per UUID, protect incomplete cohorts and empty denominators", () => {
-  const charts = INSIGHTS.map(i => i.query.source.query);
+  const charts = INSIGHTS.map(i => i.query.source.query).filter(Boolean);
   const grouped = charts.filter(q => q.includes("still-lifecycle-aggregate") && q.includes("argMax("));
   assert.equal(grouped.length, 2);
   for (const q of grouped) {
@@ -159,6 +159,21 @@ test("aggregate charts select one latest revision per UUID, protect incomplete c
     "plan_selected","purchase_recorded","purchase_cancelled","restore_completed","manage_subscriptions_opened","monthly","yearly","lifetime"]) {
     assert.ok(consented.includes(token), token);
   }
+});
+
+test("visual charts count devices, and every step can be reported by a client", async () => {
+  const visuals = INSIGHTS.filter(i => i.query.kind === "InsightVizNode").map(i => i.query.source);
+  const funnels = visuals.filter(q => q.kind === "FunnelsQuery");
+  assert.ok(funnels.length >= 9);
+  for (const q of funnels) {
+    // Signing in changes the person, so a person funnel would lose everyone at that step.
+    assert.equal(q.funnelsFilter.funnelAggregateByHogQL, "properties.$device_id");
+    assert.ok(q.series.length >= 2);
+  }
+  for (const q of visuals.filter(q => q.kind === "TrendsQuery"))
+    assert.ok(q.series.every(s => s.math_hogql === "count(DISTINCT properties.$device_id)"));
+  const schema = await readFile(new URL("../../packages/core/src/analytics/events.ts", import.meta.url), "utf8");
+  for (const s of visuals.flatMap(q => q.series)) assert.ok(schema.includes(`    ${s.event}: {`) || schema.includes(`  ${s.event}: {`), s.event);
 });
 
 test("the API client accepts only pinned project routes, rejects redirects and never prints private errors", async () => {

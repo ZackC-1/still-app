@@ -167,20 +167,9 @@
       (!sharing?.withdrawal || sharing.withdrawal === "none") &&
       sync.account?.status?.tone !== "failed",
   );
-  let proSection: HTMLDivElement | undefined = $state();
-  function revealPro(_opener: HTMLElement, feature: FeatureId) {
-    if (!proActionReady) return;
-    if (platform === "mac") {
-      pro?.onBuy?.(feature);
-      return;
-    }
-    const card = proSection?.querySelector<HTMLElement>(
-      '[aria-label="Still Pro"]',
-    );
-    if (!card) return;
-    card.setAttribute("tabindex", "-1");
-    card.scrollIntoView?.({ block: "center" });
-    card.focus({ preventScroll: true });
+  /** A locked row opens the full Still Pro screen; only its explicit Buy starts a purchase. */
+  function openLockedPro(_opener: HTMLElement, feature: FeatureId) {
+    if (proActionReady) pro?.onBuy?.(feature);
   }
   // Free period only: the compiled paid flag is off and no paid producer is supplied. With paid on
   // and no producer there is nothing to show, never this link. Inert while a Restore is held, as
@@ -210,7 +199,7 @@
   {#if pro && (needsStatus || (pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))))}
     <!-- Checking and verify stay separate so the card shows the matching presentation;
       accessHeld covers only rights not known missing for any other reason. -->
-    <div class="pro-slot" bind:this={proSection} style="display:contents;">
+    <div class="pro-slot" style="display:contents;">
       <NativeProOfferCard
         {...pro}
         {phone}
@@ -269,7 +258,7 @@
     {labels}
     features={supportedRows}
     unsupportedText="Not available on this device."
-    onProAction={proActionReady ? revealPro : undefined}
+    onProAction={proActionReady ? openLockedPro : undefined}
   />
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and sync status, beside the
     Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->

@@ -275,6 +275,7 @@ function offerCatalogue() {
     sign_in_opened: { purpose: [...BASE_EVENTS.sign_in_opened.purpose, "trial"] },
     paywall_viewed: { ...BASE_EVENTS.paywall_viewed, trigger: [...PAYWALL_TRIGGERS, "settings_card"] },
     paywall_dismissed: { ...BASE_EVENTS.paywall_dismissed, trigger: PAYWALL_TRIGGERS },
+    purchase_started: { ...BASE_EVENTS.purchase_started, term: PAID_TERMS },
     purchase_recorded: { ...BASE_EVENTS.purchase_recorded, term: PAID_TERMS },
     offer_shown: {
       placement: OFFER_PLACEMENTS,
@@ -328,10 +329,10 @@ export type AnalyticsEventProps<E extends AnalyticsEventName> = E extends "servi
               readonly switch: ValueOf<typeof EVENT_SCHEMA.locked_switch_tapped.switch>;
             }
         )
-      : E extends "purchase_recorded"
+      : E extends "purchase_started" | "purchase_recorded"
         ? {
-            readonly product: ValueOf<typeof EVENT_SCHEMA.purchase_recorded.product>;
-            readonly purchase_origin: ValueOf<typeof EVENT_SCHEMA.purchase_recorded.purchase_origin>;
+            readonly product: ValueOf<(typeof EVENT_SCHEMA)[E]["product"]>;
+            readonly purchase_origin: ValueOf<(typeof EVENT_SCHEMA)[E]["purchase_origin"]>;
             readonly term?: ValueOf<typeof PAID_TERMS>;
           }
         : E extends CanonicalAnalyticsEventName
@@ -391,8 +392,9 @@ export function validateEvent(name: unknown, props: unknown): Record<string, boo
     spec.site = BASE_EVENTS.locked_switch_tapped.site;
     spec.switch = BASE_EVENTS.locked_switch_tapped.switch;
   }
-  // Schema-1 canonical receipts have no term. The old descriptor remains valid in flight.
-  if (OFFER_ANALYTICS_ENABLED && name === "purchase_recorded" && !Object.hasOwn(input, "term")) delete spec.term;
+  // Schema-1 canonical receipts and single-price checkouts have no term. Both stay valid in flight.
+  if (OFFER_ANALYTICS_ENABLED && (name === "purchase_started" || name === "purchase_recorded") &&
+      !Object.hasOwn(input, "term")) delete spec.term;
   if (OFFER_ANALYTICS_ENABLED && name === "experiment_exposed" && input.variant !== "control" &&
       input.variant !== (input.experiment === "E1" ? "holdout" : "lifetime_first")) return null;
   const entries = Object.entries(input);

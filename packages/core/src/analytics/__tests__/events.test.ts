@@ -142,7 +142,8 @@ describe("Still Pro event contracts", () => {
     for (const term of ["lifetime", "monthly", "yearly"]) {
       expect(validateEvent("purchase_recorded", { ...legacy, term })).toEqual({ ...legacy, term });
       expect(validateEvent("purchase_refunded", { ...legacy, term })).toBeNull();
-      expect(validateEvent("purchase_started", { ...legacy, term })).toBeNull();
+      expect(validateEvent("purchase_started", { ...legacy, term })).toEqual({ ...legacy, term });
+      expect(validateEvent("purchase_completed", { ...legacy, term })).toBeNull();
     }
     expect(validateEvent("purchase_recorded", { ...legacy, term: "trial" })).toBeNull();
   });

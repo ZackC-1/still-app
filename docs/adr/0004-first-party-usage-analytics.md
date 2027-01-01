@@ -272,7 +272,8 @@ uses `offer_shown`. Closing that screen without converting can send one `paywall
 same entry point and surface. Both events require the original account and sharing permission.
 Legacy `settings_card` impressions have no dismissal. The extension worker keeps the pairing only
 in memory and discards it on restart. A selected term describes a choice. A server-authored `purchase_recorded`
-can carry the verified term. Retain older receipts without a term. The trusted host can include
+can carry the verified term. Retain older receipts without a term. `purchase_started`
+carries the chosen term too, so a funnel can compare plans. It adds no new kind of data. The trusted host can include
 the confirmed device `plan` of free, grandfathered, pro, trial, monthly or yearly. Omit it when
 access is uncertain. The trial request, proof, transaction references, sign-in inputs, exact
 expiry dates and raw errors stay out of these event properties.

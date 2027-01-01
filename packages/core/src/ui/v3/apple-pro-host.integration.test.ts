@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import {
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -40,6 +41,9 @@ import {
   appleSettingsCacheOptions,
   createAppleSettingsAuthority,
 } from "./apple-settings-host.js";
+
+// Settings stays mounted but hidden behind the Still Pro screen: text queries read what a person sees.
+configure({ defaultIgnore: "script, style, [hidden] *" });
 
 const HOST_PATH = resolve(
   import.meta.dirname,
@@ -428,10 +432,12 @@ describe("Still Pro states no number of extras on any platform answer", () => {
 });
 
 describe("Apple settings to real native Pro screen integration", () => {
-  it("all twelve Mac locks open the full offer and Close preserves focus, section and free settings", async () => {
-    const f = await compose({ observeSetup: async () => ({
-      ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings",
-    }) });
+  it.each([
+    ["Mac", 12, { ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings" }],
+    // The three desktop-layout extras are hidden on iPhone and iPad.
+    ["iPhone", 9, { ok: true, platform: "ios", extensionStatus: "enabled", enableLocation: "settingsAppSafariExtensionPage" }],
+  ] satisfies [string, number, SafariSetupObservation][])("every %s lock (%i) opens the full offer and Close preserves focus, section and free settings", async (_name, count, observation) => {
+    const f = await compose({ observeSetup: async () => observation });
     await screen.findByRole("button", { name: "Get Still Pro" });
     const saved = f.cache.currentRecord();
     let visited = 0;
@@ -453,7 +459,7 @@ describe("Apple settings to real native Pro screen integration", () => {
         visited++;
       }
     }
-    expect(visited).toBe(12);
+    expect(visited).toBe(count);
     await fireEvent.click(screen.getByRole("switch", { name: "TikTok website" }));
     await waitFor(() => expect(screen.getByRole("switch", { name: "TikTok website" })).toHaveAttribute("aria-checked", "false"));
     expect(f.purchase).not.toHaveBeenCalled();
