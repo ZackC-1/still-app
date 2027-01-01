@@ -88,10 +88,12 @@ export async function handleApplePurchaseAnalytics(
       !deps.projectKeySha256 || req.signal.aborted
     ) return unavailable();
     const ip = clientIp(req);
+    // The database accepts only its listed bucket names, and refuses any other as an outage.
+    // Like analytics-purchase, use the analytics one. Its 600-second windows never mix with these.
     if (
       !ip ||
       await deps.limiter.consume(
-          `apple-analytics:ip:${limiterAddress(ip)}`,
+          `analytics-identify:ip:${limiterAddress(ip)}`,
           12,
           60,
         ) > 0
