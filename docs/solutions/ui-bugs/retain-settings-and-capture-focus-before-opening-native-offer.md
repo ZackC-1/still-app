@@ -26,6 +26,9 @@ Capture the initiating element and scroll position synchronously in the navigati
 may have cleared focus from the newly hidden subtree. jsdom can retain that focus, so an effect-only
 implementation can pass component assertions while failing in a browser.
 
+WebKit also leaves a tapped button unfocused, so `document.activeElement` is the page body. The
+locked row focuses itself before it opens the offer. jsdom tests that call `focus()` first hide this.
+
 `apple-pro-host.integration.test.ts` exercises all twelve Mac locks and the nine iPhone locks through the actual settings
 host, verifies Close focus and section preservation, and commits a free TikTok switch afterward.
 A disposable Chromium run with synthetic native messages also checked all twelve routes, visible

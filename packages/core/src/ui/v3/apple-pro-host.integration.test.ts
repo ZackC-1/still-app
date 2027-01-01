@@ -446,7 +446,8 @@ describe("Apple settings to real native Pro screen integration", () => {
       if (expander.getAttribute("aria-expanded") !== "true") await fireEvent.click(expander);
       const locks = within(expander.closest(".site-section") as HTMLElement).getAllByRole("button", { name: /^.+\. Included in Still Pro\./ });
       for (const lock of locks) {
-        lock.focus();
+        // A tap in WebKit leaves the button unfocused, so the row must take focus itself.
+        (document.activeElement as HTMLElement | null)?.blur();
         await fireEvent.click(lock);
         const close = await screen.findByRole("button", { name: "Close" });
         expect(close).toHaveFocus();

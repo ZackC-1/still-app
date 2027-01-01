@@ -168,8 +168,11 @@
       sync.account?.status?.tone !== "failed",
   );
   /** A locked row opens the full Still Pro screen; only its explicit Buy starts a purchase. */
-  function openLockedPro(_opener: HTMLElement, feature: FeatureId) {
-    if (proActionReady) pro?.onBuy?.(feature);
+  function openLockedPro(opener: HTMLElement, feature: FeatureId) {
+    if (!proActionReady) return;
+    // WebKit does not focus a tapped button. Focus it, so Close can return to this row.
+    opener.focus({ preventScroll: true });
+    pro?.onBuy?.(feature);
   }
   // Free period only: the compiled paid flag is off and no paid producer is supplied. With paid on
   // and no producer there is nothing to show, never this link. Inert while a Restore is held, as
