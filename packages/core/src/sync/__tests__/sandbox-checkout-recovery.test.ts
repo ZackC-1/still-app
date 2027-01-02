@@ -62,7 +62,7 @@ function deferred<T>() {
 
 describe("a stored checkout's completion on Firefox without the purchase grant", () => {
   // complete-web-checkout sends the checkout's operation id (a transaction reference), so on Firefox
-  // it needs the purchase grant. The reconcile ({ access_schema: 1 }) only receives the account's
+  // it needs the purchase grant. The reconcile ({ access_schema: 2 }) only receives the account's
   // Still Pro status and runs regardless, so Still Pro cannot lock for want of the grant.
   it("skips the completion step and still reconciles", async () => {
     const mayCompleteCheckout = vi.fn(async () => false);
@@ -323,7 +323,7 @@ describe("durable sandbox checkout recovery", () => {
     const restarted = h.makeSession();
     await restarted.createCheckout();
     expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({
-      body: { access_schema: 1, operation_id: operationId },
+      body: { access_schema: 2, operation_id: operationId },
     }));
   });
   it("a restarted worker completes the owned operation before scoped reconcile, never granting from the import ACK", async () => {
@@ -341,7 +341,7 @@ describe("durable sandbox checkout recovery", () => {
     await h.session.reconcile();
     expect(h.invoke.mock.calls.map(call => call[0])).toEqual(["qa-sandbox-reconcile-entitlement"]);
     await h.session.createCheckout();
-    expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({ body: { access_schema: 1 } }));
+    expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({ body: { access_schema: 2 } }));
     expect(h.operation.value).toEqual({ accountId: accountB, operationId });
   });
   it("same-account sign-out/sign-in while creation waits cannot persist or open the old response", async () => {
@@ -408,7 +408,7 @@ describe("durable sandbox checkout recovery", () => {
     for (const initial of ["bad", { accountId: accountA, operationId: "bad" }, { accountId: accountA, operationId, redirect: "live" }]) {
       const h = harness(initial);
       await h.session.createCheckout();
-      expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({ body: { access_schema: 1 } }));
+      expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({ body: { access_schema: 2 } }));
     }
   });
 });

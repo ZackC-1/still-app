@@ -90,7 +90,7 @@ const OPERATION = "11111111-1111-4111-8111-111111111111";
  * edges are synthetic (the same harness shape as core's sandbox checkout recovery suite). */
 function realSession(options: { completion?: string; fresh?: boolean; read?: "entitled" | "not-entitled" | "unknown" } = {}) {
   let identity: { userId: string; sessionId: string } | null = { userId: ACCOUNT_A, sessionId: "session-a" };
-  const { host } = chromeHost();
+  const { host, listeners } = chromeHost();
   const invoke = vi.fn(async (name: string) => ({
     data: name === "qa-sandbox-create-web-checkout" ? { operation_id: OPERATION, status: "session_bound", checkout_url: "https://checkout.stripe.com/c/pay/cs_test_synthetic" }
       : name === "qa-sandbox-complete-web-checkout" ? { operation_id: OPERATION, status: options.completion ?? "session_bound" } : {},
@@ -122,7 +122,7 @@ function realSession(options: { completion?: string; fresh?: boolean; read?: "en
     identity: { get: async () => ACCOUNT_A, set: async () => {} }, closeTab,
     clearAuthStorage: async () => { identity = null; },
   }, host);
-  return { session, stores, closeTab, invoke, records, read, replace(next: typeof identity) { identity = next; } };
+  return { session, stores, closeTab, invoke, records, read, listeners, replace(next: typeof identity) { identity = next; } };
 }
 
 /** What the settings card does on Buy, through the same session actions its messages reach. */
@@ -279,5 +279,32 @@ describe("createSessionWithCheckoutAvailability", () => {
     const background = readFileSync(join(root, "entrypoints", "background.ts"), "utf8");
     expect(background).toMatch(/\(PAID_TIER_ENABLED\s*\?\s*\(deps[^)]*\)\s*=>\s*createSessionWithCheckoutAvailability\(deps,[\s\S]*?: createExtensionSession\)\(\{/);
     expect(background.match(/createSessionWithCheckoutAvailability\(/g)).toHaveLength(1);
+  });
+});
+
+describe("paid plan checkout messages", () => {
+  const request = { kind: SESSION_MESSAGE_KIND, action: "createPlanCheckout", term: "yearly", amountMinor: 1499 };
+  it.each(["monthly", "yearly", "lifetime"])("forwards the explicit %s choice and displayed cents through the managed session", async (term) => {
+    const h = realSession();
+    const answer = await ask(h.listeners[0]!, { ...request, term });
+    expect(answer).toMatchObject({ handled: true, response: { kind: "checkout-url" } });
+    expect(h.invoke).toHaveBeenCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({
+      body: { access_schema: 2, term, displayed_amount_minor: 1499 },
+    }));
+    await ask(h.listeners[0]!, { ...request, term });
+    expect(h.invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout", expect.objectContaining({
+      body: { access_schema: 2, term, displayed_amount_minor: 1499, operation_id: OPERATION },
+    }));
+  });
+
+  it("ignores unexpected senders and payloads and never silently selects lifetime", async () => {
+    const h = realSession();
+    for (const sender of [{ ...PAGE, tab: { incognito: true } }, { ...PAGE, incognito: true }, { ...PAGE, url: "https://example.com/" }]) {
+      expect((await ask(h.listeners[0]!, request, sender)).handled).toBe(false);
+    }
+    for (const patch of [{ account: "other" }, { amountMinor: 0 }, { amountMinor: 1.5 }, { term: "annual" }, { term: null }]) {
+      expect((await ask(h.listeners[0]!, { ...request, ...patch })).handled).toBe(false);
+    }
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 });

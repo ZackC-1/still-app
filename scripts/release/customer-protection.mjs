@@ -385,7 +385,16 @@ export function identifiersFromSources(read) {
   for (const m of apple.matchAll(/productId:\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)/g))
     for (const id of literals(m[1])) found.push({ source: SOURCES.apple, field: "productId", identifier: id });
   const catalog = texts.get(SOURCES.catalog);
-  for (const m of catalog.matchAll(/(productID|entitlementID):\s*"([^"]+)"/g)) found.push({ source: SOURCES.catalog, field: m[1], identifier: m[2] });
+  // Swift can reuse one RevenueCat entitlement across several Apple product IDs.
+  // Resolve each argument by its field so a product cannot masquerade as an entitlement.
+  const constants = new Map();
+  for (const [, name, id] of catalog.matchAll(/\bstatic\s+let\s+(\w+)\s*=\s*"([^"]+)"/g)) {
+    constants.set(name, id);
+  }
+  for (const [, field, literal, name] of catalog.matchAll(/\b(productID|entitlementID):\s*(?:"([^"]+)"|(\w+)\s*(?=[,)]))/g)) {
+    const identifier = literal ?? constants.get(name);
+    if (identifier) found.push({ source: SOURCES.catalog, field, identifier });
+  }
   for (const [provider, sources] of Object.entries(literalSources)) {
     for (const source of sources) {
       const text = texts.get(source);

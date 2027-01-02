@@ -69,6 +69,7 @@ export interface SharedDataProps {
 }
 
 export interface ProOfferCardProps {
+  plans?: import("./offer-presentation.js").CardPresentation;
   /** Descriptive, capability-filtered inventory; no switches, saved-choice changes or authority. */
   controls?: readonly { site: string; label: string }[];
   /**
@@ -214,6 +215,7 @@ export interface ExtensionSettingsProps extends Pick<
   phone?: boolean;
   /** Host-supplied instructions for returning from the offer to its popup controls. */
   proReturnGuidance?: string;
+  onOpenLockedPro?: (opener: HTMLElement, feature: FeatureId) => void;
   /**
    * False while the surface's own device answer is still pending (Firefox asks whether it runs on
    * Android). The Still Pro card's by-site value list waits for it, so the list never visibly

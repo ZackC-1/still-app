@@ -26,13 +26,15 @@ it.runIf(process.platform === "darwin")("native executor holds unknown/off sales
   const harness = `import Foundation
 import os
 struct NativeVerifiedAppleRevocation {}
-struct Package {}
+struct Package { let product: String }
 public enum ReceiptStatus: String, Sendable { case entitled, verifiedNotEntitled, noSignal }
 public enum FreePeriodRestoreResult { case restored, none, failed }
 // Synthetic StoreKit ports never contact a store. The real catalog/provenance rule is compiled below.
 enum StoreKit {
   struct Transaction {
     enum Ownership { case purchased }
+    enum State { case current }
+    func stillState() async -> State { .current }
     let id: UInt64
     let productID: String
     let ownershipType = Ownership.purchased
@@ -47,9 +49,18 @@ enum StoreKit {
 typealias Transaction = StoreKit.Transaction
 struct NativeIdentity { let environment = "production"; let appBundleId = "com.chartash.still" }
 ${catalog}
-func fixtureOffer() -> AppleLifetimeOffering {
-  ApplePurchaseCatalog.lifetimeOffering(offeringID: "still_pro_v3", packageID: "$rc_lifetime",
-    productID: "still_pro_v3", isLifetime: true, isNonConsumable: true, price: "$9.99", currencyCode: "USD")!
+func fixtureOffer(_ plan: ApplePurchaseCatalog.Plan = .lifetime) -> ApplePlanOffering {
+  ApplePurchaseCatalog.planOffering(offeringID: "still_pro_v3", packageID: plan.product.packageID!,
+    productID: plan.product.productID, plan: plan, price: "$9.99", currencyCode: "USD")!
+}
+struct CustomerInfo {
+  struct Entitlement { let isActive = true; let productIdentifier: String }
+  let entitlements: [String: Entitlement]
+  init(owned: String? = nil) {
+    if let owned, let product = ApplePurchaseCatalog.product(forProductID: owned) {
+      entitlements = [product.entitlementID: Entitlement(productIdentifier: owned)]
+    } else { entitlements = [:] }
+  }
 }
 enum RevenueCat { enum ErrorCode: Error {
   case paymentPendingError, purchaseCancelledError
@@ -71,12 +82,17 @@ public final class ProductPolicyRuntime {
 final class Purchases {
   static let shared = Purchases()
   var charges = 0
+  var lastProduct: String?
+  var current = CustomerInfo()
   struct SDKTransaction { let transactionIdentifier: String }
-  struct Reply { let userCancelled = false; let customerInfo = true; let transaction: SDKTransaction? = nil }
-  func purchase(package: Package) async throws -> Reply { charges += 1; return Reply() }
-  func customerInfo() async throws -> Bool { false }
+  struct Reply { let userCancelled = false; let customerInfo: CustomerInfo; let transaction: SDKTransaction? = nil }
+  func purchase(package: Package) async throws -> Reply {
+    charges += 1
+    lastProduct = package.product
+    return Reply(customerInfo: CustomerInfo(owned: package.product))
+  }
+  func customerInfo() async throws -> CustomerInfo { current }
 }
-typealias CustomerInfo = Bool
 ${decision}
 ${boundary}
 ${warmupRules}
@@ -88,7 +104,10 @@ ${warmupCache}
   ]
   var currentAppUserID: String?
   let isConfigured = true
+  static let productID = ApplePurchaseCatalog.stillProV3.productID
   var receiptOwned = false
+  var subscriptionOwned = false
+  var changeOffer = false
   /// ISS-0132: the device holds only the historical still_sync purchase.
   var historicalOwned = false
   var policy: ProductPolicyRuntime?
@@ -106,19 +125,33 @@ ${warmupCache}
   func forgetWarmedPurchaseChecks() { warmup.forget() }
   static func monotonicNs() -> UInt64 { PurchaseClock.nowNs() }
   static func logTiming(_ timer: inout PurchaseStepTimer, _ stop: PurchaseTimingStop) {}
-  static func preChargeTransaction() async -> (Bool, String?) { (true, nil) }
+  static func preChargeTransaction(productID: String) async -> (Bool, String?) { (true, nil) }
   var lastReceiptRead = ReceiptRead(status: .noSignal)
   func refreshReceiptStatus(onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptStatus {
     lastReceiptRead = ReceiptRead(status: receiptOwned || historicalOwned ? .entitled : .noSignal)
     return lastReceiptRead.status
   }
-  func sellableReceiptRead(onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptRead { ReceiptRead(status: receiptOwned ? .entitled : .noSignal) }
+  func sellableReceiptRead(for selected: String, exact: Bool = false,
+    onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptRead {
+    let held = receiptOwned ? Self.productID : subscriptionOwned ? ApplePurchaseCatalog.yearly.productID : nil
+    let owned = held.map { exact ? selected == $0 : ApplePurchaseCatalog.alreadyOwns(selected, current: $0) } ?? false
+    return ReceiptRead(status: owned ? .entitled : .noSignal)
+  }
   func ensureAnonymousIdentity() async -> Bool { true }
   func hasStillPro() async -> Bool { false }
-  func stillProPackage() async -> Package? { Package() }
-  func offering(for package: Package) -> AppleLifetimeOffering? { fixtureOffer() }
-  static func proEntitlementIsActive(in value: Bool?) -> Bool { value == true }
-  static func sellableEntitlementIsActive(in value: Bool?) -> Bool { value == true }
+  func stillProPackage(productID: String) async -> Package? {
+    let replacement = productID == Self.productID ? ApplePurchaseCatalog.yearly.productID : Self.productID
+    return Package(product: changeOffer ? replacement : productID)
+  }
+  func offering(for package: Package) -> ApplePlanOffering? {
+    ApplePurchaseCatalog.Plan.allCases.first { $0.product.productID == package.product }.map(fixtureOffer)
+  }
+  static func proEntitlementIsActive(in value: CustomerInfo?) -> Bool {
+    value?.entitlements.values.contains { $0.isActive } == true
+  }
+  static func sellableEntitlementIsActive(in value: CustomerInfo?) -> Bool {
+    value?.entitlements[ApplePurchaseCatalog.stillProV3.entitlementID]?.isActive == true
+  }
   static func bounded<T>(_ deadline: UInt64, fallback: T, cancelOnTimeout: Bool,
     _ operation: @escaping @MainActor () async -> T) async -> T { await operation() }
   static func verifiedNativeIdentity(_ transaction: Transaction, jws: String) -> NativeIdentity? { NativeIdentity() }
@@ -154,6 +187,38 @@ ${method}
       guard Purchases.shared.charges == expected else { fatalError("charge escaped sales/receipt/session gate: " + state) }
       if state == "unknown" || state == "off" || state == "sandbox-app-store-install" { guard result == .unavailable else { fatalError("unknown/off/production-install result: " + state) } }
       if state.hasPrefix("owned") || state == "historical-legacy" { guard executor.policy?.questions == 0 else { fatalError("owned receipt consulted sales: " + state) } }
+    }
+    for plan in ApplePurchaseCatalog.Plan.allCases {
+      for state in ["on", "unknown", "off", "receipt-lifetime", "receipt-yearly", "rc-lifetime", "rc-yearly",
+                    "changed-offer", "identity", "sandbox-production"] {
+        let executor = Executor()
+        let store = Purchases.shared
+        store.charges = 0
+        store.lastProduct = nil
+        store.current = CustomerInfo(owned: state == "rc-yearly" ? ApplePurchaseCatalog.yearly.productID :
+          state == "rc-lifetime" ? ApplePurchaseCatalog.stillProV3.productID : nil)
+        executor.receiptOwned = state == "receipt-lifetime"
+        executor.subscriptionOwned = state == "receipt-yearly"
+        executor.changeOffer = state == "changed-offer"
+        if state != "unknown" { executor.policy = ProductPolicyRuntime(state != "off") }
+        if state == "identity" { executor.policy?.onCheck = { executor.currentAppUserID = "changed" } }
+        executor.policy?.requiresSandboxInstallation = state == "sandbox-production"
+        Executor.installEnvironment = .production
+        let result = await executor.purchaseStillPro(expectedOffer: fixtureOffer(plan), historicalCountsAsOwned: false,
+          onNewPurchase: { _ in fatalError("unverified analytics") })
+        let upgrade = plan == .lifetime && (state == "rc-yearly" || state == "receipt-yearly")
+        let shouldCharge = state == "on" || upgrade
+        guard store.charges == (shouldCharge ? 1 : 0),
+              store.lastProduct == (shouldCharge ? plan.product.productID : nil) else {
+          fatalError("wrong plan, stale offer or duplicate charge: " + plan.rawValue + "/" + state)
+        }
+        if shouldCharge {
+          guard result == .purchased, executor.policy?.questions == 1 else { fatalError("missing sales check") }
+        }
+        if state == "unknown" || state == "off" || state == "sandbox-production" || executor.changeOffer {
+          guard result == .unavailable else { fatalError("closed sales gate") }
+        }
+      }
     }
     print("native-executor-sales-PASS")
   }

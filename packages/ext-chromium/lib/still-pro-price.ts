@@ -1,3 +1,6 @@
+import { backendRoutes, backendRouteEnvironmentMatches, readBackendRouteProfile } from "@still/core/sync/backend-route-profile";
+import { isWebAmount, type WebPlanTerm } from "./checkout-plan.js";
+
 // The Chrome/Firefox Still Pro card's price line (owner, 21 Oct 2026): "$9.99 · one-time" under
 // Get Still Pro. Browser builds only, never shared core: no web price may reach an Apple-target
 // bundle (3.1.3 anti-steering; see LEGACY_WEB_DISPLAY_PRICE in purchase-wiring.ts). Only the paid
@@ -105,4 +108,58 @@ export function stillProPriceAmount(
   prices: Readonly<Partial<Record<SalesOffer, OfferPrice | null>>> = STILL_PRO_WEB_OFFER_PRICES,
 ): string | undefined {
   return formatPriceAmount(configuredPrice(offer, prices));
+}
+
+export type { WebPlanTerm } from "./checkout-plan.js";
+export type WebPlanPrices = Readonly<Record<WebPlanTerm, string>>;
+type Quote = { readonly prices: WebPlanPrices; readonly amounts: Readonly<Record<WebPlanTerm, number>> };
+
+function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+/** Anonymous, display-only, with a new read on every tap. Only checkout can select a Stripe Price. */
+export async function fetchWebPlanQuote(): Promise<Quote | null> {
+  try {
+    const profile = readBackendRouteProfile(import.meta.env.VITE_BACKEND_ROUTE_PROFILE);
+    const environment = import.meta.env.VITE_ACCESS_ENVIRONMENT;
+    if (!profile || !backendRouteEnvironmentMatches(profile, environment)) return null;
+    const origin = new URL(import.meta.env.VITE_SUPABASE_URL);
+    if (origin.protocol !== "https:" || origin.href !== origin.origin + "/") return null;
+    const signal = AbortSignal.timeout(5_000);
+    const response = await fetch(origin.origin + "/functions/v1/" + backendRoutes(profile).policy, {
+      method: "POST", credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
+      headers: { "content-type": "application/json" }, signal,
+      body: JSON.stringify({ namespace: "web-plan-prices", environment }),
+    });
+    if (response.status !== 200 || !response.body) return null;
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(512);
+    let length = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.length > bytes.length - length) return null;
+        bytes.set(value, length);
+        length += value.length;
+      }
+    } finally { void reader.cancel().catch(() => {}); }
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+    if (signal.aborted || !exact(value, ["schema", "environment", "currency", "prices"]) ||
+        value.schema !== 1 || value.environment !== environment || value.currency !== "usd" ||
+        !exact(value.prices, ["monthly", "yearly", "lifetime"])) return null;
+    const { monthly, yearly, lifetime } = value.prices;
+    if (!isWebAmount(monthly) || !isWebAmount(yearly) || !isWebAmount(lifetime)) return null;
+    const format = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format;
+    return {
+      amounts: { monthly, yearly, lifetime },
+      prices: Object.freeze({ monthly: format(monthly / 100), yearly: format(yearly / 100), lifetime: format(lifetime / 100) }),
+    };
+  } catch { return null; }
+}
+
+export async function fetchWebPlanPrices(): Promise<WebPlanPrices | null> {
+  return (await fetchWebPlanQuote())?.prices ?? null;
 }

@@ -18,14 +18,10 @@ export type OnboardingConsent = Pick<
   );
 
 export interface AppleOnboardingProps {
-  step: 1 | 2 | 3 | 4;
-  /** The "Step N of M" label, when the host's flow differs from the four designed steps (e.g. no
-   * consent step). Defaults to `step` of 4. */
-  progress?: { current: number; total: number };
+  step: 1 | 2 | 3;
   platform: "ios" | "mac";
   onBack?: () => void;
   onContinue?: () => void;
-  /** TODO: approved wording and actual OS destination are supplied by the host. */
   setup?: {
     steps: readonly string[];
     actionLabel: string;
@@ -36,10 +32,15 @@ export interface AppleOnboardingProps {
   /** iOS user assertion, separate from actual native extension confirmation. */
   onAssertEnabled?: () => void;
   onDoLater?: () => void;
-  /** TODO: actual approved combined purpose/provider disclosure and saved receipt. */
-  consent: OnboardingConsent;
+  offer?: {
+    onTryFree: () => void;
+    onSeePlans: () => void;
+    disabled: boolean;
+  };
+  /** Both placements, including an assigned holdout, report after the last step mounts. */
+  onSetupShown?: () => void;
   onOpenSafari?: () => void;
   onGoToSettings?: () => void;
-  /** Step 4 only: the actual outcome of finishing setup, e.g. a failure with a retry action. */
+  /** Step 3 only: the actual outcome of finishing setup, e.g. a failure with a retry action. */
   completion?: OperationStatus;
 }

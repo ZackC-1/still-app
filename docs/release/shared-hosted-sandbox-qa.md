@@ -137,6 +137,30 @@ Run `plan` on current main and review both actions. Use `apply` with that exact
 additions are the two QA Stripe receipt products. Keep offerings, packages and entitlements
 unchanged. Verify receipt delivery and access separately with Stripe test mode.
 
+### Check how Stripe reports subscription changes
+
+In the dedicated Stripe sandbox, select the enabled endpoint for
+`/functions/v1/qa-sandbox-stripe-webhook` on the approved backend. Verify the account, test mode,
+URL and existing event selection before editing. Keep the URL, signing secret, API version and
+all existing events. Leave the separate RevenueCat destination alone.
+
+| What the QA service needs to hear about | Events |
+| --- | --- |
+| Checkout | `checkout.session.completed`, `checkout.session.expired`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed` |
+| Refund | `charge.refunded` |
+| Subscription | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` |
+| Billing | `invoice.paid`, `invoice.payment_failed` |
+
+Read the endpoint back after configuration. An unsigned request must fail. With a designated
+test buyer, verify signed delivery in Stripe, then check the account's access and the recorded
+billing period. A notification triggers a fresh subscription lookup. Replaying it must never
+extend access or add a duplicate outcome. Verify cancellation at period end, failed payment,
+renewal and a full refund separately. Keep this evidence separate from catalog setup.
+
+Before admitting subscription builds in production, compare the live Still endpoint
+(`/functions/v1/stripe-webhook`) with the same table. Verify the live destination independently.
+Keep test purchases in the sandbox.
+
 ### Offline secret bundle check
 
 Before staging any value, run the [offline bundle check](../../scripts/backend/qa-secret-bundle-check.ts)

@@ -20,14 +20,15 @@ import {
   type ExtensionSessionDeps,
 } from "@still/core/sync";
 import { AUTH_STORAGE_KEY, clearExtensionAuthStorage, createAuthStorage, persistedAuthAbsent, readAccessSession } from "../lib/auth-storage.js";
-import { createOriginalInstallStore, ensureOriginalInstall, parseOriginalInstall } from "../lib/original-install.js";
+import { createOriginalInstallStore, ensureOriginalInstall } from "../lib/original-install.js";
 import { createIdentityStore, createSessionStores } from "../lib/session-stores.js";
 import { createSessionWithCheckoutAvailability } from "../lib/checkout-availability.js";
 import { createCheckoutWarmup } from "../lib/checkout-warmup.js";
 import { firefoxDataGranted, type FirefoxDataCollectionApi } from "../lib/data-permission.js";
-import { gateAccountAnalytics, guardFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
+import { gateAccountAnalytics, guardFirefoxDataFetch, guardPaidFirefoxDataFetch, watchFirefoxAccountEmail, type AccountEmailBrowser } from "../lib/firefox-data-guard.js";
 import {
   createSessionMessageRouter,
+  createTrialPendingRouter,
 } from "../lib/session-messages.js";
 import { analyticsPlanForAccess, buildChannelEnvelope, createIndexedDbKeyValue, QUIET_FLUSH_ALARM, requestQuietFlush, supabaseSubjectIssuer } from "@still/core/analytics";
 import { createBackgroundAnalytics, storageKeyValue } from "../lib/analytics.js";
@@ -65,6 +66,7 @@ import {
   type TiktokTabBrowser,
 } from "../lib/tiktok-tab-authority.js";
 import { tiktokBlockedPageEnabled } from "./tiktok-blocked/gate.js";
+import { createBrowserTrialRouter } from "../lib/trial-background.js";
 
 // Chromium/Firefox background (Chrome MV3 service worker / Firefox MV3 event page). Three
 // independent jobs:
@@ -176,6 +178,7 @@ export default defineBackground(() => {
       return order(() => super.mutateLocalProtection(mutation));
     }
   }
+  let scopedOffer: ((session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined) | null = null;
   let scopedAccountEvidence: ((session: TrustedAccessContext["session"]) => "absent" | "unknown") | null = null;
   let verifiedAccessSession: (() => Promise<TrustedAccessContext["session"]>) | null = null;
   let scopedEvidenceDeadline: (() => number | null) | null = null;
@@ -199,8 +202,11 @@ export default defineBackground(() => {
       : signInUnavailable && await persistedAuthAbsent() ? null : undefined;
     // Signed out is absent (mirrors the reconciler's evidenceStatus(null)), also in a build
     // without the account reconciler, where there is no account lane at all.
-    return { ...context, session: verified, evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
+    if (!PAID_TIER_ENABLED) return { ...context, session: verified, evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
       evidenceDeadline: scopedEvidenceDeadline?.() ?? null };
+    const facts = scopedOffer?.(verified);
+    return { ...context, session: verified, ...(facts ? { offer: facts.offer } : {}), evidenceStatus: verified === null ? "absent" : scopedAccountEvidence?.(verified) ?? "unknown",
+      evidenceDeadline: facts?.deadline ?? scopedEvidenceDeadline?.() ?? null };
   }, evidenceDeadline: () => scopedEvidenceDeadline?.() ?? null });
   chrome.runtime.onMessage.addListener(createEntitlementMessageRouter(entitlements, chrome.runtime.id, chrome.runtime.getURL("")));
   const refreshRuleSet = createRuleSetRefresher({
@@ -244,6 +250,7 @@ export default defineBackground(() => {
   const session = spine?.session ?? null;
   signInUnavailable = spine === null;
   scopedAccountEvidence = spine?.accessEvidence ?? null;
+  if (PAID_TIER_ENABLED) scopedOffer = spine?.currentOffer ?? null;
   scopedEvidenceDeadline = spine?.accessEvidenceDeadline ?? null;
   // Sync invitation ledger (U13-P2): every ledger transaction runs in this worker's serialized
   // queue; popup and options only send messages. The inline build-time check can only narrow to
@@ -253,7 +260,6 @@ export default defineBackground(() => {
     import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true"
   ) {
     const client = spine?.client;
-    let ratingAllowance: Promise<() => Promise<{ allowed: boolean; reason: string }>> | undefined;
     const invitations = createInvitationHost({
       port: chromeInvitationLedgerPort(order, chrome.storage.local),
       setupFinished: () => declaredHostsGranted(chrome.permissions, chrome.runtime.getManifest()),
@@ -261,29 +267,6 @@ export default defineBackground(() => {
       signInAvailable: spine !== null,
       now: Date.now,
       newInstallationId: () => crypto.randomUUID(),
-      // Read only: the startup call above is the one writer of the original-install record.
-      firstRunAt: async () => parseOriginalInstall(await createOriginalInstallStore().get())?.firstRecordedAt ?? null,
-      // The rating card (U13-P3), in builds that show the V3 popup. Its allowance module, the one
-      // user of the policy client, loads on first use; the remote rating policy is Off, so no card
-      // shows until the owner allows it after the V3 store release.
-      rating: settingsRuntime.atomicLocal
-        ? {
-            surface: import.meta.env.FIREFOX ? "firefox" : "chrome",
-            freshCheck: () => {
-              ratingAllowance ??= import("../lib/rating-invitation.js").then((rating) =>
-                rating.browserRatingAllowance({
-                  isFirefox: Boolean(import.meta.env.FIREFOX),
-                  supabaseUrl: settingsRuntime.supabase?.url,
-                  production: import.meta.env.PROD,
-                  routeProfile: readBackendRouteProfile(import.meta.env.VITE_BACKEND_ROUTE_PROFILE),
-                  build: browser.runtime.getManifest().version,
-                  runtime: chrome.runtime,
-                }),
-              );
-              return ratingAllowance.then((check) => check());
-            },
-          }
-        : undefined,
     });
     chrome.runtime.onMessage.addListener(invitations.listener(chrome.runtime.id, chrome.runtime.getURL("")));
   }
@@ -443,6 +426,7 @@ export default defineBackground(() => {
       key: import.meta.env.VITE_POSTHOG_KEY as string | undefined,
       host: import.meta.env.VITE_POSTHOG_HOST as string | undefined,
     }, import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "test" ? "test" : import.meta.env.VITE_ANALYTICS_BUILD_CHANNEL === "dev" ? "dev" : undefined);
+    if (PAID_TIER_ENABLED) spine.registerTrialActions?.(analytics);
     spine.setPurchaseAnalytics(capture);
     spine.setCheckoutAnalytics({
       permissionOrigin: async () => (await analytics.client.observeCheckoutMeasurement())?.permission.origin ?? null,
@@ -481,6 +465,7 @@ export default defineBackground(() => {
   // keep-alive flag.
   const extensionOrigin = chrome.runtime.getURL("");
   chrome.runtime.onMessage.addListener(createSessionMessageRouter(session, chrome.runtime.id, extensionOrigin));
+  if (PAID_TIER_ENABLED) chrome.runtime.onMessage.addListener(createTrialPendingRouter(session, chrome.runtime.id, extensionOrigin));
 
   // ── TikTok blocked page (D29) ───────────────────────────────────────────────────────────────────
   // Same release gate as the other V3 screens: builds that show the V3 popup/settings send blocked
@@ -656,7 +641,9 @@ function createSessionSpine(
   settingsRuntime: ReturnType<typeof modernSettingsRuntime>,
   accessTrust: import("@still/core/entitlement").AccessTrust,
 ): { session: ExtensionSession; client: SupabaseClient; accessEvidence: (session: TrustedAccessContext["session"]) => "absent" | "unknown";
+  currentOffer?: (session: TrustedAccessContext["session"]) => { offer: NonNullable<TrustedAccessContext["offer"]>; deadline: number } | undefined;
   accessEvidenceDeadline: () => number | null;
+  registerTrialActions?: (host: import("@still/core/analytics").ExtensionAnalyticsHost) => void;
   setPurchaseAnalytics: (capture: () => Promise<PurchaseAnalyticsContext | null>) => void;
   setCheckoutAnalytics: (measurement: ExtensionSessionDeps["checkoutAnalytics"]) => void;
   preparePurchaseAnalytics: () => Promise<{ account: string; send: (body: PurchaseAnalyticsContext["body"], signal: AbortSignal) => Promise<unknown> } | null>;
@@ -679,7 +666,7 @@ function createSessionSpine(
   const firefoxPermissions = (): FirefoxDataCollectionApi | undefined =>
     chrome.permissions as unknown as FirefoxDataCollectionApi;
   const accountFetch = import.meta.env.FIREFOX
-    ? guardFirefoxDataFetch(paymentFetch, { supabaseUrl: config.url, granted: (kind) => firefoxDataGranted(firefoxPermissions, kind) })
+    ? (PAID_TIER_ENABLED ? guardPaidFirefoxDataFetch : guardFirefoxDataFetch)(paymentFetch, { supabaseUrl: config.url, granted: (kind) => firefoxDataGranted(firefoxPermissions, kind) })
     : paymentFetch;
   const client = createClient(config.url, config.anonKey, {
     ...(import.meta.env.FIREFOX || PAID_TIER_ENABLED ? { global: { fetch: accountFetch } } : {}),
@@ -737,7 +724,10 @@ function createSessionSpine(
       })
     : undefined;
   const checkoutSurface = PAID_TIER_ENABLED
-    ? import("../lib/rating-invitation.js").then(module => module.ratingPolicySurfaceFor(Boolean(import.meta.env.FIREFOX), browser.runtime)).catch(() => null)
+    ? runtimePlatformAnswerFor(Boolean(import.meta.env.FIREFOX), browser.runtime).bounded.then(platform => {
+        if (platform !== "desktop") return null;
+        return import.meta.env.FIREFOX ? "firefox_desktop" as const : "chrome_desktop" as const;
+      })
     : Promise.resolve(null);
   const backend = new SupabaseBackendPort(client, { modernSettings: settingsRuntime.modernCloud, routeProfile,
     checkoutAdmission: checkoutSurface.then(surface => surface === "chrome_desktop" || surface === "firefox_desktop"
@@ -818,6 +808,18 @@ function createSessionSpine(
       })
     : created;
   return { session, client,
+    ...(PAID_TIER_ENABLED && scoped ? {
+      registerTrialActions: (host: import("@still/core/analytics").ExtensionAnalyticsHost) => {
+        chrome.runtime.onMessage.addListener(createBrowserTrialRouter({
+          client, analytics: host.client, waitForStartupAccount: host.waitForStartupAccount,
+          surface: checkoutSurface, routeProfile, trust: accessTrust,
+          build: browser.runtime.getManifest().version, epoch: () => accessEpoch, install: scoped.installTrial,
+          purchaseAllowed: () => import.meta.env.FIREFOX ? firefoxDataGranted(firefoxPermissions, "purchase") : Promise.resolve(true),
+          open: url => browser.tabs.create({ url }),
+          close: id => browser.tabs.remove(id),
+        }, chrome.runtime.id, chrome.runtime.getURL("")));
+      },
+    } : {}),
     setPurchaseAnalytics: capture => { capturePurchaseAnalytics = capture; },
     setCheckoutAnalytics: measurement => { checkoutAnalytics = measurement; },
     preparePurchaseAnalytics: async () => {
@@ -831,5 +833,6 @@ function createSessionSpine(
       }) };
     },
     accessEvidence: verified => scoped?.evidenceStatus(verified) ?? "unknown",
+    ...(PAID_TIER_ENABLED ? { currentOffer: (verified: TrustedAccessContext["session"]) => scoped?.currentOffer(verified) } : {}),
     accessEvidenceDeadline: () => scoped?.evidenceDeadline() ?? null };
 }

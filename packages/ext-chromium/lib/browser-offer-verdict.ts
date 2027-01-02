@@ -1,6 +1,6 @@
 import type { SignInPriceStep } from "@still/core/ui";
 import type { ExtensionSettingsProps } from "@still/core/ui/v3/extension-settings-presentation";
-import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
+import { proOfferState, type OfferState, type BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 import { INITIAL_BROWSER_PRO_STATE, type BrowserProState } from "./browser-pro.js";
 
 // The browser offer verdict (#625): what the Chrome and Firefox Settings page's Still Pro card
@@ -126,4 +126,11 @@ export function browserOfferVerdict(input: BrowserOfferInput, actions: BrowserOf
     priceStep: priceStepStatus(input, s),
     sellable: card?.ownership === "none" && card.channel === "ready",
   };
+}
+
+/** Do not reuse the previous account's facts while a page is catching up with an auth change. */
+export function browserOfferState(access: Parameters<typeof proOfferState>[0], userId: string | null,
+  observedUserId: string | null | undefined, now: number): OfferState {
+  if (observedUserId !== userId) return { state: "unknown" };
+  return proOfferState(access, userId, now);
 }

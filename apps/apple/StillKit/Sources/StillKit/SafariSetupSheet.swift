@@ -43,18 +43,12 @@ public enum SafariSetupSheetRequest {
   public static let closedEvent = "still:safari-setup-closed"
 }
 
-/// One Safari setup sheet, from shown to gone (ISS-0075). Apple's rating sheet is held (`.setup`)
-/// for as long as it is up, whichever way it goes: Close, Escape, "I've turned it on", a
-/// "Check again" that confirms Still is on, or a swipe down on the iPhone. Closing runs once: a
-/// second tap, or a tap after the sheet already went, dismisses nothing and tells the page nothing.
+/// Closing a setup sheet twice must dismiss and notify the page only once.
 @MainActor public final class SafariSetupSheetLifecycle {
-  private var hold: RatingHold.Token?
   private let finished: () -> Void
   public private(set) var isClosed = false
 
-  /// Starts holding the rating sheet. `finished` runs once, when the sheet is gone.
-  public init(ratingHold: RatingHold = .app, finished: @escaping () -> Void) {
-    hold = ratingHold.hold(.setup)
+  public init(finished: @escaping () -> Void) {
     self.finished = finished
   }
 
@@ -65,12 +59,10 @@ public enum SafariSetupSheetRequest {
     finish()
   }
 
-  /// The sheet is gone (closed here, or dismissed by the system): ends the hold, tells the page.
+  /// The sheet is gone (closed here, or dismissed by the system), so tell the page.
   public func finish() {
     guard !isClosed else { return }
     isClosed = true
-    hold?.end()
-    hold = nil
     finished()
   }
 }

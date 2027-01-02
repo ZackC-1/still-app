@@ -379,3 +379,71 @@ describe("native Still Pro card: Restore purchase is hidden only beside Get Stil
     view.unmount();
   });
 });
+
+describe("Apple settings after a plan change", () => {
+  it("keeps trial progress in settings after an unsuccessful lifetime purchase", async () => {
+    const onPlans = vi.fn();
+    const trial = {
+      state: "trial_active", endsAt: Date.UTC(2031, 3, 12), daysLeft: 11, statusLine: "11 days left, ends 12 Apr",
+    } as const;
+    const props = {
+      ...native(), ownership: "owned" as const, state: "failed" as const,
+      plans: { offer: trial, onPlans },
+    };
+    render(NativeProOfferCard, { props });
+    expect(screen.getByText(trial.statusLine)).toBeVisible();
+    expect(screen.queryByText("Still Pro Purchased")).toBeNull();
+    expect(screen.queryByText("You have Still Pro for life.")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "See plans" }));
+    expect(onPlans).toHaveBeenCalledOnce();
+    expect(props.onBuy).not.toHaveBeenCalled();
+    expect(props.onRetry).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Apple renewal reminder until the store confirms renewal is off", async () => {
+    const onManage = vi.fn(), onPlans = vi.fn();
+    const subscription = {
+      store: "apple", term: "monthly", expires_at: Date.UTC(2031, 3, 12), auto_renew: true, billing_retry: false,
+    } as const;
+    const props = {
+      ...native(), ownership: "owned" as const, state: "success" as const,
+      plans: { offer: { state: "owned_lifetime" as const, renewalReminder: true, subscription }, onManage, onPlans },
+    };
+    const view = render(NativeProOfferCard, { props });
+    expect(screen.getByText("You have Still Pro for life.")).toBeVisible();
+    const reminder = "Your Apple plan keeps renewing. Stop it in your Apple settings.";
+    expect(screen.getByText(reminder)).toBeVisible();
+    expect(onManage).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "Manage subscription" }));
+    expect(onManage).toHaveBeenCalledOnce();
+    expect(screen.getByText(reminder)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Switch to lifetime|See plans/ })).toBeNull();
+    expect(onPlans).not.toHaveBeenCalled();
+    expect(props.onBuy).not.toHaveBeenCalled();
+    await view.rerender({
+      ...props, plans: { ...props.plans, offer: {
+        ...props.plans.offer, renewalReminder: false, subscription: { ...subscription, auto_renew: false },
+      } },
+    });
+    expect(screen.queryByText(reminder)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Manage subscription" })).toBeNull();
+    expect(screen.getByText("You have Still Pro for life.")).toBeVisible();
+  });
+
+  it.each([
+    ["trial_ended", "Your free trial has ended."],
+    ["plan_ended", "Your plan has ended."],
+  ] as const)("opens plans from %s without buying or restarting a trial", async (state, message) => {
+    const onPlans = vi.fn(), onTrial = vi.fn();
+    const props = {
+      ...native(), ownership: "verify" as const, accessHeld: true, accessVerify: true,
+      plans: { offer: { state, endsAt: 1 }, onPlans, onTrial },
+    };
+    render(NativeProOfferCard, { props });
+    expect(screen.getByText(message)).toBeVisible();
+    await fireEvent.click(screen.getByRole("button", { name: "See plans" }));
+    expect(onPlans).toHaveBeenCalledOnce();
+    expect(props.onBuy).not.toHaveBeenCalled();
+    expect(onTrial).not.toHaveBeenCalled();
+  });
+});

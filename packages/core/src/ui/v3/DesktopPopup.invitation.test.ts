@@ -6,7 +6,7 @@ import DesktopPopup from "./DesktopPopup.svelte";
 import { fixture, bindWriter } from "./DesktopPopup.fixtures.js";
 
 function invitationSpecimen(
-  kind: "rating" | "sync" | "link" = "rating",
+  kind: "sync" | "link" = "link",
   surface = "chrome",
 ): import("./invitation-presentation.js").PopupInvitationPresentation {
   const identity = {
@@ -21,22 +21,6 @@ function invitationSpecimen(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "specimen-admission",
-        identity: { ...identity },
-      },
-    },
     accept: {
       verified: true,
       status: "ready",
@@ -58,24 +42,24 @@ describe("optional D28 desktop invitation", () => {
     const settled = bindWriter(cache, props);
     const saved = await storage.get();
     const view = render(DesktopPopup, { props });
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
     const headings = Array.from(
       document.querySelectorAll("h2"),
       (h) => h.textContent,
     );
     props.invitation = invitationSpecimen();
     await view.rerender(props);
-    const card = screen.getByRole("region", { name: "Enjoying Still?" });
+    const card = screen.getByRole("region", { name: "Link Still Pro to your account" });
     expect(card.previousElementSibling?.classList.contains("site-scroll")).toBe(
       true,
     );
     expect(card.nextElementSibling?.textContent).toContain("Settings sync");
-    await fireEvent.click(screen.getByRole("button", { name: "Rate Still" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Link" }));
     expect(props.invitation.accept!.request).toHaveBeenCalledOnce();
     expect(await storage.get()).toEqual(saved);
     props.invitation = invitationSpecimen("sync");
     await view.rerender(props);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
     expect(
       screen.getByRole("region", {
         name: "Settings sync",
@@ -110,7 +94,7 @@ describe("optional D28 desktop invitation", () => {
         status: { tone, text: "Current sync observation" },
       };
       render(DesktopPopup, { props });
-      expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
       expect(await storage.get()).toEqual(saved);
     },
   );
@@ -122,12 +106,12 @@ describe("optional D28 desktop invitation", () => {
     const { props } = await fixture();
     props.invitation = invitationSpecimen();
     const view = render(DesktopPopup, { props });
-    expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
     await view.rerender({
       ...props,
       siteAccess: { state: "needed", browser: "Chrome", onAllow: vi.fn() },
     });
-    expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
   });
 
   it("holds desktop setup until a current verified port and suppresses invitations", async () => {
@@ -143,7 +127,7 @@ describe("optional D28 desktop invitation", () => {
     const held = screen.getByRole("button", { name: "Allow" });
     expect(held).toHaveAttribute("aria-disabled", "true");
     await fireEvent.click(held);
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
     const port = invitationSpecimen().accept!;
     props.desktopSetup = { ...props.desktopSetup, action: port };
     await view.rerender(props);
@@ -166,7 +150,7 @@ describe("optional D28 desktop invitation", () => {
     props.browser = "Firefox";
     props.invitation = invitationSpecimen();
     render(DesktopPopup, { props });
-    expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
   });
 });
 
@@ -176,12 +160,12 @@ describe("issued invitation across actual host sync suppression", () => {
     async (first) => {
       const { props, storage } = await fixture();
 
-      const p = invitationSpecimen("rating", "chrome");
+      const p = invitationSpecimen("link", "chrome");
       props.invitation = p;
       const saved = await storage.get();
       const view = render(DesktopPopup, { props });
       const name = (choice: "accept" | "dismiss") =>
-        choice === "accept" ? "Rate Still" : "Not now";
+        choice === "accept" ? "Link" : "Not now";
       const opposite = first === "accept" ? "dismiss" : "accept";
       await fireEvent.click(screen.getByRole("button", { name: name(first) }));
       expect(p[first]!.request).toHaveBeenCalledOnce();
@@ -190,7 +174,7 @@ describe("issued invitation across actual host sync suppression", () => {
         status: { tone: "pending", text: "Current sync pending" },
       };
       await view.rerender(props);
-      expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
       props.account = undefined;
       await view.rerender(props);
       expect(props.invitation).toBe(p);
@@ -200,7 +184,7 @@ describe("issued invitation across actual host sync suppression", () => {
       );
       expect(p[first]!.request).toHaveBeenCalledOnce();
       expect(p[opposite]!.request).not.toHaveBeenCalled();
-      expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+      expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
       expect(await storage.get()).toEqual(saved);
       expect(props.onGlobalChange).not.toHaveBeenCalled();
       expect(props.onServiceChange).not.toHaveBeenCalled();
@@ -264,14 +248,13 @@ describe("issued desktop setup request", () => {
 });
 
 describe("per-issued invitation claims through DesktopPopup", () => {
-  const title = (kind: "rating" | "sync" | "link") =>
+  const title = (kind: "sync" | "link") =>
     ({
-      rating: "Enjoying Still?",
       sync: "Settings sync",
       link: "Link Still Pro to your account",
     })[kind];
   const control = (
-    kind: "rating" | "sync" | "link",
+    kind: "sync" | "link",
     choice: "accept" | "dismiss",
   ) =>
     within(screen.getByRole("region", { name: title(kind) })).getByRole(
@@ -280,11 +263,11 @@ describe("per-issued invitation claims through DesktopPopup", () => {
         name:
           choice === "dismiss"
             ? "Not now"
-            : { rating: "Rate Still", sync: "Sign in", link: "Link" }[kind],
+            : { sync: "Sign in", link: "Link" }[kind],
       },
     );
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).flatMap((first) =>
         (["missing", "unready"] as const).map(
           (unavailable) => [kind, first, unavailable] as const,
@@ -326,7 +309,7 @@ describe("per-issued invitation claims through DesktopPopup", () => {
     },
   );
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).map((first) => [kind, first] as const),
     ),
   )(

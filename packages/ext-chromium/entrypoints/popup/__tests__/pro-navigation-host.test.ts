@@ -6,6 +6,7 @@ import { createDesktopPopupBinding } from "../../../../core/src/ui/v3/desktop-po
 import { fixture as desktopFixture } from "../../../../core/src/ui/v3/DesktopPopup.fixtures.js";
 import { fixture as settingsFixture } from "../../../../core/src/ui/v3/ExtensionSettings.test-fixtures.js";
 import { browser, capture, flush } from "../../../../core/src/ui/__tests__/committed-popup-host.fixtures.js";
+import { FEATURE_REGISTRY } from "@still/shared-types";
 import { CHROMIUM_SURFACE_GUIDANCE } from "@still/core/ui";
 import { bindProOptionsNavigation, openBrowserPro, PRO_NAVIGATION_KEY, PRO_OPTIONS_HASH, PRO_OFFER_READY_KEY } from "../../../lib/pro-navigation.js";
 import PopupApp from "../PopupApp.svelte";
@@ -259,7 +260,7 @@ describe("live popup/App/browser Pro navigation", () => {
     await screen.findByRole("button", { name: "Comments. Included in Still Pro. See Still Pro" });
     expect(document.querySelector('[data-access="checking"]')).toBeNull();
     expect(document.querySelector('[data-access="verify"]')).toBeNull();
-    expect(screen.getAllByText("Still Pro").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Pro").length).toBeGreaterThan(0);
   });
 
   it("withdraws navigation when its host destination is replaced or unavailable", async () => {
@@ -425,6 +426,36 @@ describe("a steady Still Pro offer (ISS-0032)", () => {
 });
 
 describe("options route lifecycle", () => {
+  it("routes only verified Pro locks and drops stale, free or missing-registry features", async () => {
+    await browser(); const f = session();
+    const open = vi.fn();
+    const target = root();
+    const stop = bindProOptionsNavigation(target, open, FEATURE_REGISTRY);
+    await flush();
+    await openBrowserPro("locked_switch", "youtube.comments");
+    expect(open).toHaveBeenCalledWith("locked_switch", "youtube.comments");
+    await openBrowserPro("locked_switch", "youtube.shorts");
+    const valid = f.records[PRO_NAVIGATION_KEY] as Record<string, unknown>;
+    await f.set({ [PRO_NAVIGATION_KEY]: { ...valid, token: crypto.randomUUID(), feature: "invalid" } });
+    await f.set({ [PRO_NAVIGATION_KEY]: { ...valid, token: crypto.randomUUID(), feature: "youtube.comments", expiresAt: Date.now() - 1 } });
+    expect(open).toHaveBeenCalledOnce();
+    stop();
+    stops.push(bindProOptionsNavigation(target, open));
+    await flush();
+    await openBrowserPro("locked_switch", "youtube.comments");
+    expect(open).toHaveBeenCalledOnce();
+    await openBrowserPro("setup_card");
+    expect(open).toHaveBeenLastCalledWith("setup_card", undefined);
+  });
+
+  it("retains the informational destination when a plan checkout is unavailable", async () => {
+    await browser(); session();
+    const target = root(); const destination = await options(target);
+    stops.push(bindProOptionsNavigation(target, undefined, FEATURE_REGISTRY));
+    await openBrowserPro("locked_switch", "youtube.comments");
+    expect(document.activeElement).toBe(destination.card());
+  });
+
   it("reuses an already-mounted options destination and does not refocus on normal render changes or duplicate delivery", async () => {
     await browser(); const f = session();
     const target = root(); const destination = await options(target);

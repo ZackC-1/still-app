@@ -79,6 +79,11 @@ export interface BenefitAccessSnapshot {
   readonly generation: number;
   readonly states: Readonly<Record<BenefitId, AccessState>>;
   readonly refreshAfterMs: number | null;
+  /** Display only. Dated terms carry the signed end in epoch milliseconds. */
+  readonly term?: AccessTerm | null;
+  readonly endsAt?: number | null;
+  /** A fresh, session-scoped offer from the authenticated host. Never grants access. */
+  readonly offer?: AccountOfferFacts;
   /** Only independently verified permanent local protection, never account-scoped grants. */
   readonly independentProtection: readonly BenefitId[];
   /**

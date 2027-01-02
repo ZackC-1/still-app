@@ -1,3 +1,4 @@
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 // ISS-0122 (owner ruling, 22 Oct): when Still Pro is not owned, a locked row shows NO switch, only
 // the row's name and the Still Pro chip, on every surface. This supersedes CH-96 option C (a dimmed
 // saved switch beside the lock after a refund). Saved choices stay in storage untouched and apply
@@ -159,7 +160,7 @@ export function expectLockedRowWithoutSwitch(row: HTMLElement) {
   const chips = row.querySelectorAll<HTMLElement>("button.lock-pro");
   expect(chips, `${name}: one Still Pro chip`).toHaveLength(1);
   const chip = chips[0]!;
-  expect(chip.textContent?.trim()).toBe("Still Pro");
+  expect(chip.textContent?.trim()).toBe(PAID_TIER_ENABLED ? "Pro" : "Still Pro");
   expect(chip.getAttribute("aria-label")).toMatch(
     new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\. Included in Still Pro\\.( (See Still Pro|Open the Still app))?$`),
   );

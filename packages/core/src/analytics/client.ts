@@ -1,4 +1,5 @@
 import {
+  OFFER_ANALYTICS_ENABLED,
   isDeviceClass,
   isVersion,
   storeForSurface,
@@ -14,6 +15,7 @@ import {
   type AnalyticsEventProps,
   type AnalyticsDevice,
   type AnalyticsSurface,
+  type AnalyticsWhere,
 } from "./events.js";
 import {
   isAnalyticsId,
@@ -28,7 +30,7 @@ import {
   type AnalyticsPrivacyPolicy,
 } from "./consent.js";
 import { ANON_INDEX_LIMIT, deriveAnonymousId, holdTag } from "./derive.js";
-import { readAppleCanonicalReceipt } from "./apple-canonical-receipt.js";
+import { readAppleCanonicalPayload } from "./apple-canonical-receipt.js";
 
 // Still's own PostHog client. It exists instead of posthog-js for three reasons:
 //
@@ -39,10 +41,10 @@ import { readAppleCanonicalReceipt } from "./apple-canonical-receipt.js";
 //     never to record browsing history.
 //   * It has to run in an MV3 service worker, which has no DOM and no localStorage.
 //
-// So this client does one thing: it queues events from the fixed schema in `events.ts`, persists the
+// This client queues events from the fixed schema in `events.ts`, persists the
 // queue so a sleeping worker or a closed popup loses nothing, and posts batches to PostHog's
-// `/batch/` endpoint. Nothing is queued or sent while the person has analytics turned off, and an
-// unconfigured build (no key) sends nothing at all.
+// `/batch/` endpoint. The same consent gates the two fixed experiment flags. Nothing is queued
+// or sent while the person has analytics turned off. Unconfigured builds send nothing.
 //
 // One operation chain owns queue/account writes. Request-time stamps and abort signals fence
 // asynchronous work immediately when permission or the confirmed account changes. A failed
@@ -107,7 +109,7 @@ export interface AnalyticsClientDeps {
    * Unknown access omits the property. */
   readonly plan?: (accountId: string | null | undefined) =>
     AnalyticsPlan | undefined | Promise<AnalyticsPlan | undefined>;
-  /** Firefox checks usage and purchase grants together for plans and paid checkout results. */
+  /** Firefox checks usage and purchase grants together for plans, paid checkout results and subscription management. */
   readonly purchaseDataAllowed?: () => Promise<boolean>;
   readonly fetch: typeof fetch;
   readonly now: () => number;
@@ -137,13 +139,17 @@ interface QueuedEvent {
 }
 
 type AnalyticsPayload = Pick<QueuedEvent, "event" | "properties">;
+// Opening subscription management can itself disclose ownership, even without a plan property.
 const carriesCheckoutResult = (event: AnalyticsPayload): boolean =>
   event.event === "purchase_completed" ||
   (event.event === "checkout_returned" && event.properties.outcome === "success");
+const carriesPurchaseOutcome = OFFER_ANALYTICS_ENABLED
+  ? (event: AnalyticsPayload) => event.event === "manage_subscriptions_opened" || carriesCheckoutResult(event)
+  : carriesCheckoutResult;
 
-function withoutCheckoutResults<T extends AnalyticsPayload>(events: readonly T[]): T[] {
-  return events.flatMap((event) => event.event === "purchase_completed" ? []
-    : [carriesCheckoutResult(event)
+function withoutPurchaseOutcomes<T extends AnalyticsPayload>(events: readonly T[]): T[] {
+  return events.flatMap((event) => (OFFER_ANALYTICS_ENABLED && event.event === "manage_subscriptions_opened") || event.event === "purchase_completed" ? []
+    : [carriesPurchaseOutcome(event)
       ? { ...event, properties: { ...event.properties, outcome: "unknown" } }
       : event]);
 }
@@ -387,7 +393,31 @@ export interface ConfirmOptions {
   readonly accountId?: string;
 }
 
-export class AnalyticsClient {
+// Daily and once-only markers use a date or "done". Only dedicated offer producers
+// can request an account generation, which is read inside the serialized operation.
+const ACCOUNT_MARKER = "account-generation";
+const FLAG_KEYS = { E1: "still-pro-setup-offer", E2: "still-pro-paywall-emphasis" } as const;
+type Experiment = keyof typeof FLAG_KEYS;
+type Variant = AnalyticsEventProps<"experiment_exposed">["variant"];
+interface Assignment {
+  readonly variant: Variant;
+  /** Call after the surface applies this assignment, including an intentional holdout. */
+  exposed(): Promise<void>;
+}
+const CONTROL: Assignment = /* @__PURE__ */ Object.freeze({ variant: "control", exposed: async () => {} });
+
+function newProductionTrial(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { started, access } = value as { started?: unknown; access?: {
+    schema?: unknown; environment?: unknown; status?: unknown;
+    offer?: { trial?: unknown; subscription?: unknown };
+  } };
+  return started === true && access?.schema === 2 && access.environment === "production" &&
+    access.status === "verified" && access.offer?.trial === "running" && access.offer.subscription === null;
+}
+
+/** The shared queue has no experiment or trial producers in a dormant extension. */
+export class AnalyticsQueue {
   private readonly configured: boolean;
   private chain: Promise<unknown> = Promise.resolve();
   private flushScheduled = false;
@@ -402,14 +432,16 @@ export class AnalyticsClient {
   private generation = 0;
   private lastAsked: ConfirmedAccount | undefined;
   /** Rule 4. Only \`confirm\` sets it, and only after installing the account (rule 3). */
-  private confirmed: boolean;
+  protected confirmed: boolean;
   /** Latest ask to reach the operation chain, retained until installation AND attribution succeed. */
   private pending: Confirmation | null = null;
   /** A newer account answer cannot replace a forget that has not reached durable state yet. */
   private forgetPending = false;
   /** The account the client is held for, in memory only (never stored: storage keeps its tag), so a
    * repeated sign-in to the same account can be told apart without waiting for storage. */
-  private heldAccount: string | null = null;
+  protected heldAccount: string | null = null;
+  /** One in-memory grant may arrive while the device subject is being issued. */
+  declare protected trialConfirmation?: (account?: string) => void;
   /** In-memory twin of `ClientState.heldFor`, for when storage refuses to record it. */
   private heldTag: string | null = null;
   /** Counts holds, so a confirmation asked before a hold, but run after it, cannot release it. */
@@ -433,7 +465,7 @@ export class AnalyticsClient {
   private permission: AnalyticsPermission | null = null;
   private scopeAbort = new AbortController();
 
-  constructor(private readonly deps: AnalyticsClientDeps) {
+  constructor(protected readonly deps: AnalyticsClientDeps & (InactiveSurface | GuardedSurface)) {
     // A malformed version (for example from a bad native reply) would ride along on every event;
     // refuse to run rather than send it.
     this.configured =
@@ -469,7 +501,7 @@ export class AnalyticsClient {
    * caller-selected event facts: failed delivery is retried with the server's same UUID/time. */
   deliverAppleCanonicalReceipt(value: unknown, observation: AnalyticsObservation,
     originalScope: AppleAnalyticsIdentityScope): Promise<boolean> {
-    const receipt = readAppleCanonicalReceipt(value);
+    const receipt = readAppleCanonicalPayload(value);
     return this.run(async () => {
       const at = receipt ? Date.parse(receipt.timestamp) : NaN;
       if (!receipt || !this.confirmed || this.deps.envelope?.build_channel === "test" ||
@@ -507,6 +539,7 @@ export class AnalyticsClient {
     props: unknown,
     options: TrackOptions = {},
   ): Promise<void> {
+    if (OFFER_ANALYTICS_ENABLED && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve();
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -721,6 +754,7 @@ export class AnalyticsClient {
     }
     this.pending = null;
     this.confirmed = true;
+    if (OFFER_ANALYTICS_ENABLED) this.trialConfirmation?.(options.accountId?.toLowerCase());
     if (sameOwner && fence) this.sameOwnerFences = [...this.sameOwnerFences, fence].slice(-8);
     if (!retrying && !options.quiet && (await this.readQueue()).length > 0) this.scheduleFlush();
   }
@@ -1122,7 +1156,7 @@ export class AnalyticsClient {
 
   // ── internals ────────────────────────────────────────────────────────────────────────────────
 
-  private run<T>(op: () => Promise<T>): Promise<T> {
+  protected run<T>(op: () => Promise<T>): Promise<T> {
     const next = this.chain.then(op, op);
     this.chain = next.catch(() => undefined);
     return next;
@@ -1137,13 +1171,15 @@ export class AnalyticsClient {
     this.scopeAbort = new AbortController();
   }
 
-  private trackMarked<E extends AnalyticsEventName>(
+  protected trackMarked<E extends AnalyticsEventName>(
     marker: string,
     value: string,
     name: E,
     props: AnalyticsEventProps<E>,
     options: TrackOptions,
   ): Promise<string | undefined> {
+    // Only the dedicated producers can request a per-account marker.
+    if (OFFER_ANALYTICS_ENABLED && value !== ACCOUNT_MARKER && (name === "trial_started" || name === "experiment_exposed")) return Promise.resolve(undefined);
     const requested = options.observation?.stamp ?? this.stamp();
     const admission = options.observation
       ? Promise.resolve(options.observation.permission)
@@ -1160,6 +1196,11 @@ export class AnalyticsClient {
       )
         return;
       const state = await this.read();
+      // Reuse durable markers without retaining a person or account identifier.
+      if (OFFER_ANALYTICS_ENABLED && value === ACCOUNT_MARKER) {
+        if (!this.confirmed || !state || (name === "trial_started" && !state.userId)) return;
+        value = String(state.accountGeneration);
+      }
       if (!state || state.daily[marker] === value) return;
       // The event first, the marker only once it is safely queued: a marker must never stand for
       // an event that was lost, and a host clears its own record (a pending install) on the marker.
@@ -1395,7 +1436,7 @@ export class AnalyticsClient {
     }
   }
 
-  private async allowed(expected?: AnalyticsPermission): Promise<boolean> {
+  protected async allowed(expected?: AnalyticsPermission): Promise<boolean> {
     if (!this.configured || this.blocked) return false;
     const stamp = this.stamp();
     const authority = await this.readAuthority();
@@ -1505,7 +1546,7 @@ export class AnalyticsClient {
   /** The state, or null when the store refuses to answer. Never an empty state in its place: a
    * reader that took "unreadable" for "nothing there" would send what is owed a drop, and a writer
    * that built on it would erase the account and the record of that debt. */
-  private async read(): Promise<ClientState | null> {
+  protected async read(): Promise<ClientState | null> {
     try {
       return parseState(await this.deps.store.get(STATE_KEY));
     } catch {
@@ -1590,6 +1631,8 @@ export class AnalyticsClient {
       queue === null ||
       !this.isCurrent(stamp) ||
       !(await this.allowed(permission)) ||
+      (OFFER_ANALYTICS_ENABLED && event.event === "manage_subscriptions_opened" && requiresPurchaseGrant(this.deps) &&
+        (!(await this.checkPurchaseDataGrant()) || !this.isCurrent(stamp))) ||
       !(await this.writeQueue(
         bounded(
           event.attributeLater ? withoutStaleWaiting(queue, this.deps.now()) : queue,
@@ -1657,6 +1700,7 @@ export class AnalyticsClient {
     permission = this.permission,
   ): Promise<string | undefined> {
     if (!permission || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
+    if (OFFER_ANALYTICS_ENABLED && name === "manage_subscriptions_opened" && requiresPurchaseGrant(this.deps) && !(await this.checkPurchaseDataGrant())) return;
     const identity = await this.identity();
     if (!identity || !this.isCurrent(requested) || !(await this.allowed(permission))) return;
     const state = await this.read();
@@ -1786,30 +1830,34 @@ export class AnalyticsClient {
           event: event.event,
           uuid: event.uuid,
           timestamp: event.timestamp,
-          properties: props,
+          // PostHog reads a custom exposure's arm from $feature/<flag>. Derive it only
+          // after the closed event has passed validation, never from a producer key.
+          properties: OFFER_ANALYTICS_ENABLED && event.event === "experiment_exposed"
+            ? { ...props, [`$feature/${FLAG_KEYS[specific.experiment as Experiment]}`]: specific.variant }
+            : props,
         },
       ];
     });
     if (outbound.length === 0) return "done";
     if (!samePermission(permission, await this.readPermission()) || epoch !== this.epoch) return "retry";
-    const hasCheckoutResult = outbound.some(carriesCheckoutResult);
+    const hasPurchaseOutcome = outbound.some(carriesPurchaseOutcome);
     const hasPlan = outbound.some((event) => event.properties.plan !== undefined);
-    if (this.deps.purchaseDataAllowed && (hasCheckoutResult || hasPlan)) {
-      // One final Firefox read covers both usage and purchase data. Retrying an owed checkout
-      // downgrade also keeps this batch free of purchase data while the queue is repaired.
-      const permitted = !(hasCheckoutResult && this.checkoutDataDropOwed) &&
+    if (this.deps.purchaseDataAllowed && (hasPurchaseOutcome || hasPlan)) {
+      // One final Firefox read covers both usage and purchase data. An interrupted queue
+      // repair must finish before a later grant can send anything it was meant to remove.
+      const permitted = !(hasPurchaseOutcome && this.checkoutDataDropOwed) &&
         await this.checkPurchaseDataGrant();
       if (epoch !== this.epoch) return "retry";
       if (!permitted) {
-        if (hasCheckoutResult) {
+        if (hasPurchaseOutcome) {
           this.checkoutDataDropOwed = true;
           const queued = await this.loadQueue();
           if (!queued || epoch !== this.epoch ||
-              !(await this.writeQueue(withoutCheckoutResults(queued)))) return "retry";
+              !(await this.writeQueue(withoutPurchaseOutcomes(queued)))) return "retry";
           const persisted = await this.loadQueue();
-          if (!persisted || persisted.some(carriesCheckoutResult) || epoch !== this.epoch) return "retry";
+          if (!persisted || persisted.some(carriesPurchaseOutcome) || epoch !== this.epoch) return "retry";
           this.checkoutDataDropOwed = false;
-          outbound = withoutCheckoutResults(outbound);
+          outbound = withoutPurchaseOutcomes(outbound);
           if (!outbound.length) return "done";
         }
         if (hasPlan) {
@@ -1854,6 +1902,121 @@ export class AnalyticsClient {
     } finally {
       clearTimeout(timer);
       if (this.inflight === controller) this.inflight = null;
+    }
+  }
+}
+
+function requiresPurchaseGrant(deps: FinancialSurface): boolean {
+  return deps.purchaseDataAllowed !== undefined || deps.surface === "firefox" || deps.surface === "firefox-android";
+}
+
+type FinancialSurface = Pick<AnalyticsClientDeps, "surface" | "purchaseDataAllowed">;
+export type GuardedSurface = { readonly surface: Exclude<AnalyticsSurface, "firefox" | "firefox-android"> }
+  | { readonly purchaseDataAllowed: NonNullable<AnalyticsClientDeps["purchaseDataAllowed"]> };
+export type InactiveSurface = { readonly permission?: never; readonly privacyPolicy?: never; readonly plan?: never };
+
+/** Never snapshot the Firefox permission reader. A queued purchase must still lose its
+ * financial fields if the reader disappears or the grant changes before delivery. */
+export function withPurchaseGuard<T extends FinancialSurface>(deps: T): T & GuardedSurface {
+  if (!requiresPurchaseGrant(deps)) return deps as T & GuardedSurface;
+  // Inherit the live surface and device getters. Platform detection can settle after startup.
+  return Object.create(deps, {
+    purchaseDataAllowed: { value: async () => (await deps.purchaseDataAllowed?.()) === true },
+  });
+}
+
+/** Offer methods live only on the client selected by trial-capable hosts. */
+export class AnalyticsClient extends AnalyticsQueue {
+  constructor(deps: AnalyticsClientDeps) {
+    super(withPurchaseGuard(deps));
+  }
+
+  /** The trial host supplies its verified start reply and the observation from before the request.
+   * A successful reread returns started=false and must never count as a second grant. */
+  async trackTrialStarted(reply: unknown, where: AnalyticsWhere, observation: AnalyticsObservation | null): Promise<void> {
+    if (!OFFER_ANALYTICS_ENABLED || !observation || !newProductionTrial(reply) || this.deps.envelope?.build_channel === "test") return;
+    const report = () => this.trackMarked("trial_started", ACCOUNT_MARKER, "trial_started", { where }, { observation });
+    if (!this.confirmed && this.heldAccount && this.isCurrent(observation.stamp)) {
+      // Wait outside the queue for this hold only. Keep no grant response, start no
+      // identity request, and drop the callback on withdrawal, switch or timeout.
+      if (this.trialConfirmation) return;
+      const holder = this.heldAccount;
+      const scope = this.cancellationSignal();
+      const abandon = () => finish();
+      const wait = 15_000;
+      const expires = this.deps.now() + wait;
+      const timer = setTimeout(abandon, wait);
+      const finish = (account?: string) => {
+        clearTimeout(timer);
+        scope.removeEventListener("abort", abandon);
+        this.trialConfirmation = undefined;
+        if (account === holder && !scope.aborted && this.deps.now() < expires && this.isCurrent(observation.stamp))
+          void report().catch(() => {});
+      };
+      this.trialConfirmation = finish;
+      scope.addEventListener("abort", abandon, { once: true });
+      return;
+    }
+    await report();
+  }
+
+  /** Read only the requested flag. No network wait holds the queue or the account switch. */
+  async assignedVariant(experiment: Experiment): Promise<Assignment> {
+    if (!OFFER_ANALYTICS_ENABLED || !this.enabled || !this.confirmed || this.deps.envelope?.build_channel === "test" ||
+        !Object.hasOwn(FLAG_KEYS, experiment)) return CONTROL;
+    const observation = await this.captureObservation();
+    if (!observation) return CONTROL;
+    const subject = await this.run(async () => {
+      if (!this.confirmed || !this.isCurrent(observation.stamp) || !(await this.allowed(observation.permission))) return;
+      const state = await this.read();
+      const id = state?.userId ?? state?.anonId;
+      if (!state || !isAnalyticsId(id) || (state.userId === null && state.anonIndex === null) ||
+          state.accountRef === id.toLowerCase() || state.forgotten.length || state.heldFor !== null) return;
+      return id;
+    });
+    if (!subject || !(await this.observationCurrent(observation)) || !this.confirmed) return CONTROL;
+
+    const key = FLAG_KEYS[experiment];
+    const host = this.deps.config.host!.trim().replace(/\/+$/, "");
+    const scope = this.cancellationSignal();
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    scope.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 1500);
+    const aborted = new Promise<never>((_, reject) =>
+      controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
+    );
+    try {
+      const request = this.deps.fetch(`${host}/flags?v=2`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+        body: JSON.stringify({
+          api_key: this.deps.config.key!.trim(), distinct_id: subject,
+          flag_keys_to_evaluate: [key], geoip_disable: true,
+        }),
+        signal: controller.signal,
+      });
+      const response = await Promise.race([request, aborted]);
+      if (!response.ok) return CONTROL;
+      const body = await Promise.race([response.json(), aborted]);
+      const flag = body?.flags?.[key];
+      const variant: unknown = flag?.variant;
+      if (body?.errorsWhileComputingFlags !== false || flag?.enabled !== true ||
+          !validateEvent("experiment_exposed", { experiment, variant }) ||
+          !(await this.observationCurrent(observation)) || !this.confirmed || controller.signal.aborted) return CONTROL;
+      const props = { experiment, variant: variant as Variant };
+      return {
+        variant: props.variant,
+        exposed: async () => {
+          await this.trackMarked(`experiment:${experiment}`, ACCOUNT_MARKER, "experiment_exposed", props, { observation });
+        },
+      };
+    } catch {
+      return CONTROL;
+    } finally {
+      clearTimeout(timer);
+      scope.removeEventListener("abort", abort);
     }
   }
 }

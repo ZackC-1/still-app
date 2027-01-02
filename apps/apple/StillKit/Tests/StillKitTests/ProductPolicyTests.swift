@@ -142,7 +142,7 @@ final class ProductPolicyTests: XCTestCase {
   }
 
   /// Free blocking, free sync and Restore never consult this policy, and no production source
-  /// reaches the evaluator seam. The runtime uses public evaluators; approved rating and sales
+  /// reaches the evaluator seam. The runtime uses public evaluators; approved sales
   /// consumers may ask fresh questions but cannot parse/evaluate policies or override flags.
   func testNoProductionSwiftUsesProductPolicy() throws {
     var root = URL(fileURLWithPath: #filePath)
@@ -158,31 +158,10 @@ final class ProductPolicyTests: XCTestCase {
         if source.contains("RestrictedJSON") || source.contains("compiledPaidTierEnabled") { users.append(url.lastPathComponent) }
         continue
       }
-      // U13-P3: the rating path is the one consumer of the runtime. StillKit's coordinator only
-      // reads a fresh `.rating` verdict; the app presenter may do exactly three things: construct
-      // the runtime, open the App Group revision store, and ask `freshCheck(.rating)`. Neither may
-      // evaluate a policy itself, build a response, reach the parser or the compiled switch, or
-      // touch sales.
-      let forbidden = ["RestrictedJSON", "compiledPaidTierEnabled", ".sales", "evaluateRating", "evaluateSales",
-                       "ProductPolicy.Response", "ProductPolicy.parse", "ProductPolicy.Context"]
-      if url.lastPathComponent == "RatingPrompt.swift" && path.contains("/StillKit/Sources/StillKit/") {
-        if forbidden.contains(where: source.contains) { users.append(url.lastPathComponent) }
-        continue
-      }
-      if url.lastPathComponent == "RatingPromptPresenter.swift" && path.contains("/Still/Shared (App)/") {
-        var rest = source
-        for allowed in ["ProductPolicyRuntime(", "ProductPolicyRevisionStore.appGroup()", "freshCheck(.rating)"] {
-          rest = rest.replacingOccurrences(of: allowed, with: "")
-        }
-        if rest.contains("ProductPolicy") || rest.contains("freshCheck(") || forbidden.contains(where: source.contains) {
-          users.append(url.lastPathComponent)
-        }
-        continue
-      }
       // V3's native charge boundary asks a fresh sales question. The executor only creates
       // the compiled runtime; neither consumer may parse/evaluate a remote policy or override flags.
       let consumerAllowlist: [String: [String]] = [
-        "PurchaseManager.swift": ["ProductPolicyRuntime", "ProductPolicyRevisionStore.appGroup()"],
+        "PurchaseManager.swift": ["ProductPolicy.appSurface", "ProductPolicyRuntime", "ProductPolicyRevisionStore.appGroup()"],
         "NativeSalesPurchaseBoundary.swift": ["ProductPolicyRuntime", "freshCheck(.sales)"],
         "NativeAccountAccess.swift": ["ProductPolicyTransport", "URLSessionPolicyTransport"],
       ]

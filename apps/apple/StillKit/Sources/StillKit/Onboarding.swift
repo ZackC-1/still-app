@@ -112,67 +112,27 @@ public enum EnableLocation: Equatable, Sendable {
 /// app target (which `swift test` cannot reach) so the per-OS variants stay deduplicated and the
 /// iOS forks (the iOS 18 Settings path, the iOS 26.2 direct page) are provable without a device.
 public enum OnboardingCopy {
-  /// The label on the button that sits directly under the steps, written from where that button
-  /// actually goes. A single cross-platform phrase was tried and had to be withdrawn: any phrase
-  /// naming Safari's extension settings is false on iOS, where the button opens the Settings app,
-  /// and the steps that quoted it then told the reader to back out of a screen they had supposedly
-  /// just been taken to. Both iPhone destinations are pages of the Settings app, so both read
-  /// "Open Settings"; the steps say what the reader finds there.
-  ///
-  /// The label lives here, beside the steps, because step 1 names the button the reader is looking
-  /// at. `OnboardingTests` pins both halves: that each list's step 1 quotes its own platform's
-  /// label, and that the label matches the destination rather than merely matching the step.
+  /// macOS opens Safari directly. Both iOS destinations open the Settings app.
   public static func openButtonTitle(for location: EnableLocation) -> String {
-    switch location {
-    case .safariExtensionSettings: return "Open Safari Settings"
-    case .settingsAppStillPage, .settingsAppSafariExtensionPage: return "Open Settings"
-    }
+    location.isSettingsApp ? "Open Settings" : "Open Safari Settings"
   }
 
-  /// The iOS enable steps for where the button lands. A plain `Bool` for the iOS 18 Settings path
-  /// keeps this platform-agnostic: the app target resolves `#available` and passes the verdict in,
-  /// so the function itself runs (and tests) under macOS `swift test`.
-  ///
-  /// - `.settingsAppSafariExtensionPage` (iOS 26.2 and later): the button lands on Still's own
-  ///   Safari extension page, so there is nothing to navigate; the steps are the switch, the
-  ///   websites and the reopen.
-  /// - `.settingsAppStillPage` (earlier iOS): the button leaves the reader on Still's app page, one
-  ///   screen away, so step 1 sends them back out and step 2 is the walk to Safari. "Go back"
-  ///   rather than a quoted back-button label, because iOS 26 shows a bare chevron there while
-  ///   earlier versions label it "Settings" (ISS-0074). Only the Settings path changed in iOS 18
-  ///   (Settings → Apps → Safari).
+  public static let safariSubheading = "To use Still in Safari:"
+
+  /// The same manual route as web setup, even where the button can jump ahead.
   public static func enableSteps(for location: EnableLocation, iOS18OrLater: Bool = true) -> [String] {
-    let open = openButtonTitle(for: location)
-    switch location {
-    case .safariExtensionSettings:
-      return macOSEnableSteps
-    case .settingsAppSafariExtensionPage:
-      return [
-        "Tap “\(open)” below.",
-        "Turn on Allow Extension, then allow Instagram, Facebook, YouTube and TikTok.",
-        "Close Safari, then reopen it.",
-      ]
-    case .settingsAppStillPage:
-      return [
-        "Tap “\(open)” below, then go back.",
-        iOS18OrLater
-          ? "Go to Apps → Safari → Extensions → Still."
-          : "Go to Safari → Extensions → Still.",
-        "Turn on Still, then allow Instagram, Facebook, YouTube and TikTok.",
-        "Close Safari, then reopen it.",
-      ]
-    }
+    if location == .safariExtensionSettings { return macOSEnableSteps }
+    return [
+      "Open the Settings app.",
+      iOS18OrLater ? "Go to Apps, then Safari, then Extensions." : "Go to Safari, then Extensions.",
+      "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
+    ]
   }
 
-  /// The macOS enable steps: one static list, because Safari's extension settings have one path on
-  /// macOS. There is no walk to Safari here, because the button already made it. Safari 27's
-  /// Extensions pane has a checkbox, and the per-site allowance is in its Permissions section
-  /// (owner, ISS-0126).
   public static let macOSEnableSteps: [String] = [
-    "Click “\(openButtonTitle(for: .safariExtensionSettings))” below.",
-    "In Extensions, make sure the box next to Still is checked.",
-    "In the Permissions section, allow Still on Instagram, Facebook, YouTube and TikTok.",
-    "Quit Safari (⌘Q) and reopen it.",
+    "Open Safari, then Settings, then Extensions.",
+    "Turn on Still.",
+    "Allow it on YouTube, Instagram, Facebook and TikTok.",
   ]
 }
 

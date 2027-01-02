@@ -44,7 +44,7 @@ const PRO_LOCK = {
   description: "Comments",
 } as const;
 
-/** A lock reveals the existing Pro card; only its explicit Buy requests a purchase. */
+/** A lock asks the host to open the Still Pro screen; it opens no dialog of its own. */
 async function requestThroughLock(feature = "Comments") {
   const row = screen.queryByRole("button", {
     name: /^.+\. Included in Still Pro\./,
@@ -53,11 +53,6 @@ async function requestThroughLock(feature = "Comments") {
   if (!row) return;
   await fireEvent.click(row);
   expect(screen.queryByRole("dialog", { name: "Still Pro" })).toBeNull();
-  const card = screen.queryByRole("region", { name: "Still Pro" });
-  if (!card || row.getAttribute("aria-disabled") === "true") return;
-  expect(card).toHaveFocus();
-  const buy = within(card).queryByRole("button", { name: "Get Still Pro" });
-  if (buy) await fireEvent.click(buy);
 }
 
 async function fixture(state: AccessState = "purchased") {
@@ -299,6 +294,7 @@ describe("controlled D04 Apple settings", () => {
     );
     await requestThroughLock();
     expect(buy).toHaveBeenCalledTimes(2);
+    expect(buy).toHaveBeenLastCalledWith("youtube.comments");
     expect(props.sync.onSignIn).not.toHaveBeenCalled();
     expect(screen.queryByText("fixture verified localized offer")).toBeNull();
     expect(screen.queryByText(INVITE)).toBeNull();
@@ -313,6 +309,7 @@ describe("controlled D04 Apple settings", () => {
     await fireEvent.click(pending);
     await requestThroughLock();
     expect(buy).toHaveBeenCalledTimes(2);
+    expect(buy).toHaveBeenLastCalledWith("youtube.comments");
     props.pro = { ...props.pro, ownership: "owned", state: "idle" };
     await view.rerender(props);
     // Owned (owner, 19 Oct): no Still Pro card; the sync card's heading row carries the tag.
@@ -1875,6 +1872,7 @@ describe("D04 native purchase entry requires a non-blank offer price", () => {
     );
     await requestThroughLock();
     expect(buy).toHaveBeenCalledTimes(2);
+    expect(buy).toHaveBeenLastCalledWith("youtube.comments");
     view.unmount();
   });
 });

@@ -124,12 +124,64 @@ const GATE = {
   },
 };
 
+const reporter = {
+  STILL_LIFECYCLE_READONLY_DB_URL: "${{ secrets.STILL_LIFECYCLE_READONLY_DB_URL }}",
+  SUPABASE_PRODUCTION_PROJECT_REF: "${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}",
+};
+
+function protectedReader(job, env) {
+  assert.equal(job.environment, "posthog-config");
+  assert.deepEqual(job.permissions, { contents: "read", actions: "read" });
+  assert.ok(!JSON.stringify(job.env ?? {}).includes("secrets."));
+  const protectedAt = steps(job).findIndex((s) => s.run === "node scripts/release/purchase-gate.mjs protection --environment posthog-config");
+  assert.ok(protectedAt >= 0);
+  const holders = secretSteps(job);
+  assert.equal(holders.length, 1);
+  assert.ok(steps(job).indexOf(holders[0]) > protectedAt);
+  assert.deepEqual(holders[0].env, env);
+  return holders[0];
+}
+
+const TOTALS = {
+  ...common,
+  "only an enabled schedule or an explicit apply publishes yesterday's totals": (_t, w) => {
+    assert.deepEqual(Object.keys(w.on), ["schedule", "workflow_dispatch"]);
+    assert.deepEqual(w.on.schedule, [{ cron: "37 2 * * *" }]);
+    assert.equal(w.on.workflow_dispatch.inputs.apply.default, "false");
+    assert.deepEqual(Object.keys(w.jobs), ["report"]);
+    const job = w.jobs.report;
+    assert.equal(job.if, "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.STILL_LIFECYCLE_REPORTING_ENABLED == 'true')");
+    assert.equal(job.env.APPLY, "${{ github.event_name == 'schedule' || inputs.apply }}");
+    const step = protectedReader(job, { ...reporter, POSTHOG_AGENT_KEY: "${{ secrets.POSTHOG_AGENT_KEY }}",
+      POSTHOG_PROJECT_KEY: "${{ vars.VITE_POSTHOG_KEY }}" });
+    assert.equal(step.run.trim(), [
+      'if [ "$APPLY" = true ]; then',
+      "  python3 -B scripts/analytics/lifecycle-totals.py apply",
+      "else",
+      "  python3 -B scripts/analytics/lifecycle-totals.py plan",
+      "fi",
+    ].join("\n"));
+    assert.equal(job.outputs, undefined);
+  },
+};
+
 const WATCH = {
   ...common,
   "runs every 6 hours and by hand": (_t, w) => {
     assert.deepEqual(Object.keys(w.on), ["schedule", "workflow_dispatch"]);
     assert.deepEqual(w.on.schedule, [{ cron: "17 */6 * * *" }]);
-    assert.deepEqual(Object.keys(w.jobs), ["watch"]);
+    assert.deepEqual(Object.keys(w.jobs), ["cancellations", "watch"]);
+  },
+  "the isolated reader passes only a closed alarm decision to the issue writer": (_t, w) => {
+    const source = w.jobs.cancellations;
+    const check = protectedReader(source, reporter);
+    assert.equal(check.id, "check");
+    assert.match(check.run, /lifecycle-totals\.py watch/);
+    assert.match(check.run, /alarm\|clear/);
+    assert.deepEqual(source.outputs, { decision: "${{ steps.check.outputs.decision }}" });
+    assert.equal(w.jobs.watch.needs, "cancellations");
+    assert.equal(w.jobs.watch.env.CANCELLATION_WATCH, "${{ needs.cancellations.outputs.decision }}");
+    assert.ok(!JSON.stringify(w.jobs.watch).includes("DB_URL"));
   },
   "the PostHog key reaches one step; the token may only write issues": (_t, w) => {
     const job = w.jobs.watch;
@@ -186,7 +238,13 @@ const GATE_BREAKS = [
   ["every job runs on main only, with no default token permissions", (t) => t.replace("    if: github.ref == 'refs/heads/main' && inputs.dispatch_rehearsals", "    if: inputs.dispatch_rehearsals")],
   ["inputs reach scripts only through environment variables", (t) => t.replace('set -- --surface "$GATE_SURFACE"', "set -- --surface ${{ inputs.surface }}")],
 ];
+const TOTALS_BREAKS = [
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("vars.STILL_LIFECYCLE_REPORTING_ENABLED == 'true'", "true")],
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("default: false", "default: true")],
+  ["only an enabled schedule or an explicit apply publishes yesterday's totals", (t) => t.replace("secrets.STILL_LIFECYCLE_READONLY_DB_URL", "secrets.SUPABASE_PRODUCTION_DB_URL")],
+];
 const WATCH_BREAKS = [
+  ["the isolated reader passes only a closed alarm decision to the issue writer", (t) => t.replace("alarm|clear", "*")],
   ["runs every 6 hours and by hand", (t) => t.replace('cron: "17 */6 * * *"', 'cron: "17 */12 * * *"')],
   ["the PostHog key reaches one step; the token may only write issues", (t) => t.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n")],
 ];
@@ -197,7 +255,7 @@ const ABILITIES_BREAKS = [
   ["each part reads only its own environment's keys, in one step, after the environment is confirmed", (t) => t.replace("          SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}\n", "")],
 ];
 
-for (const [file, checks, breaks] of [["purchase-gate.yml", GATE, GATE_BREAKS], ["purchase-watch.yml", WATCH, WATCH_BREAKS], ["abilities-check.yml", ABILITIES, ABILITIES_BREAKS]]) {
+for (const [file, checks, breaks] of [["purchase-gate.yml", GATE, GATE_BREAKS], ["purchase-watch.yml", WATCH, WATCH_BREAKS], ["lifecycle-totals.yml", TOTALS, TOTALS_BREAKS], ["abilities-check.yml", ABILITIES, ABILITIES_BREAKS]]) {
   for (const [name, check] of Object.entries(checks)) {
     test(`${file}: ${name}`, async () => {
       const text = await readFile(new URL(file, WORKFLOWS), "utf8");

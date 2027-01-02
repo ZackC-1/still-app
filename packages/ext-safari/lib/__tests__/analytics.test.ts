@@ -57,6 +57,7 @@ function setup(
     anchorId?: string;
     installedAt?: unknown;
     reportPlan?: boolean;
+    activeTrial?: boolean;
     benefitRead?: () => Promise<void>;
     captureBenefitsBeforePause?: boolean;
   } = {},
@@ -101,7 +102,8 @@ function setup(
       const states = Object.fromEntries(Object.entries(snapshot.states).map(([key, state]) =>
         [key, state === "checking" ? (purchased ? "purchased" : "locked") : state]));
       if (native.captureBenefitsBeforePause) await native.benefitRead?.();
-      return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, states } }) };
+      const term = native.activeTrial ? { term: "trial", endsAt: clock + 86_400_000 } : {};
+      return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, ...term, states } }) };
     }
     if (message.kind === "getAccountSyncStatus") {
       await native.accountWait;
@@ -182,6 +184,20 @@ function setup(
 }
 
 describe("Safari extension analytics", () => {
+  it("uses the verified trial term on an offer impression without sending its deadline", async () => {
+    const t = setup({ reportPlan: true, signedIn: true, activeTrial: true });
+    t.setPurchased(true);
+    t.bg.onStart();
+    const page = createSafariPageAnalytics(message => t.send({ kind: ANALYTICS_MESSAGE_KIND, ...message }, PAGE));
+    await vi.waitFor(() => expect(t.sendNative).toHaveBeenCalledWith({ kind: "getAccountSyncStatus" }));
+    page.track("offer_shown", { placement: "trial_ending", offer: "plans", where: "popup" });
+    await vi.waitFor(() => {
+      const properties = t.events().find(event => event.event === "offer_shown")?.properties;
+      expect(properties).toMatchObject({ plan: "trial", placement: "trial_ending" });
+      expect(properties).not.toHaveProperty("endsAt");
+    });
+  });
+
   it("reads the app's plan again when native access changes within one worker session", async () => {
     const t = setup({ reportPlan: true, signedIn: true });
     t.setPurchased(true);

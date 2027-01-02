@@ -84,29 +84,16 @@ struct ReceiptRead: Sendable, Equatable {
 @MainActor
 final class PurchaseManager {
   static let shared = PurchaseManager()
+  static let appSurface = ProductPolicy.appSurface
 
-  /// The SELLABLE product + its RevenueCat entitlement id, read from the single
-  /// `ApplePurchaseCatalog` (which `Still.storekit` mirrors). The user-facing name is "Still Pro".
-  /// Only `stillProV3` may be offered, purchased, or priced: the historical product below is
-  /// restorable, never sold (U16-W2).
+  /// Older clients use the lifetime package. The modern path always names a plan.
   static let productID = ApplePurchaseCatalog.stillProV3.productID
   static let entitlementID = ApplePurchaseCatalog.stillProV3.entitlementID
-
-  /// Every product id a past purchase can be restored from: the sellable product plus the
-  /// historical 2.x product (whose ASC id is immutable). `Transaction.latest(for:)` takes a
-  /// single id, so the receipt read checks each of these — one sellable id cannot also cover
-  /// past buyers.
-  static let restorableProductIDs: Set<String> = [
-    ApplePurchaseCatalog.stillProV3.productID,
-    ApplePurchaseCatalog.historicalStillSync.productID,
-  ]
-
-  /// Every RevenueCat entitlement id that unlocks Still Pro: the sellable one plus the
-  /// historical one. CustomerInfo checks accept either, so historical buyers keep Pro while
-  /// every new purchase grants the sellable entitlement only.
-  static let restorableEntitlementIDs: [String] = [
+  static let restorableProductIDs = Set(ApplePurchaseCatalog.all.map(\.productID))
+  static let restorableEntitlementIDs = [
     ApplePurchaseCatalog.stillProV3.entitlementID,
     ApplePurchaseCatalog.historicalStillSync.entitlementID,
+    ApplePurchaseCatalog.subscriptionEntitlementID,
   ]
 
   private(set) var isConfigured = false
@@ -119,6 +106,8 @@ final class PurchaseManager {
   /// Last bounded receipt read (also mirrored into `stillReceiptStatusCache` for the bridge).
   private(set) var lastReceiptRead = ReceiptRead(status: .noSignal, ownershipIsPurchased: false)
   /// Held until StoreKit itself settles, even if the web reply reaches its deadline first.
+  private var activeOffer: ApplePlanOffering?
+  private var backupInFlight = false
   private var modernPurchaseInFlight: Task<ApplePurchaseActionResult, Never>?
   /// A V3 purchase that settled after the page's bounded wait had ended (ISS-0134), kept for that
   /// page's next `join`. Only the next purchase start replaces it: a join reads it without clearing
@@ -329,9 +318,9 @@ final class PurchaseManager {
 
   /// The latest sellable transaction before a charge, for new-purchase attribution: (known, id).
   /// Bounded at 3 s; a timeout or an unverified transaction is "not known".
-  private static func preChargeTransaction() async -> (Bool, String?) {
+  private static func preChargeTransaction(productID: String) async -> (Bool, String?) {
     await bounded(3_000_000_000, fallback: (false, Optional<String>.none), cancelOnTimeout: true) {
-      guard let latest = await Transaction.latest(for: ApplePurchaseCatalog.stillProV3.productID) else { return (true, nil) }
+      guard let latest = await Transaction.latest(for: productID) else { return (true, nil) }
       guard case .verified(let transaction) = latest else { return (false, nil) }
       return (true, String(transaction.id))
     }
@@ -352,7 +341,7 @@ final class PurchaseManager {
     restorableEntitlementIDs.contains { customerInfo?.entitlements[$0]?.isActive == true }
   }
 
-  /// Whether RevenueCat reports the sellable entitlement alone. A V3 purchase's checks use this:
+  /// A lifetime purchase checks only its own RevenueCat entitlement:
   /// the historical entitlement is never device proof of Still Pro (ISS-0132), so it must not stop
   /// a purchase from reaching Apple or count as one.
   private static func sellableEntitlementIsActive(in customerInfo: CustomerInfo?) -> Bool {
@@ -365,33 +354,82 @@ final class PurchaseManager {
     await stillProPackage()?.storeProduct.localizedPriceString
   }
 
-  /// The current offering's package for the SELLABLE product, or nil. Deliberately NO fallback
-  /// to "the first package": if the offering is misconfigured, an arbitrary package could
-  /// charge the user for the wrong product. An offering holding only the historical product
-  /// resolves to nil here, which flows to the `.unavailable` outcome — never a purchase.
-  private func stillProPackage() async -> Package? {
-    guard isConfigured else { return nil }
+  private func planPackages() async -> [Package] {
+    guard isConfigured else { return [] }
     let offerings = await Self.bounded(fallback: Optional<Offerings>.none) {
       try? await Purchases.shared.offerings()
     }
     guard let offeringID = ApplePurchaseCatalog.stillProV3.offeringID,
-          let offering = offerings?.all[offeringID], offering.identifier == offeringID else { return nil }
-    let matches = offering.availablePackages.filter { self.offering(for: $0) != nil }
-    return matches.count == 1 ? matches[0] : nil
+          let offering = offerings?.all[offeringID], offering.identifier == offeringID else { return [] }
+    let packages: [Package] = ApplePurchaseCatalog.Plan.allCases.compactMap { plan in
+      let matches = offering.availablePackages.filter { $0.identifier == plan.product.packageID }
+      guard matches.count == 1, let package = matches.first, self.offering(for: package) != nil else { return nil }
+      return package
+    }
+    let groups = Set(packages.compactMap { $0.storeProduct.sk2Product?.subscription?.subscriptionGroupID })
+    // A mistaken second group could let Apple charge for both subscriptions.
+    if groups.count > 1 { return packages.filter { $0.packageType == .lifetime } }
+    return packages
   }
 
-  private func offering(for package: Package) -> AppleLifetimeOffering? {
-    guard package.storeProduct.price > 0, let currency = package.storeProduct.currencyCode else { return nil }
-    return ApplePurchaseCatalog.lifetimeOffering(offeringID: package.offeringIdentifier,
-      packageID: package.identifier, productID: package.storeProduct.productIdentifier,
-      isLifetime: package.packageType == .lifetime,
-      isNonConsumable: package.storeProduct.productType == .nonConsumable,
-      price: package.storeProduct.localizedPriceString, currencyCode: currency)
+  private func stillProPackage(productID: String = ApplePurchaseCatalog.stillProV3.productID) async -> Package? {
+    await planPackages().first { $0.storeProduct.productIdentifier == productID }
   }
 
-  func lifetimeOffering() async -> AppleLifetimeOffering? {
-    guard let package = await stillProPackage() else { return nil }
-    return offering(for: package)
+  private func offering(for package: Package) -> ApplePlanOffering? {
+    let store = package.storeProduct
+    guard store.price > 0, let currency = store.currencyCode else { return nil }
+    let plan: ApplePurchaseCatalog.Plan
+    switch (package.packageType, store.productType) {
+    case (.lifetime, .nonConsumable): plan = .lifetime
+    case (.annual, .autoRenewableSubscription), (.monthly, .autoRenewableSubscription):
+      guard let period = store.subscriptionPeriod, period.value == 1,
+        period.unit == (package.packageType == .annual ? .year : .month),
+        let product = store.sk2Product, !product.isFamilyShareable,
+        product.subscription?.introductoryOffer == nil, product.subscription != nil else { return nil }
+      plan = package.packageType == .annual ? .yearly : .monthly
+    default: return nil
+    }
+    return ApplePurchaseCatalog.planOffering(offeringID: package.offeringIdentifier,
+      packageID: package.identifier, productID: store.productIdentifier, plan: plan,
+      price: store.localizedPriceString, currencyCode: currency)
+  }
+
+  func planOfferings() async -> [ApplePlanOffering] {
+    await planPackages().compactMap { offering(for: $0) }
+  }
+
+  /// Display-only read for the renewal reminder. It remains independent of the
+  /// strongest benefit, so a lifetime purchase cannot hide an Apple renewal.
+  func deviceSubscription() async -> AccountOfferFacts.Subscription? {
+    await Self.bounded(3_000_000_000, fallback: Optional<AccountOfferFacts.Subscription>.none, cancelOnTimeout: true) {
+      var current: AccountOfferFacts.Subscription?
+      for await result in Transaction.currentEntitlements {
+        guard !Task.isCancelled else { return nil }
+        switch result {
+        case .unverified(let tx, _):
+          if ApplePurchaseCatalog.isSubscription(tx.productID) { return nil }
+        case .verified(let tx):
+          guard ApplePurchaseCatalog.isSubscription(tx.productID), !tx.isUpgraded else { continue }
+          guard current == nil, tx.ownershipType == .purchased, tx.productType == .autoRenewable,
+            tx.subscriptionGroupID != nil, tx.revocationDate == nil, let expiration = tx.expirationDate,
+            let status = await tx.subscriptionStatus,
+            status.state == .subscribed || status.state == .inGracePeriod || status.state == .inBillingRetryPeriod,
+            case .verified(let latest) = status.transaction, latest.id == tx.id,
+            latest.originalID == tx.originalID, latest.productID == tx.productID,
+            latest.expirationDate == expiration, !latest.isUpgraded, latest.revocationDate == nil,
+            case .verified(let renewal) = status.renewalInfo, renewal.originalTransactionID == tx.originalID,
+            renewal.currentProductID == tx.productID,
+            status.state != .inGracePeriod || renewal.gracePeriodExpirationDate != nil
+          else { return nil }
+          current = .appleDevice(productID: tx.productID, expiration: expiration,
+            graceEnd: status.state == .inGracePeriod ? renewal.gracePeriodExpirationDate : nil,
+            autoRenew: renewal.willAutoRenew,
+            billingRetry: renewal.isInBillingRetry || status.state == .inBillingRetryPeriod, now: Date())
+        }
+      }
+      return current
+    }
   }
 
   /// Deliberate account association accepts personally purchased transactions only.
@@ -405,8 +443,7 @@ final class PurchaseManager {
     await appleEvidence(allowFamilyShared: true, onVerifiedRevocation: onVerifiedRevocation)
   }
 
-  /// Device evidence is the sellable product only (ISS-0132): the server refuses `still_sync` as
-  /// device evidence, so offering it would only fail the verification.
+  /// Prefer lifetime, then a current subscription. Legacy rights restore through the account.
   private func appleEvidence(allowFamilyShared: Bool, onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void) async -> [String: String]? {
     await Self.bounded(fallback: Optional<[String: String]>.none) {
       for product in ApplePurchaseCatalog.deviceProofProducts {
@@ -414,8 +451,7 @@ final class PurchaseManager {
         if let revocation = Self.verifiedNativeRevocation(transaction, jws: result.jwsRepresentation) {
           onVerifiedRevocation(revocation); continue
         }
-        guard transaction.productID == product.productID, transaction.revocationDate == nil,
-          transaction.expirationDate.map({ $0 > Date() }) ?? true,
+        guard transaction.productID == product.productID, await transaction.stillState() == .current,
           let identity = Self.verifiedNativeIdentity(transaction, jws: result.jwsRepresentation),
           allowFamilyShared || identity.ownership == .purchased else { continue }
         return ["productId": transaction.productID, "bundleId": identity.appBundleId,
@@ -440,7 +476,11 @@ final class PurchaseManager {
           if let revocation = Self.verifiedNativeRevocation(transaction, jws: result.jwsRepresentation) {
             return .verifiedRevocations([revocation])
           }
-          return .purchaseHistory
+          switch await transaction.stillState() {
+          case .current: return .purchaseHistory
+          case .inactive: return .noPurchases
+          case .unknown, .revoked: return .unknown
+          }
         }
       }, current: {
         var history = false, uncertain = false
@@ -451,7 +491,13 @@ final class PurchaseManager {
           }
           switch result {
           case .unverified(let transaction, _): if counts(transaction.productID) { uncertain = true }
-          case .verified(let transaction): if counts(transaction.productID) { history = true }
+          case .verified(let transaction) where counts(transaction.productID):
+            switch await transaction.stillState() {
+            case .current: history = true
+            case .inactive: break
+            case .revoked, .unknown: uncertain = true
+            }
+          default: break
           }
         }
         return uncertain ? .unknown : history ? .purchaseHistory : .noPurchases
@@ -463,7 +509,9 @@ final class PurchaseManager {
   private static func verifiedNativeIdentity(_ transaction: Transaction, jws: String) -> NativeVerifiedApplePurchase? {
     guard let bundle = Bundle.main.bundleIdentifier,
       ApplePurchaseCatalog.all.contains(where: { $0.productID == transaction.productID }),
-      transaction.ownershipType == .purchased || transaction.ownershipType == .familyShared else { return nil }
+      !transaction.isUpgraded,
+      transaction.ownershipType == .purchased ||
+        (transaction.ownershipType == .familyShared && !ApplePurchaseCatalog.isSubscription(transaction.productID)) else { return nil }
     let parts = jws.split(separator: ".")
     guard parts.count == 3, parts[1].utf8.count <= 32_768 else { return nil }
     let segment = String(parts[1])
@@ -482,8 +530,8 @@ final class PurchaseManager {
       isRevoked: transaction.revocationDate != nil)
   }
 
-  private static func verifiedNativeRevocation(_ transaction: Transaction, jws: String) -> NativeVerifiedAppleRevocation? {
-    guard let date = transaction.revocationDate,
+  static func verifiedNativeRevocation(_ transaction: Transaction, jws: String) -> NativeVerifiedAppleRevocation? {
+    guard !transaction.isUpgraded, let date = transaction.revocationDate,
       let identity = verifiedNativeIdentity(transaction, jws: jws) else { return nil }
     let milliseconds = date.timeIntervalSince1970 * 1000
     guard milliseconds.isFinite, milliseconds >= 0, milliseconds <= 9_007_199_254_740_991 else { return nil }
@@ -498,8 +546,7 @@ final class PurchaseManager {
       if let revocation = Self.verifiedNativeRevocation(transaction, jws: result.jwsRepresentation) {
         onVerifiedRevocation(revocation); return nil
       }
-      guard transaction.productID == productId, transaction.revocationDate == nil,
-        transaction.expirationDate.map({ $0 > Date() }) ?? true else { return nil }
+      guard transaction.productID == productId, await transaction.stillState() == .current else { return nil }
       return Self.verifiedNativeIdentity(transaction, jws: result.jwsRepresentation)
     }
   }
@@ -524,13 +571,51 @@ final class PurchaseManager {
         if let revocation = Self.verifiedNativeRevocation(transaction, jws: result.jwsRepresentation) {
           onVerifiedRevocation(revocation); continue
         }
-        guard transaction.productID == product.productID, transaction.revocationDate == nil,
-          transaction.expirationDate.map({ $0 > Date() }) ?? true,
+        guard transaction.productID == product.productID, await transaction.stillState() == .current,
           let identity = Self.verifiedNativeIdentity(transaction, jws: result.jwsRepresentation),
           identity.ownership == .purchased else { continue }
         identities.append(identity)
       }
       return identities
+    }
+  }
+
+  /// The zero-price App Review fallback is account-only. No device receipt, Pro
+  /// entitlement, Restore or local benefit is produced from this transaction.
+  func purchaseTrial(stillEligible: @escaping @MainActor () -> Bool) async -> [String: Any] {
+    let unavailable = ["outcome": "unavailable"] as [String: Any]
+    guard !backupInFlight, modernPurchaseInFlight == nil, stillEligible() else { return unavailable }
+    backupInFlight = true
+    defer { backupInFlight = false }
+    let id = ApplePurchaseCatalog.backupTrialID
+    guard let bundle = Bundle.main.bundleIdentifier,
+      let products = await Self.bounded(fallback: Optional<[StoreKit.Product]>.none, {
+        try? await StoreKit.Product.products(for: [id])
+      }), products.count == 1, let product = products.first, product.id == id,
+      product.type == .nonConsumable, product.price == 0, !product.isFamilyShareable
+    else { return unavailable }
+    return await NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy(), unavailable: unavailable,
+      installEnvironment: { await Self.verifiedInstallEnvironment() }) {
+      guard stillEligible() else { return ["outcome": "staleIdentity"] }
+      do {
+        let result: StoreKit.VerificationResult<StoreKit.Transaction>
+        switch try await product.purchase() {
+        case .success(let transaction): result = transaction
+        case .userCancelled: return ["outcome": "cancelled"]
+        case .pending: return ["outcome": "pending"]
+        @unknown default: return unavailable
+        }
+        guard case .verified(let transaction) = result, transaction.productID == id,
+              transaction.productType == .nonConsumable, transaction.ownershipType == .purchased,
+              transaction.revocationDate == nil, !transaction.isUpgraded, transaction.expirationDate == nil
+        else { return ["outcome": "failed"] }
+        // Non-consumables remain retrievable. The server alone validates the price,
+        // bundle and signature and consumes the transaction for one account trial.
+        await transaction.finish()
+        guard stillEligible() else { return ["outcome": "staleIdentity"] }
+        return ["outcome": "purchased", "evidence": ["productId": id, "bundleId": bundle,
+          "signedTransaction": result.jwsRepresentation]]
+      } catch { return ["outcome": "failed"] }
     }
   }
 
@@ -542,14 +627,18 @@ final class PurchaseManager {
   /// not exist). The purchase task keeps running. `join` is the page waiting again for that same
   /// purchase: it never starts a charge, and with nothing in flight it hands over the result that
   /// settled meanwhile, or cancelled when there is none.
-  func purchasePro(offer: AppleLifetimeOffering, join: Bool = false,
+  func purchasePro(offer: ApplePlanOffering, join: Bool = false,
+    lifetimeManagement: AppleLifetimeManagementHandoff, purchaseAccount: String?,
     onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> ApplePurchaseActionResult {
+    guard !backupInFlight else { return ApplePurchaseActionResult(.unavailable) }
     if let modernPurchaseInFlight {
+      guard activeOffer == offer else { return ApplePurchaseActionResult(.unavailable) }
       return await Self.bounded(Self.purchaseWaitNs, fallback: ApplePurchaseActionResult(.unsettled)) {
         await modernPurchaseInFlight.value
       }
     }
     if join {
+      guard activeOffer == offer else { return ApplePurchaseActionResult(.cancelled) }
       // Nothing in flight: the purchase settled between the page's last answer and this join, or
       // nothing was started this launch. The settled result stays until the next purchase starts:
       // a delivery the bridge then refuses (the revocation fence) must not drop it, and a page that
@@ -558,6 +647,12 @@ final class PurchaseManager {
       Self.purchaseLog.notice("purchase: join found nothing in flight, answering \(settled.outcome.rawValue, privacy: .public)")
       return settled
     }
+    if offer.kind == "lifetime" {
+      lifetimeManagement.begin(account: purchaseAccount)
+    } else {
+      lifetimeManagement.invalidate()
+    }
+    activeOffer = offer
     unclaimedPurchaseResult = nil
     let task = Task { @MainActor in
       var timer = PurchaseStepTimer(startNs: Self.monotonicNs())
@@ -569,9 +664,9 @@ final class PurchaseManager {
       // ISS-0132, so a historical purchase never turns Get Still Pro into a Restore the server then
       // refuses), the offer re-read against what the screen showed, and the latest transaction
       // before this charge (new-purchase attribution, bounded at 3 s).
-      async let ownedRead = Self.timed { await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation) }
-      async let packageRead = Self.timed { await self.stillProPackage() }
-      async let beforeRead = Self.timed { await Self.preChargeTransaction() }
+      async let ownedRead = Self.timed { await self.sellableReceiptRead(for: offer.productId, onVerifiedRevocation: onVerifiedRevocation) }
+      async let packageRead = Self.timed { await self.stillProPackage(productID: offer.productId) }
+      async let beforeRead = Self.timed { await Self.preChargeTransaction(productID: offer.productId) }
       let (owned, ownedAt) = await ownedRead
       let (package, packageAt) = await packageRead
       let (before, beforeAt) = await beforeRead
@@ -608,7 +703,10 @@ final class PurchaseManager {
       var newPurchaseEvidence: [String: String]?
       let outcome = await self.purchaseStillPro(expectedOffer: offer, historicalCountsAsOwned: false, prepared: prepared,
         onNewPurchase: { newPurchaseEvidence = $0 }, onVerifiedRevocation: onVerifiedRevocation)
-      let status = await self.refreshReceiptStatus(onVerifiedRevocation: onVerifiedRevocation)
+      _ = await self.refreshReceiptStatus(onVerifiedRevocation: onVerifiedRevocation)
+      // Only the selected product can confirm a new purchase. A subscriber's existing
+      // receipt must never turn a failed lifetime purchase into a successful one.
+      let read = await self.sellableReceiptRead(for: offer.productId, exact: true, onVerifiedRevocation: onVerifiedRevocation)
       let mapped: ApplePurchaseActionOutcome
       switch outcome {
       case .purchased: mapped = .purchased
@@ -620,8 +718,9 @@ final class PurchaseManager {
       case .staleIdentity: mapped = .staleIdentity
       case .failed: mapped = .failed
       }
-      let result = ApplePurchaseActionResult(mapped, receipt: status, productId: self.lastReceiptRead.productID, newPurchaseEvidence: newPurchaseEvidence)
-      Self.purchaseLog.notice("purchase: store outcome \(mapped.rawValue, privacy: .public), receipt \(status.rawValue, privacy: .public), reply \(result.outcome.rawValue, privacy: .public)")
+      let result = ApplePurchaseActionResult(mapped, receipt: read.status, productId: read.productID, newPurchaseEvidence: newPurchaseEvidence)
+      lifetimeManagement.finish(result)
+      Self.purchaseLog.notice("purchase: store outcome \(mapped.rawValue, privacy: .public), receipt \(read.status.rawValue, privacy: .public), reply \(result.outcome.rawValue, privacy: .public)")
       return result
     }
     modernPurchaseInFlight = task
@@ -646,14 +745,16 @@ final class PurchaseManager {
   /// unimplementable). Verified + unrevoked → entitled; verified + revocationDate →
   /// verifiedNotEntitled; nil/unverified → noSignal (absence is never a downgrade signal).
   private static func classifyReceipt(_ latest: StoreKit.VerificationResult<StoreKit.Transaction>?,
-    onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) -> ReceiptRead {
+    onVerifiedRevocation: (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptRead {
     switch latest {
     case .some(.verified(let transaction)):
       if let latest, let revocation = verifiedNativeRevocation(transaction, jws: latest.jwsRepresentation) {
         onVerifiedRevocation(revocation)
       }
+      let state = await transaction.stillState()
+      if state == .unknown { return ReceiptRead(status: .noSignal, ownershipIsPurchased: false, conclusive: false) }
       return ReceiptRead(
-        status: transaction.revocationDate == nil ? .entitled : .verifiedNotEntitled,
+        status: state == .current ? .entitled : .verifiedNotEntitled,
         ownershipIsPurchased: transaction.ownershipType == .purchased,
         productID: transaction.productID)
     case .none:
@@ -676,25 +777,28 @@ final class PurchaseManager {
         ownershipIsPurchased: entitled.contains { $0.ownershipIsPurchased },
         productID: entitled.first?.productID)
     }
-    if reads.contains(where: { $0.status == .verifiedNotEntitled }) {
-      return ReceiptRead(status: .verifiedNotEntitled, ownershipIsPurchased: false)
+    guard reads.allSatisfy(\.conclusive) else {
+      return ReceiptRead(status: .noSignal, ownershipIsPurchased: false, conclusive: false)
     }
-    return ReceiptRead(status: .noSignal, ownershipIsPurchased: false, conclusive: reads.allSatisfy(\.conclusive))
+    let negative = reads.contains { $0.status == .verifiedNotEntitled }
+    return ReceiptRead(status: negative ? .verifiedNotEntitled : .noSignal, ownershipIsPurchased: false)
   }
 
-  /// One bounded receipt read across every restorable product — the sellable one plus the
-  /// historical one. `Transaction.latest(for:)` takes a single id, so one call cannot cover
-  /// past buyers and new buyers at once; both reads share this call's deadline.
+  /// Each product is read independently so a slow subscription check cannot
+  /// delay publishing a verified lifetime or historical refund.
   private static func boundedReceiptRead(onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void) async -> ReceiptRead {
     let once = Once()
     return await withCheckedContinuation { (continuation: CheckedContinuation<ReceiptRead, Never>) in
       Task {
-        // Each completed verified result commits its removal immediately, before its peer settles.
-        async let sellable = Self.classifyReceipt(await Transaction.latest(for: Self.productID),
+        async let lifetime = classifyReceipt(await Transaction.latest(for: productID),
           onVerifiedRevocation: onVerifiedRevocation)
-        async let historical = Self.classifyReceipt(await Transaction.latest(for: ApplePurchaseCatalog.historicalStillSync.productID),
+        async let yearly = classifyReceipt(await Transaction.latest(for: ApplePurchaseCatalog.yearly.productID),
           onVerifiedRevocation: onVerifiedRevocation)
-        let read = await Self.combinedReceipt([sellable, historical])
+        async let monthly = classifyReceipt(await Transaction.latest(for: ApplePurchaseCatalog.monthly.productID),
+          onVerifiedRevocation: onVerifiedRevocation)
+        async let historical = classifyReceipt(await Transaction.latest(for: ApplePurchaseCatalog.historicalStillSync.productID),
+          onVerifiedRevocation: onVerifiedRevocation)
+        let read = await combinedReceipt([lifetime, yearly, monthly, historical])
         once.run { continuation.resume(returning: read) }
       }
       Task {
@@ -712,11 +816,16 @@ final class PurchaseManager {
   /// The receipt read for the device-proof products alone (the sellable one, ISS-0132): what a V3
   /// purchase and the Still Pro Restore report. It leaves the cached receipt snapshot and the App
   /// Group stamp to `refreshReceiptStatus()`, which still includes the historical product.
-  func sellableReceiptRead(onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> ReceiptRead {
+  func sellableReceiptRead(for selected: String? = nil, exact: Bool = false,
+    onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> ReceiptRead {
     await Self.bounded(fallback: ReceiptRead(status: .noSignal, ownershipIsPurchased: false, conclusive: false)) {
       var reads: [ReceiptRead] = []
       for product in ApplePurchaseCatalog.deviceProofProducts {
-        reads.append(Self.classifyReceipt(await Transaction.latest(for: product.productID),
+        if let selected {
+          let relevant = exact ? product.productID == selected : ApplePurchaseCatalog.alreadyOwns(selected, current: product.productID)
+          guard relevant else { continue }
+        }
+        reads.append(await Self.classifyReceipt(await Transaction.latest(for: product.productID),
           onVerifiedRevocation: onVerifiedRevocation))
       }
       return Self.combinedReceipt(reads)
@@ -781,13 +890,19 @@ final class PurchaseManager {
   /// them again only while the identity they were made under still holds, and anything else
   /// refuses as a changed identity. The offer comparison, the readiness gate and the fresh server
   /// sales check still run here on every path.
-  func purchaseStillPro(expectedOffer: AppleLifetimeOffering? = nil, historicalCountsAsOwned: Bool = true,
+  func purchaseStillPro(expectedOffer: ApplePlanOffering? = nil, historicalCountsAsOwned: Bool = true,
     prepared: PreparedPurchase? = nil,
     onNewPurchase: (([String: String]) -> Void)? = nil,
     onVerifiedRevocation: @escaping (NativeVerifiedAppleRevocation) -> Void = { _ in }) async -> Outcome {
     let startingUserID = currentAppUserID
-    let entitlementActive: (CustomerInfo?) -> Bool = historicalCountsAsOwned
-      ? Self.proEntitlementIsActive(in:) : Self.sellableEntitlementIsActive(in:)
+    let selected = expectedOffer?.productId ?? Self.productID
+    let subscription = ApplePurchaseCatalog.isSubscription(selected)
+    let entitlementActive: (CustomerInfo?) -> Bool = { info in
+      if historicalCountsAsOwned { return Self.proEntitlementIsActive(in: info) }
+      guard subscription else { return Self.sellableEntitlementIsActive(in: info) }
+      let active = info?.entitlements[ApplePurchaseCatalog.subscriptionEntitlementID]
+      return active?.isActive == true && active?.productIdentifier == selected
+    }
     var timer = prepared?.timer ?? PurchaseStepTimer(startNs: Self.monotonicNs())
     var stop = PurchaseTimingStop.notReady
     defer {
@@ -814,7 +929,7 @@ final class PurchaseManager {
       timer.record(.receipt, fromNs: start, toNs: Self.monotonicNs())
     } else {
       let start = Self.monotonicNs()
-      preflightRead = await sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation)
+      preflightRead = await sellableReceiptRead(for: selected, onVerifiedRevocation: onVerifiedRevocation)
       timer.record(.receipt, fromNs: start, toNs: Self.monotonicNs())
     }
     if preflightRead.status == .entitled { stop = .alreadyOwned; return .purchased }
@@ -836,13 +951,17 @@ final class PurchaseManager {
     if startingUserID != nil || verifiedAnonymous {
       let start = Self.monotonicNs()
       // The cache accepts only a fresh read under the current identity with no forget since the tap.
-      if let prepared, let answer = await warmup.answer(prepared.ticket, receiptConclusive: preflightRead.conclusive) {
+      if !subscription, let prepared, let answer = await warmup.answer(prepared.ticket, receiptConclusive: preflightRead.conclusive) {
         timer.record(.storeOwnershipWarm, fromNs: start, toNs: Self.monotonicNs())
         if answer { stop = .alreadyOwned; return .purchased }
       } else {
         let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil
         timer.record(.storeOwnership, fromNs: start, toNs: Self.monotonicNs())
-        if entitlementActive(info) { stop = .alreadyOwned; return .purchased }
+        if entitlementActive(info) || (subscription && (Self.sellableEntitlementIsActive(in: info) ||
+          info?.entitlements[ApplePurchaseCatalog.subscriptionEntitlementID]?.isActive == true)) {
+          stop = .alreadyOwned
+          return .purchased
+        }
       }
     }
     let package: Package?
@@ -850,7 +969,7 @@ final class PurchaseManager {
       package = prepared.package
     } else {
       let start = Self.monotonicNs()
-      package = await stillProPackage()
+      package = await stillProPackage(productID: selected)
       timer.record(.offer, fromNs: start, toNs: Self.monotonicNs())
     }
     switch PurchaseDecision.readiness(
@@ -885,7 +1004,7 @@ final class PurchaseManager {
       before = prepared.before
     } else {
       let start = Self.monotonicNs()
-      before = await Self.preChargeTransaction()
+      before = await Self.preChargeTransaction(productID: selected)
       timer.record(.latestTransaction, fromNs: start, toNs: Self.monotonicNs())
     }
     // The new-purchase evidence for analytics attribution, from StoreKit's own verified transaction
@@ -893,9 +1012,10 @@ final class PurchaseManager {
     // purchase StoreKit confirmed after the SDK threw (ISS-0136), which takes the rescued rule.
     let newPurchaseEvidence: (String?) async -> [String: String]? = { sdkID in
       guard let latest = await Self.bounded(3_000_000_000, fallback: Optional<StoreKit.VerificationResult<StoreKit.Transaction>>.none, cancelOnTimeout: true, {
-          await Transaction.latest(for: ApplePurchaseCatalog.stillProV3.productID)
+          await Transaction.latest(for: selected)
         }),
-        case .verified(let transaction) = latest,
+        case .verified(let transaction) = latest, transaction.productID == selected,
+        await transaction.stillState() == .current,
         let identity = Self.verifiedNativeIdentity(transaction, jws: latest.jwsRepresentation) else { return nil }
       let verifiedID = String(transaction.id)
       let purchased = transaction.ownershipType == .purchased, revoked = transaction.revocationDate != nil
@@ -944,7 +1064,7 @@ final class PurchaseManager {
         // the tested rule decide. Entitled now after a conclusive pre-flight is this charge and
         // carries the same new-purchase evidence; after an inconclusive pre-flight it may be an
         // older purchase, so it goes to the local verification and is never reported as a sale.
-        let after = await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation)
+        let after = await self.sellableReceiptRead(for: selected, exact: true, onVerifiedRevocation: onVerifiedRevocation)
         let resolved = AppleSDKPurchaseFailure.classify(sdkReportsCancel: sdkCancel, sdkReportsPending: sdkPending,
           sdkReportsRefusal: sdkRefusal, preflightConclusive: preflightRead.conclusive,
           receiptAfterFailure: after.status, afterConclusive: after.conclusive)
@@ -992,7 +1112,7 @@ final class PurchaseManager {
       let origin = info["StillAccessSupabaseURL"] as? String,
       let build = info["CFBundleShortVersionString"] as? String else { return nil }
     return ProductPolicyRuntime(supabaseURL: origin, environment: profile.environment,
-      surface: RatingPrompt.appSurface, build: build, routeProfile: profile, store: revisions)
+      surface: Self.appSurface, build: build, routeProfile: profile, store: revisions)
   }
 
   /// Restore purchases (the visible restore affordance, R4) — works signed out. Pre-flights the

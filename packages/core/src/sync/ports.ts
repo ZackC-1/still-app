@@ -101,10 +101,15 @@ export type WebCheckoutCompletion =
   | { readonly kind: "auth-required" }
   | { readonly kind: "unavailable" };
 
+export interface WebCheckoutSelection {
+  readonly term: "monthly" | "yearly" | "lifetime";
+  readonly amountMinor: number;
+}
+
 export interface WebCheckoutPort {
   readonly managedCheckout?: boolean;
   /** Ask the create-web-checkout Edge Function for a checkout URL for the signed-in user. */
-  createWebCheckout(operationId?: string): Promise<WebCheckoutOutcome>;
+  createWebCheckout(operationId?: string, selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   /** Import/recover an owned QA operation. An acknowledgement is never a paid grant. */
   completeWebCheckout?(operationId: string): Promise<WebCheckoutCompletion>;
 }

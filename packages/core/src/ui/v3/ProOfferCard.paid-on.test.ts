@@ -9,6 +9,7 @@ vi.mock("@still/shared-types", async (original) => ({
 }));
 
 import ProOfferCard from "./ProOfferCard.svelte";
+import TrialStatusCard from "./TrialStatusCard.svelte";
 import type { ProOfferCardProps } from "./extension-settings-presentation.js";
 
 afterEach(cleanup);
@@ -176,5 +177,41 @@ describe("the configured price line under Get Still Pro", () => {
       props: props({ ownership: "owned", offer: { ...CHECKOUT_PRICED, priceLine: "$9.99 · one-time" } }),
     });
     expect(screen.queryByText("$9.99 · one-time")).toBeNull();
+  });
+});
+
+describe("verified status while other Pro controls are held", () => {
+  it.each(["trial_active", "trial_ending"] as const)("keeps %s read-only instead of calling it a purchase", state => {
+    const daysLeft = state === "trial_ending" ? 2 : 12;
+    const statusLine = `${daysLeft} days left, ends 26 Nov`;
+    render(ProOfferCard, { props: props({
+      ownership: "owned", knownMissing: false, accessHeld: true, accessVerify: true,
+      plans: { card: TrialStatusCard, offer: { state, daysLeft, statusLine, endsAt: 1_700_000_000_000 },
+        onPlans: vi.fn(), onTrial: vi.fn(), onManage: vi.fn() },
+    }) });
+    expect(screen.getByText(statusLine, { exact: false })).toBeVisible();
+    expect(screen.queryByText("Still Pro Purchased")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("keeps subscription information without purchase or management actions during Restore", () => {
+    render(ProOfferCard, { props: props({
+      ownership: "owned", knownMissing: false, restoreHeld: true,
+      plans: { card: TrialStatusCard, offer: { state: "subscribed", endsAt: 1_700_000_000_000,
+        subscription: { term: "monthly", store: "web", auto_renew: true, billing_retry: false, expires_at: 1_700_000_000_000 } },
+        onPlans: vi.fn(), onManage: vi.fn() },
+    }) });
+    expect(screen.getByText("Monthly plan")).toBeVisible();
+    expect(screen.queryByText("Still Pro Purchased")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("does not infer a purchase while the account is changing", () => {
+    render(ProOfferCard, { props: props({
+      ownership: "owned", knownMissing: false, plans: { card: TrialStatusCard, offer: { state: "unknown" } },
+    }) });
+    expect(screen.getByText("Checking your Still Pro access…")).toBeVisible();
+    expect(screen.queryByText("Still Pro Purchased")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });

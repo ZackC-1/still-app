@@ -27,7 +27,7 @@ final class AccessProofTests: XCTestCase {
   }
   func testAllSharedCanonicalCryptographicVectors() throws {
     let f = try fixtures()
-    XCTAssertEqual(f.vectors.count, 32)
+    XCTAssertEqual(f.vectors.count, 50)
     for vector in f.vectors {
       var status = "verified"
       do { _ = try VerifiedAccessProof.verify(vector.envelope, trust: trust(f)) }
@@ -36,6 +36,18 @@ final class AccessProofTests: XCTestCase {
       catch { status = "invalid" }
       XCTAssertEqual(status, vector.status, vector.name)
     }
+  }
+  func testDatedTrialExpiresOfflineAndNeverMatchesDeviceRights() throws {
+    let f = try fixtures(), trial = try proof(f, "trial-account-12-days")
+    XCTAssertEqual(trial.claims.term, .trial)
+    XCTAssertTrue(trial.matchesHolder(accountId: f.account, localRights: []))
+    XCTAssertFalse(trial.matchesHolder(accountId: nil, localRights: [trial.claims.right]))
+    var clock = try PaidAccessClock.install(trial, issuerNow: f.verifiedAt, wall: 1000)
+    let end = 1000 + 12 * 86_400_000
+    XCTAssertTrue(clock.observe(trial, wall: end - 1))
+    XCTAssertFalse(clock.observe(trial, wall: end))
+    XCTAssertTrue(clock.expired)
+    XCTAssertFalse(clock.observe(trial, wall: 1000))
   }
   func testDeadlineBoundaryAndPersistedClockRollback() throws {
     let f = try fixtures(), p = try proof(f)

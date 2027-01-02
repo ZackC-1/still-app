@@ -5,10 +5,13 @@
 //   node scripts/release/purchase-watch.mjs run [--dry-run]
 //
 // It reads PostHog (project 624923, HogQL through POST /api/projects/624923/query/, a personal key
-// with Query Read in POSTHOG_AGENT_KEY) for the last 72 hours, by surface, app_version and channel
+// with Query Read in POSTHOG_AGENT_KEY) for the last 72 hours, by surface, app_version, term and channel
 // (apple for App Store and Mac App Store purchases, web for web checkout, from purchase_origin),
 // counting devices (properties.$device_id, as docs/release/posthog-analytics.md says):
 //
+//   web-cancellation   an independent production read found at least one web cancellation still
+//                      awaiting confirmation after 24 hours. Only alarm or clear leaves the reader.
+//   trial-failure   at least half of five or more devices attempting a trial report failure.
 //   not-allowed     purchase_failed with reason not_allowed on a version the production sales list
 //                   admits (PRODUCTION_SALES_BUILDS): a listed version refused is the real signal that
 //                   the live list and the reviewed list differ, as 3.0.1 was refused in December
@@ -78,50 +81,79 @@ export const SALES_SURFACE_OF = Object.freeze({
 /** Purchase channels: apple (App Store, Mac App Store) and web (Stripe checkout), from purchase_origin. */
 export const CHANNELS = Object.freeze(["apple", "web", "unknown"]);
 const VERSION = /^\d{1,4}(?:\.\d{1,4}){0,3}$/;
-const TERMINAL = ["purchase_completed", "purchase_cancelled", "purchase_failed", "purchase_pending", "checkout_returned"];
+const TERMINAL = ["purchase_recorded", "purchase_refunded", "purchase_completed", "purchase_cancelled", "purchase_failed", "purchase_pending", "checkout_returned"];
+const TERMS = ["monthly", "yearly", "lifetime"];
+const TERM = "if(properties.term IN ('monthly', 'yearly', 'lifetime'), properties.term, 'unknown')";
 const CHANNEL = "multiIf(properties.purchase_origin IN ('app_store', 'mac_app_store'), 'apple', properties.purchase_origin IN ('web', 'account'), 'web', 'unknown')";
 
 // ── Queries (HogQL). Results are positional, in SELECT order. ─────────────────────────────────────
 
+// Existing queued client purchase events carry no term. Attribute only a recent
+// selection on that device, surface and build. Missing evidence stays unknown.
+// The dashboard reports actual terms separately from verified purchase_recorded.
+const attempts = (hours) => `(
+  SELECT event, timestamp, properties.$device_id AS device, properties.surface AS surface,
+    properties.app_version AS app_version, properties.reason AS reason, ${CHANNEL} AS origin,
+    if(maxIf(timestamp, event = 'plan_selected') OVER (
+      PARTITION BY properties.$device_id, properties.surface, properties.app_version
+      ORDER BY timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) >= timestamp - INTERVAL 30 MINUTE,
+      argMaxIf(${TERM}, timestamp, event = 'plan_selected') OVER (
+        PARTITION BY properties.$device_id, properties.surface, properties.app_version
+        ORDER BY timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 'unknown') AS selected
+  FROM events
+  WHERE event IN ('plan_selected', 'purchase_started', ${TERMINAL.map((e) => `'${e}'`).join(", ")})
+    AND timestamp >= now() - INTERVAL ${hours} HOUR - INTERVAL 30 MINUTE
+    AND properties.$device_id IS NOT NULL
+)`;
+
 export const QUERIES = Object.freeze({
-  failedByReason: `SELECT properties.surface AS surface, properties.app_version AS app_version, ${CHANNEL} AS channel,
-  properties.reason AS reason, count(DISTINCT properties.$device_id) AS devices
-FROM events
+  failedByReason: `SELECT surface, app_version, origin AS channel, reason, count(DISTINCT device) AS devices, selected AS term
+FROM ${attempts(WINDOW_HOURS)}
 WHERE event = 'purchase_failed' AND timestamp >= now() - INTERVAL ${WINDOW_HOURS} HOUR
-GROUP BY surface, app_version, channel, reason
-ORDER BY surface, app_version, channel, reason
+GROUP BY surface, app_version, channel, reason, term
+ORDER BY surface, app_version, channel, reason, term
 LIMIT 1000`,
-  recentRates: `SELECT properties.surface AS surface, properties.app_version AS app_version, ${CHANNEL} AS channel,
-  count(DISTINCT if(event = 'purchase_started', properties.$device_id, NULL)) AS started,
-  count(DISTINCT if(event = 'purchase_failed', properties.$device_id, NULL)) AS failed
-FROM events
+  recentRates: `SELECT surface, app_version, origin AS channel,
+  count(DISTINCT if(event = 'purchase_started', device, NULL)) AS started,
+  count(DISTINCT if(event = 'purchase_failed', device, NULL)) AS failed, selected AS term
+FROM ${attempts(WINDOW_HOURS)}
 WHERE event IN ('purchase_started', 'purchase_failed') AND timestamp >= now() - INTERVAL ${WINDOW_HOURS} HOUR
-GROUP BY surface, app_version, channel
+GROUP BY surface, app_version, channel, term
 ORDER BY surface, app_version, channel
 LIMIT 1000`,
-  baselineRates: `SELECT properties.surface AS surface, ${CHANNEL} AS channel,
-  count(DISTINCT if(event = 'purchase_started', properties.$device_id, NULL)) AS started,
-  count(DISTINCT if(event = 'purchase_failed', properties.$device_id, NULL)) AS failed
-FROM events
+  baselineRates: `SELECT surface, origin AS channel,
+  count(DISTINCT if(event = 'purchase_started', device, NULL)) AS started,
+  count(DISTINCT if(event = 'purchase_failed', device, NULL)) AS failed, selected AS term
+FROM ${attempts(BASELINE_DAYS * 24 + WINDOW_HOURS)}
 WHERE event IN ('purchase_started', 'purchase_failed')
   AND timestamp >= now() - INTERVAL ${BASELINE_DAYS * 24 + WINDOW_HOURS} HOUR
   AND timestamp < now() - INTERVAL ${WINDOW_HOURS} HOUR
-GROUP BY surface, channel
+GROUP BY surface, channel, term
 ORDER BY surface, channel
 LIMIT 100`,
-  // checkout_returned carries no purchase_origin, so a device's channel is its purchase_started's.
-  noOutcome: `SELECT surface, app_version, channel, countIf(terminal = 0) AS stuck, count() AS started
+  trialFailures: `SELECT properties.surface AS surface, properties.app_version AS app_version,
+  count(DISTINCT properties.$device_id) AS attempts,
+  count(DISTINCT if(event = 'trial_start_failed', properties.$device_id, NULL)) AS failed
+FROM events
+WHERE event IN ('trial_started', 'trial_start_failed') AND timestamp >= now() - INTERVAL ${WINDOW_HOURS} HOUR
+GROUP BY surface, app_version
+ORDER BY surface, app_version
+LIMIT 1000`,
+  // Use the latest start for the term and channel. A checkout return can lack
+  // both, and a terminal event from an earlier attempt cannot clear a later one.
+  noOutcome: `SELECT surface, app_version, channel, countIf(terminal = 0) AS stuck, count() AS started, term
 FROM (
-  SELECT properties.$device_id AS device, properties.surface AS surface, properties.app_version AS app_version,
-    anyIf(${CHANNEL}, event = 'purchase_started') AS channel,
-    max(event != 'purchase_started') AS terminal
-  FROM events
-  WHERE event IN ('purchase_started', ${TERMINAL.map((e) => `'${e}'`).join(", ")})
-    AND timestamp >= now() - INTERVAL ${WINDOW_HOURS} HOUR
+  SELECT device, surface, app_version,
+    argMaxIf(origin, timestamp, event = 'purchase_started') AS channel,
+    argMaxIf(selected, timestamp, event = 'purchase_started') AS term,
+    maxIf(timestamp, event != 'purchase_started') >= maxIf(timestamp, event = 'purchase_started') AS terminal
+  FROM ${attempts(WINDOW_HOURS)}
+  WHERE event != 'plan_selected' AND timestamp >= now() - INTERVAL ${WINDOW_HOURS} HOUR
   GROUP BY device, surface, app_version
-  HAVING countIf(event = 'purchase_started' AND timestamp <= now() - INTERVAL ${GRACE_HOURS} HOUR) > 0
+  HAVING countIf(event = 'purchase_started') > 0
+    AND maxIf(timestamp, event = 'purchase_started') <= now() - INTERVAL ${GRACE_HOURS} HOUR
 )
-GROUP BY surface, app_version, channel
+GROUP BY surface, app_version, channel, term
 ORDER BY surface, app_version, channel
 LIMIT 1000`,
 });
@@ -156,11 +188,12 @@ export async function runQuery(name, { key, fetcher = fetch }) {
 // ── Decisions (pure) ───────────────────────────────────────────────────────────────────────────
 
 /** A printable label for an event's surface, version and channel; anything outside the closed sets is masked. */
-export function label(surface, version, channel) {
+export function label(surface, version, channel, term) {
   const s = SURFACES.includes(surface) ? surface : "unrecognised surface";
   const v = typeof version === "string" && VERSION.test(version) ? version : "unrecognised version";
   if (channel === undefined) return `${s} ${v}`;
-  return `${s} ${v} (${CHANNELS.includes(channel) ? channel : "unrecognised"} channel)`;
+  const suffix = term === undefined ? "" : TERMS.includes(term) ? " " + term : " unknown term";
+  return `${s} ${v} (${CHANNELS.includes(channel) ? channel : "unrecognised"} channel)${suffix}`;
 }
 
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -177,29 +210,29 @@ export function isListed(surface, version, listed = PRODUCTION_SALES_BUILDS) {
  * Rows: [surface, version, channel, reason, devices]; recent: [surface, version, channel, started, failed].
  */
 export function notAllowedFindings(rows, recent = [], t = THRESHOLDS, listed = PRODUCTION_SALES_BUILDS) {
-  const starts = new Map(recent.map(([surface, version, channel, started]) => [`${surface} ${version} ${channel}`, num(started)]));
+  const starts = new Map(recent.map(([surface, version, channel, started, , term]) => [`${surface} ${version} ${channel} ${term}`, num(started)]));
   const alarms = [];
   const unlisted = [];
-  for (const [surface, version, channel, reason, devices] of rows) {
+  for (const [surface, version, channel, reason, devices, term] of rows) {
     if (reason !== "not_allowed" || num(devices) <= 0) continue;
     if (!isListed(surface, version, listed)) {
-      unlisted.push(label(surface, version, channel));
+      unlisted.push(label(surface, version, channel, term));
       continue;
     }
-    const started = starts.get(`${surface} ${version} ${channel}`) ?? 0;
-    if (num(devices) >= t.notAllowedDevices && (started <= 0 || num(devices) / started >= t.notAllowedShare)) alarms.push(label(surface, version, channel));
+    const started = starts.get(`${surface} ${version} ${channel} ${term}`) ?? 0;
+    if (num(devices) >= t.notAllowedDevices && (started <= 0 || num(devices) / started >= t.notAllowedShare)) alarms.push(label(surface, version, channel, term));
   }
   return { alarms, unlisted };
 }
 
 export function failureRateAlarms(recent, baseline, t = THRESHOLDS) {
-  const base = new Map(baseline.map(([surface, channel, started, failed]) => [`${surface} ${channel}`, num(started) >= t.minStarted ? num(failed) / num(started) : null]));
+  const base = new Map(baseline.map(([surface, channel, started, failed, term]) => [`${surface} ${channel} ${term}`, num(started) >= t.minStarted ? num(failed) / num(started) : null]));
   const alarms = [];
-  for (const [surface, version, channel, started, failed] of recent) {
+  for (const [surface, version, channel, started, failed, term] of recent) {
     if (num(started) < t.minStarted || num(failed) < t.minFailed) continue;
     const rate = num(failed) / num(started);
-    const b = base.get(`${surface} ${channel}`) ?? null;
-    if (b === null ? rate >= t.noBaseline : rate >= b * t.factor && rate - b >= t.rise) alarms.push(label(surface, version, channel));
+    const b = base.get(`${surface} ${channel} ${term}`) ?? null;
+    if (b === null ? rate >= t.noBaseline : rate >= b * t.factor && rate - b >= t.rise) alarms.push(label(surface, version, channel, term));
   }
   return alarms;
 }
@@ -207,30 +240,37 @@ export function failureRateAlarms(recent, baseline, t = THRESHOLDS) {
 export function noOutcomeAlarms(rows, t = THRESHOLDS) {
   return rows
     .filter(([, , , stuck, started]) => num(stuck) >= t.stuckDevices && num(started) > 0 && num(stuck) / num(started) >= t.stuckShare)
-    .map(([surface, version, channel]) => label(surface, version, channel));
+    .map(([surface, version, channel, , , term]) => label(surface, version, channel, term));
 }
 
 export const CHECKS = Object.freeze({
+  "trial-failure": "trial starts failing on at least half the devices attempting one",
+  "web-cancellation": "Stripe has not confirmed a requested web cancellation for more than a day",
   "not-allowed": "purchases refused as not_allowed on a version the reviewed sales list admits (the live list differs from it)",
   "failure-rate": "purchase failures well above the same surface's previous 14 days",
   "no-outcome": "purchases started with no outcome at all (hung or lost)",
 });
 
+const hasAlarm = (checks) => Object.values(checks).some((labels) => labels.length > 0);
+
 /** Read PostHog and decide. Returns { checks: { name: [labels] }, unlisted: [labels], alarm: boolean }. */
 export async function evaluate({ key, fetcher }) {
-  const [failed, recent, baseline, stuck] = await Promise.all(["failedByReason", "recentRates", "baselineRates", "noOutcome"].map((q) => runQuery(q, { key, fetcher })));
+  const [failed, recent, baseline, stuck, trials] = await Promise.all(["failedByReason", "recentRates", "baselineRates", "noOutcome", "trialFailures"].map((q) => runQuery(q, { key, fetcher })));
   const notAllowed = notAllowedFindings(failed, recent);
   const checks = {
     "not-allowed": [...new Set(notAllowed.alarms)],
     "failure-rate": [...new Set(failureRateAlarms(recent, baseline))],
     "no-outcome": [...new Set(noOutcomeAlarms(stuck))],
+    "trial-failure": [...new Set(trials.filter(([, , attempts, failed]) =>
+      num(attempts) >= THRESHOLDS.minStarted && num(failed) >= THRESHOLDS.minFailed &&
+      num(failed) / num(attempts) >= THRESHOLDS.noBaseline).map(([surface, version]) => label(surface, version)))],
   };
-  return { checks, unlisted: [...new Set(notAllowed.unlisted)], alarm: Object.values(checks).some((l) => l.length) };
+  return { checks, unlisted: [...new Set(notAllowed.unlisted)], alarm: hasAlarm(checks) };
 }
 
 export function issueBody(checks, runUrl, now = new Date(), repoUrl = undefined) {
   const lines = [
-    "The purchase watch found an alarm in the last 72 hours. This repository is public, so counts are never written here or in the run log; read them in PostHog with the queries in `scripts/release/purchase-watch.mjs`.",
+    "The purchase watch found an alarm. Counts stay out of this public issue and the run log.",
     "",
   ];
   for (const [name, labels] of Object.entries(checks)) if (labels.length) lines.push(`- **${name}**: ${CHECKS[name]}. Surfaces and versions: ${labels.join(", ")}.`);
@@ -282,8 +322,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
+  const watch = env.CANCELLATION_WATCH;
+  const missingWatch = (watch !== undefined || env.GITHUB_EVENT_NAME === "schedule") && !["clear", "alarm"].includes(watch);
+  if (missingWatch) out.write("::error::purchase-watch could not run the cancellation check.\n");
   const key = String(env.POSTHOG_AGENT_KEY ?? "").trim();
-  if (!key) {
+  if (!key && watch !== "alarm") {
     // A scheduled run without the key means the watch is off: fail, so it is seen.
     if (env.GITHUB_EVENT_NAME === "schedule") {
       out.write("::error::purchase-watch could not run: POSTHOG_AGENT_KEY is not set in the posthog-config environment\n");
@@ -296,14 +339,24 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const runUrl = env.GITHUB_RUN_ID && repoUrl ? `${repoUrl}/actions/runs/${env.GITHUB_RUN_ID}` : "(local run)";
   let decision;
   try {
+    if (!key) throw new WatchError("PostHog query key unavailable");
     decision = await evaluate({ key, fetcher: deps.fetch ?? fetch });
   } catch (error) {
     if (!(error instanceof WatchError)) throw error;
-    out.write(`purchase-watch: could not read PostHog (${error.message}); the alert issue was not changed\n`);
-    return 1;
+    if (watch !== "alarm") {
+      out.write(`purchase-watch: could not read PostHog (${error.message}); the alert issue was not changed\n`);
+      return 1;
+    }
+    out.write("purchase-watch: PostHog unavailable. Reporting the verified cancellation alarm.\n");
+    decision = { checks: {}, unlisted: [] };
   }
+  if (watch && !missingWatch) {
+    decision.checks["web-cancellation"] = watch === "alarm" ? ["web"] : [];
+  }
+  decision.alarm = hasAlarm(decision.checks);
   for (const [name, labels] of Object.entries(decision.checks)) out.write(`purchase-watch: ${name}: ${labels.length ? `alarm (${labels.join(", ")})` : "clear"}\n`);
   if (decision.unlisted.length) out.write(`purchase-watch: not-allowed on versions the sales list does not admit (expected; no alarm): ${decision.unlisted.join(", ")}\n`);
+  if (missingWatch && (!decision.alarm || dryRun)) return 1;
   if (dryRun) {
     out.write(`purchase-watch: ${decision.alarm ? "alarm" : "clear"} (dry run; no issue changed)\n`);
     return 0;
@@ -317,8 +370,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     process.exitCode = await main();
-  } catch (error) {
-    process.stdout.write(`purchase-watch: ${error.message}\n`);
+  } catch {
+    process.stdout.write("purchase-watch: unable to complete the watch.\n");
     process.exitCode = 1;
   }
 }

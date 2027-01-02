@@ -47,6 +47,7 @@
     labels,
     phone,
     proReturnGuidance,
+    onOpenLockedPro,
     platformKnown,
     commandsDisabled,
     sync,
@@ -100,6 +101,7 @@
   {labels}
   {phone}
   {proReturnGuidance}
+  onOpenLockedPro={/* @still-paid */ onOpenLockedPro}
   {platformKnown}
   {commandsDisabled}
   {sync}

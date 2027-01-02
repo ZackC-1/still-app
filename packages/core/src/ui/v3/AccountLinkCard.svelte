@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { PAID_TIER_ENABLED } from "@still/shared-types";
   import type { AccountLinkCardProps } from "./extension-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
   let {
@@ -22,7 +23,11 @@
       onclick={onConfirm}>Link to this account</button
     >
     <p class="card-body">
-      You’ll use this account to restore Still Pro in other browsers.
+      <!-- @still-paid -->
+      {PAID_TIER_ENABLED
+        ? "Use this account to restore Still Pro in other browsers."
+        : "You’ll use this account to restore Still Pro in other browsers."}
+      <!-- @still-fallback You’ll use this account to restore Still Pro in other browsers. -->
     </p>
     <button
       type="button"

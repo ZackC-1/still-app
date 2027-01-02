@@ -214,6 +214,11 @@ jobs:
               VITE_SUPABASE_URL=https://still-audit.invalid \
               VITE_SUPABASE_ANON_KEY=public-audit-placeholder pnpm build ;;
             modern-sync|paid-tier)
+              if [ "$LANE" = "modern-sync" ]; then
+                # Exercise the real sharing switch using only the offline Playwright host.
+                export VITE_POSTHOG_KEY=phc_fixture
+                export VITE_POSTHOG_HOST=https://analytics.still-audit.invalid
+              fi
               VITE_SUPABASE_URL=https://still-audit.invalid \
               VITE_SUPABASE_ANON_KEY=public-audit-placeholder \
               VITE_MODERN_SETTINGS_SYNC_ENABLED=true pnpm build ;;
@@ -276,7 +281,7 @@ jobs:
               STILL_EXPECT_MODERN_SIGN_IN=1 pnpm exec playwright test --project=fixtures \
                 tests/playwright/settings-restore.spec.ts tests/playwright/sync-invitation.spec.ts \
                 tests/playwright/sign-in-sheet-dismiss.spec.ts tests/playwright/text-scale.spec.ts \
-                tests/playwright/pro-access-signed-out.spec.ts ;;
+                tests/playwright/pro-access-signed-out.spec.ts tests/playwright/browser-trial-offers.spec.ts ;;
             paid-tier)
               export STILL_TEST_PAID_TIER=true
               export STILL_CHROMIUM_EXTENSION=.output/test-paid-tier/chrome

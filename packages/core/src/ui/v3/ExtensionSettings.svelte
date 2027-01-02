@@ -35,6 +35,7 @@
     labels,
     phone = false,
     proReturnGuidance,
+    onOpenLockedPro,
     platformKnown = true,
     sync,
     pro,
@@ -255,7 +256,7 @@
     {unsupportedText}
     {proInterest}
     onProAction={proActionReady
-      ? revealPro
+      ? (PAID_TIER_ENABLED ? onOpenLockedPro ?? revealPro : revealPro)
       : handoffReady
         ? openHandoff
         : undefined}
@@ -287,8 +288,8 @@
         }
       : undefined}
   />
-  <!-- Owned: no card (owner, 19 Oct); the sync card's Still Pro tag is the signal. -->
-  {#if pro && pro.ownership !== "owned" && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
+  <!-- Owned cards carry plan status and subscription management when supplied by the host. -->
+  {#if pro && ((PAID_TIER_ENABLED && pro.plans) || pro.ownership !== "owned") && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
     <div class="pro-slot" bind:this={proSection} style="display:contents;">
       <ProOfferCard
         {...pro}

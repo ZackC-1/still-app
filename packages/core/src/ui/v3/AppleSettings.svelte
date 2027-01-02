@@ -167,20 +167,12 @@
       (!sharing?.withdrawal || sharing.withdrawal === "none") &&
       sync.account?.status?.tone !== "failed",
   );
-  let proSection: HTMLDivElement | undefined = $state();
-  function revealPro(_opener: HTMLElement, feature: FeatureId) {
+  /** A locked row opens the full Still Pro screen; only its explicit Buy starts a purchase. */
+  function openLockedPro(opener: HTMLElement, feature: FeatureId) {
     if (!proActionReady) return;
-    if (platform === "mac") {
-      pro?.onBuy?.(feature);
-      return;
-    }
-    const card = proSection?.querySelector<HTMLElement>(
-      '[aria-label="Still Pro"]',
-    );
-    if (!card) return;
-    card.setAttribute("tabindex", "-1");
-    card.scrollIntoView?.({ block: "center" });
-    card.focus({ preventScroll: true });
+    // WebKit does not focus a tapped button. Focus it, so Close can return to this row.
+    opener.focus({ preventScroll: true });
+    pro?.onBuy?.(feature);
   }
   // Free period only: the compiled paid flag is off and no paid producer is supplied. With paid on
   // and no producer there is nothing to show, never this link. Inert while a Restore is held, as
@@ -203,11 +195,14 @@
 </script>
 
 {#snippet proCard()}
-  <!-- Owned: no card (owner, 19 Oct); the sync card's Still Pro tag is the signal. -->
-  {#if pro && pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))}
+  {@const offer = pro?.plans?.offer}
+  {@const needsStatus = offer && (offer.state === "trial_active" || offer.state === "trial_ending" ||
+    offer.state === "trial_ended" || offer.state === "plan_ended" || offer.state === "subscribed" ||
+    (offer.state === "owned_lifetime" && offer.renewalReminder))}
+  {#if pro && (needsStatus || (pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))))}
     <!-- Checking and verify stay separate so the card shows the matching presentation;
       accessHeld covers only rights not known missing for any other reason. -->
-    <div class="pro-slot" bind:this={proSection} style="display:contents;">
+    <div class="pro-slot" style="display:contents;">
       <NativeProOfferCard
         {...pro}
         {phone}
@@ -230,7 +225,7 @@
         {setup.detail}
       </p>
       <ol
-        style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
+        style="margin:0;padding-inline-start:calc(20px * var(--text-scale, 1));display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
       >
         {#each setup.steps as step, index (index)}<li>{step}</li>{/each}
       </ol>
@@ -266,7 +261,7 @@
     {labels}
     features={supportedRows}
     unsupportedText="Not available on this device."
-    onProAction={proActionReady ? revealPro : undefined}
+    onProAction={proActionReady ? openLockedPro : undefined}
   />
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and sync status, beside the
     Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->
@@ -394,7 +389,9 @@
   <ConfirmationDialog
     open={confirming}
     title="Delete your account?"
-    body="This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device."
+    body={"This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device." +
+      (pro?.plans && ("subscription" in pro.plans.offer && pro.plans.offer.subscription?.store === "apple" || pro.plans.twoRenewals)
+        ? " Deleting your account won’t cancel your Apple subscription. Cancel it in your Apple settings." : "")}
     confirmLabel="Delete account"
     onConfirm={deleteConfirmation}
     onCancel={cancelDelete}

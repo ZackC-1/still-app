@@ -42,6 +42,9 @@ export function proRowsDormant(
  * canvas review, 21 Oct 2026.
  */
 export const POPUP_PRO_VALUE =
+  "Block more on Instagram, Facebook and YouTube. Free for 30 days, no payment required.";
+
+export const LIFETIME_POPUP_VALUE =
   "Even fewer distractions on Instagram, Facebook and YouTube. One-time purchase.";
 
 /** Written as what each extra hides, for the settings Still Pro card's by-site list. */
@@ -125,6 +128,9 @@ export function rowsFor(service: ServiceId) {
 
 export interface DesktopPopupProps {
   proInterest?: ProInterestReporter;
+  /** Optional term-aware host. The popup itself never starts a purchase. */
+  plans?: import("./offer-presentation.js").CardPresentation;
+  onOfferShown?: () => void;
   settings: SettingsV2;
   access: BenefitAccessSnapshot;
   browser: "Chrome" | "Firefox";
@@ -147,7 +153,7 @@ export interface DesktopPopupProps {
    * The popup's Still Pro card also waits for a clear setup and account state (as the sync
    * invitation does) and for `proOfferReady`.
    */
-  onSeePro?: () => void;
+  onSeePro?: (feature?: FeatureId) => void;
   /**
    * The host's Get Still Pro, lock and Sign in actions hand off to the Still app (Safari on Mac,
    * iPhone and iPad: Apple purchases and the account live in the app). The popup then says

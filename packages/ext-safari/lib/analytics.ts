@@ -1,7 +1,9 @@
 import { parseAccountSyncStatus } from "@still/core/sync";
 import {
   ANALYTICS_MESSAGE_KIND,
+  OFFER_ANALYTICS_ENABLED,
   createExtensionAnalyticsHost,
+  createLegacyExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   isAnalyticsId,
   isDeviceClass,
@@ -201,7 +203,8 @@ export function createSafariBackgroundAnalytics(
     metadataFlight = flight;
     return flight;
   };
-  const host = createExtensionAnalyticsHost({
+  const createHost = OFFER_ANALYTICS_ENABLED ? createExtensionAnalyticsHost : createLegacyExtensionAnalyticsHost;
+  const host = createHost({
     // The provisional value only classifies this as a Safari host. No observation/admission
     // is allowed until proveMetadata has established the actual emitted surface/device.
     get surface() {

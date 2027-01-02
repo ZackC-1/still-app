@@ -44,7 +44,7 @@ describe("authenticated scoped account transport", () => {
   it("transport uses fixed schema and errors never become no-right", async () => {
     const invoke = vi.fn().mockResolvedValue({ data: response(), error: null });
     expect((await reconcileAccountAccess(invoke, vectors.account, trust, "shared-hosted-sandbox")).status).toBe("verified");
-    expect(invoke).toHaveBeenCalledWith("qa-sandbox-reconcile-entitlement", { body: { access_schema: 1 } });
+    expect(invoke).toHaveBeenCalledWith("qa-sandbox-reconcile-entitlement", { body: { access_schema: 2 } });
     invoke.mockResolvedValue({ data: response(), error: new Error("offline") });
     expect(await reconcileAccountAccess(invoke, vectors.account, trust, "shared-hosted-sandbox")).toEqual({ status: "unavailable" });
   });
@@ -83,5 +83,29 @@ describe("removal-only unavailable account evidence", () => {
       { ...removal().access, revocations: [{ ...revocations[0], extra: true }] } ];
     for (const access of invalid) expect(await verifyAccountAccessResponse({ access }, vectors.account, trust)).toEqual({ status: "unavailable" });
     expect(await verifyAccountAccessResponse(removal(), "invalid-account", trust)).toEqual({ status: "unavailable" });
+  });
+});
+
+describe("dated account proofs", () => {
+  const trial = vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope;
+  const offer = { trial: "running", apple_backup_trial_enabled: false, subscription: null };
+  const access = { ...response().access, schema: 2, proofs: [trial], offer };
+  it("keeps offer information separate from authority and requires the right account", async () => {
+    const verified = await verifyAccountAccessResponse({ access }, vectors.account, trust);
+    expect(verified).toMatchObject({ status: "verified", offer, proofs: [{ claims: { term: "trial" } }] });
+    const subscription = { store: "web", term: "monthly", expires_at: vectors.expiresAt, auto_renew: true, billing_retry: false };
+    const none = { ...access, status: "none", proofs: [], offer: { ...offer, subscription } };
+    expect(await verifyAccountAccessResponse({ access: none }, vectors.account, trust)).toMatchObject({
+      status: "none", proofs: [], offer: { subscription },
+    });
+    expect(await verifyAccountAccessResponse({ access }, vectors.localRight, trust)).toEqual({ status: "unavailable" });
+    for (const invalid of [{ ...access, proofs: [proof] }, { ...response().access, proofs: [trial] },
+      { ...access, offer: { ...offer, extra: 1 } }, { ...access, offer: { ...offer, trial: "enabled" } },
+      { ...access, proofs: [vectors.vectors.find(v => v.name === "subscription-apple-local")!.envelope] },
+      { ...access, offer: { ...offer, subscription: { ...subscription, auto_renew: 1 } } },
+      { ...access, offer: { ...offer, subscription: { ...subscription, term: "lifetime" } } },
+      { ...access, issuer_time: vectors.verifiedAt + 12 * 86_400_000 }]) {
+      expect(await verifyAccountAccessResponse({ access: invalid }, vectors.account, trust)).toEqual({ status: "unavailable" });
+    }
   });
 });

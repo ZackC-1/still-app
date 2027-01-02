@@ -108,3 +108,24 @@ operation may resume only after the provider confirms the same open unpaid sessi
 and the account and sales checks pass again. Test the response as seen by the
 extension and count provider POSTs across retries. Never rewrite a provider URL,
 log its fragment or release a creation claim to retry.
+
+## Check subscription setup before a buyer signs in
+
+Read the Stripe account mode and compare the sandbox account with RevenueCat's QA
+app. Match the active one-time and recurring prices by product, currency, amount,
+interval, and the identifiers from the protected setup. A correct price display
+does not establish whether a subscription can renew or a buyer can cancel.
+
+Inspect Still's own webhook destination separately from RevenueCat's. A destination
+can receive checkout and refund events while missing subscription and invoice
+changes. Check the [event list](../../release/shared-hosted-sandbox-qa.md#check-how-stripe-reports-subscription-changes)
+and confirm that unsigned input fails. Verify signed delivery later with a designated
+test account.
+
+The [subscription adapter](../../../supabase/functions/_shared/stripe-subscriptions.ts)
+supplies a customer and return URL when it creates a portal session. Stripe therefore
+uses the [default portal configuration](https://docs.stripe.com/api/customer_portal/sessions/create).
+Check for an active default with cancellation at period end in each environment.
+[Stripe configures sandbox and live portals separately](https://docs.stripe.com/customer-management/integrate-customer-portal).
+A named configuration alone cannot establish that the default is ready. Preserve the
+buyer’s remaining paid period when testing cancellation.

@@ -14,6 +14,8 @@ vi.mock("@still/shared-types", async (importOriginal) => ({
   PAID_TIER_ENABLED: false,
 }));
 import ProOfferCard from "./ProOfferCard.svelte";
+import PopupProCard from "./PopupProCard.svelte";
+import TrialStatusCard from "./TrialStatusCard.svelte";
 import type { ProOfferCardProps } from "./extension-settings-presentation.js";
 
 afterEach(cleanup);
@@ -39,6 +41,15 @@ function props(
 }
 
 describe("browser Pro offer static list and existing authority", () => {
+  it("ignores trial controls supplied to a dormant settings or popup host", () => {
+    const plans = { offer: { state: "trial_available" as const }, card: TrialStatusCard, onTrial: vi.fn() };
+    render(ProOfferCard, { props: props({ plans }) });
+    render(PopupProCard, { props: { plans } });
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Get Still Pro" })).toHaveLength(2);
+    expect(plans.onTrial).not.toHaveBeenCalled();
+  });
+
   it("describes controls without switches, exposing the price only in checkout", async () => {
     const input = props();
     render(ProOfferCard, { props: input });

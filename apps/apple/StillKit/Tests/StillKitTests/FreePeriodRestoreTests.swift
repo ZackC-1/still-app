@@ -196,7 +196,9 @@ final class FreePeriodRestoreTests: XCTestCase {
   func testTheCheckAsksOnlyAboutStillsOwnProducts() async {
     let store = FakeAppStore(reads: [.absent, .absent])
     _ = await FreePeriodRestoreCheck(store: store).run()
-    XCTAssertEqual(store.askedFor, [["still_sync", "still_pro_v3"], ["still_sync", "still_pro_v3"]])
+    let restorable: Set<String> = ["still_sync", "still_pro_v3", "still_pro_monthly", "still_pro_yearly"]
+    XCTAssertEqual(store.askedFor, [restorable, restorable])
+    XCTAssertFalse(store.askedFor.contains { $0.contains(ApplePurchaseCatalog.backupTrialID) })
   }
 
   func testASecondTapWhileACheckRunsJoinsItInsteadOfAskingAppleAgain() async {

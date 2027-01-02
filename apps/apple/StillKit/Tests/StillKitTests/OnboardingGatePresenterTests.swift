@@ -26,30 +26,32 @@ final class OnboardingGatePresenterTests: XCTestCase {
       .deletingLastPathComponent()
   }
 
-  /// A deliberate tripwire. Nothing presents onboarding in the web view until the web app wires the
-  /// D12 host, so the web presenter must not be selectable from any shipped Info.plist or build
-  /// setting. Update this expectation in the same change that wires the web onboarding.
-  func testShippedBuildsDoNotSelectTheWebPresenter() throws {
-    let files = [
-      "Still/iOS (App)/Info.plist",
-      "Still/macOS (App)/Info.plist",
-      "Still/iOS (Extension)/Info.plist",
-      "Still/macOS (Extension)/Info.plist",
-      "Still/Still.xcodeproj/project.pbxproj",
-    ]
-    for path in files {
-      let url = appleRoot.appendingPathComponent(path)
-      let text = try String(contentsOf: url, encoding: .utf8)
-      XCTAssertFalse(
-        text.contains(OnboardingGate.presenterInfoKey),
-        "\(path) selects an onboarding presenter before the web onboarding is wired")
-    }
-    // The key read by the app must be the one this tripwire searches for.
+  func testBothAppsSelectWebSetupAndRespectExistingCompletions() throws {
     XCTAssertEqual(OnboardingGate.presenterInfoKey, "StillOnboardingPresenter")
+    for platform in ["iOS", "macOS"] {
+      let url = appleRoot.appendingPathComponent("Still/\(platform) (App)/Info.plist")
+      let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any]
+      let value = info?[OnboardingGate.presenterInfoKey]
+      let presenter = OnboardingGate.presenter(fromInfoValue: value, webUIIndexHTML: { self.d12Bundle })
+      XCTAssertEqual(presenter, .web)
+      OnboardingGate.reset(defaults)
+      XCTAssertTrue(OnboardingGate.webShouldShow(presenter: presenter, defaults: defaults))
+      XCTAssertNil(OnboardingGate.nativeInitialStep(presenter: presenter, defaults: defaults))
+      defaults.set(true, forKey: "still.onboarding.completed.v1")
+      XCTAssertFalse(OnboardingGate.webShouldShow(presenter: presenter, defaults: defaults))
+      XCTAssertNil(OnboardingGate.nativeInitialStep(presenter: presenter, defaults: defaults))
+    }
   }
 
-  func testShippedConfigurationKeepsSwiftUI() {
-    // No key is what every shipped Info.plist has today.
+  func testExtensionsAndBuildSettingsDoNotOverrideTheAppPresenter() throws {
+    for path in ["Still/iOS (Extension)/Info.plist", "Still/macOS (Extension)/Info.plist",
+                 "Still/Still.xcodeproj/project.pbxproj"] {
+      let text = try String(contentsOf: appleRoot.appendingPathComponent(path), encoding: .utf8)
+      XCTAssertFalse(text.contains(OnboardingGate.presenterInfoKey), path)
+    }
+  }
+
+  func testAMissingKeyKeepsSwiftUI() {
     XCTAssertEqual(OnboardingGate.presenter(fromInfoValue: nil), .swiftUI)
   }
 
@@ -58,7 +60,7 @@ final class OnboardingGatePresenterTests: XCTestCase {
     for value: Any in ["", "Web", "WEB", " web", "web ", "swiftui", "native", true, 1, ["web"]] {
       XCTAssertEqual(
         OnboardingGate.presenter(fromInfoValue: value), .swiftUI,
-        "\(value) must fall back to the shipped SwiftUI presenter")
+        "\(value) must fall back to SwiftUI")
     }
   }
 
@@ -153,7 +155,7 @@ final class OnboardingGatePresenterTests: XCTestCase {
         return self.d12Bundle
       })
       XCTAssertEqual(presenter, .swiftUI, "\(String(describing: value))")
-      XCTAssertEqual(reads, 0, "shipped builds (no key) never read the web bundle")
+      XCTAssertEqual(reads, 0, "builds without the key never read the web bundle")
     }
   }
 

@@ -11,8 +11,9 @@ import type {
 /** Supplied trusted native offer/ports; optional sync identity never authorizes purchase. */
 export interface NativeProOfferCardProps extends Omit<
   ProOfferCardProps,
-  "confirmedAccount" | "onSignIn" | "offer"
+  "confirmedAccount" | "onSignIn" | "offer" | "plans"
 > {
+  plans?: import("./offer-presentation.js").OfferPresentation;
   offer?: { price: string; priceNote?: string };
   /** Signed local fulfillment is pending; recovery is separate from a new acquisition. */
   verificationRequired?: boolean;

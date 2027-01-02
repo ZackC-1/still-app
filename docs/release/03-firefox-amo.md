@@ -126,11 +126,10 @@ completing a Still Pro checkout, purchase analytics) are optional data types: Fi
 from the person's click, at Send code and at Get Still Pro, and those requests are never sent
 without them (`lib/data-permission.ts`, `lib/firefox-data-guard.ts`). Still's own opt-in comes
 before the email field for the settings-sync and Restore sign-ins ("Share your email for settings
-sync?" or "... to restore Still Pro?", with a tick box). The sign-in from Get Still Pro has no
-separate step: its notice ("By sending the code you agree that Still uses your email to sign you
-in, keep Still Pro with your account and sync your settings. Still does not collect your browsing
-history.") is always visible on the email step, between the field and Send code, and the click on
-Send code is the agreement; Firefox's own prompt still comes from that click. If a reviewer asks
+sync?" or "... to restore Still Pro?", with a tick box). The trial and purchase sign-ins show the following notice
+between the email field and Send code. “By sending the code, you agree that Still uses your email
+for sign-in, Still Pro and sync.” Clicking Send code signals agreement and triggers Firefox's
+own permission prompt. If a reviewer asks
 for an explicit action there, the agreed fallback is a tick box on that same step (#613). After
 sign-in the same panel shows the price and Get Still Pro, whose click asks for the purchase data
 permission. Receiving the account's Still
