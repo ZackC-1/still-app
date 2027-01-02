@@ -92,4 +92,16 @@ describe("popup sizing", () => {
     // switches on the right edge are cut off, with no sideways scrolling to reach them.
     expect(styleBlock).toMatch(/max-inline-size:\s*100%;/);
   });
+
+  it("reserves the document scrollbar gutter only in Firefox and before mount", () => {
+    const entry = readFileSync(resolve(popupDir, "main.ts"), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    const mountAt = entry.search(/\bmount\s*\(/);
+    expect(mountAt).toBeGreaterThan(0);
+    expect(entry.match(/["']scrollbar-gutter["']/g) ?? []).toHaveLength(1);
+    expect(entry.slice(0, mountAt)).toMatch(
+      /\bif\s*\(\s*import\.meta\.env\.FIREFOX\s*\)\s*\{\s*document\.documentElement\.style\.setProperty\(\s*["']scrollbar-gutter["']\s*,\s*["']stable["']\s*\);?\s*\}/,
+    );
+  });
 });
