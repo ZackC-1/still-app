@@ -13,6 +13,8 @@ export default tseslint.config(
       // Harness-managed subagent worktrees (gitignored checkouts of this repo) — linting them
       // double-reports every file and breaks typescript-eslint's tsconfig root detection.
       "**/.claude/**",
+      // Third-party agent skills, kept as their authors publish them; some carry browser scripts.
+      "**/.agents/**",
       "**/dist/**",
       "**/.output/**",
       "**/.wxt/**",

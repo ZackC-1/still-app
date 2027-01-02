@@ -32,6 +32,7 @@ function makeAdmin(findQueue: Array<ReviewUser | null>, createResult: ReviewUser
   const seq: string[] = [];
   const emailsSeen: string[] = [];
   const admin: ReviewAdmin = {
+    resetReviewTrial: () => Promise.resolve(),
     findUserByEmail(email) {
       seq.push("find");
       emailsSeen.push(email);
@@ -472,4 +473,36 @@ Deno.test("malformed JSON, unknown action, and non-string fields → 400", async
     (await handleReviewSignin(post({ action: "verify", email: REVIEW_EMAIL, code: 123456 }), d)).status,
     400,
   );
+});
+
+Deno.test("every successful review verification resets only the minted review account trial", async () => {
+  const { admin } = makeAdmin([CONFIRMED, CONFIRMED]);
+  const resets: string[][] = [];
+  const ports = deps({ ...admin, resetReviewTrial: (id: string, email: string) => {
+    resets.push([id, email]);
+    return Promise.resolve();
+  } });
+  for (const action of ["request", "verify", "verify"]) {
+    const res = await handleReviewSignin(post({ action, email: " REVIEW@EXAMPLE.TEST ", code: REVIEW_CODE, user_id: "other" }), ports);
+    assertEquals(res.status, 200);
+  }
+  assertEquals(resets, [[USER_ID, REVIEW_EMAIL], [USER_ID, REVIEW_EMAIL]]);
+});
+
+Deno.test("a wrong code or a mismatched minted user never resets a trial, and a failed reset returns no token", async () => {
+  const { admin } = makeAdmin([CONFIRMED, CONFIRMED]);
+  let attempts = 0;
+  const ports = deps({ ...admin, resetReviewTrial: () => {
+    attempts++;
+    return Promise.reject(new Error("unavailable"));
+  } });
+  const verify = { action: "verify", email: REVIEW_EMAIL, code: REVIEW_CODE };
+  assertEquals((await handleReviewSignin(post({ ...verify, code: "no" }), ports)).status, 401);
+  const other = { ...ports.admin, verifyMagicLinkTokenHash: () => Promise.resolve({ ...SESSION, user_id: "other" }) };
+  assertEquals((await handleReviewSignin(post(verify), { ...ports, admin: other })).status, 500);
+  assertEquals(attempts, 0);
+  const failed = await handleReviewSignin(post(verify), ports);
+  assertEquals(failed.status, 500);
+  assertEquals(await failed.json(), { error: "internal" });
+  assertEquals(attempts, 1);
 });

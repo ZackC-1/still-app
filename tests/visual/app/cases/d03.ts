@@ -197,7 +197,10 @@ const cases: VisualCase[] = [
       signedIn: true,
       consent: "off",
     }),
-    actions: [{ click: "button.link.danger" }],
+    // Delete account is the Help links' last button (right column, third row since #613 F).
+    actions: [
+      { click: '.card-stack.help button[data-help-column="right"][data-help-row="3"]' },
+    ],
     notes:
       "dialog opened with a real click on Delete account; latest reference includes a demonstration banner behind the scrim",
     deviations: [REFERENCE_DEMO_ACCOUNT, STILL_PRO_TAG],

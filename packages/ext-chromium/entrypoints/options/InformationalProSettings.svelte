@@ -1,66 +1,85 @@
 <script module lang="ts">
-  import type { BrowserProDeps } from "../../lib/browser-pro.js";
+  import type { BrowserProPage } from "../../lib/browser-pro-page.svelte.js";
 
-  let bound: BrowserProDeps | undefined;
+  let bound: BrowserProPage | undefined;
 
   /**
-   * Called by the options page each time it loads this wrapper (paid-tier builds only), with its
-   * controller and the background-backed checkout seam when the build has the sign-in spine, and
-   * undefined otherwise. Unbound, the card stays informational: no Buy and no Restore.
+   * Called by the options page each time it loads this wrapper (paid-tier builds only), with the
+   * page's one browser Pro flow (#625), or undefined when it has none. The page outlives every
+   * card mount; unbound, the card stays informational: no Buy and no Restore.
    */
-  export function bindBrowserPro(deps: BrowserProDeps | undefined): void {
-    bound = deps;
+  export function bindBrowserProPage(page: BrowserProPage | undefined): void {
+    bound = page;
   }
 </script>
 
 <script lang="ts">
+  import { tick } from "svelte";
+  import PurchaseView from "@still/core/ui/v3/PurchaseView.svelte";
+  import { proValueBySite, rowsFor } from "@still/core/ui/v3/presentation";
+  import { DATA_PERMISSION_COPY } from "@still/core/ui/data-permission";
   import ExtensionSettings from "@still/core/ui/v3/ExtensionSettings.svelte";
   import type { ExtensionSettingsProps } from "@still/core/ui/v3/extension-settings-presentation";
-  import {
-    createBrowserPro,
-    INITIAL_BROWSER_PRO_STATE,
-    proOwnership,
-    type BrowserProState,
-  } from "../../lib/browser-pro.js";
+  import { browserProOwnership, proAccessVerdict } from "@still/core/ui/v3/pro-access-verdict";
+  import { browserOfferVerdict, NO_BROWSER_OFFER_ACTIONS } from "../../lib/browser-offer-verdict.js";
   import { useSiteAccessCard } from "../../lib/site-access-card.svelte.js";
-  import { stillProPriceLine } from "../../lib/still-pro-price.js";
 
   const props: ExtensionSettingsProps = $props();
-  const deps = bound;
+  const page = bound;
+  // The page's flow starts at the card's first mount and lives until the page is destroyed; a
+  // rebuilt card attaches to the same flow (attach() does nothing after the first call).
+  page?.attach();
   // ISS-0037: warn at the top when the browser withholds Still's four sites, with Allow.
   const siteAccess = useSiteAccessCard();
-  let flowState = $state.raw<BrowserProState>(INITIAL_BROWSER_PRO_STATE);
-  const flow = deps
-    ? createBrowserPro(deps, (next) => {
-        flowState = next;
-      })
-    : undefined;
-  // The committed access observation is the only authority. Historical Boolean entitlements,
-  // a reconcile's own answer and the existence of a navigation destination cannot verify Pro.
-  let ownership = $derived(proOwnership(props.access));
-  $effect(() => {
-    flow?.observe({
-      userId: deps?.controller.userId ?? null,
-      signInOpen: deps?.controller.signInOpen ?? false,
-      ownership,
-    });
-  });
-  $effect(() => () => flow?.stop());
+  // The committed access observation is the only authority (ADR 0003). Unbound (isolated component
+  // tests only; production always binds a page), the card is informational.
+  let pro = $derived(
+    page
+      ? page.verdict.card
+      : browserOfferVerdict(
+          {
+            ownership: browserProOwnership(proAccessVerdict(props.access)),
+            flow: undefined,
+            userId: null,
+            canSignIn: false,
+            observedUserId: undefined,
+            priceLine: undefined,
+          },
+          NO_BROWSER_OFFER_ACTIONS,
+        ).card,
+  );
   let hostRoot = $state<HTMLDivElement>();
-  let offerReported = false;
-  // The inline settings card is itself the browser offer. Count it once per page only when a
+  let purchase = $derived(page?.purchase);
+  let controls = $derived(props.platformKnown === false ? [] : proValueBySite(props.features)
+    .flatMap(({ service, site }) => rowsFor(service)
+      .filter(row => row.tier === "pro" && (!props.features || props.features.includes(row.id)))
+      .map(row => ({ site, label: row.label }))));
+  let showing = $derived(Boolean(purchase));
+  let previouslyShown = false;
+  $effect(() => {
+    if (!showing || !page) {
+      if (previouslyShown) void tick().then(focusAfterPriceStep);
+      previouslyShown = false;
+      return;
+    }
+    previouslyShown = true;
+    const heading = hostRoot?.querySelector("h1");
+    heading?.setAttribute("tabindex", "-1");
+    heading?.focus();
+    heading?.scrollIntoView?.({ block: "start" });
+  });
+  // Count the inline settings card once per page only when a
   // sellable card actually enters the visible viewport; loading Settings is not an impression.
   $effect(() => {
-    if (!hostRoot || !deps?.analytics || offerReported || ownership !== "none" || flowState.channel !== "ready"
-        || typeof IntersectionObserver === "undefined") return;
+    if (showing || !hostRoot || !page?.measuresOffer || !page.verdict.sellable || typeof IntersectionObserver === "undefined")
+      return;
     const card = hostRoot.querySelector('section[aria-label="Still Pro"]');
     if (!card) return;
     let live = true;
     let inView = false;
     const report = () => {
-      if (!live || offerReported || !inView || document.visibilityState !== "visible") return;
-      offerReported = true;
-      try { deps.analytics?.track("paywall_viewed", { trigger: "settings_card", where: "options" }); } catch { /* Optional measurement. */ }
+      if (!live || !inView || document.visibilityState !== "visible") return;
+      page.reportOfferViewed();
     };
     const observer = new IntersectionObserver(entries => {
       for (const entry of entries) if (entry.target === card) inView = entry.isIntersecting;
@@ -75,60 +94,55 @@
     };
   });
 
-  // Signed in, Restore is the scoped re-check; signed out it needs the normal sign-in first.
-  let onRestore = $derived(
-    flow && deps && (deps.controller.userId || deps.controller.canSignIn)
-      ? () => flow.restore()
-      : undefined,
-  );
-  let pro = $derived.by((): ExtensionSettingsProps["pro"] => {
-    if (ownership === "hidden") return undefined;
-    // Purchased: the settings page shows its Still Pro card as "Purchased", beside the sync card.
-    if (ownership === "owned") return { ownership: "owned", channel: "unverified" };
-    // A known none going stale is renewed quietly (ISS-0072): "verify again" only if that fails.
-    if (ownership === "verify" && flowState.renewing)
-      return { ownership: "checking", channel: "unverified", onRestore };
-    // Gone stale while offline, the known none is kept (ISS-0090): Still can't check right now.
-    if (ownership === "verify" && flowState.offlineNone)
-      return { ownership: "none", channel: "offline", onRestore };
-    if (ownership === "verify") return { ownership: "verify", channel: "unverified", onRestore };
-    if (ownership === "checking" || flowState.channel === "checking")
-      return { ownership: "checking", channel: "unverified", onRestore };
-    if (!flow || flowState.channel !== "ready")
-      return {
-        ownership: "none",
-        channel: flowState.channel === "offline" ? "offline" : "unverified",
-        onRestore,
-      };
-    // Known none, and the background says this build may sell here: Buy, with the configured price
-    // line for the reviewed offer under it when one is configured (owner, 21 Oct), else nothing.
-    const priceLine = stillProPriceLine();
-    return {
-      ownership: "none",
-      channel: "ready",
-      offer: { price: "", checkoutPriced: true, ...(priceLine ? { priceLine } : {}) },
-      state:
-        flowState.purchase === "opening" || flowState.purchase === "waiting"
-          ? "pending"
-          : flowState.purchase === "failed"
-            ? "failed"
-            : "idle",
-      onBuy: () => flow.buy(),
-      // Get Still Pro, signed out: the purchase sign-in (ISS-0123), not the settings-sync one.
-      onSignIn: deps?.controller.canSignIn ? () => deps.controller.openSignIn("purchase") : undefined,
-      onRestore,
-      onRetry: () => flow.retry(),
-    };
+  // On close of the price step (#613 D), focus returns to this card's Get Still Pro; when the card
+  // does not offer it (waiting for checkout, an error, or Still Pro owned), to the Still Pro card
+  // itself, else the page's first heading, never the page's body.
+  let priceStepShown = false;
+  $effect(() => {
+    const shown = page?.priceStepShown ?? false;
+    if (priceStepShown && !shown) void tick().then(focusAfterPriceStep);
+    priceStepShown = shown;
   });
+  function focusAfterPriceStep(): void {
+    const card = hostRoot?.querySelector<HTMLElement>('section[aria-label="Still Pro"]');
+    const buy = card?.querySelector<HTMLButtonElement>("button.primary");
+    if (buy && !buy.disabled) {
+      buy.focus();
+      return;
+    }
+    const target = card ?? hostRoot?.querySelector<HTMLElement>("h1, h2");
+    if (!target) return;
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
 </script>
 
-<!-- Keep the approved compact card; the existing full purchase view owns the inventory. -->
 <div bind:this={hostRoot} style="display: contents">
-<ExtensionSettings
-  {...props}
-  {pro}
-  proReturnGuidance={props.phone ? "To return to Still’s controls, open a website, then choose Firefox’s three-dot menu → Extensions → Still." : undefined}
-  restore={flowState.restore}
-  siteAccess={siteAccess.current}
-/>
+  {#if page?.managementFailed}
+    <p role="alert">We couldn’t open your subscription settings. Try again.</p>
+  {/if}
+  {#if purchase}
+    <PurchaseView {...purchase} {controls} />
+    {#if page?.restore?.state === "permission"}
+      <p role="status">{DATA_PERMISSION_COPY.purchase}</p>
+    {/if}
+  {:else}
+    <ExtensionSettings
+      {...props}
+      onOpenLockedPro={page?.modern ? (_opener, feature) => page?.openPlans("locked_switch", feature) : undefined}
+      {pro}
+      proReturnGuidance={props.phone ? "To return to Still’s controls, open a website, then choose Firefox’s three-dot menu → Extensions → Still." : undefined}
+      restore={page?.restore}
+      siteAccess={siteAccess.current}
+    />
+  {/if}
 </div>
+
+<!-- @still-paid -->
+<style>
+  /* Leave room for the browser to round fractional scroll positions to whole pixels. */
+  div :global(.restore-card .status-line) {
+    scroll-margin-block: 1px;
+  }
+</style>
+<!-- @still-fallback -->

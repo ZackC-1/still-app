@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as ed from "@noble/ed25519";
 import { describe, expect, it, vi } from "vitest";
-import type { AccessClaims } from "@still/shared-types";
+import type { AccessClaims, AccessClaimsV2 } from "@still/shared-types";
+import type { NativeApplePurchaseEvidence } from "../../native/bridge.js";
 import {
   accessSigningBytes,
   canonicalAccessClaims,
@@ -48,7 +49,7 @@ const evidence = {
   signedTransaction: "header.payload.signature",
 };
 
-async function signed(claims: AccessClaims): Promise<string> {
+async function signed(claims: AccessClaims | AccessClaimsV2): Promise<string> {
   const payload = canonicalAccessClaims(claims);
   return JSON.stringify({
     payload: encodeAccessBase64(new TextEncoder().encode(payload)),
@@ -56,7 +57,7 @@ async function signed(claims: AccessClaims): Promise<string> {
     alg: "ed25519",
     signature: encodeAccessBase64(
       await ed.signAsync(
-        accessSigningBytes(payload),
+        accessSigningBytes(payload, claims.schema),
         new Uint8Array(32).fill(7),
       ),
     ),
@@ -103,7 +104,7 @@ async function signedBinding(local: AccessClaims): Promise<string> {
 }
 function acknowledged(value: ApplePurchaseLinkCommit) {
   return {
-    schema: 1 as const, status: "committed" as const, generation: 1,
+    schema: value.localProof.claims.schema, status: "committed" as const, generation: 1,
     localRight: value.localProof.claims.right,
     ownershipRevision: value.ownershipRevision,
     verifiedAt: value.localProof.claims.verified_at,
@@ -128,7 +129,7 @@ function authority(
 }
 async function configured(
   over: Partial<ApplePurchaseLinkAuthority> = {},
-  native = vi.fn(async () => evidence),
+  native = vi.fn(async (): Promise<NativeApplePurchaseEvidence> => evidence),
 ) {
   const link = authority(over);
   const h = harness({
@@ -199,11 +200,27 @@ describe("Apple V3 deliberate first purchase association", () => {
     expect(h.link.readVerifiedAccount).toHaveBeenCalledTimes(2);
     expect(h.link.fulfill).toHaveBeenCalledExactlyOnceWith({
       ...intent,
+      access_schema: 2,
       evidence,
     });
     expect(h.link.commit).toHaveBeenCalledOnce();
     expect(h.bridge.configurePurchases).not.toHaveBeenCalled();
     expect(h.bridge.attachPurchases).not.toHaveBeenCalled();
+  });
+
+  it("links a renewing subscription with a short device period and full account window", async () => {
+    const localProof = vectors.vectors.find((v: { name: string }) => v.name === "subscription-apple-local").envelope;
+    const local = JSON.parse(Buffer.from(JSON.parse(localProof).payload, "base64url").toString()) as AccessClaimsV2;
+    const native = vi.fn(async () => ({ ...evidence, productId: "still_pro_monthly" as const }));
+    for (const expires_at of [local.expires_at, vectors.expiresAt, local.expires_at + 1]) {
+      const accountProof = await signed({ ...local, kind: "subscription_account", holder: account, expires_at });
+      const h = await configured({ fulfill: vi.fn(async () => ({
+        status: "linked", schema: 2, ownershipRevision: 1, issuerTime: local.verified_at, localProof, accountProof, nativeBinding: "binding",
+      })) }, native);
+      const accepted = expires_at !== local.expires_at + 1;
+      expect((await h.session.linkPurchase(intent)).status).toBe(accepted ? "linked" : "unavailable");
+      expect(h.link.commit).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    }
   });
 
   it("an owned-elsewhere answer never transfers the receipt or loses valid local rights", async () => {

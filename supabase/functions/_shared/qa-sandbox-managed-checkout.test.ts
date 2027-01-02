@@ -4,7 +4,7 @@ import { QA_STRIPE_API_VERSION, QaSandboxManagedCheckout, type QaManagedCheckout
 const OP = { operationId: "22222222-2222-2222-2222-222222222222", holderId: "11111111-1111-1111-1111-111111111111" };
 const ID = "cs_test_Fixture123";
 const CONFIG: QaManagedCheckoutConfig = {
-  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
+  stripeTestKey: "sk_test_SyntheticSecret123", priceId: "price_Fixture", priceAmountMinor: 999, retiredPriceIds: [], productId: "prod_Fixture", stripeAccountId: "acct_Fixture",
   revenueCatStripePublicKey: "syntheticStripePublic123", successUrl: "https://stillapp.fit/qa/success", cancelUrl: "https://stillapp.fit/qa/cancel",
 };
 const UNAVAILABLE = { status: "unavailable" };
@@ -28,6 +28,8 @@ function fixture(options: {
   items?: Record<string, unknown>;
   timeout?: number;
   config?: QaManagedCheckoutConfig;
+  // The create reply expands the Session's line items unless a test says the provider left them out.
+  unexpanded?: boolean;
 } = {}) {
   const calls: Call[] = [];
   const fetcher = ((url: string | URL | Request, init: RequestInit = {}) => {
@@ -37,7 +39,9 @@ function fixture(options: {
     const payload = target.endsWith("/account") ? { object: "account", id: CONFIG.stripeAccountId } :
       target.includes("/payment_intents/") ? { object: "payment_intent",id: "pi_Fixture",livemode: false,currency: "usd",amount: options.session?.amount_total ?? 1087,status: "succeeded",latest_charge: "ch_Fixture" } :
       target.includes("/charges/") ? { object: "charge",id: "ch_Fixture",livemode: false,currency: "usd",amount: options.session?.amount_total ?? 1087,paid: true,payment_intent: "pi_Fixture",amount_refunded: 0,refunded: false } :
-      target.includes("/line_items?") ? options.items ?? lines() : target.includes("revenuecat.com") ? {} : options.session ?? checkout(options.paid);
+      target.includes("/line_items?") ? options.items ?? lines() : target.includes("revenuecat.com") ? {} :
+      init.method === "POST" && !options.unexpanded ? { ...(options.session ?? checkout(options.paid)), line_items: options.items ?? lines() } :
+      options.session ?? checkout(options.paid);
     return Promise.resolve(changed ?? new Response(JSON.stringify(payload)));
   }) as typeof fetch;
   return { calls, client: new QaSandboxManagedCheckout(options.config ?? CONFIG, fetcher, options.timeout ?? 8000) };
@@ -45,10 +49,9 @@ function fixture(options: {
 
 Deno.test("managed creation checks canonical account, session and sole expanded price before returning URL", async () => {
   const { client, calls } = fixture();
-  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
-  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions",
-    `https://api.stripe.com/v1/checkout/sessions/${ID}`,
-    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
+  // #612: the Session and its expanded line items are verified from the create reply; no read-backs.
+  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions"]);
   for (const call of calls) {
     assertEquals(call.init.redirect, "error");
     assertEquals(new Headers(call.init.headers).get("Stripe-Version"), QA_STRIPE_API_VERSION);
@@ -58,7 +61,14 @@ Deno.test("managed creation checks canonical account, session and sole expanded 
     ["mode", "payment"], ["line_items[0][price]", CONFIG.priceId], ["line_items[0][quantity]", "1"],
     ["managed_payments[enabled]", "true"], ["client_reference_id", OP.holderId], ["metadata[operation_id]", OP.operationId],
     ["success_url", CONFIG.successUrl], ["cancel_url", CONFIG.cancelUrl],
+    ["expand[]", "line_items"], ["expand[]", "line_items.data.price.product"],
   ].sort()); // Exact allowlist also proves unsupported tax/payment-method/Connect fields absent.
+});
+Deno.test("a create reply without expanded line items falls back to exactly one line-item read", async () => {
+  const { client, calls } = fixture({ unexpanded: true });
+  assertEquals(await client.createCheckout(OP, Date.now()), { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
+  assertEquals(calls.map((c) => c.url), ["https://api.stripe.com/v1/account", "https://api.stripe.com/v1/checkout/sessions",
+    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
 });
 Deno.test("each initial operation has its stable distinct idempotency key", async () => {
   const { client, calls } = fixture();
@@ -111,10 +121,25 @@ Deno.test("unknown/live/unmanaged/wrong-identity session fields fail closed at c
     assertEquals(calls.some((c) => c.url.includes("revenuecat.com")), false);
   }
 });
-Deno.test("creation uses readback identity and managed flag rather than only the successful POST", async () => {
-  for (const patch of [{ id: "cs_test_Other" }, { managed_payments: { enabled: false } },
-    { client_reference_id: "33333333-3333-3333-3333-333333333333" }]) {
-    const { client } = fixture({ replace: (url, init) => url.endsWith(`/${ID}`) && !init.method ? new Response(JSON.stringify({ ...checkout(), ...patch })) : undefined });
+Deno.test("creation verifies the create reply's identity, managed flag, Price and product before any URL", async () => {
+  for (const patch of [{ id: "cs_live_Other" }, { livemode: true }, { managed_payments: { enabled: false } },
+    { client_reference_id: "33333333-3333-3333-3333-333333333333" }, { metadata: { operation_id: "other" } }]) {
+    const { client, calls } = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), ...patch, line_items: lines() })) : undefined });
+    assertEquals(await client.createCheckout(OP, Date.now()), UNKNOWN);
+    assertEquals(calls.filter((call) => !call.url.endsWith("/account") && !call.init.method).length, 0);
+  }
+  // Provably this operation's Session, but at another amount than the active Price: never handed out.
+  // It is expired (so it can never be paid); here the provider still reports it open, so it stays unknown.
+  const wrongAmount = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), amount_subtotal: 899, line_items: lines() })) : undefined });
+  assertEquals(await wrongAmount.client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
+  assertEquals(wrongAmount.calls.filter((call) => call.init.method === "POST").map((call) => call.url),
+    ["https://api.stripe.com/v1/checkout/sessions", `https://api.stripe.com/v1/checkout/sessions/${ID}/expire`]);
+  const base = (lines().data as Record<string, unknown>[])[0]!;
+  const price = base.price as Record<string, unknown>;
+  for (const items of [{ ...lines(), data: [{ ...base, price: { ...price, id: "price_Other" } }] },
+    { ...lines(), data: [{ ...base, price: { ...price, product: { object: "product", id: "prod_Other", livemode: false } } }] },
+    { ...lines(), data: [base, base] }, { ...lines(), has_more: true }, { object: "list" }]) {
+    const { client } = fixture({ replace: (_url, init) => init.method === "POST" ? new Response(JSON.stringify({ ...checkout(), line_items: items })) : undefined });
     assertEquals(await client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
   }
 });
@@ -269,8 +294,7 @@ Deno.test("current fixed offer requires 999-cent Price and consistent single-ite
     assertEquals(await fixture({ items, paid: true }).client.trackCompletedPurchase(OP, ID), UNAVAILABLE);
   }
   for (const patch of [{ amount_subtotal: 998 }, { amount_total: 1086 }]) {
-    assertEquals(await fixture({ session: { ...checkout(), ...patch } }).client.createCheckout(OP, Date.now()),
-      "amount_subtotal" in patch ? UNKNOWN : UNKNOWN_SESSION);
+    assertEquals(await fixture({ session: { ...checkout(), ...patch } }).client.createCheckout(OP, Date.now()), UNKNOWN_SESSION);
     assertEquals(await fixture({ session: { ...checkout(true), ...patch } }).client.trackCompletedPurchase(OP, ID), UNAVAILABLE);
   }
 });
@@ -280,26 +304,24 @@ Deno.test("valid 999-cent inclusive or 1087-cent exclusive totals do not require
     const line = (lines().data as Record<string, unknown>[])[0]!;
     const items = { ...lines(), data: [{ ...line, amount_total }] };
     assertEquals(await fixture({ items, session: { ...checkout(), amount_total } }).client.createCheckout(OP, Date.now()),
-      { status: "created", sessionId: ID, checkoutUrl: checkout().url as string });
+      { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url as string });
     assertEquals(await fixture({ items, session: { ...checkout(true), amount_total } }).client.trackCompletedPurchase(OP, ID), { status: "tracked" });
   }
 });
 
-Deno.test("successful POST retains its verified ID when canonical session or line-item readback fails", async () => {
-  for (const failedPath of [`/checkout/sessions/${ID}`, "/line_items?"]) {
-    for (const failure of ["timeout", "http500"]) {
-      const { client, calls } = fixture({ timeout: 5, replace: (url, init) => {
-        if (!init.method && (failedPath === "/line_items?" ? url.includes(failedPath) : url.endsWith(failedPath))) {
-          return failure === "timeout" ? new Promise<Response>(() => {}) : new Response("private failure", { status: 500 });
-        }
-        return undefined;
-      } });
-      const result = await client.createCheckout(OP, Date.now());
-      assertEquals(result, UNKNOWN_SESSION);
-      assertEquals("checkoutUrl" in result, false);
-      assertEquals(calls.filter((call) => call.init.method === "POST").length, 1);
-      assertEquals(calls.some((call) => call.url.includes("revenuecat.com")), false);
-    }
+Deno.test("successful POST retains its verified ID when the fallback line-item read fails", async () => {
+  for (const failure of ["timeout", "http500"]) {
+    const { client, calls } = fixture({ timeout: 5, unexpanded: true, replace: (url, init) => {
+      if (!init.method && url.includes("/line_items?")) {
+        return failure === "timeout" ? new Promise<Response>(() => {}) : new Response("private failure", { status: 500 });
+      }
+      return undefined;
+    } });
+    const result = await client.createCheckout(OP, Date.now());
+    assertEquals(result, UNKNOWN_SESSION);
+    assertEquals("checkoutUrl" in result, false);
+    assertEquals(calls.filter((call) => call.init.method === "POST").length, 1);
+    assertEquals(calls.some((call) => call.url.includes("revenuecat.com")), false);
   }
 });
 Deno.test("post-dispatch malformed reply, error or timeout is unknown without an unverified session ID", async () => {
@@ -324,7 +346,7 @@ Deno.test("rotated account, Price or product fails closed for a previously bound
 
 Deno.test("known Session recovery is strictly GET-only for open, paid, pending and expired canonical state", async () => {
   for (const [status, payment_status, expected] of [
-    ["open", "unpaid", { status: "created", sessionId: ID, checkoutUrl: checkout().url }],
+    ["open", "unpaid", { status: "created", sessionId: ID, subtotalMinor: 999, checkoutUrl: checkout().url }],
     ["complete", "paid", { status: "recovered", sessionId: ID, paymentState: "paid" }],
     ["complete", "unpaid", { status: "recovered", sessionId: ID, paymentState: "payment_pending" }],
     ["expired", "unpaid", { status: "recovered", sessionId: ID, paymentState: "expired_unpaid" }],
@@ -461,10 +483,12 @@ function refundFixture(patch: { charge?: Record<string, unknown>; session?: Reco
 }
 Deno.test("canonical full refund readback binds Charge PaymentIntent to unique managed Session using GET only", async () => {
   const { client, calls } = refundFixture();
-  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000 });
+  assertEquals(await client.readChargeRefund(CHARGE), { status: "full_refund", ...OP, sessionId: ID, paymentIntentId: INTENT, createdAtMs: CREATED * 1000, priceId: CONFIG.priceId, amountMinor: 999 });
   assertEquals(calls.map(c => c.url), ["https://api.stripe.com/v1/account", `https://api.stripe.com/v1/charges/${CHARGE}`,
-    `https://api.stripe.com/v1/checkout/sessions?payment_intent=${INTENT}&limit=2`, `https://api.stripe.com/v1/checkout/sessions/${ID}`,
-    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`]);
+    `https://api.stripe.com/v1/checkout/sessions?payment_intent=${INTENT}&limit=2`,
+    // Line items decide ownership first and are reused by the strict Session check, never read twice.
+    `https://api.stripe.com/v1/checkout/sessions/${ID}/line_items?limit=2&expand%5B%5D=data.price.product`,
+    `https://api.stripe.com/v1/checkout/sessions/${ID}`]);
   assertEquals(calls.every(c => !c.init.method || c.init.method === "GET"), true);
 });
 Deno.test("canonical partial and zero refunds never become full refund", async () => {
@@ -473,12 +497,50 @@ Deno.test("canonical partial and zero refunds never become full refund", async (
   }
 });
 Deno.test("refund charge and PaymentIntent inconsistencies fail before any Session binding", async () => {
-  for (const charge of [{ id: "ch_Other" }, { livemode: true }, { object: "refund" }, { paid: false }, { status: "pending" },
-    { currency: "eur" }, { amount: 0 }, { amount: 1.5 }, { amount_refunded: -1 }, { amount_refunded: 1088 },
-    { amount_refunded: 400 }, { refunded: false }, { payment_intent: null }, { payment_intent: "pi_x/evil" }]) {
+  for (const charge of [{ id: "ch_Other" }, { livemode: true }, { object: "refund" }, { payment_intent: "pi_x/evil" }]) {
     const s = refundFixture({ charge }); assertEquals(await s.client.readChargeRefund(CHARGE), UNKNOWN);
     assertEquals(s.calls.some(c => c.url.includes("checkout/sessions")), false);
   }
+  // A Still-owned Charge (its Session carries Still's Price) is checked strictly after ownership.
+  for (const charge of [{ paid: false }, { status: "pending" }, { currency: "eur" }, { amount: 0 }, { amount: 1.5 }, { amount_refunded: -1 },
+    { amount_refunded: 1088 }, { amount_refunded: 400 }, { refunded: false }]) {
+    const s = refundFixture({ charge }); assertEquals(await s.client.readChargeRefund(CHARGE), UNKNOWN, JSON.stringify(charge));
+    assertEquals(s.calls.some(c => c.url.endsWith(`/checkout/sessions/${ID}`)), false);
+  }
+});
+Deno.test("refund for a Charge that cannot be a Still purchase is foreign, decided from GET reads only", async () => {
+  const line = (lines().data as Record<string, unknown>[])[0]!, price = line.price as Record<string, unknown>;
+  const other = { ...lines(), data: [{ ...line, price: { ...price, id: "price_Other", product: { ...(price.product as object), id: "prod_Other" } } }] };
+  for (const patch of [{ charge: { payment_intent: null } }, { list: { data: [] } }, { items: other },
+    { items: { ...lines(), data: [] } }, { items: other, session: { metadata: {}, client_reference_id: null } }, { items: other, charge: { currency: "eur" } }]) {
+    const s = refundFixture(patch);
+    assertEquals(await s.client.readChargeRefund(CHARGE), { status: "foreign" }, JSON.stringify(patch));
+    assertEquals(s.calls.every(c => !c.init.method || c.init.method === "GET"), true);
+    assertEquals(s.calls.some(c => c.url.endsWith(`/checkout/sessions/${ID}`)), false);
+  }
+  // Still's Price or product without Still's operation binding, or unreadable line items, is never foreign.
+  for (const patch of [{ session: { metadata: {} } }, { session: { client_reference_id: null } },
+    { items: { ...lines(), data: [{ ...line, price: { ...price, id: "price_Other" } }] }, session: { metadata: {} } },
+    { replace: (url: string) => url.includes("/line_items?") ? new Response("{}", { status: 503 }) : undefined }]) {
+    assertEquals(await refundFixture(patch).client.readChargeRefund(CHARGE), UNKNOWN);
+  }
+});
+Deno.test("Session ownership reads only line items and treats an unreadable list as unknown", async () => {
+  const line = (lines().data as Record<string, unknown>[])[0]!, price = line.price as Record<string, unknown>;
+  const owner = async (items: Record<string, unknown> | null, id = ID) => {
+    const s = fixture({ paid: true, replace: url => url.includes("/line_items?") ? (items ? Response.json(items) : new Response("{}", { status: 503 })) : undefined });
+    const result = await s.client.readSessionOwnership(id);
+    assertEquals(s.calls.every(c => c.url.includes("/line_items?") && !c.init.method), true);
+    return result;
+  };
+  assertEquals(await owner(lines()), "still");
+  assertEquals(await owner({ ...lines(), data: [{ ...line, price: { ...price, id: "price_Other" } }] }), "still");
+  assertEquals(await owner({ ...lines(), data: [{ ...line, price: { ...price, id: "price_Other", product: "prod_Fixture" } }] }), "still");
+  assertEquals(await owner({ ...lines(), data: [{ ...line, price: { ...price, id: "price_Other", product: { id: "prod_Other" } } }] }), "foreign");
+  assertEquals(await owner({ ...lines(), data: [] }), "foreign");
+  assertEquals(await owner(null), "unknown");
+  assertEquals(await owner({ object: "list", data: "x", has_more: false }), "unknown");
+  assertEquals(await owner(lines(), "cs_live_Other"), "unknown");
 });
 Deno.test("refund invalid charge and wrong account never query arbitrary provider paths", async () => {
   const s = refundFixture();
@@ -488,7 +550,7 @@ Deno.test("refund invalid charge and wrong account never query arbitrary provide
   assertEquals(await wrong.client.readChargeRefund(CHARGE), UNKNOWN); assertEquals(wrong.calls.length, 1);
 });
 Deno.test("refund requires complete unique Session list and canonical same PaymentIntent and total", async () => {
-  for (const list of [{ has_more: true }, { data: [] }, { data: [checkout(true), checkout(true)] }, { url: "/v1/charges" }]) {
+  for (const list of [{ has_more: true }, { data: [checkout(true), checkout(true)] }, { url: "/v1/charges" }]) {
     assertEquals(await refundFixture({ list }).client.readChargeRefund(CHARGE), UNKNOWN);
   }
   for (const session of [{ payment_intent: "pi_Other" }, { created: null }, { created: 0 }, { amount_total: 999 },

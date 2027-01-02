@@ -1,8 +1,9 @@
 import { ChromeStorageAdapter, SettingsCache, type StoredSettingsRecord } from "@still/core/storage";
 import { ChromeEntitlementAdapter, EntitlementCache, packagedAccessContext, type AccessPlatform } from "@still/core/entitlement";
-import { UiController, type CommittedPopupBinding, type CommittedPopupToggle } from "@still/core/ui";
+import { committedToggleReporter, proInterestReporter, UiController, type CommittedPopupBinding, type CommittedPopupToggle, type ProInterestReporter } from "@still/core/ui";
 import { watchAccountStatus } from "@still/core/ui/account-status";
 import { createDesktopPopupBinding } from "@still/core/ui/v3/desktop-popup-binding";
+import { safariPopupReporter } from "./safari-popup-offer.js";
 import { readAccountStatus } from "./account-status.js";
 import { createSafariPageAnalytics } from "./analytics.js";
 import { savedRecordIsAtomic, selectSafariV3Build, type SafariV3BuildInput } from "./safari-v3.js";
@@ -26,6 +27,9 @@ export interface SafariV3Composition {
   readonly binding: CommittedPopupBinding;
   /** Existing usage events for a really committed switch; nothing for a refused or failed one. */
   report(toggle: CommittedPopupToggle): void;
+  proInterest: ProInterestReporter;
+  readonly popupOffer: ReturnType<typeof safariPopupReporter>;
+  readonly accountSettled: Promise<void>;
   /** The existing `opened` event, sent by the caller after a successful mount. */
   opened(): void;
   /** Resolves once the first settings read settled, either way. Until then a hold is "checking". */
@@ -98,7 +102,11 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
   // Same nudge as the legacy page: the background pulls the app's record and access into storage.
   void browser.runtime.sendMessage({ kind: "reconcile" }).catch(() => {});
   const analytics = createSafariPageAnalytics();
-  const cache = new SettingsCache(new ChromeStorageAdapter());
+  const requestSync = () => {
+    if (import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true" && import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY)
+      void browser.runtime.sendMessage({ kind: "popupSettingsSync" }).catch(() => {});
+  };
+  const cache = new SettingsCache(new ChromeStorageAdapter({ onNativeCommit: requestSync }));
   // A failed first read is a held state the screen shows and can retry; never unhandled.
   const settled = cache.hydrate().then(
     () => {},
@@ -128,18 +136,24 @@ function startComposition(where: "popup" | "options", platform: AccessPlatform, 
   // Ask the access authority once, as every other host page does, so a paid seed (`checking`)
   // always resolves or fails over to verification_required. Paid off, this answers at once.
   void entitlement.refreshAccess();
-  const stopAccount = watchAccountStatus(controller, () => readAccountStatus(() => cache.currentRecord()));
+  // The controller starts at null. Wait for the first native answer before advertising a
+  // signed-out trial to someone who may already have signed in or used it.
+  let accountRead!: () => void;
+  const accountSettled = new Promise<void>(resolve => { accountRead = resolve; });
+  const stopAccount = watchAccountStatus(controller, () =>
+    readAccountStatus(() => cache.currentRecord()).finally(accountRead));
   started.push(stopAccount);
   const binding = createDesktopPopupBinding(cache, entitlement);
   started.push(() => binding.stop());
   return {
     controller,
     binding,
-    report({ service, enabled }) {
-      if (service === undefined) analytics.track("global_toggled", { enabled, where });
-      else analytics.track("service_toggled", { service, enabled, where });
-    },
+    report: committedToggleReporter(analytics, where),
+    proInterest: proInterestReporter(analytics, where),
+    popupOffer: safariPopupReporter(analytics),
+    accountSettled,
     opened() {
+      requestSync();
       analytics.track("opened", { where });
     },
     settled,

@@ -12,9 +12,10 @@ import { safeParse } from "../../storage/settings-validation.js";
 import { STRINGS } from "../strings.js";
 import { PRIVACY_POLICY_URL, SETUP_GUIDE_URL } from "../config.js";
 import { createDesktopPopupBinding } from "./desktop-popup-binding.js";
+import { setupSteps, setupActionLabel } from "./apple-onboarding-host.js";
 import type { AppleSettingsProps } from "./apple-settings-presentation.js";
 import type { OperationStatus, RestoreStatusCardProps } from "./extension-settings-presentation.js";
-import type { CommittedPopupToggle } from "../index.js";
+import { committedToggleReporter } from "../committed-toggle-analytics.js";
 
 // Pure host rules for the Apple app's D04 settings screen. The app-webview entry and its host
 // component only plumb these values; every decision that could present a saved choice, an account
@@ -76,6 +77,15 @@ export interface AppleSettingsAuthorityDeps {
   };
   /** The cache's first native read (SettingsCache.whenHydrated()). */
   readonly hydration: Promise<unknown>;
+  /**
+   * ISS-0137: a device-local purchase verification the app started before this authority existed
+   * (the launch's). The right it installs lands in native's record in the background, so once it
+   * settles the cache is read again, twice (finish any read in flight, then read the committed
+   * record), and the screen shows Still Pro now rather than at its next minute refresh or after a
+   * relaunch. A rejected verification (no purchase on this device, offline, refused) installs
+   * nothing and triggers no read.
+   */
+  readonly pendingLocalVerification?: Promise<unknown>;
 }
 
 /**
@@ -98,6 +108,16 @@ export function createAppleSettingsAuthority(cache: SettingsCache, deps: AppleSe
   );
   let stopped = false;
   let recovery: Promise<void> | null = null;
+  void deps.pendingLocalVerification
+    ?.then(
+      async () => {
+        if (stopped) return;
+        await entitlement.refreshAccess();
+        if (!stopped) await entitlement.refreshAccess();
+      },
+      () => {},
+    )
+    .catch(() => {});
   async function retry(): Promise<void> {
     await settled;
     if (stopped) return;
@@ -120,6 +140,12 @@ export function createAppleSettingsAuthority(cache: SettingsCache, deps: AppleSe
     entitlement,
     /** Resolves once the first native read settled, either way. */
     settled,
+    /** The launch's device purchase verification, settled either way (ISS-0137): the Pro host
+     * waits for it before verifying a held right itself. Resolved at once when there is none. */
+    localVerification: (deps.pendingLocalVerification ?? Promise.resolve()).then(
+      () => {},
+      () => {},
+    ),
     recover(): Promise<void> {
       if (stopped) return Promise.resolve();
       recovery ??= retry().finally(() => {
@@ -175,29 +201,6 @@ const SETUP_TITLE = "Turn on Still in Safari";
 const SETUP_DETAIL = "Turn on the Still extension in Safari.";
 
 /**
- * The iPhone onboarding's owner-approved steps for Still's Safari extension page (iOS 26.2+):
- * StillKit `OnboardingCopy.enableSteps(for: .settingsAppSafariExtensionPage)`. A test pins them to
- * Onboarding.swift, so the card and onboarding cannot drift apart.
- */
-export const IOS_EXTENSION_PAGE_ENABLE_STEPS: readonly string[] = [
-  "Tap “Open Settings” below.",
-  "Turn on Allow Extension, then allow Instagram, Facebook, YouTube and TikTok.",
-  "Close Safari, then reopen it.",
-];
-
-/**
- * The Mac onboarding's owner-approved steps: StillKit `OnboardingCopy.macOSEnableSteps` (owner,
- * 22 Oct 2026; Safari 27 wording, ISS-0126, 23 Oct). A test pins them to Onboarding.swift, as it
- * does the iPhone steps.
- */
-export const MAC_ENABLE_STEPS: readonly string[] = [
-  "Click “Open Safari Settings” below.",
-  "In Extensions, make sure the box next to Still is checked.",
-  "In the Permissions section, allow Still on Instagram, Facebook, YouTube and TikTok.",
-  "Quit Safari (⌘Q) and reopen it.",
-];
-
-/**
  * The setup card appears only when native observes the extension turned off: on the Mac, and on
  * an iPhone with iOS 26.2 or later (earlier iPhones cannot read it and stay "unknown"). An unknown,
  * missing or late observation never nags. Its button opens the platform's fixed enable location
@@ -208,21 +211,14 @@ export function appleSettingsSetup(
   open?: AppleSetupOpener,
 ): AppleSettingsProps["setup"] {
   if (observation?.extensionStatus !== "disabled") return undefined;
-  if (observation.platform === "ios")
-    return {
-      title: SETUP_TITLE,
-      detail: SETUP_DETAIL,
-      steps: IOS_EXTENSION_PAGE_ENABLE_STEPS,
-      actionLabel: "Open Settings",
-      onAction: open ? () => open("settingsAppSafariExtensionPage") : undefined,
-    };
+  const platform = observation.platform === "ios" ? "ios" : "mac";
+  const destination = platform === "ios" ? "settingsAppSafariExtensionPage" : "safariExtensionSettings";
   return {
     title: SETUP_TITLE,
     detail: SETUP_DETAIL,
-    // The Mac onboarding's steps (owner, 22 Oct 2026); title and label from the D04 reference.
-    steps: MAC_ENABLE_STEPS,
-    actionLabel: "Open Safari Settings",
-    onAction: open ? () => open("safariExtensionSettings") : undefined,
+    steps: setupSteps(platform),
+    actionLabel: setupActionLabel(platform),
+    onAction: open ? () => open(destination) : undefined,
   };
 }
 
@@ -562,18 +558,5 @@ export function appleSettingsHelp(
 
 /** The existing toggle events for committed toggles, as the legacy Apple screen reports them. */
 export function appleSettingsToggleReporter(analytics: Pick<UiAnalytics, "track">) {
-  return (toggle: CommittedPopupToggle): void => {
-    try {
-      if (toggle.service === undefined)
-        analytics.track("global_toggled", { enabled: toggle.enabled, where: "app" });
-      else
-        analytics.track("service_toggled", {
-          service: toggle.service,
-          enabled: toggle.enabled,
-          where: "app",
-        });
-    } catch {
-      /* Telemetry never changes the saved outcome. */
-    }
-  };
+  return committedToggleReporter(analytics, "app");
 }

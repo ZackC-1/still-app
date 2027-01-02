@@ -5,7 +5,8 @@ import "@still/core/ui/tokens.css";
 import {
   createExtensionUiController,
   type CommittedPopupBinding,
-  type CommittedPopupToggle,
+  committedToggleReporter,
+  proInterestReporter,
   type LegacyPopupAuthority,
 } from "@still/core/ui";
 import {
@@ -21,6 +22,7 @@ import { bindTextScale } from "@still/core/ui/v3/text-scale";
 import { modernSettingsRuntime } from "../../lib/modern-settings-runtime.js";
 import { observeDirectControls } from "@still/core/ui/v3/direct-control-observer";
 import { invitationPort, reportDirectControl } from "../../lib/invitation-client.js";
+import { browserTrialOffer } from "../../lib/browser-trial-offer.svelte.js";
 import { configurePopupInvitationHost } from "../../lib/invitation-popup-host.js";
 import { runtimePlatformFor } from "../../lib/runtime-platform.js";
 
@@ -41,15 +43,7 @@ function init(): void {
   const analytics = createPageAnalytics(isFirefox);
   let committedPopupBinding: CommittedPopupBinding | undefined;
   let legacyPopupAuthority: LegacyPopupAuthority | undefined;
-  const onCommittedPopupToggle = ({
-    service,
-    enabled,
-  }: CommittedPopupToggle): void => {
-    if (service === undefined)
-      analytics.track("global_toggled", { enabled, where: "popup" });
-    else
-      analytics.track("service_toggled", { service, enabled, where: "popup" });
-  };
+  const onCommittedPopupToggle = committedToggleReporter(analytics, "popup");
   const controller = createExtensionUiController(purchase, {
     emailConsent,
     analytics,
@@ -91,6 +85,7 @@ function init(): void {
   )
     configurePopupInvitationHost({
       controller,
+      trial: PAID_TIER_ENABLED && controller.canSignIn ? browserTrialOffer(controller, analytics, "popup") : undefined,
       port: invitationPort,
       opening: crypto.randomUUID(),
       surface: import.meta.env.FIREFOX ? "firefox" : "chrome",
@@ -104,6 +99,7 @@ function init(): void {
       committedPopupBinding,
       legacyPopupAuthority,
       onCommittedPopupToggle,
+      proInterest: proInterestReporter(analytics, "popup"),
       onRestore: purchase ? restoreHandler(controller) : undefined,
       surfaceGuidance,
       // Asked once at open; the popup waits for it before choosing a presentation. The Chromium

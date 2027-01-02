@@ -19,17 +19,17 @@ import {
   extensionCheckoutTabs,
   sessionPendingStore,
   createBrowserPro,
-  proOwnership,
   type BrowserProDeps,
   type CheckoutPendingLike,
   type BrowserProState,
-  type ProOwnership,
 } from "../browser-pro.js";
+import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 import { CHECKOUT_AVAILABLE_ACTION } from "../checkout-availability.js";
 import { SESSION_MESSAGE_KIND } from "../session-messages.js";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
+const OPERATION = "aabbccdd-1111-4111-8111-111111111111";
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -59,9 +59,13 @@ function page(initial: DocumentVisibilityState = "visible") {
   return value;
 }
 
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
+
 function harness(options: {
   recheck?: AccessState; outcome?: CheckoutReconcileOutcome; available?: boolean; checkout?: WebCheckoutOutcome; tab?: number | undefined;
   record?: { value: CheckoutPendingLike | null }; openTabs?: Set<number>;
+  claimCompletion?: BrowserProDeps["claimCompletion"];
+  observeCheckoutReturn?: BrowserProDeps["observeCheckoutReturn"];
 } = {}) {
   let clock = 1_000_000;
   const visible = page();
@@ -81,7 +85,7 @@ function harness(options: {
     recheckAccess: vi.fn(async (): Promise<AccessRecheck> => next),
   };
   const checkout = {
-    createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => options.checkout ?? { kind: "checkout-url", url: "https://checkout.invalid/x" }),
+    createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => options.checkout ?? { kind: "checkout-url", url: "https://checkout.invalid/x", operationId: OPERATION }),
     openCheckoutTab: vi.fn(async (_url: string) => ("tab" in options ? options.tab : 7)),
   };
   // The background's one checkout-pending record, shared by every page using this store.
@@ -104,19 +108,31 @@ function harness(options: {
   const available = vi.fn(async () => options.available ?? true);
   const states: BrowserProState[] = [];
   const analytics = { track: vi.fn() };
+  const claimCompletion = options.claimCompletion ?? vi.fn(async () => false);
+  const backgroundClaim: NonNullable<BrowserProDeps["claimCompletion"]> = async (operationId, startedAt, returned, origin) => {
+    if (!await claimCompletion(operationId, startedAt, returned, origin)) return false;
+    if (returned) analytics.track("checkout_returned", { outcome: "success" });
+    analytics.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    return true;
+  };
   const deps: BrowserProDeps = { controller, checkout, available, pending, tabs, analytics, page: visible as unknown as BrowserProDeps["page"],
     focus: visible.window as unknown as BrowserProDeps["focus"], now: () => clock,
+    claimCompletion: backgroundClaim,
+    observeCheckoutReturn: options.observeCheckoutReturn ?? (async () => ({
+      permissionOrigin: PERMISSION_ORIGIN,
+      reportUnknown: () => analytics.track("checkout_returned", { outcome: "unknown" }),
+    })),
     online: () => isOnline, network: network as unknown as BrowserProDeps["network"] };
   const flow = createBrowserPro(deps, state => states.push(state));
   return {
-    flow, controller, checkout, available, page: visible, states, pending, tabs, record, open, analytics,
+    flow, controller, checkout, available, page: visible, states, pending, tabs, record, open, analytics, claimCompletion,
     get state() { return flow.state; },
     advance(ms: number) { clock += ms; },
     networkListeners,
     offline() { isOnline = false; },
     reconnect() { isOnline = true; for (const listener of [...networkListeners]) listener(); },
     answer(state: AccessState, outcome: CheckoutReconcileOutcome = "not-entitled") { next = { access: access(state), outcome }; },
-    observe(ownership: ProOwnership, userId: string | null = ACCOUNT) {
+    observe(ownership: BrowserProOwnership, userId: string | null = ACCOUNT) {
       controller.userId = userId;
       flow.observe({ userId, signInOpen: controller.signInOpen, ownership });
     },
@@ -131,7 +147,6 @@ describe("browser purchase measurement", () => {
     h.observe("none"); await settle();
     h.flow.buy(); await settle();
     h.page.show("hidden");
-    h.observe("owned"); // the background can deliver access before the person returns
     h.page.show("visible"); h.page.focus(); await settle();
     expect(h.analytics.track.mock.calls.filter(([name]) => name === "checkout_returned")).toEqual([
       ["checkout_returned", { outcome: "unknown" }],
@@ -142,20 +157,222 @@ describe("browser purchase measurement", () => {
     h.flow.stop();
   });
 
+  it("confirms the exact paid return even if reconcile removes the pending record first", async () => {
+    const claim = vi.fn(async (operationId: string) => operationId === OPERATION);
+    const h = harness({ claimCompletion: claim });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.controller.recheckAccess.mockImplementation(async () => {
+      h.record.value = null;
+      h.observe("owned");
+      return { access: access("purchased"), outcome: "entitled" };
+    });
+    h.page.show("visible"); h.page.focus(); await settle();
+    h.observe("owned"); await settle();
+    expect(claim).toHaveBeenCalledExactlyOnceWith(OPERATION, 1_000_000, true, PERMISSION_ORIGIN);
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
+      ["checkout_returned", { outcome: "success" }],
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("an unknown return can later confirm the exact paid operation once", async () => {
+    let paid = false;
+    const h = harness({ claimCompletion: async (operationId) => paid && operationId === OPERATION });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    h.record.value = null;
+    paid = true;
+    h.observe("owned");
+    h.observe("owned"); await settle();
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("does not backfill a return that began while sharing was off", async () => {
+    let sharing = false;
+    const claimCompletion = vi.fn(async () => true);
+    const observeCheckoutReturn = vi.fn(async () => sharing
+      ? { permissionOrigin: PERMISSION_ORIGIN, reportUnknown: vi.fn() } : null);
+    const h = harness({ claimCompletion, observeCheckoutReturn });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.controller.recheckAccess.mockImplementation(async () => {
+      sharing = true;
+      h.observe("owned");
+      return { access: access("purchased"), outcome: "entitled" };
+    });
+    h.page.show("visible"); await settle();
+    h.page.focus(); await settle();
+    expect(h.state.purchase).toBe("idle");
+    expect(observeCheckoutReturn).toHaveBeenCalledOnce();
+    expect(claimCompletion).not.toHaveBeenCalled();
+    expect(h.analytics.track.mock.calls.map(([name]) => name)).not.toContain("checkout_returned");
+    h.flow.stop();
+  });
+
+  it("claims late proof on focus when committed ownership already arrived before the return", async () => {
+    let paid = false;
+    const claim = vi.fn(async (operationId: string) => paid && operationId === OPERATION);
+    const h = harness({ claimCompletion: claim });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.observe("owned");
+    h.page.show("visible"); await settle();
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
+    const rechecks = h.controller.recheckAccess.mock.calls.length;
+    paid = true;
+    h.page.focus(); h.page.focus(); await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(rechecks);
+    expect(claim).toHaveBeenCalledTimes(2);
+    expect(h.analytics.track.mock.calls.slice(4)).toEqual([
+      ["purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("does not report a success when the account changes or Restore finds ownership", async () => {
+    const restored = harness();
+    restored.observe("none"); await settle();
+    restored.flow.buy(); await settle();
+    restored.answer("purchased", "entitled");
+    restored.flow.restore(); await settle();
+    restored.observe("owned"); await settle();
+    expect(count(restored, "purchase_completed")).toBe(0);
+    restored.flow.stop();
+
+    const replaced = harness();
+    replaced.observe("none"); await settle();
+    replaced.flow.buy(); await settle();
+    let resolve!: (value: AccessRecheck) => void;
+    replaced.controller.recheckAccess.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    replaced.page.show("hidden"); replaced.page.show("visible"); await settle();
+    replaced.observe("none", OTHER);
+    resolve({ access: access("purchased"), outcome: "entitled" }); await settle();
+    replaced.observe("owned", OTHER);
+    expect(count(replaced, "purchase_completed")).toBe(0);
+    expect(count(replaced, "checkout_returned")).toBe(0);
+    replaced.flow.stop();
+  });
+
+  it("ownership from another purchase cannot confirm the local unpaid checkout", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden");
+    h.answer("purchased", "entitled");
+    h.page.show("visible"); await settle();
+    h.observe("owned"); await settle();
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
+    h.flow.stop();
+  });
+
+  it("two Settings pages share one stable operation even with different opening times", async () => {
+    const claimed = new Map<string, number>();
+    const claim = vi.fn(async (operationId: string, startedAt: number) => {
+      if (claimed.has(operationId)) return false;
+      claimed.set(operationId, startedAt);
+      return true;
+    });
+    const first = harness({ claimCompletion: claim });
+    const second = harness({ claimCompletion: claim });
+    second.advance(100);
+    for (const h of [first, second]) {
+      h.observe("none"); await settle();
+      h.flow.buy(); await settle();
+      h.page.show("hidden");
+      h.answer("purchased", "entitled");
+    }
+    first.page.show("visible"); second.page.show("visible"); await settle();
+    expect(claim.mock.calls).toEqual([
+      [OPERATION, 1_000_000, true, PERMISSION_ORIGIN],
+      [OPERATION, 1_000_100, true, PERMISSION_ORIGIN],
+    ]);
+    expect(claimed.size).toBe(1);
+    expect(count(first, "purchase_completed") + count(second, "purchase_completed")).toBe(1);
+    expect([...first.analytics.track.mock.calls, ...second.analytics.track.mock.calls]
+      .filter(([name, props]) => name === "checkout_returned" && props.outcome === "success")).toHaveLength(1);
+    first.flow.stop(); second.flow.stop();
+  });
+
+  const count = (h: ReturnType<typeof harness>, event: string) =>
+    h.analytics.track.mock.calls.filter(([name]) => name === event).length;
+
+  it("reports one return per checkout even when the page hides again while the return's re-check runs", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    let resolve!: (value: AccessRecheck) => void;
+    h.controller.recheckAccess.mockImplementation(() => new Promise(r => { resolve = r; }));
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    expect(h.state.purchase).toBe("waiting"); // the return's re-check has not answered yet
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    resolve({ access: access("locked"), outcome: "not-entitled" }); await settle();
+    expect(count(h, "checkout_returned")).toBe(1);
+    h.flow.stop();
+  });
+
+  it("a return whose re-check fails ends the wait and is reported once", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.controller.recheckAccess.mockRejectedValue(new Error("worker gone"));
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    expect(h.state.purchase).toBe("idle");
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    expect(count(h, "checkout_returned")).toBe(1);
+    h.flow.stop();
+  });
+
+  it("bringing an existing checkout tab forward again reports no new start or return", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    h.flow.buy(); await settle(); // the same checkout tab comes forward
+    expect(h.state.purchase).toBe("waiting");
+    h.page.show("hidden"); h.page.show("visible"); await settle();
+    expect(count(h, "purchase_started")).toBe(1);
+    expect(count(h, "checkout_returned")).toBe(1);
+    // A checkout tab that another settings page opened: this page recorded no start for it.
+    const other = harness({ record: { value: { startedAt: 5, tabId: 3 } }, openTabs: new Set([3]) });
+    other.observe("none"); await settle();
+    other.flow.buy(); await settle();
+    expect(other.tabs.focus).toHaveBeenCalledWith({ startedAt: 5, tabId: 3 });
+    other.page.show("hidden"); other.page.show("visible"); await settle();
+    expect(other.analytics.track).not.toHaveBeenCalled();
+    h.flow.stop(); other.flow.stop();
+  });
+
   it("counts a new checkout attempt once; focusing its existing tab is not another start or sale", async () => {
     const h = harness();
     h.observe("none"); await settle();
     h.flow.buy(); h.flow.buy(); await settle();
     expect(h.analytics.track.mock.calls).toEqual([
       ["purchase_started", { purchase_origin: "web", product: "still-pro-v3" }],
+      ["checkout_handoff", { stage: "url_ready" }],
+      ["checkout_handoff", { stage: "tab_opened" }],
     ]);
     h.page.focus(); await settle();
     h.flow.buy(); await settle();
     expect(h.checkout.createCheckout).toHaveBeenCalledOnce();
-    expect(h.analytics.track).toHaveBeenCalledOnce();
+    expect(h.analytics.track).toHaveBeenCalledTimes(3);
     h.observe("owned"); await settle();
     // Access can come from an existing or cross-device right: it cannot certify a new sale.
-    expect(h.analytics.track).toHaveBeenCalledOnce();
+    expect(h.analytics.track).toHaveBeenCalledTimes(3);
     h.flow.stop();
   });
 
@@ -205,22 +422,6 @@ describe("browser purchase measurement", () => {
       ["purchase_started", { purchase_origin: "web", product: "still-pro-v3" }],
     ]);
     h.flow.stop();
-  });
-});
-
-describe("proOwnership reads only the access observation", () => {
-  it.each([
-    ["purchased", "owned"], ["protected", "hidden"], ["verification_required", "verify"],
-    ["checking", "checking"], ["locked", "none"], ["unsupported", "hidden"], ["free", "hidden"],
-  ] as const)("%s → %s", (state, expected) => {
-    expect(proOwnership(access(state))).toBe(expected);
-  });
-
-  it("one purchased extra is owned even beside held ones; one held extra is never known none", () => {
-    const pro = FEATURE_REGISTRY.filter(row => row.tier === "pro");
-    expect(proOwnership(access("verification_required", { [pro[0]!.id]: "purchased" }))).toBe("owned");
-    expect(proOwnership(access("locked", { [pro[0]!.id]: "verification_required" }))).toBe("verify");
-    expect(proOwnership(access("locked", { [pro[0]!.id]: "checking" }))).toBe("checking");
   });
 });
 
@@ -1045,9 +1246,13 @@ describe("the browser Still Pro flow", () => {
   });
 
   it("shares no module with the free-period Restore wrapper (that would change shipped V3 chunks)", () => {
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "browser-pro.ts"), "utf8");
-    const imports = source.split("\n").filter(line => /^\s*(import|export)\b.*from\s+"/.test(line) || /^\s*}\s*from\s+"/.test(line));
-    expect(imports.join("\n")).not.toMatch(/browser-settings-restore|settings-restore/);
+    // The paid Settings chunk's own modules: the flow, the page-lived flow and its pure verdict.
+    for (const file of ["browser-pro.ts", "browser-pro-page.svelte.ts", "browser-offer-verdict.ts"]) {
+      const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", file), "utf8");
+      const imports = source.split("\n").filter(line => /^\s*(import|export)\b.*from\s+"/.test(line) || /^\s*}\s*from\s+"/.test(line));
+      expect(imports.length, file).toBeGreaterThan(0);
+      expect(imports.join("\n"), file).not.toMatch(/browser-settings-restore|settings-restore/);
+    }
   });
 
   it("stop removes the page listener and ignores later results", async () => {
@@ -1059,4 +1264,84 @@ describe("the browser Still Pro flow", () => {
     h.flow.buy(); h.flow.restore(); await settle();
     expect(h.states.length).toBe(published);
   });
+});
+
+// #613 D: what the Chrome and Firefox price step reads from the flow (accountChecked, knownAnswer)
+// and what a flow stopped while its checkout tab opens keeps. Since #625 one flow lives for the
+// whole options page, so a rebuilt card starts no flow of its own.
+describe("the price step's view of the flow (#613 D)", () => {
+  it("an account switch is unchecked until its own re-check lands, even a failed one", async () => {
+    const h = harness();
+    h.observe("none", null); await settle();
+    h.controller.recheckAccess.mockRejectedValueOnce(new Error("offline"));
+    h.observe("verify"); // the sign-in: the background marks the new account's evidence unknown
+    expect(h.state.accountChecked).toBe(false);
+    await settle();
+    expect(h.controller.recheckAccess).toHaveBeenCalledTimes(1);
+    expect(h.state.accountChecked).toBe(true);
+    expect(h.state.knownAnswer).toBe(false);
+    h.flow.stop();
+  });
+
+  it("a card torn down while its checkout tab opens (same account) keeps the tab and records it", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    let opened!: (tab: number) => void;
+    h.checkout.openCheckoutTab.mockImplementationOnce(() => new Promise<number>(resolve => { opened = resolve; }));
+    h.flow.buy(); await settle();
+    expect(h.record.value).toMatchObject({ startedAt: expect.any(Number) });
+    h.flow.stop(); // the card is rebuilt
+    h.open.add(7); opened(7); await settle();
+    expect(h.tabs.close).not.toHaveBeenCalled();
+    expect(h.record.value).toMatchObject({ tabId: 7 });
+    expect(h.tabs.remember).toHaveBeenCalledWith(expect.objectContaining({ tabId: 7 }));
+  });
+
+  it("an account switch while the tab opens still closes it", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    let opened!: (tab: number) => void;
+    h.checkout.openCheckoutTab.mockImplementationOnce(() => new Promise<number>(resolve => { opened = resolve; }));
+    h.flow.buy(); await settle();
+    h.observe("none", OTHER); await settle();
+    h.open.add(7); opened(7); await settle();
+    expect(h.tabs.close).toHaveBeenCalledWith(7);
+    h.flow.stop();
+  });
+
+  it("a visible page past its renewal allowance holds no known answer it is checking; shown again, it does", async () => {
+    const h = harness();
+    h.observe("none"); await settle();
+    expect(h.state.knownAnswer).toBe(true);
+    for (let i = 0; i < KEEP_ALIVE_LIMIT; i++) {
+      h.observe("verify"); await settle(); // the known none lapses; the renewal confirms it
+      h.observe("none"); await settle();
+    }
+    const asked = h.controller.recheckAccess.mock.calls.length;
+    h.observe("verify"); await settle();
+    // No renewal ran: Still is no longer checking, so the price step closes (verify again).
+    expect(h.controller.recheckAccess.mock.calls.length).toBe(asked);
+    expect(h.state.renewing).toBe(false);
+    expect(h.state.knownAnswer).toBe(false);
+    // The person focuses the page: the allowance starts again and the renewal runs.
+    h.page.focus(); await settle();
+    expect(h.controller.recheckAccess.mock.calls.length).toBeGreaterThan(asked);
+    h.flow.stop();
+  });
+});
+
+it("separates checkout timeouts from a slow response followed by a blocked tab", async () => {
+  for (const timeout of [true, false]) {
+    const h = harness({ tab: undefined });
+    h.checkout.createCheckout.mockImplementation(async () => {
+      h.advance(timeout ? 25_000 : 12_000);
+      return timeout ? { kind: "unavailable", timedOut: true } : { kind: "checkout-url", url: "https://checkout.invalid" };
+    });
+    h.observe("none"); await settle();
+    h.flow.buy(); await settle();
+    expect(h.analytics.track.mock.calls.filter(([name]) => name === "checkout_handoff").map(([, props]) => props.stage))
+      .toEqual(timeout ? ["timeout"] : ["slow", "url_ready", "tab_failed"]);
+    expect(h.state.purchase).toBe("failed");
+    h.flow.stop();
+  }
 });

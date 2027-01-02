@@ -621,12 +621,10 @@ export function createContentScript(deps: ContentScriptDeps): ContentScriptHandl
         ? deps.entitlement.subscribeAccess(() => reapply())
         : deps.entitlement.subscribe(() => reapply()));
 
-      // Modern snapshots retain atomic ordering across hydration and external writes.
-      // Listen first so a newer committed Off cannot be lost during a held older read.
-      if (modern) teardowns.push(cache.watch());
+      // A switch saved while the first read is in flight supersedes its captured settings.
+      teardowns.push(cache.watch());
       await Promise.all([cache.hydrate(), modern ? undefined : deps.entitlement?.hydrate()]);
       if (stopped) return;
-      if (!modern) teardowns.push(cache.watch());
       if (!modern && deps.entitlement) teardowns.push(deps.entitlement.watch());
       hydrated = true;
       // Hydration is itself a chip trigger: DOMContentLoaded may have fired before it.

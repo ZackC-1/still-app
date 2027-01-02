@@ -88,6 +88,13 @@ export const SESSION_PROTOCOL = {
     (session, _payload: Record<never, never>) => session.createCheckout(),
     { kind: "unavailable" },
   ),
+  claimCheckoutCompletion: defineSessionCapability(
+    (session, payload: { readonly operationId: string; readonly startedAt: number; readonly returned: boolean; readonly permissionOrigin: string }) =>
+      session.claimCheckoutCompletion?.(payload.operationId, payload.startedAt, payload.returned, payload.permissionOrigin) ?? Promise.resolve(false),
+    false,
+    (message) => typeof message.operationId === "string" && Number.isFinite(message.startedAt) &&
+      typeof message.returned === "boolean" && typeof message.permissionOrigin === "string",
+  ),
   setPendingOtp: defineSessionCapability(
     async (
       session,
@@ -95,7 +102,7 @@ export const SESSION_PROTOCOL = {
         readonly pending: {
           readonly email: string;
           readonly requestedAt: number;
-          readonly purpose?: "sync" | "purchase" | "restore" | "link";
+          readonly purpose?: "sync" | "purchase" | "restore" | "link" | "trial";
         } | null;
       },
     ) => {
@@ -154,7 +161,7 @@ function isPendingOtp(
 ): value is {
   readonly email: string;
   readonly requestedAt: number;
-  readonly purpose?: "sync" | "purchase" | "restore" | "link";
+  readonly purpose?: "sync" | "purchase" | "restore" | "link" | "trial";
 } {
   const purpose = (value as { purpose?: unknown } | null)?.purpose;
   return typeof value === "object" && value !== null &&
@@ -194,6 +201,7 @@ export interface SessionMessageSender {
   readonly id?: string;
   readonly url?: string;
   readonly tab?: unknown;
+  readonly incognito?: boolean;
 }
 
 /** Popup/options pages (including embedded options) are privileged; page content scripts are not. */
@@ -219,7 +227,30 @@ export function createSessionMessageRouter(
 ): SessionMessageListener {
   return (message, sender, sendResponse) => {
     if (!isSessionRequest(message) || !isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (message.action === "claimCheckoutCompletion" && (sender.incognito === true ||
+        (typeof sender.tab === "object" && (sender.tab as { incognito?: boolean } | null)?.incognito === true))) return false;
     void dispatchSession(session, message).then(sendResponse).catch(() => {});
+    return true;
+  };
+}
+
+/** Only the paid worker installs the additional OTP purpose. Keep the ordinary session
+ * protocol unchanged, including its handling of unknown purposes and untrusted senders. */
+export function createTrialPendingRouter(
+  session: ExtensionSession | null,
+  runtimeId: string,
+  extensionOrigin: string,
+): SessionMessageListener {
+  return (message, sender, sendResponse) => {
+    if (!isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    const m = message as {
+      kind?: unknown; action?: unknown;
+      pending?: { email?: unknown; requestedAt?: unknown; purpose?: unknown };
+    } | null;
+    if (m?.kind !== SESSION_MESSAGE_KIND || m.action !== "setPendingOtp" || m.pending?.purpose !== "trial" ||
+        typeof m.pending.email !== "string" || typeof m.pending.requestedAt !== "number") return false;
+    const pending = { email: m.pending.email, requestedAt: m.pending.requestedAt, purpose: "trial" as const };
+    void dispatchSession(session, { kind: m.kind, action: m.action, pending }).then(sendResponse).catch(() => {});
     return true;
   };
 }

@@ -1,3 +1,4 @@
+import type { PlanCheckout } from "./checkout-plan.js";
 import { browser } from "wxt/browser";
 import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { extensionSupabaseConfig, readAccountDeletionResult, readBackendRouteProfile, type BackendRouteProfile } from "@still/core/sync";
@@ -60,7 +61,9 @@ const send: SessionSender = (request) => createSessionSender(browser.runtime)(re
  * The ext-chromium injection (undefined when the build has no Supabase config — the plan's
  * fail-safe rule; the pure gate itself is tested in core's extension-setup suite).
  */
-export function extensionPurchaseDeps(): ExtensionPurchaseDeps | undefined {
+type PurchaseDeps = ExtensionPurchaseDeps & { checkout: ExtensionPurchaseDeps["checkout"] & Partial<PlanCheckout> };
+
+export function extensionPurchaseDeps(): PurchaseDeps | undefined {
   const config = extensionSupabaseConfig(
     import.meta.env.VITE_SUPABASE_URL as string | undefined,
     import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined,
@@ -83,7 +86,7 @@ export function extensionPurchaseDeps(): ExtensionPurchaseDeps | undefined {
  * same requests once more. Reconcile and Restore purchase only receive the account's Still Pro
  * status, which sends no purchase data, so they never wait on a grant.
  */
-export function withDataPermission(deps: ExtensionPurchaseDeps, permission: DataPermission): ExtensionPurchaseDeps {
+export function withDataPermission(deps: PurchaseDeps, permission: DataPermission): PurchaseDeps {
   const has = (kind: "email" | "purchase") => permission.granted(kind).catch(() => false);
   return {
     ...deps,
@@ -96,13 +99,17 @@ export function withDataPermission(deps: ExtensionPurchaseDeps, permission: Data
     },
     checkout: {
       ...deps.checkout,
+      ...(PAID_TIER_ENABLED && deps.checkout.createPlanCheckout ? {
+        createPlanCheckout: async (term, amountMinor) => (await has("purchase"))
+          ? deps.checkout.createPlanCheckout!(term, amountMinor) : { kind: "unavailable" },
+      } satisfies PlanCheckout : {}),
       createCheckout: async () => ((await has("purchase")) ? deps.checkout.createCheckout() : { kind: "unavailable" }),
     },
   };
 }
 
 /** Build the UI capability injection from a session sender; exported for seam-level translation pins. */
-export function createExtensionPurchaseDeps(sendMessage: SessionSender, routeProfile: BackendRouteProfile = "production"): ExtensionPurchaseDeps {
+export function createExtensionPurchaseDeps(sendMessage: SessionSender, routeProfile: BackendRouteProfile = "production"): PurchaseDeps {
   return {
     // Owner decision (10 October 2026): Chrome and Firefox offer Still Pro with no price; the
     // checkout page shows it. Paid builds therefore pass no price, so the paywall's buy button
@@ -151,6 +158,15 @@ export function createExtensionPurchaseDeps(sendMessage: SessionSender, routePro
         void sendMessage({ kind: SESSION_MESSAGE_KIND, action: "setPurchaseIntent", active }),
     },
     checkout: {
+      ...(PAID_TIER_ENABLED ? {
+        async createPlanCheckout(term, amountMinor) {
+          try {
+            return (await browser.runtime.sendMessage({
+              kind: SESSION_MESSAGE_KIND, action: "createPlanCheckout", term, amountMinor,
+            })) ?? { kind: "unavailable" };
+          } catch { return { kind: "unavailable" }; }
+        },
+      } satisfies PlanCheckout : {}),
       createCheckout: () => sendMessage({ kind: SESSION_MESSAGE_KIND, action: "createCheckout" }),
       openCheckoutTab: async (url) => {
         try {

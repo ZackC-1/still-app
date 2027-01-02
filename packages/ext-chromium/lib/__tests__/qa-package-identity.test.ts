@@ -56,7 +56,7 @@ describe("sandbox QA package identity", () => {
         "still@chartash.com",
       );
       expect(manifest.name).toBe(
-        "Still: Remove Shorts & Reels, Stop Scrolling",
+        "Still: Reels & Shorts Blocker",
       );
       expect(qaSandboxPackage(env)).toBe(false);
     }

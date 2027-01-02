@@ -27,7 +27,7 @@ function setup() {
   const outcome = () => state.unknown ? { status: "unknown" as const, ...(state.knownUnknown ? { sessionId: SESSION } : {}) } :
     state.paid || state.expired || state.pending ? { status: "recovered" as const, sessionId: SESSION,
       paymentState: state.paid ? "paid" as const : state.expired ? "expired_unpaid" as const : "payment_pending" as const } :
-      { status: "created" as const, sessionId: SESSION, checkoutUrl: CHECKOUT };
+      { status: "created" as const, sessionId: SESSION, subtotalMinor: 999, checkoutUrl: CHECKOUT };
   const deps: QaSandboxCheckoutDeps = { jwtSecret: SECRET, expected: authenticatedClaims(URL), configurationHash: HASH,
     accounts: { confirmed: (_token,holder) => Promise.resolve(state.confirmed && holder === HOLDER) }, membership: { enabled: () => Promise.resolve(state.enabled) },
     limiter: { consume: (key, max, window) => { calls.push(`${key.split(":").slice(0,2).join(":")}:${max}:${window}`); return Promise.resolve(state.wait); } },
@@ -51,8 +51,8 @@ function setup() {
       recordDeletedAccountRefund: () => { throw new Error("checkout routes never settle a deleted account's refund"); },
     },
     billing: {
-      createCheckout: (operation,started) => { assert(Number.isSafeInteger(started) && started > 0 && started <= Date.now()); assertEquals(operation,{ operationId: OP, holderId: HOLDER }); state.creates++; if (state.disableOnCreate) state.enabled = false; return Promise.resolve(outcome()); },
-      recoverCheckout: (operation, session) => { assertEquals(operation,{ operationId: OP, holderId: HOLDER }); assertEquals(session,SESSION); state.recoveries++; return Promise.resolve(outcome()); },
+      createCheckout: (operation,started) => { assert(Number.isSafeInteger(started) && started > 0 && started <= Date.now()); assertEquals(operation,{ operationId: OP, holderId: HOLDER, price: null }); state.creates++; if (state.disableOnCreate) state.enabled = false; return Promise.resolve(outcome()); },
+      recoverCheckout: (operation, session) => { assertEquals(operation,{ operationId: OP, holderId: HOLDER, price: null }); assertEquals(session,SESSION); state.recoveries++; return Promise.resolve(outcome()); },
       recoverUnknownCheckout: (_operation, started) => { assert(Number.isSafeInteger(started)); state.discoveries++; return Promise.resolve(outcome()); },
       trackCompletedPurchase: (_operation, session) => { assertEquals(session,SESSION); state.imports++; if(state.disableOnImport) state.enabled = false; return Promise.resolve(state.importFails ? { status: "unavailable" as const } : { status: "tracked" as const }); },
     },
@@ -200,7 +200,7 @@ async function configurationInputs(): Promise<Record<string,string>> {
     STILL_QA_SANDBOX_APP_STORE_SERVER_PRIVATE_KEY:`-----BEGIN PRIVATE KEY-----\n${b64(await crypto.subtle.exportKey("pkcs8",apple.privateKey))}\n-----END PRIVATE KEY-----`,
     STILL_QA_SANDBOX_APP_STORE_SERVER_KEY_ID:"TESTKEY123",STILL_QA_SANDBOX_APP_STORE_SERVER_ISSUER_ID:HOLDER,
     STILL_QA_SANDBOX_STRIPE_SECRET_API_KEY:"sk_test_synthetic123",STILL_QA_SANDBOX_STRIPE_ACCOUNT_ID:"acct_synthetic",
-    STILL_QA_SANDBOX_STRIPE_API_VERSION:"2026-09-30.endive",STILL_QA_SANDBOX_STRIPE_PRICE_ID:"price_synthetic",STILL_QA_SANDBOX_STRIPE_PRODUCT_ID:"prod_synthetic",
+    STILL_QA_SANDBOX_STRIPE_API_VERSION:"2026-09-30.endive",STILL_QA_SANDBOX_STRIPE_PRICE_ID:"price_synthetic",STILL_QA_SANDBOX_STRIPE_PRICE_AMOUNT_MINOR:"999",STILL_QA_SANDBOX_STRIPE_PRODUCT_ID:"prod_synthetic",
     STILL_QA_SANDBOX_REVENUECAT_STRIPE_PUBLIC_API_KEY:"syntheticStripePublic",STILL_QA_SANDBOX_WEB_RETURN_ORIGIN:"https://return.example.test",
     STILL_QA_SANDBOX_WEB_RETURN_PATHS_JSON:JSON.stringify({ success:"/checkout/success",cancel:"/checkout/cancel" }),
     STILL_QA_SANDBOX_REVENUECAT_PROJECT_ID:"proj_synthetic",STILL_QA_SANDBOX_REVENUECAT_ACCESS_SECRET_API_KEY:"synthetic-qa-server",
@@ -265,7 +265,7 @@ Deno.test("final access confirmation after operation-status latency prevents lat
 });
 Deno.test("malformed/oversized requests cannot enter provider composition", async () => {
   const s = setup(), token = await jwt();
-  for (const value of [null,[],{ access_schema:2 },{ access_schema:1,operation_id:"bad" },{ access_schema:1,padding:"a".repeat(4096) }]) {
+  for (const value of [null,[],{ access_schema:3 },{ access_schema:1,operation_id:"bad" },{ access_schema:1,padding:"a".repeat(4096) }]) {
     assertEquals((await handleQaSandboxCreateCheckout(request(token,value),s.deps)).status,400);
   }
   assertEquals(s.state.creates,0);
@@ -372,6 +372,7 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
       assertEquals(new Headers(init?.headers).get("Stripe-Version"),"2026-09-30.endive");
       assertEquals(new Headers(init?.headers).get("Authorization"),"Bearer sk_test_synthetic123");
       if (url.endsWith("/v1/account")) return respond({ object:"account",id:"acct_synthetic" });
+      if (url.endsWith("/v1/prices/price_synthetic")) return respond({ object:"price",id:"price_synthetic",active:true,livemode:false,type:"one_time",recurring:null,currency:"usd",unit_amount:999,product:"prod_synthetic" });
       if (url.endsWith("/v1/payment_intents/pi_synthetic")) return respond({ object:"payment_intent",id:"pi_synthetic",livemode:false,currency:"usd",amount:999,status:"succeeded",latest_charge:"ch_synthetic" });
       if (url.endsWith("/v1/charges/ch_synthetic")) return respond({ object:"charge",id:"ch_synthetic",payment_intent:"pi_synthetic",livemode:false,currency:"usd",paid:true,status:"succeeded",amount:999,amount_refunded:0,refunded:false });
       assert(operation);
@@ -401,8 +402,16 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
   };
   try {
     const runtime = await readQaSandboxCheckoutRuntime(name => values[name],() => sql); assert(runtime);
-    const first = await (await handleQaSandboxCreateCheckout(request(await jwt()),runtime)).json();
-    assertEquals(first.checkout_url,CHECKOUT); assertEquals(first.status,"session_bound"); paid = true;
+    // The QA SQL adapter supplies no Price on claim or read. Exercise real Stripe readback
+    // with a displayed quote, then complete via the old termless request.
+    const quote = { access_schema: 2, term: "lifetime", displayed_amount_minor: 999 };
+    const first = await (await handleQaSandboxCreateCheckout(request(await jwt(),quote),runtime)).json();
+    assertEquals(first.checkout_url,CHECKOUT);
+    assertEquals(first.status,"session_bound");
+    const retry = await handleQaSandboxCreateCheckout(request(await jwt(),{ ...quote, operation_id:first.operation_id }),runtime);
+    assertEquals((await retry.json()).checkout_url,CHECKOUT);
+    assertEquals(creates,1);
+    paid = true;
     const result = await (await handleQaSandboxCompleteCheckout(request(await jwt(),{ access_schema:1,operation_id:first.operation_id }),runtime)).json();
     assertEquals(result.status,"access_observed"); assertEquals(result.access.status,"verified"); assertEquals(creates,1);
     const decode = (text: string) => Uint8Array.from(atob(text.replace(/-/g,"+").replace(/_/g,"/")),b => b.charCodeAt(0));
@@ -412,4 +421,95 @@ Deno.test("actual composed runtime uses fixed QA RPCs, managed readback, RC impo
     assert(await crypto.subtle.verify("Ed25519",publicKey,decode(envelope.signature),new TextEncoder().encode("still-access-proof-v1\n"+canonical)));
     assertEquals(rpcCalls.some(rpc => rpc === "set_entitlement" || !rpc.startsWith("qa_sandbox_")),false);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+Deno.test("schema 2 checkout returns the paid proof only after observing lifetime, never on a trial alone", async () => {
+  for (const purchased of [false,true]) {
+    const s = setup(), token = await jwt();
+    const access = s.deps.access!;
+    const right = { right: OP, holder: HOLDER, verified_at: 1000, revision: 1, provider_product: "still_pro_v3" as const,
+      billing_retry: null, auto_renew: null };
+    const deps: QaSandboxCheckoutDeps = { ...s.deps, access: { ...access,
+      signer: { ...access.signer, signV2: r => Promise.resolve(r.term) },
+      rights: { ...access.rights, readAccountRights: () => Promise.resolve({
+        holder: HOLDER, environment: "sandbox", trial: purchased && s.state.imports ? "used" : "running", issuer_time: 1500,
+        rights: purchased && s.state.imports ? [{ ...right, term: "lifetime", provider_source: "revenuecat", expires_at: null }] :
+          [{ ...right, term: "trial", provider_source: "still", expires_at: 5000 }],
+      }) } } };
+    const start = await handleQaSandboxCreateCheckout(request(token, { access_schema: 2 }), deps);
+    assertEquals(start.status, 200);
+    s.state.paid = true;
+    const result = await (await handleQaSandboxCompleteCheckout(request(token, { access_schema: 2, operation_id: OP }), deps)).json();
+    assertEquals(result.status, purchased ? "access_observed" : "imported");
+    if (purchased) assertEquals([result.access.schema, result.access.proofs], [2, ["lifetime"]]);
+  }
+});
+
+Deno.test("QA binds all displayed amounts on creation, claim races, bound retry and discovery without a stored Price", async () => {
+  const token = await jwt();
+  for (const term of ["monthly", "yearly", "lifetime"] as const) {
+    const s = setup();
+    const amount = { monthly: 99, yearly: 599, lifetime: 999 }[term];
+    const price = { priceId: "price_" + term, amountMinor: amount, currency: "usd" as const };
+    const quote = { access_schema: 2, term, displayed_amount_minor: amount };
+    let subtotal = amount;
+    const access = s.deps.access!;
+    const session = () => ({ status: "created" as const, sessionId: SESSION, checkoutUrl: CHECKOUT, subtotalMinor: subtotal });
+    const runtime: QaSandboxCheckoutDeps = { ...s.deps,
+      operations: { ...s.deps.operations, prepare: (...args) => {
+        assertEquals(args[4], term);
+        s.state.row ??= { ...s.row(), term };
+        return Promise.resolve(s.state.row);
+      } },
+      subscriptions: { environment: "sandbox", retryCancellations: () => Promise.resolve(true),
+        cancelDetachedCheckout: () => { throw Error("unexpected detached checkout"); },
+        syncCheckout: () => Promise.resolve(true), refresh: () => Promise.resolve(), portal: () => Promise.resolve(null) },
+      access: { ...access, signer: { ...access.signer, signV2: r => Promise.resolve(r.term) },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({
+          holder: HOLDER, environment: "sandbox", trial: "used", issuer_time: 1500, rights: [],
+        }) } },
+      // Give all plans the same amount in this fixture so only the term can disambiguate a retry.
+      billing: { ...s.deps.billing, activePrice: price, priceForTerm: selected => ({ ...price, priceId: "price_" + selected }),
+        verifyActivePrice: (_deadline, selected) => Promise.resolve(selected === term),
+        createCheckout: operation => {
+          assertEquals(operation.term ?? "lifetime", term);
+          s.state.creates++;
+          return Promise.resolve(session());
+        },
+        recoverCheckout: () => { s.state.recoveries++; return Promise.resolve(session()); },
+        recoverUnknownCheckout: () => { s.state.discoveries++; return Promise.resolve(session()); } },
+    };
+    const create = (body: unknown) => handleQaSandboxCreateCheckout(request(token, body), runtime);
+    assertEquals((await create({ ...quote, displayed_amount_minor: amount + 1 })).status, 502);
+    assertEquals(s.state.row, null);
+    const first = await (await create(quote)).json();
+    assertEquals(first.checkout_url, CHECKOUT, term);
+    assertEquals(s.state.row?.price, undefined);
+    const resume = { ...quote, operation_id: OP };
+    assertEquals((await create({ ...resume, term: term === "monthly" ? "yearly" : "monthly" })).status, 400);
+    assertEquals((await (await create(resume)).json()).checkout_url, CHECKOUT);
+    subtotal++;
+    assertEquals((await create(resume)).status, 502);
+    assert(s.state.row);
+    s.state.row = { ...s.state.row, stripe_session_id: null, status: "recovery_required" };
+    assertEquals((await create(resume)).status, 502);
+    subtotal = amount;
+    assertEquals((await (await create(resume)).json()).checkout_url, CHECKOUT);
+    assertEquals([s.state.creates, s.state.recoveries, s.state.discoveries], [1, 2, 2]);
+    // A competing request won after our prepare and before our creation claim.
+    s.state.row = { ...s.row(), term };
+    const raced = { ...runtime, operations: { ...runtime.operations, claimCreation: () => {
+      s.state.row = { ...s.row(), term, creation_started_at: now() };
+      return Promise.resolve({ claimed: false, operation: s.state.row });
+    } } };
+    subtotal++;
+    const loser = await handleQaSandboxCreateCheckout(request(token, quote), raced);
+    assertEquals(loser.status, 502);
+    assertEquals(s.state.creates, 1);
+    assertEquals(s.state.discoveries, 3);
+    s.state.row = { ...s.row(), term };
+    assertEquals((await create(quote)).status, 502);
+    assertEquals(s.state.creates, 2);
+    assertEquals(s.state.row.stripe_session_id, null);
+  }
 });

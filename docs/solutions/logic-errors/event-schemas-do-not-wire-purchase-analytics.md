@@ -7,7 +7,7 @@ module: packages/core/src/analytics
 applies_when: Analytics validators accept purchase events but real purchase UI never emits them
 date: 2026-10-21
 status: active
-last_updated: 2026-10-21
+last_updated: 2026-12-10
 tags:
   - analytics
   - purchases
@@ -35,9 +35,24 @@ Do not label loading Settings as viewing an offer or invent a particular locked-
 The Apple analytics adapter resolves the store from its native platform context.
 
 Resuming an existing checkout tab is not another purchase start. Restore is measured separately.
-An ownership refresh can represent old access, another device, a restore or an isolated Apple
-review right; never turn it into a new-sale event. A tab return alone has an unknown outcome.
-Canonical sale/refund reporting needs a separate authoritative, deduplicated consent-aware path.
+An ownership refresh on its own can reflect an earlier purchase, a restore, or a purchase made
+elsewhere. The December 10 owner decision permits browser Settings to report a device-side
+completion after that page opened and returned from an exact managed checkout whose paid state
+was verified. The existing completion response distinguishes that paid state from other terminal
+states. Save the page's timestamp and operation before re-checking, because reconciliation can
+clear the pending record. The background serializes claims against its proof for that operation,
+retained in browser session storage. The worker admits the events under the verified session
+within the same request, so a delayed page message cannot attribute a previous account's result
+to a new account. Consuming or clearing the pending proof erases its account and session fields.
+Reopening the operation under a new timestamp cannot produce another completion in the browser
+session.
+
+Two devices can open one operation for the same account. The originating browser may count that
+exact operation after returning even if payment finished on the other device. A different
+operation cannot qualify. A return without exact proof stays unknown. Firefox needs its current
+purchase-data grant at both observation and delivery. If withdrawal is seen during delivery,
+the suppressed data is also retired from the queue, including on a network retry. The server's
+verified purchase record remains the source for sales.
 
 ## Verification and prevention
 
@@ -108,3 +123,18 @@ and the actual native bridge/host tests cover new-versus-owned provenance and pr
 The Apple verifier's generated-certificate tests distinguish explicit full refunds from partial,
 family and ambiguous revocations. See [ADR 0004](../../adr/0004-first-party-usage-analytics.md) for
 the approved server-authority/client-transport distinction.
+
+
+## Individual settings controls
+
+The same gap affected `switch_toggled`. The V3 command binding forwarded commit receipts for
+global and site changes but dropped the individual feature ID. All four hosts now use the same
+reporter for successful direct edits. It derives the site from the feature registry and calls
+the existing consent-aware analytics port. An unavailable write, incoming sync update or view
+render produces no feature event. The packaged popup test checks both the persisted switch
+and the exact message received by the background after reopening.
+
+When verifying consent in a new browser profile, compare the **first displayed switch** with the
+worker’s permission answer. Startup account confirmation can invalidate an in-flight capability
+read. A later screen can show the correct state while the first screen still shows off. Repeat
+the capability check after an interrupted account generation before answering the settings page.

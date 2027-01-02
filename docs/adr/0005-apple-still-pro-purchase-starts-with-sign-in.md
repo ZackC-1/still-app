@@ -1,5 +1,7 @@
 # ADR-0005: Apple Still Pro purchase starts with sign-in, and it can be skipped
 
+Amended for trials and subscriptions by [ADR 0008](0008-account-trial-and-subscriptions.md).
+
 Date: 2026-10-16 · Status: accepted (owner decision D543, option B; V3 builds only). Amends
 [ADR-0003](0003-entitlement-authority-receipt-and-server.md).
 

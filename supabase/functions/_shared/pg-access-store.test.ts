@@ -45,3 +45,21 @@ Deno.test("removal-only RPC validates account/environment, exact closed metadata
     await assertRejects(() => new PgAccessRightStore(sql([{ result }])).removals(A, "sandbox", TOKEN));
   }
 });
+
+Deno.test("current rights and trial RPCs reject foreign holders, duplicate rows and cross-environment data", async () => {
+  const right = { right: TOKEN, holder: A, revision: 0, verified_at: 1000, term: "trial", expires_at: 6000,
+    provider_source: "still", provider_product: "still_pro_v3", auto_renew: null, billing_retry: null } as const;
+  const snapshot = { holder: A, environment: "production", issuer_time: 2000, trial: "running", rights: [right] } as const;
+  for (const method of ["readAccountRights", "startAccountTrial"] as const) {
+    const grant = method === "startAccountTrial";
+    const store = new PgAccessRightStore(sql([{ result: grant ? { ...snapshot, counted: true } : snapshot }]));
+    assertEquals(await store[method](A, "production"), grant ? { snapshot, counted: true } : snapshot);
+    await assertRejects(() => store[method](A, "sandbox"));
+    for (const result of [null, { ...snapshot, holder: TOKEN }, { ...snapshot, environment: "sandbox" },
+      { ...snapshot, rights: [right,right] }, { ...snapshot, rights: [{ ...right, holder: TOKEN }] },
+      { ...snapshot, rights: [{ ...right, verified_at: 2001 }] }, { ...snapshot, trial: "never" },
+      { ...snapshot, rights: [{ ...right, term: "lifetime" }] }]) {
+      await assertRejects(() => new PgAccessRightStore(sql([{ result: grant && result ? { ...result, counted: true } : result }]))[method](A, "production"));
+    }
+  }
+});

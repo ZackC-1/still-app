@@ -256,3 +256,44 @@ Deno.test("the fixed-message throw sites carry their codes", async () => {
     globalThis.fetch = realFetch;
   }
 });
+
+Deno.test("a successful deletion starts cancellation after SQL, even when Stripe is down", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const calls: string[] = [];
+  let finish: Promise<void> | undefined;
+  const deps = {
+    jwtSecret: SECRET, expected: TEST_EXPECTED_CLAIMS,
+    store: { ...store, deleteUser: (subject: string) => { calls.push("delete:" + subject); return Promise.resolve(); } },
+    cancelSubscriptions: () => { calls.push("cancel"); return Promise.reject(new Error(EMAIL)); },
+    waitUntil: (task: Promise<void>) => { finish = task; },
+  };
+  const { result, logs } = await captureLogs(async () => {
+    const response = await handleDeleteUser(req(jwt), deps);
+    await finish;
+    return response;
+  });
+  assertEquals(calls, ["delete:" + A, "cancel"]);
+  assertEquals(!!finish, true);
+  assertEquals(result.status, 200);
+  assertEquals(await result.json(), { deleted: true, analyticsDeleted: null });
+  assertNoIdentifier(logs);
+
+  calls.length = 0;
+  const failed = await handleDeleteUser(req(jwt), { ...deps, store: { ...store, deleteUser: () => Promise.reject(new Error()) } });
+  assertEquals(failed.status, 500);
+  assertEquals((await handleDeleteUser(req("invalid"), deps)).status, 401);
+  assertEquals(calls, []);
+});
+
+Deno.test("a stalled cancellation and a missing background scheduler cannot block a completed deletion", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  let called = false;
+  const deps = {
+    jwtSecret: SECRET, expected: TEST_EXPECTED_CLAIMS, store,
+    cancelSubscriptions: () => { called = true; return new Promise<void>(() => {}); },
+    waitUntil: () => { throw new Error("no scheduler"); },
+  };
+  const response = await handleDeleteUser(req(jwt), deps);
+  assertEquals(called, true);
+  assertEquals(response.status, 200);
+});

@@ -1,6 +1,9 @@
 import type { RestoreStatusCardProps } from "./extension-settings-presentation.js";
 
 interface PurchaseViewCommon {
+  /** Only while the plans themselves are rendered, outside sign-in or verification. */
+  onPlansVisibility?: (visible: boolean) => void;
+  plans?: import("./offer-presentation.js").PlanPresentation;
   /** Actual capability-filtered, ordered controls; no production inventory fallback. */
   controls: readonly { site: string; label: string }[];
   /** True where the surface draws the phone-layout inventory (iPhone/iPad, Firefox for Android).
@@ -60,6 +63,9 @@ export type PurchaseViewProps = PurchaseViewCommon &
           onRestore?: () => void;
           /** Retry the existing local signed fulfillment without asking Apple to charge again. */
           onVerify?: () => void;
+          /** ISS-0132: signed out with a historical purchase. With nothing owned the screen shows
+           * only "Bought Still Pro before? Sign in to restore it." and Sign in, which calls this. */
+          onSignInToRestore?: () => void;
         };
       }
   );

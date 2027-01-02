@@ -3,7 +3,8 @@ import type { Page } from "@playwright/test";
 /**
  * The Help card's links are link-sized (owner canvas, 22 Oct) with an invisible hit area drawn by a
  * ::before. Measures, in the page, each link's hit area along its centre line (elementFromPoint), and
- * every point on the visible labels and the support address that some other control would take.
+ * every point on the visible labels that some other control would take. The card holds links only
+ * since #613 F (owner, 8 Dec): no support address is printed, so a printed one is reported too.
  */
 export async function helpHitAreas(page: Page): Promise<{
   heights: Record<string, number>;
@@ -15,7 +16,6 @@ export async function helpHitAreas(page: Page): Promise<{
     // elementFromPoint sees only the viewport.
     region.scrollIntoView({ block: "center" });
     const links = [...region.querySelectorAll<HTMLElement>("button.link")].filter((el) => el.offsetParent);
-    const address = region.querySelector<HTMLElement>(".support-address");
     const owns = (target: Element | null, el: HTMLElement) => !!target && (target === el || el.contains(target));
     const heights: Record<string, number> = {};
     for (const link of links) {
@@ -32,7 +32,9 @@ export async function helpHitAreas(page: Page): Promise<{
       heights[link.textContent!.trim()] = bottom - top;
     }
     const stolen: string[] = [];
-    for (const label of [...links, ...(address ? [address] : [])]) {
+    if (region.querySelector(".support-address, .help-contact") || /@/.test(region.textContent ?? ""))
+      stolen.push("a printed support address in the Help card");
+    for (const label of links) {
       const range = document.createRange();
       range.selectNodeContents(label);
       for (const rect of range.getClientRects()) {

@@ -23,7 +23,9 @@ export const CAPTURE_DEFERRED_LOG = "ANALYTICS CAPTURE DEFERRED";
 
 export interface AccountDeps extends AuthDeps {
   readonly store: UserStore;
-  /** Optional so export-user-data (which shares these deps) needs no PostHog. */
+  /** The deletion trigger has already durably queued renewals before either callback runs. */
+  readonly cancelSubscriptions?: () => Promise<void>;
+  readonly waitUntil?: (task: Promise<void>) => void;
   readonly posthog?: PostHogPort;
   /** The analytics eraser's account pre-step (0018). Absent or null where the eraser login is not
    * configured: then no per-device identity can exist (issuing one needs the same login), and the
@@ -83,6 +85,12 @@ export function handleDeleteUser(req: Request, deps: AccountDeps): Promise<Respo
   return withAuthenticatedUser(req, deps, async (userId) => {
     if (deps.erasure) await captureBeforeDelete(deps.erasure, userId, deps.captureBudgetMs ?? CAPTURE_BUDGET_MS);
     await deps.store.deleteUser(userId); // idempotent
+    // Start the holder-free queue immediately. A missing scheduler, Stripe outage or
+    // slow provider must never turn a committed deletion into a failed response.
+    if (deps.cancelSubscriptions) {
+      const retry = Promise.resolve().then(deps.cancelSubscriptions).catch(() => {});
+      try { deps.waitUntil?.(retry); } catch { /* The scheduled worker also drains this queue. */ }
+    }
     // The account is gone whatever happens next, so a PostHog outage must not report the deletion
     // as failed (the person could not retry it: their session is already invalid). It is logged
     // loudly instead, for the follow-up the operations guide describes.

@@ -1,12 +1,20 @@
-import { FEATURE_REGISTRY, type BenefitAccessSnapshot } from "@still/shared-types";
+import {
+  browserProOwnership,
+  proAccessVerdict,
+  type BrowserProOwnership,
+} from "@still/core/ui/v3/pro-access-verdict";
 import type { AccessRecheck, UiAnalytics, UiCheckout, UiController } from "@still/core/ui";
 import type { RestoreStatusCardProps } from "@still/core/ui/v3/extension-settings-presentation";
 import type { DataPermission } from "@still/core/ui/data-permission";
+import { isWebPlanTerm, type PlanCheckout, type WebPlanTerm } from "./checkout-plan.js";
+import { fetchWebPlanQuote, type WebPlanPrices } from "./still-pro-price.js";
+import type { CheckoutReturnObservation } from "./analytics.js";
 
-// The Chrome and Firefox settings page's Still Pro card in paid-tier builds (owner decisions,
-// 10 October 2026): Buy without a price on this surface (the checkout page shows it), a working
-// Restore, and an access re-check whenever the page is shown. Imported only by the lazily loaded
-// InformationalProSettings wrapper, which only builds compiled with the paid tier on can load.
+// The Chrome and Firefox settings page's Still Pro card in paid-tier builds. Plan checkout
+// requires a fresh server price matching the displayed amount. The earlier lifetime-only
+// host keeps its checkout and Restore behavior. Imported by the lazily loaded paid
+// Settings chunk (browser-pro-page.svelte.ts, the page-lived flow), which only builds compiled with
+// the paid tier on can load.
 //
 // Authority stays where it was: what the card shows as Still Pro comes from the committed access
 // observation (`access.states`), never from a reconcile's own answer. Free blocking, free sync and
@@ -51,19 +59,6 @@ export const RECONNECT_GRACE_MS = 15_000;
 /** After the browser comes back online, what is still waiting on the network asks again after
  * these delays (the first requests often fail). They start within RECONNECT_GRACE_MS. */
 export const RECONNECT_RETRY_MS: readonly number[] = Object.freeze([1_000, 3_000, 6_000]);
-
-/** The card's reading of the access observation's twelve Still Pro rows. */
-export type ProOwnership = "owned" | "verify" | "checking" | "none" | "hidden";
-
-export function proOwnership(access: Pick<BenefitAccessSnapshot, "states">): ProOwnership {
-  const states = FEATURE_REGISTRY.filter((row) => row.tier === "pro").map((row) => access.states[row.id]);
-  if (states.includes("purchased")) return "owned";
-  // Protection that is not a purchase keeps the card out of the way, as before.
-  if (states.includes("protected")) return "hidden";
-  if (states.includes("verification_required")) return "verify";
-  if (states.includes("checking")) return "checking";
-  return states.includes("locked") ? "none" : "hidden";
-}
 
 export interface BrowserProRuntime {
   sendMessage(message: unknown): Promise<unknown>;
@@ -132,10 +127,17 @@ export function sessionPendingStore(runtime: BrowserProRuntime = extensionRuntim
  * remembers opening it for that very record: tab ids restart after a browser restart, so a stale
  * record could otherwise name someone else's tab.
  */
+interface CheckoutTab {
+  readonly startedAt: number;
+  readonly tabId: number;
+  readonly term?: WebPlanTerm;
+  readonly amountMinor?: number;
+}
+
 export interface CheckoutTabs {
   /** Bring the record's checkout tab forward. False when it is gone or not one this card opened. */
-  focus(record: { readonly startedAt: number; readonly tabId: number }): Promise<boolean>;
-  remember(record: { readonly startedAt: number; readonly tabId: number }): Promise<void>;
+  focus(record: CheckoutTab): Promise<boolean>;
+  remember(record: CheckoutTab): Promise<void>;
   close(tabId: number): Promise<void>;
 }
 
@@ -162,8 +164,9 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
       try {
         const tabs = resolve();
         const mark = (await tabs.storage.session.get(CHECKOUT_TAB_MARK_KEY))[CHECKOUT_TAB_MARK_KEY] as
-          { startedAt?: unknown; tabId?: unknown } | undefined;
-        if (mark?.tabId !== record.tabId || mark?.startedAt !== record.startedAt) return false;
+          Partial<CheckoutTab> | undefined;
+        if (mark?.tabId !== record.tabId || mark?.startedAt !== record.startedAt ||
+            mark.term !== record.term || mark.amountMinor !== record.amountMinor) return false;
         const tab = await tabs.tabs.get(record.tabId);
         await tabs.tabs.update(record.tabId, { active: true });
         // Firefox for Android has no windows API; bringing the tab forward is enough there.
@@ -175,7 +178,10 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
     },
     async remember(record) {
       try {
-        await resolve().storage.session.set({ [CHECKOUT_TAB_MARK_KEY]: { startedAt: record.startedAt, tabId: record.tabId } });
+        await resolve().storage.session.set({ [CHECKOUT_TAB_MARK_KEY]: {
+          startedAt: record.startedAt, tabId: record.tabId,
+          ...(record.term ? { term: record.term, amountMinor: record.amountMinor } : {}),
+        } });
       } catch {
         /* without the mark a later Buy opens a fresh tab, as before */
       }
@@ -190,21 +196,47 @@ export function extensionCheckoutTabs(api?: TabsApi): CheckoutTabs {
   };
 }
 
+async function claimCheckoutCompletion(
+  operationId: string, startedAt: number, returned: boolean, permissionOrigin: string,
+): Promise<boolean> {
+  try {
+    return await extensionRuntime().sendMessage({
+      kind: BROWSER_PRO_SESSION_KIND, action: "claimCheckoutCompletion", operationId, startedAt, returned, permissionOrigin,
+    }) === true;
+  } catch {
+    return false;
+  }
+}
+
+interface CheckoutMeasurement {
+  readonly startedAt: number;
+  readonly userId: string;
+  readonly accountRevision: number | undefined;
+  readonly operationId: string | undefined;
+  opened: boolean;
+  returned: boolean;
+  returnObservation?: Promise<CheckoutReturnObservation | null>;
+  checkingCompletion: boolean;
+}
+
 export type BrowserProController = Pick<
   UiController,
   "userId" | "signInOpen" | "canSignIn" | "openSignIn" | "recheckAccess"
->;
+> & Partial<Pick<UiController, "accountRevision">>;
 
 export interface BrowserProDeps {
   readonly controller: BrowserProController;
   /** Existing page port: background consent, permission and identity checks still decide delivery. */
-  readonly analytics?: Pick<UiAnalytics, "track">;
+  readonly analytics?: Pick<UiAnalytics, "track" | "paywallViewed">;
+  readonly observeCheckoutReturn?: () => Promise<CheckoutReturnObservation | null>;
   /** The existing background-backed checkout seam (lib/purchase-wiring.ts). */
-  readonly checkout: Pick<UiCheckout, "createCheckout" | "openCheckoutTab">;
+  readonly checkout: Pick<UiCheckout, "createCheckout" | "openCheckoutTab"> & Partial<PlanCheckout>;
   /** Defaults to the session protocol's getState / setCheckoutPending. */
   readonly pending?: CheckoutPendingStore;
   /** Defaults to the extension's tabs, windows and session storage. */
   readonly tabs?: CheckoutTabs;
+  /** Defaults to the per-attempt marker in shared extension session storage. */
+  readonly claimCompletion?: typeof claimCheckoutCompletion;
   /** Defaults to askCheckoutAvailable over the extension runtime. */
   readonly available?: () => Promise<boolean>;
   readonly page?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
@@ -248,12 +280,36 @@ export interface BrowserProState {
    * online (ISS-0090). A known owned answer is never held this way.
    */
   readonly offlineNone: boolean;
+  /**
+   * A re-check for the current account has finished since it signed in here (or the page opened).
+   * Right after a sign-in the background marks the account's evidence unknown until its own
+   * reconcile lands, so access briefly reads "verify again"; until this is true that is Still
+   * still checking, not a lapse (the price step after a purchase sign-in, #613 D).
+   */
+  readonly accountChecked: boolean;
+  /**
+   * A known answer for this account (none or owned) is held: a "verify again" now is that answer
+   * going stale, which a re-check renews (immediately when visible, else when the page is shown
+   * again). False once a renewal ran and did not confirm it.
+   */
+  readonly knownAnswer: boolean;
 }
 
 export interface BrowserProObservation {
   readonly userId: string | null;
   readonly signInOpen: boolean;
-  readonly ownership: ProOwnership;
+  readonly ownership: BrowserProOwnership;
+  readonly term?: "trial" | "subscription" | "lifetime" | null;
+}
+
+interface PlanChoice {
+  readonly term: WebPlanTerm;
+  readonly prices: WebPlanPrices;
+}
+
+function canOffer(observation: BrowserProObservation): boolean {
+  return observation.ownership !== "hidden" && observation.term !== "lifetime" &&
+    (observation.ownership === "none" || observation.term === "trial" || observation.term === "subscription");
 }
 
 export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
@@ -262,17 +318,20 @@ export const INITIAL_BROWSER_PRO_STATE: BrowserProState = Object.freeze({
   restore: undefined,
   renewing: false,
   offlineNone: false,
+  accountChecked: false,
+  knownAnswer: false,
 });
 
 /**
- * The card's host flow. Re-checks (the scoped reconcile plus a fresh access read, shared with the
- * page-open check) run when an account signs in here, when the page is shown or focused again, on
- * Restore, after a checkout that the server says is already owned, and to renew a visible "known
- * none", before it lapses or once it has gone stale. When that renewal cannot reach the server
- * (the browser offline or just back online) the known none is kept and renewed once it is back.
- * Buy asks the background's existing createCheckout, which opens the hosted checkout; the
- * purchase completes on the next re-check (normally when this page is shown again). A result that
- * arrives after the account changed, or after `stop`, is dropped.
+ * The Settings page's Still Pro flow (one per options page since #625). Re-checks (the scoped
+ * reconcile plus a fresh access read, shared with the page-open check) run when an account signs in
+ * here, when the page is shown or focused again, on Restore, after a checkout that the server says
+ * is already owned, and to renew a visible "known none", before it lapses or once it has gone
+ * stale. When that renewal cannot reach the server (the browser offline or just back online) the
+ * known none is kept and renewed once it is back. Buy asks the background's existing
+ * createCheckout, which opens the hosted checkout; the purchase completes on the next re-check
+ * (normally when this page is shown again). A result that arrives after the account changed, or
+ * after `stop`, is dropped.
  */
 export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserProState) => void) {
   const now = deps.now ?? (() => Date.now());
@@ -303,7 +362,18 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   let onlineAt = -Infinity;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTries = 0;
-  let leftForCheckout = false;
+  // A checkout tab this page opened owes one return ("owed"), recorded once the page has left for
+  // it ("away") and is shown again: one return per start.
+  let checkoutReturn: "none" | "owed" | "away" = "none";
+  // Save local provenance before any re-check. Reconcile can clear the persisted pending record
+  // before returning to Settings, and another Settings page can focus its tab without starting it.
+  let checkoutMeasurement: CheckoutMeasurement | null = null;
+  let selected: PlanChoice | undefined;
+  // A trial or the subscription that preceded a lifetime upgrade cannot confirm payment.
+  function confirmsChoice(term: BrowserProObservation["term"]): boolean {
+    return !selected || term === (selected.term === "lifetime" ? "lifetime" : "subscription");
+  }
+  let checkoutReturnRecheck: Promise<AccessRecheck | null> | undefined;
   /** Offline, or back online only moments ago: a failure now says nothing about the answer. */
   const unsettled = () => !online() || now() - onlineAt < RECONNECT_GRACE_MS;
 
@@ -311,6 +381,13 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     if (stopped) return;
     state = { ...state, ...next };
     publish(state);
+  }
+  /** Publish whether a known answer is held and can still be renewed, after knownNone,
+   * knownOwned or the renewal allowance changed. A visible page past its allowance renews nothing
+   * until it is shown or focused again, so its held answer is no longer one Still is checking. */
+  function syncKnown(): void {
+    const held = (knownNone || knownOwned) && !(visible() && keepAliveCount >= KEEP_ALIVE_LIMIT);
+    if (state.knownAnswer !== held) set({ knownAnswer: held });
   }
   const visible = () => page.visibilityState === "visible";
   const current = (): BrowserProState => state;
@@ -367,9 +444,12 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
    * online) re-checks a known none held offline; a mere access change while still offline does
    * not. */
   function renew(again = false): void {
-    const expected: ProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
+    const expected: BrowserProOwnership | null = knownNone ? "none" : knownOwned ? "owned" : null;
     if (stopped || renewFlight || expected === null || seen?.userId == null || seen.ownership !== "verify") return;
-    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) return;
+    if (!visible() || keepAliveCount >= KEEP_ALIVE_LIMIT || (state.offlineNone && !again && !online())) {
+      syncKnown();
+      return;
+    }
     keepAliveCount += 1;
     renewFlight = true;
     const ticket = generation;
@@ -377,7 +457,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     const startedUnsettled = unsettled();
     // A held known none re-checks behind its offline line; otherwise the card shows checking.
     if (!state.offlineNone) set({ renewing: true });
-    const confirmed = (result: AccessRecheck | null) => result !== null && proOwnership(result.access) === expected;
+    const confirmed = (result: AccessRecheck | null) => result !== null && browserProOwnership(proAccessVerdict(result.access)) === expected;
     const answered = (result: AccessRecheck | null) =>
       result !== null && (result.outcome === "entitled" || result.outcome === "not-entitled");
     void (async () => {
@@ -396,19 +476,74 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       // Not confirmed: the stale answer is not renewed and the card says "verify again".
       if (!confirmed(result)) { knownNone = false; knownOwned = false; }
       set({ renewing: false, offlineNone: false });
+      syncKnown();
     })();
+  }
+
+  function sameCheckout(attempt: CheckoutMeasurement): boolean {
+    return !stopped && checkoutMeasurement === attempt && attempt.opened &&
+      seen?.userId === attempt.userId && deps.controller.userId === attempt.userId &&
+      deps.controller.accountRevision === attempt.accountRevision && !restoreFlight;
+  }
+
+  async function claimPurchaseMeasurement(attempt: CheckoutMeasurement, returned: boolean): Promise<boolean> {
+    if (!attempt.operationId || !deps.analytics || !sameCheckout(attempt)) return false;
+    const observation = await attempt.returnObservation;
+    if (!observation || !sameCheckout(attempt)) return false;
+    const claim = deps.claimCompletion ?? claimCheckoutCompletion;
+    return await claim(attempt.operationId, attempt.startedAt, returned, observation.permissionOrigin).catch(() => false);
+  }
+
+  function reportAvailableCompletion(): void {
+    const attempt = checkoutMeasurement;
+    if (!attempt?.returned || attempt.checkingCompletion || !confirmsChoice(seen?.term)) return;
+    attempt.checkingCompletion = true;
+    void claimPurchaseMeasurement(attempt, false).then((claimed) => {
+      if (claimed && sameCheckout(attempt)) checkoutMeasurement = null;
+    }).finally(() => { attempt.checkingCompletion = false; });
+  }
+
+  async function reportCheckoutReturn(): Promise<void> {
+    const ticket = generation;
+    const userId = seen?.userId;
+    const revision = deps.controller.accountRevision;
+    const attempt = checkoutMeasurement;
+    const observed = deps.observeCheckoutReturn?.().catch(() => null) ?? Promise.resolve(null);
+    if (attempt) attempt.returnObservation = observed;
+    const alreadyConfirmed = seen?.ownership === "owned" && confirmsChoice(seen.term);
+    const check = alreadyConfirmed ? Promise.resolve(null) : recheck(true);
+    checkoutReturnRecheck = check;
+    const result = await check;
+    if (checkoutReturnRecheck === check) checkoutReturnRecheck = undefined;
+    const confirmed = (seen?.ownership === "owned" && confirmsChoice(seen.term)) ||
+      (result?.outcome === "entitled" && confirmsChoice(result.access.term) &&
+      browserProOwnership(proAccessVerdict(result.access)) === "owned");
+    const reported = Boolean(attempt && confirmed && await claimPurchaseMeasurement(attempt, true));
+    if (stopped || ticket !== generation || userId !== deps.controller.userId ||
+        revision !== deps.controller.accountRevision) return;
+    if (reported) {
+      if (checkoutMeasurement === attempt) checkoutMeasurement = null;
+    } else {
+      void observed.then((observation) => {
+        if (!stopped && ticket === generation && userId === deps.controller.userId &&
+            revision === deps.controller.accountRevision) observation?.reportUnknown();
+      }).catch(() => {});
+      if (attempt && checkoutMeasurement === attempt) attempt.returned = true;
+    }
   }
 
   /** The person showed or focused the page: the renewal allowance starts again. */
   function engage(): void {
     keepAliveCount = 0;
-    if (leftForCheckout) {
-      leftForCheckout = false;
-      // Returning to Settings proves no payment outcome. Only canonical verification can do so.
-      track("checkout_returned", { outcome: "unknown" });
+    syncKnown();
+    if (checkoutReturnRecheck) return;
+    if (checkoutReturn === "away") {
+      checkoutReturn = "none";
+      void reportCheckoutReturn();
+      return;
     }
     if (state.purchase === "waiting") void recheck(true);
-    else if (seen?.ownership === "owned") return;
+    else if (seen?.ownership === "owned" && !(deps.checkout.createPlanCheckout && canOffer(seen))) reportAvailableCompletion();
     else if (seen?.ownership === "verify" && (knownNone || knownOwned)) renew(true);
     else if (now() - lastRecheckAt >= VISIBLE_RECHECK_SPACING_MS) void recheck(true);
     else if (seen?.ownership === "none") armKeepAlive();
@@ -420,17 +555,21 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     lastRecheckAt = now();
     const ticket = generation;
     const returning = state.purchase === "waiting";
-    let result: AccessRecheck;
+    let result: AccessRecheck | null;
     try {
       result = await run();
     } catch {
-      return null;
+      result = null;
     }
     if (stopped || ticket !== generation) return null;
+    if (!state.accountChecked) set({ accountChecked: true });
     // Back from the checkout tab: the purchase either shows through the access observation or
-    // Buy is offered again (a second create resumes the same server-held checkout).
+    // Buy is offered again (a second create resumes the same server-held checkout). A failed
+    // check ends the wait too, so the card is not left pending.
     if (returning && state.purchase === "waiting") set({ purchase: "idle" });
-    if (proOwnership(result.access) === "none") {
+    if (result === null) return null;
+    if (browserProOwnership(proAccessVerdict(result.access)) === "none" ||
+        (deps.checkout.createPlanCheckout && seen && canOffer(seen))) {
       if (state.channel === "unknown" || state.channel === "offline" || refreshChannel) void askChannel(true);
       armKeepAlive();
     }
@@ -457,13 +596,16 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
     const result = await recheck();
     if (stopped || ticket !== generation) return;
     restoreFlight = false;
-    const ownership = result ? proOwnership(result.access) : null;
+    const ownership = result ? browserProOwnership(proAccessVerdict(result.access)) : null;
     if (measured) track("restore_completed", {
       purchase_origin: "web",
       outcome: ownership === "owned" ? "restored"
         : result?.outcome === "not-entitled" && ownership === "none" ? "nothing_to_restore" : "failed",
     });
-    if (ownership === "owned") set({ restore: { state: "restored" } });
+    if (ownership === "owned") {
+      checkoutMeasurement = null; // a Restore finding ownership is not new-sale evidence
+      set({ restore: { state: "restored" } });
+    }
     else if (result?.outcome === "not-entitled" && ownership === "none") set({ restore: { state: "nothing" } });
     else set({ restore: { state: "failed", onAction: () => requestRestore() } });
   }
@@ -492,13 +634,26 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   }
 
   /** `asked`: Try again already asked inside its own tap. */
-  async function buy(asked?: Promise<boolean>): Promise<void> {
+  async function buy(choice?: PlanChoice, asked?: Promise<boolean>): Promise<void> {
     if (stopped || state.channel !== "ready" || state.purchase === "opening" || state.purchase === "waiting") return;
-    if (seen?.userId == null || seen.ownership !== "none") return;
+    if (seen?.userId == null || !canOffer(seen)) return;
+    if (!!choice !== !!deps.checkout.createPlanCheckout || (seen.term && !choice) ||
+        (seen.term === "subscription" && choice?.term !== "lifetime")) return;
+    selected = choice;
+    const userId = seen.userId;
+    const accountRevision = deps.controller.accountRevision;
     // Firefox: asked inside the tap, before anything is awaited (Firefox prompts only then).
     const permitted = asked ?? deps.permission?.ask("purchase");
     const ticket = generation;
     const live = () => !stopped && ticket === generation;
+    const eligible = () => {
+      if (!live()) return false;
+      if (!choice || (seen?.userId === userId && deps.controller.userId === userId &&
+          deps.controller.accountRevision === accountRevision && canOffer(seen) &&
+          (seen.term !== "subscription" || choice.term === "lifetime"))) return true;
+      set({ purchase: "idle" });
+      return false;
+    };
     set({ purchase: "opening" });
     if (permitted !== undefined) {
       const granted = await permitted.catch(() => false);
@@ -510,57 +665,98 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       }
       if (state.restore?.state === "permission") set({ restore: undefined });
     }
+    let plan: { term: WebPlanTerm; amountMinor: number } | undefined;
+    if (choice) {
+      const quote = await fetchWebPlanQuote();
+      if (!eligible()) return;
+      if (!quote || quote.prices.monthly !== choice.prices.monthly || quote.prices.yearly !== choice.prices.yearly ||
+          quote.prices.lifetime !== choice.prices.lifetime) {
+        set({ purchase: "failed" });
+        return;
+      }
+      plan = { term: choice.term, amountMinor: quote.amounts[choice.term] };
+    }
     // A checkout tab from an earlier Buy (here or on another settings page) is brought forward
     // rather than joined by a second one, which a later sign-out would not know to close.
     const existing = await pendingStore.read();
-    if (!live()) return;
+    if (!eligible()) return;
     if (typeof existing?.startedAt === "number" && typeof existing.tabId === "number" &&
-        await tabs.focus({ startedAt: existing.startedAt, tabId: existing.tabId })) {
+        await tabs.focus({ startedAt: existing.startedAt, tabId: existing.tabId, ...plan })) {
       if (live()) {
-        leftForCheckout = !visible();
+        if (checkoutReturn !== "none") checkoutReturn = visible() ? "owed" : "away";
         set({ purchase: "waiting" });
       }
       return;
     }
-    if (!live()) return;
+    if (!eligible()) return;
     const startedUnsettled = unsettled();
-    track("purchase_started", { purchase_origin: "web", product: "still-pro-v3" });
+    track("purchase_started", {
+      purchase_origin: "web", product: "still-pro-v3", ...(plan ? { term: plan.term } : {}),
+    });
+    const requestedAt = now();
     let outcome: Awaited<ReturnType<UiCheckout["createCheckout"]>>;
     try {
-      outcome = await deps.checkout.createCheckout();
+      outcome = plan ? await deps.checkout.createPlanCheckout!(plan.term, plan.amountMinor)
+        : await deps.checkout.createCheckout();
     } catch {
       outcome = { kind: "unavailable" };
     }
-    if (!live()) return;
+    if (!eligible()) return;
+    if (outcome.kind === "unavailable" && outcome.timedOut) {
+      track("checkout_handoff", { stage: "timeout" });
+    } else if (now() - requestedAt >= 8_000) {
+      track("checkout_handoff", { stage: "slow" });
+    }
     if (outcome.kind === "checkout-url") {
+      track("checkout_handoff", { stage: "url_ready" });
+      const startedAt = now();
+      const measurement: CheckoutMeasurement = {
+        startedAt, userId, accountRevision, operationId: outcome.operationId,
+        opened: false, returned: false, checkingCompletion: false,
+      };
+      checkoutMeasurement = measurement;
+      checkoutReturn = "owed";
       set({ purchase: "waiting" });
       // Recorded BEFORE the tab opens, then with its id: sign-out or another account signing in
       // closes that tab (it carries this account), and supported-site visits reconcile while it
       // exists, so a purchase unlocks even if this page is never shown again.
-      const startedAt = now();
       await pendingStore.write({ startedAt });
-      const tab = await deps.checkout.openCheckoutTab(outcome.url);
+      if (!live()) return;
+      const tab = await deps.checkout.openCheckoutTab(outcome.url).catch(() => undefined);
       const latest = await pendingStore.read();
       const ours = latest?.startedAt === startedAt;
       if (tab === undefined) {
         // No tab opened: say so rather than wait for a return that cannot come, and end only the
         // record this Buy wrote. (set() replaced `state` meanwhile, so read it afresh.)
         if (ours) await pendingStore.write(null);
-        if (live() && current().purchase === "waiting") {
-          track("purchase_failed", { purchase_origin: "web", product: "still-pro-v3", reason: "unknown" });
-          set({ purchase: "failed" });
+        if (live()) {
+          checkoutMeasurement = null;
+          checkoutReturn = "none";
+          if (current().purchase === "waiting") {
+            track("checkout_handoff", { stage: "tab_failed" });
+            track("purchase_failed", { purchase_origin: "web", product: "still-pro-v3", reason: "unknown" });
+            set({ purchase: "failed" });
+          }
         }
         return;
       }
-      if (!ours || !live()) {
+      // Stopped with the account unchanged (the page's view was destroyed while the tab opened):
+      // the tab is kept and recorded in the shared pending record (#613 D).
+      if (!ours || ticket !== generation) {
         // While the tab opened, a sign-out or account switch purged the record, or another
         // settings page replaced it: this tab must not outlive its account or go unrecorded.
         await tabs.close(tab);
-        if (live() && current().purchase === "waiting") set({ purchase: "idle" });
+        if (live()) {
+          checkoutMeasurement = null;
+          checkoutReturn = "none";
+          if (current().purchase === "waiting") set({ purchase: "idle" });
+        }
         return;
       }
+      measurement.opened = true;
+      if (live()) track("checkout_handoff", { stage: "tab_opened" });
       await pendingStore.write({ startedAt, tabId: tab });
-      await tabs.remember({ startedAt, tabId: tab });
+      await tabs.remember({ startedAt, tabId: tab, ...plan });
       return;
     }
     if (outcome.kind === "already-entitled") {
@@ -592,7 +788,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   function onVisibility(): void {
     if (stopped) return;
     if (!visible()) {
-      if (state.purchase === "waiting") leftForCheckout = true;
+      if (state.purchase === "waiting" && checkoutReturn === "owed") checkoutReturn = "away";
       clearKeepAlive();
       return;
     }
@@ -628,7 +824,7 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
   networkTarget?.addEventListener("online", onOnline);
 
   return {
-    /** Feed every account and access change; the card calls this from its reactive effect. */
+    /** Feed every account and access change; the page calls this from its observe effect. */
     observe(next: BrowserProObservation): void {
       if (stopped) return;
       const previous = seen;
@@ -637,7 +833,10 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       if (switched) {
         // Before anything runs for the new account, so its own checks are not fenced off.
         generation += 1;
-        leftForCheckout = false;
+        selected = undefined;
+        checkoutMeasurement = null;
+        checkoutReturn = "none";
+        checkoutReturnRecheck = undefined;
         channelFlight = false;
         channelAgain = false;
         renewFlight = false;
@@ -649,6 +848,9 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
           purchase: "idle",
           renewing: false,
           offlineNone: false,
+          // Nothing is known about the new account until its own re-check lands.
+          accountChecked: deps.controller.recheckAccess === undefined,
+          knownAnswer: false,
           // A declined Get Still Pro belonged to the previous account (or none).
           ...(state.restore?.state === "permission" ? { restore: undefined } : {}),
         });
@@ -657,15 +859,22 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
       observeRestore(previous, next);
       // Signed in on this page: the background's sign-in check may have recorded "none" without
       // changing storage, so read it now rather than waiting for the refresh timer.
-      if (switched && next.userId !== null) void recheck();
-      if (next.ownership === "owned" && state.purchase !== "idle") set({ purchase: "idle" });
+      if (next.userId !== null && (switched || (!previous && deps.checkout.createPlanCheckout))) {
+        if (deps.controller.recheckAccess) void recheck();
+        else set({ accountChecked: true });
+      }
+      if (next.ownership === "owned" && confirmsChoice(next.term)) {
+        if (state.purchase !== "idle") set({ purchase: "idle" });
+        if (previous?.ownership !== "owned" || previous.term !== next.term) reportAvailableCompletion();
+      }
       if (next.userId === null || next.ownership === "owned" || next.ownership === "hidden") knownNone = false;
       else if (next.ownership === "none") knownNone = true;
       if (next.userId === null || next.ownership === "none" || next.ownership === "hidden") knownOwned = false;
       else if (next.ownership === "owned") knownOwned = true;
+      syncKnown();
       if (next.ownership !== "verify" && state.offlineNone) set({ offlineNone: false });
       if (next.ownership === "verify") renew();
-      if (next.ownership === "none" && next.userId !== null) {
+      if (canOffer(next) && next.userId !== null) {
         if (state.channel === "unknown") void askChannel();
         armKeepAlive();
       } else {
@@ -675,17 +884,20 @@ export function createBrowserPro(deps: BrowserProDeps, publish: (state: BrowserP
         if (next.ownership === "none" && state.channel === "unknown") void askChannel();
       }
     },
-    buy(): void {
-      void buy();
+    buy(term?: WebPlanTerm, prices?: WebPlanPrices): void {
+      if (term === undefined && prices === undefined) void buy();
+      else if (isWebPlanTerm(term) && prices) void buy({ term, prices });
     },
     /** The failed state's "Try again": ask the background again, then Buy if it still may. */
     retry(): void {
       if (stopped || state.purchase !== "failed") return;
       // Firefox: this tap is the one that may ask; the checkout below runs after awaits.
+      const ticket = generation;
+      const choice = selected;
       const asked = deps.permission?.ask("purchase");
       set({ purchase: "idle", channel: "unknown" });
       void askChannel().then(() => {
-        if (state.channel === "ready") void buy(asked);
+        if (ticket === generation && state.channel === "ready") void buy(choice, asked);
       });
     },
     restore(): void {

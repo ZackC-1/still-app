@@ -8,7 +8,7 @@ export interface RestoredCodeEntry {
   readonly purpose?: SignInPurpose;
 }
 
-const PURPOSES: readonly SignInPurpose[] = ["sync", "purchase", "restore", "link"];
+const PURPOSES: readonly SignInPurpose[] = ["sync", "purchase", "restore", "link", "trial"];
 
 /**
  * The Apple app's saved pending code entry (the JSON its AuthPersistence writes), read back on

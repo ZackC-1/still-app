@@ -49,7 +49,7 @@ const emailFunctions = (): readonly string[] => ["review-signin", "analytics-ide
 /** Edge functions whose request references a purchase or checkout, on both route profiles:
  * starting a checkout (a transaction for the account), completing one (its operation id, a
  * transaction reference), Apple receipts, and purchase analytics. Reading the account's Still Pro
- * status (the reconcile, `{ access_schema: 1 }`, and the entitlement row) sends only the session
+ * status (the reconcile, `{ access_schema: 2 }`, and the entitlement row) sends only the session
  * token and the anon key, and only receives it. */
 function purchaseFunctions(): readonly string[] {
   return [
@@ -91,6 +91,20 @@ export interface FirefoxDataGuardOptions {
   readonly supabaseUrl: string;
   /** Read for every guarded request (never cached): the person can withdraw at any time. */
   readonly granted: (kind: DataPermissionKind) => Promise<boolean>;
+}
+
+/** The portal request reveals a billing relationship. Keep this guard entirely out of the
+ * paid-off worker. The free trial sends only the signed-in session and build admission facts. */
+export function guardPaidFirefoxDataFetch(base: typeof fetch, options: FirefoxDataGuardOptions): typeof fetch {
+  const portals = (["production", "shared-hosted-sandbox"] as const).map(profile =>
+    options.supabaseUrl.replace(/\/+$/, "") + "/functions/v1/" + backendRoutes(profile).manageWebSubscription);
+  return guardFirefoxDataFetch(async (input, init) => {
+    const endpoint = urlOf(input).split(/[?#]/, 1)[0]!.replace(/\/+$/, "");
+    if (portals.includes(endpoint) && !(await options.granted("purchase").catch(() => false))) {
+      throw new TypeError("Firefox purchase permission unavailable");
+    }
+    return base(input, init);
+  }, options);
 }
 
 export function guardFirefoxDataFetch(base: typeof fetch, options: FirefoxDataGuardOptions): typeof fetch {

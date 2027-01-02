@@ -18,7 +18,7 @@ repository map.
 | [monetization-design.md](monetization-design.md) | Retained purchase and entitlement infrastructure. |
 | [production-rule-set-keys.md](production-rule-set-keys.md) | Rule signing and production key management. |
 | [SHARED-BRAIN.md](SHARED-BRAIN.md) | Shared repository knowledge workflow across agent runtimes. |
-| [MEMORY.md](MEMORY.md) | Shared Mem0 retrieval and checkpoint protocol. |
+| [MEMORY.md](MEMORY.md) | Shared agent memory protocol (claude-mem). |
 | [adr/](adr/README.md) | Accepted architectural decisions and consequences. |
 | [solutions/](solutions/README.md) | Verified, reusable implementation learnings. |
 

@@ -201,6 +201,8 @@ describe("V3 new-sync settings page: Restore purchase", () => {
     expect(f.restores()).toHaveLength(1);
     expect(f.actions().indexOf("verifyCode")).toBeLessThan(f.actions().indexOf("restore"));
     expect(f.tracked().every((name) => SIGN_IN_EVENTS.includes(String(name)))).toBe(true);
+    expect(f.messages.find((message) => message.kind === ANALYTICS_MESSAGE_KIND && message.name === "sign_in_opened"))
+      .toMatchObject({ props: { purpose: "restore" } });
     expectNoPurchase(f);
   });
 

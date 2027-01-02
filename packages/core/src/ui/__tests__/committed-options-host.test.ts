@@ -498,7 +498,7 @@ describe("options deliberate-command recovery", () => {
       expect(reread).toHaveBeenCalledOnce();
       expect(f.set).toHaveBeenCalledTimes(2);
       expect(f.sendMessage).toHaveBeenCalledTimes(2);
-      if (route === "feature") expect(view.telemetry).not.toHaveBeenCalled();
+      if (route === "feature") await waitFor(() => expect(view.telemetry).toHaveBeenCalledExactlyOnceWith({ feature: "youtube.shorts", enabled: false }));
       else await waitFor(() => expect(view.telemetry).toHaveBeenCalledOnce());
     },
   );

@@ -53,10 +53,12 @@ final class ApplePurchaseCatalogTests: XCTestCase {
 
   func testNewAndHistoricalProductsNeverShareAnIdentifier() {
     let all = ApplePurchaseCatalog.all
-    XCTAssertEqual(all.count, 2)
+    XCTAssertEqual(all.count, 4)
     XCTAssertEqual(Set(all.map(\.productID)).count, all.count)
-    XCTAssertEqual(Set(all.map(\.entitlementID)).count, all.count)
-    XCTAssertEqual(all.filter(\.isSellable), [ApplePurchaseCatalog.stillProV3])
+    XCTAssertEqual(Set(all.map(\.entitlementID)).count, 3)
+    XCTAssertEqual(ApplePurchaseCatalog.monthly.entitlementID, ApplePurchaseCatalog.yearly.entitlementID)
+    XCTAssertNil(ApplePurchaseCatalog.product(forEntitlementID: ApplePurchaseCatalog.subscriptionEntitlementID))
+    XCTAssertEqual(all.filter(\.isSellable), ApplePurchaseCatalog.deviceProofProducts)
   }
 
   func testLookupIsExactAndUnknownIdentifiersResolveToNothing() {
@@ -81,7 +83,7 @@ final class ApplePurchaseCatalogTests: XCTestCase {
   /// entitlement id as a string literal.
   func testNoAppleSwiftSourceOutsideTheCatalogSpellsAProductID() throws {
     let catalogName = "ApplePurchaseCatalog.swift"
-    let literals = Set(ApplePurchaseCatalog.all.flatMap { [$0.productID, $0.entitlementID] })
+    let literals = Set(ApplePurchaseCatalog.all.flatMap { [$0.productID, $0.entitlementID] } + [ApplePurchaseCatalog.backupTrialID])
       .map { "\"\($0)\"" }
     var offenders: [String] = []
     for directory in ["apps/apple/Still", "apps/apple/StillKit/Sources"] {
@@ -101,7 +103,7 @@ final class ApplePurchaseCatalogTests: XCTestCase {
   /// the new product ONLY. PurchaseManager's sellable ids must read the `stillProV3` entries, while
   /// the restorable sets keep recognizing BOTH products — a one-word sellable/restorable split,
   /// never a rename, so past buyers' receipts and entitlements keep resolving (U16-W2).
-  func testPurchaseManagerSellsOnlyTheNewProductAndRestoresBoth() throws {
+  func testPurchaseManagerRestrictsTheReviewedOfferingAndPreservesHistoricalRestore() throws {
     let source = try text("apps/apple/Still/Shared (App)/Purchases/PurchaseManager.swift")
     for name in ["productID", "entitlementID"] {
       let pattern = "static let \(name) = ([A-Za-z0-9_.]+)"
@@ -123,7 +125,7 @@ final class ApplePurchaseCatalogTests: XCTestCase {
     // The package selector charges the sellable id: an offering holding only the historical
     // product resolves to no package, which flows to `.unavailable` — never a purchase.
     XCTAssertTrue(
-      source.contains("ApplePurchaseCatalog.lifetimeOffering(offeringID: package.offeringIdentifier"),
+      source.contains("ApplePurchaseCatalog.planOffering(offeringID: package.offeringIdentifier"),
       "the offering selector must validate the reviewed offering/package/product tuple")
     XCTAssertTrue(source.contains("offerings?.all[offeringID]"),
       "the default/current offering must never substitute an arbitrary product")
@@ -152,22 +154,119 @@ final class ApplePurchaseCatalogTests: XCTestCase {
   func testStoreKitConfigurationListsExactlyTheCatalogProducts() throws {
     let configuration = try storeKitConfiguration()
     let products = try XCTUnwrap(configuration["products"] as? [[String: Any]])
-    let ids = products.compactMap { $0["productID"] as? String }
-    XCTAssertEqual(ids.count, products.count)
-    XCTAssertEqual(Set(ids), Set(ApplePurchaseCatalog.all.map(\.productID)))
+    let groups = try XCTUnwrap(configuration["subscriptionGroups"] as? [[String: Any]])
+    XCTAssertEqual(groups.count, 1)
+    let group = try XCTUnwrap(groups.first)
+    let subscriptions = try XCTUnwrap(group["subscriptions"] as? [[String: Any]])
+    let ids = (products + subscriptions).compactMap { $0["productID"] as? String }
+    XCTAssertEqual(ids.count, products.count + subscriptions.count)
+    XCTAssertEqual(Set(ids), Set(ApplePurchaseCatalog.all.map(\.productID) + [ApplePurchaseCatalog.backupTrialID]))
     XCTAssertEqual(Set(ids).count, ids.count)
-    for product in products {
-      XCTAssertEqual(product["type"] as? String, "NonConsumable", "\(product["productID"] ?? "?")")
-      let price = try XCTUnwrap(Decimal(string: product["displayPrice"] as? String ?? ""))
-      XCTAssertGreaterThan(price, 0, "a zero-price product would be a free trial SKU")
+    XCTAssertEqual((configuration["nonRenewingSubscriptions"] as? [Any])?.count, 0)
+    for item in products + subscriptions {
+      XCTAssertEqual(item["familyShareable"] as? Bool, false)
+      let id = try XCTUnwrap(item["productID"] as? String)
+      let price = try XCTUnwrap(Decimal(string: item["displayPrice"] as? String ?? ""))
+      if id == ApplePurchaseCatalog.backupTrialID { XCTAssertEqual(price, 0) } else { XCTAssertGreaterThan(price, 0) }
+      if ApplePurchaseCatalog.isSubscription(id) {
+        XCTAssertEqual(item["type"] as? String, "RecurringSubscription")
+        XCTAssertEqual(item["subscriptionGroupID"] as? String, try XCTUnwrap(group["id"] as? String))
+        let yearly = id == ApplePurchaseCatalog.yearly.productID
+        XCTAssertEqual(item["recurringSubscriptionPeriod"] as? String, yearly ? "P1Y" : "P1M")
+        XCTAssertEqual(item["groupNumber"] as? Int, yearly ? 1 : 2)
+        XCTAssertNil(item["introductoryOffer"] as? [String: Any])
+      } else {
+        XCTAssertEqual(item["type"] as? String, "NonConsumable")
+      }
+    }
+    XCTAssertEqual(subscriptions.count, 2)
+    XCTAssertEqual(Set(subscriptions.compactMap { $0["productID"] as? String }),
+                   [ApplePurchaseCatalog.monthly.productID, ApplePurchaseCatalog.yearly.productID])
+  }
+
+  func testReviewedPlansRoundTripButAnotherPlansPackageCannotSubstitute() throws {
+    for plan in ApplePurchaseCatalog.Plan.allCases {
+      let product = plan.product
+      let offer = try XCTUnwrap(ApplePurchaseCatalog.planOffering(offeringID: "still_pro_v3",
+        packageID: try XCTUnwrap(product.packageID), productID: product.productID,
+        plan: plan, price: "€ 1,23", currencyCode: "EUR"))
+      XCTAssertEqual(ApplePlanOffering.parse(offer.payload), offer)
+      var forged = offer.payload
+      forged["kind"] = plan == .yearly ? "monthly" : "yearly"
+      XCTAssertNil(ApplePlanOffering.parse(forged))
+      XCTAssertEqual(ApplePurchaseActionResult(.purchased, receipt: .entitled, productId: product.productID).outcome, .purchased)
+      XCTAssertEqual(ApplePurchaseActionResult.proRestore(.restored, receipt: .entitled, productId: product.productID).outcome, .restored)
     }
   }
 
-  /// One-time purchases only: no subscription, renewal or trial lane may appear in the test file.
-  func testStoreKitConfigurationHasNoSubscriptionOrTrialProducts() throws {
-    let configuration = try storeKitConfiguration()
-    XCTAssertEqual((configuration["subscriptionGroups"] as? [Any])?.count, 0)
-    XCTAssertEqual((configuration["nonRenewingSubscriptions"] as? [Any])?.count, 0)
+  func testTrialNeverRestoresOrProvesDeviceOwnership() {
+    let backup = ApplePurchaseCatalog.backupTrialID
+    XCTAssertNil(ApplePurchaseCatalog.product(forProductID: backup))
+    XCTAssertFalse(FreePeriodRestoreCheck.restorableProductIDs.contains(backup))
+    XCTAssertFalse(ApplePurchaseCatalog.deviceProofProducts.contains { $0.productID == backup })
+    XCTAssertEqual(ApplePurchaseActionResult.proRestore(.restored, receipt: .entitled, productId: backup).outcome, .pending)
+  }
+
+  func testTermAwareOwnershipAndUpgrade() {
+    let lifetime = ApplePurchaseCatalog.stillProV3.productID, month = ApplePurchaseCatalog.monthly.productID
+    let year = ApplePurchaseCatalog.yearly.productID
+    XCTAssertFalse(ApplePurchaseCatalog.alreadyOwns(lifetime, current: year))
+    XCTAssertTrue(ApplePurchaseCatalog.alreadyOwns(month, current: year))
+    XCTAssertTrue(ApplePurchaseCatalog.alreadyOwns(month, current: lifetime))
+    XCTAssertTrue(ApplePurchaseCatalog.alreadyOwns(lifetime, current: lifetime))
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    func state(_ product: String, purchased: Bool = true, upgraded: Bool = false, revoked: Bool = false,
+               expiry: TimeInterval? = nil, grace: TimeInterval? = nil) -> AppleTransactionState {
+      .classify(productID: product, purchased: purchased, upgraded: upgraded, revoked: revoked,
+                expires: expiry.map(now.addingTimeInterval), verifiedGraceEnd: grace.map(now.addingTimeInterval), now: now)
+    }
+    XCTAssertEqual(state(lifetime, purchased: false), .current)
+    XCTAssertEqual(state(month, purchased: false, expiry: 1), .inactive)
+    XCTAssertEqual(state(month, expiry: 0), .inactive)
+    XCTAssertEqual(state(month, expiry: -1, grace: 1), .current)
+    XCTAssertEqual(state(month, expiry: -1, grace: 0), .inactive)
+    XCTAssertEqual(state(month, upgraded: true, revoked: true, expiry: 5), .inactive)
+    XCTAssertEqual(state(year, revoked: true, expiry: 5), .revoked)
+    XCTAssertEqual(state(year, expiry: 1), .current)
+    XCTAssertEqual(state(year), .unknown)
+    XCTAssertEqual(state(ApplePurchaseCatalog.backupTrialID), .inactive)
+  }
+
+  func testRenewalDisplayHasOnlySubscriptionFactsAndNeverOutlivesTheVerifiedPeriod() throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    func display(_ product: String, end: TimeInterval, grace: TimeInterval? = nil) -> AccountOfferFacts.Subscription? {
+      .appleDevice(productID: product, expiration: now.addingTimeInterval(end),
+        graceEnd: grace.map(now.addingTimeInterval), autoRenew: true, billingRetry: false, now: now)
+    }
+    let year = ApplePurchaseCatalog.yearly.productID
+    XCTAssertNil(display(ApplePurchaseCatalog.backupTrialID, end: 90))
+    XCTAssertNil(display(ApplePurchaseCatalog.stillProV3.productID, end: 90))
+    XCTAssertNil(display(year, end: 0))
+    XCTAssertNil(display(year, end: -10, grace: 0))
+    XCTAssertNil(display(year, end: 30, grace: 10))
+    XCTAssertEqual(display(ApplePurchaseCatalog.monthly.productID, end: 60)?.term, .monthly)
+    let facts = try XCTUnwrap(display(year, end: -60, grace: 30))
+    let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(facts)) as? NSDictionary)
+    XCTAssertEqual(encoded, ["store": "apple", "term": "yearly", "expires_at": 1_800_000_030_000,
+                             "auto_renew": true, "billing_retry": true] as NSDictionary)
+  }
+
+  func testBackupTrialRequiresServerOfferAndSameSession() throws {
+    func permit(_ enabled: Bool, trial: AccountOfferFacts.Trial = .never, status: String = "none") -> AppleBackupTrialPermit? {
+      let facts = AccountOfferFacts(trial: trial, apple_backup_trial_enabled: enabled, subscription: nil)
+      let commit = NativeAccountAccessCommit(accountStatus: status, generation: 1, accountId: "person", sessionId: "session",
+        issuerTime: 42, proofIdentities: [], offer: facts)
+      return AppleBackupTrialPermit(commit: commit, lineage: 7)
+    }
+    XCTAssertNil(permit(false))
+    XCTAssertNil(permit(true, trial: .used))
+    XCTAssertNil(permit(true, trial: .unavailable))
+    XCTAssertNil(permit(true, status: "unknown"))
+    let granted = try XCTUnwrap(permit(true))
+    XCTAssertTrue(granted.matches(accountId: "person", sessionId: "session", lineage: 7))
+    XCTAssertFalse(granted.matches(accountId: "person", sessionId: "other", lineage: 7))
+    XCTAssertFalse(granted.matches(accountId: "other", sessionId: "session", lineage: 7))
+    XCTAssertFalse(granted.matches(accountId: "person", sessionId: "session", lineage: 8))
   }
 
   // MARK: - Release builds cannot pick up the local StoreKit file

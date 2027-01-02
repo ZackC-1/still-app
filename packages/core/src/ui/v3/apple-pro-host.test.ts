@@ -1,3 +1,11 @@
+import { resolve } from "node:path";
+import * as ed from "@noble/ed25519";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import vectors from "../../../../../tests/access-proof/vectors.json";
+import { TEST_PERMISSION, TEST_PRIVACY_POLICY, TEST_SUBJECTS, testSubjectFor } from "../../analytics/__tests__/privacy-fixture.js";
+import { createAppAnalytics } from "../../analytics/apple-app.js";
+import { QUEUE_KEY } from "../../analytics/client.js";
+import { accessSigningBytes, encodeAccessBase64 } from "../../entitlement/access-proof.js";
 import { describe, it, expect, vi } from "vitest";
 import {
   FEATURE_REGISTRY,
@@ -6,6 +14,7 @@ import {
 import { initialAccessSnapshot } from "../../entitlement/access-policy.js";
 import {
   createAppleProHost,
+  HELD_VERIFICATION_INTERVAL_MS,
   type AppleProHostDeps,
   type AppleProAccount,
 } from "./apple-pro-host.js";
@@ -101,22 +110,61 @@ describe("real Apple Pro host composition", () => {
     h.host.stop();
   });
 
-  it("rechecks account and stopped scope after optional analytics preparation before charging", async () => {
+  it("prepares analytics during the fresh offering check and dispatches only once the offering settles", async () => {
+    let finishOffer!: (value: NativeLifetimeOffering) => void;
+    let finishPreparation!: (value: null) => void;
+    const begin = vi.fn(() => new Promise<null>(resolve => { finishPreparation = resolve; }));
+    const h = await harness({ purchaseAnalytics: { begin } });
+    vi.mocked(h.deps.bridge.proOffering).mockImplementationOnce(
+      () => new Promise(resolve => { finishOffer = resolve; }),
+    );
+    h.host.props([]).native.onBuy?.();
+    await h.settle();
+    try {
+      expect(begin).toHaveBeenCalledOnce();
+      expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+      finishPreparation(null);
+      await h.settle();
+      expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+      finishOffer(offer);
+      await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce());
+    } finally { h.host.stop(); }
+  });
+
+  it("never holds Apple's sheet for a slow measurement service, and still records the sale once it answers", async () => {
+    let finish!: (value: (result: unknown) => void) => void;
+    const begin = vi.fn(() => new Promise<(result: unknown) => void>(resolve => { finish = resolve; }));
+    const observe = vi.fn();
+    const h = await harness({ purchaseAnalytics: { begin } });
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(h.host.props([]).purchase.state).toBe("success"));
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce();
+    expect(observe).not.toHaveBeenCalled();
+    finish(observe);
+    await h.settle();
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: "purchased" }));
+    h.host.stop();
+  });
+
+  it("does not charge when the account changes or the host stops during the offering check", async () => {
     for (const change of ["account", "stop"] as const) {
-      let finish!: (value: null) => void;
-      const begin = vi.fn(() => new Promise<null>(resolve => { finish = resolve; }));
+      let finishOffer!: (value: NativeLifetimeOffering) => void;
+      const begin = vi.fn(async () => null);
       const h = await harness({ purchaseAnalytics: { begin } });
+      vi.mocked(h.deps.bridge.proOffering).mockImplementationOnce(
+        () => new Promise(resolve => { finishOffer = resolve; }),
+      );
       h.host.props([]).native.onBuy?.();
       await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
       if (change === "account") h.setAccount(user); else h.host.stop();
-      finish(null);
+      finishOffer(offer);
       await h.settle();
       expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
       h.host.stop();
     }
   });
 
-  it("measures a deliberate offer opening once, dismissal, and native start without inventing a sale", async () => {
+  it("measures one opening and native completion without counting the completed purchase as a dismissal", async () => {
     const analytics = { track: vi.fn() };
     const { host, settle } = await harness({ analytics });
     host.settings().pro?.onBuy?.();
@@ -128,10 +176,28 @@ describe("real Apple Pro host composition", () => {
     expect(analytics.track.mock.calls).toEqual([
       ["paywall_viewed", { trigger: "upgrade_button", where: "app" }],
       ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3" }],
-      ["paywall_dismissed", { trigger: "upgrade_button", where: "app" }],
+      // ISS-0140: the attempt's one outcome event. It is the funnel outcome as the page shows it
+      // (a sandbox or App Review right ends here too); the sale itself is the server-authored
+      // purchase_recorded, which the host never invents from a generic accepted local proof.
+      ["purchase_completed", { purchase_origin: "unknown", product: "still-pro-v3" }],
     ]);
-    // A generic accepted local proof could be an Apple sandbox review right, never a live sale.
-    expect(analytics.track.mock.calls.some(([name]) => name === "purchase_completed" || name === "purchase_recorded")).toBe(false);
+    expect(analytics.track.mock.calls.some(([name]) => name === "purchase_recorded")).toBe(false);
+  });
+
+  it("remembers an Apple lock opening as a lock through dismissal", async () => {
+    const analytics = { track: vi.fn() };
+    const { host } = await harness({ analytics });
+    host.settings().pro?.onBuy?.("youtube.related");
+    host.settings().pro?.onBuy?.();
+    host.close();
+    host.close();
+    const opening = {
+      trigger: "locked_switch", site: "youtube", switch: "youtube.related", where: "app",
+    };
+    expect(analytics.track.mock.calls).toEqual([
+      ["paywall_viewed", opening],
+      ["paywall_dismissed", opening],
+    ]);
   });
 
   it("does not count Verify purchase or Restore as an offer or a new purchase", async () => {
@@ -139,8 +205,26 @@ describe("real Apple Pro host composition", () => {
     const { host, settle } = await harness({ analytics });
     host.show(); await settle();
     host.close();
-    host.props([]).native.onRestore?.(); await settle();
     expect(analytics.track).not.toHaveBeenCalled();
+    host.props([]).native.onRestore?.(); await settle();
+    expect(analytics.track.mock.calls.map(([name]) => name)).toEqual(["restore_started", "restore_completed"]);
+  });
+
+  it.each([
+    { reply: { outcome: "restored", receipt: "noSignal" }, verified: access("purchased"), outcome: "restored" },
+    { reply: { outcome: "nothing", receipt: "verifiedNotEntitled" }, verified: access("locked"), outcome: "nothing_to_restore" },
+    { reply: { outcome: "nothing", receipt: "noSignal" }, verified: access("locked"), outcome: "pending" },
+    { reply: { outcome: "failed", receipt: "noSignal" }, verified: access("locked"), outcome: "failed" },
+  ] as const)("reports a Restore that ends $outcome once", async ({ reply, verified, outcome }) => {
+    const analytics = { track: vi.fn() };
+    const { host, deps, settle } = await harness({ analytics });
+    vi.mocked(deps.bridge.restorePro).mockResolvedValueOnce(reply);
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValue(verified);
+    host.props([]).native.onRestore?.(); await settle();
+    expect(analytics.track.mock.calls).toEqual([
+      ["restore_started", { purchase_origin: "unknown" }],
+      ["restore_completed", { purchase_origin: "unknown", outcome }],
+    ]);
   });
 
   it("a failing analytics port cannot prevent purchase, and stopped callbacks report nothing", async () => {
@@ -239,12 +323,13 @@ describe("real Apple Pro host composition", () => {
     expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
     expect(host.settings().pro?.notCharged).toBeUndefined();
   });
-  it.each([
-    { label: "a failed native reply", result: { outcome: "failed", receipt: "noSignal" } },
-    { label: "a stale identity", result: { outcome: "staleIdentity", receipt: "noSignal" } },
-  ] as const)("$label keeps the ambiguous failed state, never nothing charged", async ({ result }) => {
+  it("a failed native reply with nothing on this device keeps the ambiguous failed state, never nothing charged", async () => {
+    // A failed reply may follow a charge (ISS-0136), so the device is checked first; with nothing
+    // there the ambiguous copy stands and points to Restore. (A stale identity is refused before
+    // any charge and says so: see the ISS-0134/ISS-0136 cases below.)
     const { host, deps, settle } = await harness();
-    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(result);
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
+    vi.mocked(deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
     host.props([]).native.onBuy?.();
     await settle();
     expect(host.props([]).purchase).toEqual({ state: "failed" });
@@ -457,22 +542,27 @@ describe("real Apple Pro host composition", () => {
 });
 
 describe("accepted access and purchaser-only link provenance", () => {
-  it("accepted native access overrides a delayed older host read without renewing it", async () => {
+  it("accepted native access overrides a delayed older host read; the hold is then verified on the device, not renewed from the read", async () => {
     const { host, deps } = await harness();
     let finish!: (value: BenefitAccessSnapshot) => void;
-    vi.mocked(deps.readAccess).mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
+    vi.mocked(deps.readAccess)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue(access("verification_required"));
+    // Nothing to verify on this device: the accepted hold stands (ISS-0137 verifies, never renews).
+    vi.mocked(deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
     const reading = host.refresh();
     host.observeAccess(access("verification_required"));
     finish(access("purchased"));
     await reading;
     expect(host.props([]).access.state).toBe("verify");
     expect(host.canLink).toBe(false);
-    expect(deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    expect(host.props([]).access.state).toBe("verify");
   });
   it("a newer accepted hold prevents a charge despite a delayed old locked preflight", async () => {
     const { host, deps, settle } = await harness();
@@ -515,7 +605,7 @@ describe("accepted access and purchaser-only link provenance", () => {
     expect(deps.signIn).not.toHaveBeenCalled();
     expect(host.canLink).toBe(false);
   });
-  it("confirming an account rereads local purchaser eligibility before fulfillment", async () => {
+  it("confirming an account rereads local purchaser eligibility before fulfillment; a settled nothing-to-link withdraws the offer", async () => {
     const { host, deps, settle, setAccount } = await harness();
     host.observeAccess(access("purchased"));
     await settle();
@@ -525,7 +615,23 @@ describe("accepted access and purchaser-only link provenance", () => {
     host.settings().link?.onConfirm?.();
     await settle();
     expect(deps.linkPurchase).not.toHaveBeenCalled();
+    // ISS-0139: native's settled answer is a fact, not a failure with a Try again that could only
+    // fail the same way: the offer leaves, as it does when a refresh reads the same answer.
+    expect(host.settings().link).toBeUndefined();
+    expect(host.canLink).toBe(false);
+  });
+  it("confirming an account whose eligibility read cannot be made reports a failure with Try again", async () => {
+    const { host, deps, settle, setAccount } = await harness();
+    host.observeAccess(access("purchased"));
+    await settle();
+    setAccount(user);
+    await host.requestLink();
+    vi.mocked(deps.readLinkEligibility!).mockRejectedValue(new Error("Apple purchase requires verification"));
+    host.settings().link?.onConfirm?.();
+    await settle();
+    expect(deps.linkPurchase).not.toHaveBeenCalled();
     expect(host.settings().link?.state).toBe("failed");
+    expect(host.settings().link?.onRetry).toBeTypeOf("function");
   });
   it("a newer accepted owned snapshot fences an older purchaser confirmation read", async () => {
     const { host, deps, settle, setAccount } = await harness();
@@ -781,7 +887,10 @@ describe("Apple operation cleanup ownership", () => {
     expect(h.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
     expect(h.deps.linkPurchase).not.toHaveBeenCalled();
   });
-  it("a failed/noSignal native reply after account replacement is unknown and cannot permit another charge", async () => {
+  it("a failed/noSignal native reply after account replacement is verified on the device and cannot permit another charge", async () => {
+    // The purchase is the device's Apple Account's: the replaced Still account changes nothing
+    // about what StoreKit holds, so the same one-time device verification settles it (ISS-0136),
+    // and a second tap never charges again.
     const h = await harness();
     let finish!: (value: NativeProResult) => void;
     vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
@@ -790,11 +899,28 @@ describe("Apple operation cleanup ownership", () => {
     h.setAccount(user);
     finish({outcome:"failed", receipt:"noSignal"});
     await h.settle();
-    expect(h.host.props([]).purchase).toEqual({state:"pending", verificationRequired:true});
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual({state:"success", confirmed:true});
+    // Nothing links it to the account that replaced the buyer.
+    expect(h.deps.linkPurchase).not.toHaveBeenCalled();
+    // The committed cache now reads the installed right: a second tap finds it owned.
+    vi.mocked(h.deps.readAccess).mockResolvedValue(access("purchased"));
     h.host.props([]).native.onBuy?.();
     await h.settle();
     expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce();
-    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+  });
+  it("a failed/noSignal native reply after account replacement with nothing on the device keeps the failed card, never a verify state", async () => {
+    const h = await harness();
+    let finish!: (value: NativeProResult) => void;
+    vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
+    vi.mocked(h.deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    h.setAccount(user);
+    finish({outcome:"failed", receipt:"noSignal"});
+    await h.settle();
+    expect(h.host.props([]).purchase).toEqual({state:"failed"});
+    expect(h.host.settings().pro?.verificationRequired).toBeUndefined();
   });
   it.each(["buy", "restore"] as const)("a confirmed unavailable native %s after account replacement releases an empty acquisition", async kind => {
     const h = await harness();
@@ -886,7 +1012,10 @@ describe("Apple operation cleanup ownership", () => {
     expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
     finish({...owned, outcome: kind === "buy" ? "purchased" : "restored"});
     await h.settle();
-    expect(h.host.props([]).purchase).toEqual({state:"pending", verificationRequired:true});
+    // The store's answer is verified on the device like any other; the replaced account links nothing.
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual(kind === "buy" ? {state:"success", confirmed:true} : {state:"idle"});
+    vi.mocked(h.deps.readAccess).mockResolvedValue(access("purchased"));
     await h.host.refresh();
     expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
     expect(h.host.props([]).purchase).toEqual(kind === "buy" ? {state:"success", confirmed:true} : {state:"idle"});
@@ -923,7 +1052,7 @@ describe("Apple operation cleanup ownership", () => {
     await h.settle();
     expect(h.host.props([]).purchase).toEqual({state:"success", confirmed:true});
   });
-  it("an account change preserves recovery after native purchase has completed", async () => {
+  it("an account change preserves recovery after native purchase has completed, and the device verification in flight settles it", async () => {
     const h = await harness();
     let finish!: (value: BenefitAccessSnapshot) => void;
     vi.mocked(h.deps.verifyLocalPurchase).mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
@@ -935,9 +1064,13 @@ describe("Apple operation cleanup ownership", () => {
     finish(access("purchased"));
     await h.settle();
     expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce();
-    await h.host.refresh();
-    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
+    // The signed device right the verification installed is the answer; nothing verifies twice.
     expect(h.host.props([]).purchase).toEqual({state:"success", confirmed:true});
+    vi.mocked(h.deps.readAccess).mockResolvedValue(access("purchased"));
+    await h.host.refresh();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual({state:"success", confirmed:true});
+    expect(h.host.props([]).access.state).toBe("owned");
   });
   it("an earlier account link completion cannot release a replacement account's purchase", async () => {
     const h = await harness();
@@ -1084,6 +1217,9 @@ describe("Apple Still Pro purchase starts with sign-in (ISS-0071)", () => {
     h.setAccount(other);
     finish(owned);
     await h.settle();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    vi.mocked(h.deps.readAccess).mockResolvedValue(access("purchased"));
     await h.host.refresh();
     await h.settle();
     expect(h.host.props([]).access.state).toBe("owned");
@@ -1103,24 +1239,75 @@ describe("Apple Still Pro purchase starts with sign-in (ISS-0071)", () => {
     h.setAccount(null);
     verified(access("purchased"));
     await h.settle();
+    // The device's purchase stands (the committed cache now reads it); the departed account is
+    // never linked to it.
+    vi.mocked(h.deps.readAccess).mockResolvedValue(access("purchased"));
     await h.host.refresh();
     await h.settle();
     expect(h.host.props([]).access.state).toBe("owned");
+    expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true });
     expect(h.deps.linkPurchase).not.toHaveBeenCalled();
   });
-  it("a purchaser the device cannot prove is never linked; the failed card offers Try again", async () => {
+  it("a purchase native says is not linkable ends with Still Pro on this device: no failed card, no server call (ISS-0139)", async () => {
+    // TestFlight: the verified right is a sandbox review right, which native never offers for
+    // linking. The owner saw "Linking didn't finish" with a Try again that could only fail again.
     const h = await signInCapable();
     h.setAccount(user);
     await h.settle();
     vi.mocked(h.deps.readLinkEligibility!).mockResolvedValue(null);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      h.host.props([]).native.onBuy?.();
+      await vi.waitFor(() => expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true }));
+      await h.settle();
+      expect(h.host.settings().link).toBeUndefined();
+      expect(h.host.canLink).toBe(false);
+      expect(h.deps.linkPurchase).not.toHaveBeenCalled();
+      // One identifier-free line for device QA (a review right or an unmatched binding).
+      expect(info).toHaveBeenCalledWith("still: link: purchase not linkable (review or unmatched binding)");
+      expect(info.mock.calls.every(([line]) => !String(line).includes(user.id) && !String(line).includes(user.email))).toBe(true);
+    } finally {
+      info.mockRestore();
+    }
+    // A later read that finds a linkable right offers the link as usual, instead of a Try again.
+    vi.mocked(h.deps.readLinkEligibility!).mockResolvedValue({ ownershipRevision: 0 });
+    h.host.observeAccess(access("purchased"));
+    await h.settle();
+    expect(h.host.canLink).toBe(true);
+    expect(h.deps.linkPurchase).not.toHaveBeenCalled();
+  });
+  it("a purchaser read that cannot be made fails with Try again, which links the same account once it re-confirms (ISS-0139)", async () => {
+    const h = await signInCapable();
+    h.setAccount(user);
+    await h.settle();
+    vi.mocked(h.deps.readLinkEligibility!).mockRejectedValue(new Error("Apple purchase requires verification"));
     h.host.props([]).native.onBuy?.();
     await vi.waitFor(() => expect(h.host.settings().link?.state).toBe("failed"));
     expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true });
     expect(h.deps.linkPurchase).not.toHaveBeenCalled();
-    // Try again re-runs the same guarded link once the purchaser can be proved.
+    // The controller re-reads its confirmation (cleared, then confirmed again, ISS-0138): the
+    // same account, so the failed card and its Try again stay instead of vanishing.
+    h.setAccount({ ...user, confirmed: false });
+    await h.settle();
+    expect(h.host.settings().link?.state).toBe("failed");
+    h.setAccount(user);
+    await h.settle();
+    expect(h.host.settings().link?.state).toBe("failed");
     vi.mocked(h.deps.readLinkEligibility!).mockResolvedValue({ ownershipRevision: 0 });
     h.host.settings().link?.onRetry?.();
     await vi.waitFor(() => expect(h.host.settings().link?.state).toBe("linked"));
+    expect(h.deps.linkPurchase).toHaveBeenCalledOnce();
+    expect(h.deps.linkPurchase).toHaveBeenCalledWith(expect.objectContaining({ intendedAccountId: user.id }));
+  });
+  it("a purchaser read overtaken once by a newer read is asked again, and the purchase links (ISS-0139)", async () => {
+    const h = await signInCapable();
+    h.setAccount(user);
+    await h.settle();
+    vi.mocked(h.deps.readLinkEligibility!)
+      .mockRejectedValueOnce(new Error("Apple purchase requires verification"))
+      .mockResolvedValue({ ownershipRevision: 0 });
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(h.host.settings().link).toEqual({ state: "linked", email: user.email }));
     expect(h.deps.linkPurchase).toHaveBeenCalledOnce();
   });
   it("an overlapping access refresh during the automatic link cannot silently drop it", async () => {
@@ -2037,5 +2224,1085 @@ describe("the MAC-85 sign-in from the invitation, in every order the Mac can pro
     await h.settle();
     expect(h.deps.linkPurchase).toHaveBeenCalledTimes(2);
     expect(h.host.settings().link).toEqual({ state: "linked", email: user.email });
+  });
+});
+
+// ISS-0132: a device whose only Still purchase is the historical still_sync product. Native no
+// longer reads it as device ownership (rows are locked), and reports it only as a display fact.
+describe("historical still_sync holder (ISS-0132)", () => {
+  it("signed out: only the sign-in prompt; Get Still Pro and Restore open sign-in, never Apple or the device verification", async () => {
+    const h = await harness({ readHistoricalPurchase: vi.fn(async () => true), canSignIn: () => true });
+    expect(h.host.settings().pro!.ownership).toBe("none");
+    expect(h.host.settings().pro!.onSignInToRestore).toBeTypeOf("function");
+    expect(h.host.props([]).native.onSignInToRestore).toBeTypeOf("function");
+    h.host.settings().pro!.onSignInToRestore!();
+    expect(h.deps.signIn).toHaveBeenLastCalledWith("restore");
+    h.host.props([]).native.onBuy?.();
+    expect(h.deps.signIn).toHaveBeenLastCalledWith("restore");
+    expect(h.host.signInForPurchase).toBe(false);
+    h.host.settings().pro!.onRestore?.();
+    h.host.props([]).native.onRestore?.();
+    await h.settle();
+    expect(h.deps.signIn).toHaveBeenCalledTimes(4);
+    expect(h.deps.signIn).not.toHaveBeenCalledWith("purchase");
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    expect(h.deps.bridge.restorePro).not.toHaveBeenCalled();
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    expect(h.host.settings().restore).toBeUndefined();
+    h.host.stop();
+  });
+
+  it("signed in without a paid legacy right: the ordinary Get Still Pro, which goes to Apple", async () => {
+    const h = await harness({
+      readHistoricalPurchase: vi.fn(async () => true),
+      canSignIn: () => true,
+      refreshAccountAccess: vi.fn(async () => access("locked")),
+    });
+    h.setAccount(user);
+    await h.settle();
+    expect(h.host.settings().pro!.ownership).toBe("none");
+    expect(h.host.settings().pro!.onSignInToRestore).toBeUndefined();
+    expect(h.host.props([]).native.onSignInToRestore).toBeUndefined();
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce());
+    expect(h.deps.signIn).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+
+  it("signed in with a paid legacy right: Still Pro as today", async () => {
+    const h = await harness({
+      readHistoricalPurchase: vi.fn(async () => true),
+      canSignIn: () => true,
+      refreshAccountAccess: vi.fn(async () => access("purchased")),
+    });
+    h.setAccount(user);
+    await vi.waitFor(() => expect(h.host.settings().pro!.ownership).toBe("owned"));
+    expect(h.host.settings().pro!.onSignInToRestore).toBeUndefined();
+    h.host.stop();
+  });
+
+  it("no historical purchase (or no answer): unchanged, Get Still Pro asks for sign-in to buy as before", async () => {
+    for (const readHistoricalPurchase of [
+      undefined,
+      vi.fn(async () => false),
+      vi.fn(async (): Promise<boolean> => { throw new Error("native refused"); }),
+    ]) {
+      const h = await harness({ ...(readHistoricalPurchase ? { readHistoricalPurchase } : {}), canSignIn: () => true });
+      expect(h.host.settings().pro!.onSignInToRestore).toBeUndefined();
+      expect(h.host.props([]).native.onSignInToRestore).toBeUndefined();
+      h.host.props([]).native.onBuy?.();
+      expect(h.deps.signIn).toHaveBeenLastCalledWith("purchase");
+      h.host.stop();
+    }
+    // A build that cannot sign in goes straight to Apple, as before.
+    const h = await harness({ readHistoricalPurchase: vi.fn(async () => true) });
+    expect(h.host.settings().pro!.onSignInToRestore).toBeUndefined();
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledOnce());
+    h.host.stop();
+  });
+});
+
+// The exact reply native's Still Pro Restore sends after a conclusive empty App Store check for a
+// product never bought (ApplePurchaseActionResult.proRestore in StillKit, pinned by
+// HistoricalPurchaseDeviceProofTests.testAConclusiveNoneIsAConclusiveNothingFound).
+const nativeConclusiveNone: NativeProResult = { outcome: "nothing", receipt: "verifiedNotEntitled" };
+const bridgeWith = (restorePro: AppleProHostDeps["bridge"]["restorePro"]): AppleProHostDeps["bridge"] => ({
+  available: true,
+  proOffering: vi.fn(async () => offer),
+  purchasePro: vi.fn(async () => owned),
+  restorePro,
+  pendingAppRoute: vi.fn(async () => null),
+  acknowledgeAppRoute: vi.fn(async () => true),
+});
+describe("conclusive no-purchase Restore", () => {
+  it("never bought, signed out: nothing found, never verify, no device verification", async () => {
+    const h = await harness({ bridge: bridgeWith(vi.fn(async () => nativeConclusiveNone)) });
+    h.host.settings().pro!.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("nothing"));
+    expect(h.host.props([]).restore).toMatchObject({ state: "nothing", conclusive: true });
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+
+  it("signed-in still_sync holder without a paid right: nothing found, and Get Still Pro stays", async () => {
+    const restorePro = vi.fn(async () => nativeConclusiveNone);
+    const h = await harness({
+      bridge: bridgeWith(restorePro),
+      readHistoricalPurchase: vi.fn(async () => true),
+      canSignIn: () => true,
+      refreshAccountAccess: vi.fn(async () => access("locked")),
+    });
+    h.setAccount(user);
+    await h.settle();
+    h.host.settings().pro!.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("nothing"));
+    expect(restorePro).toHaveBeenCalledOnce();
+    expect(h.deps.signIn).not.toHaveBeenCalled();
+    expect(h.host.settings().pro!.ownership).toBe("none");
+    expect(h.host.settings().pro!.onSignInToRestore).toBeUndefined();
+    h.host.stop();
+  });
+
+  it("the old reply (nothing with noSignal) is what showed verify again", async () => {
+    const h = await harness({
+      bridge: bridgeWith(vi.fn(async (): Promise<NativeProResult> => ({ outcome: "nothing", receipt: "noSignal" }))),
+    });
+    h.host.settings().pro!.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("verify"));
+    h.host.stop();
+  });
+});
+
+describe("Apple purchase outcomes after Apple's sheet (ISS-0134, ISS-0136)", () => {
+  const noSignal = (outcome: NativeProResult["outcome"]): NativeProResult => ({ outcome, receipt: "noSignal" });
+  const events = () => {
+    const track = vi.fn();
+    return { track, names: () => track.mock.calls.map(([name]) => name as string) };
+  };
+  it("a store failure after Apple confirmed is verified on this device and succeeds", async () => {
+    // ISS-0136: the native SDK threw after the sheet was confirmed. The device holds the receipt,
+    // so the same local verification Restore uses completes the purchase; no failure is reported.
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("failed"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(host.settings().pro?.ownership).toBe("owned");
+    // The store did not report this attempt as purchased, so the funnel sees the store's
+    // unresolved answer, never a sale (ISS-0140, owner ruling).
+    expect(names()).toEqual(["purchase_started", "purchase_pending"]);
+  });
+  it("a store failure with nothing on the device stays not confirmed, without a verify state", async () => {
+    const { track } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("failed"));
+    vi.mocked(deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "failed" });
+    expect(host.settings().pro?.verificationRequired).toBeUndefined();
+    expect(host.settings().pro?.notCharged).toBeUndefined();
+    expect(track.mock.calls.filter(([name]) => name === "purchase_failed")).toEqual([
+      ["purchase_failed", { purchase_origin: "unknown", product: "still-pro-v3", reason: "store_error" }],
+    ]);
+    // Try again is a new Buy, not a verification of nothing.
+    host.settings().pro?.onRetry?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+  });
+  it("a store failure whose verification installed a held right keeps verification recovery", async () => {
+    const { host, deps, settle } = await harness();
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("failed"));
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValueOnce(access("verification_required"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "pending", verificationRequired: true });
+    host.props([]).native.onVerify?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+  });
+  it("a stale store identity says nothing was charged", async () => {
+    const { track } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("staleIdentity"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "failed", notCharged: true });
+    expect(deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    expect(track).toHaveBeenCalledWith("purchase_failed", { purchase_origin: "unknown", product: "still-pro-v3", reason: "not_allowed" });
+  });
+  it("an unsettled wait joins the same purchase until Apple answers: a closed sheet is one cancel", async () => {
+    // ISS-0134: the sheet outlived the bounded native wait, then closed without a purchase.
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro)
+      .mockResolvedValueOnce(noSignal("unsettled"))
+      .mockResolvedValueOnce(noSignal("unsettled"))
+      .mockResolvedValueOnce(noSignal("cancelled"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(vi.mocked(deps.bridge.purchasePro).mock.calls.map(([, options]) => options)).toEqual([
+      undefined,
+      { join: true },
+      { join: true },
+    ]);
+    expect(host.props([]).purchase).toEqual({ state: "idle" });
+    expect(host.settings().pro?.verificationRequired).toBeUndefined();
+    expect(deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    expect(names()).toEqual(["purchase_started", "purchase_cancelled"]);
+  });
+  it("an unsettled wait that ends in a purchase verifies it like any other", async () => {
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("unsettled"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(names()).toEqual(["purchase_started", "purchase_completed"]);
+  });
+  it("a refused join after a wait ends in verification, never a cancel and never another join", async () => {
+    // Native had settled and refused the reply (the bridge maps a refusal to pending, ISS-0136).
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro)
+      .mockResolvedValueOnce(noSignal("unsettled"))
+      .mockResolvedValueOnce(noSignal("pending"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    // Owned through a pending answer: the store's own unresolved answer, never a sale.
+    expect(names()).toEqual(["purchase_started", "purchase_pending"]);
+  });
+  it("while a purchase is still unsettled the screen keeps waiting and a second tap never reaches native", async () => {
+    const { host, deps, settle } = await harness();
+    let answer: (result: NativeProResult) => void = () => {};
+    vi.mocked(deps.bridge.purchasePro)
+      .mockResolvedValueOnce(noSignal("unsettled"))
+      .mockImplementationOnce(() => new Promise<NativeProResult>((resolve) => { answer = resolve; }));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+    answer(noSignal("cancelled"));
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "idle" });
+  });
+  it("Get Still Pro shows its waiting state the instant it is tapped and keeps it until native answers (#611)", async () => {
+    // Every pre-purchase step is held open: the access read, the fresh offer read and the native
+    // purchase (whose answer comes only after Apple's sheet). The waiting state must be there
+    // synchronously on the tap, before any of them, and stay through each until the answer.
+    const { host, deps, settle } = await harness();
+    let finishRead: (value: BenefitAccessSnapshot) => void = () => {};
+    let finishOffer: (value: NativeLifetimeOffering) => void = () => {};
+    let finishPurchase: (value: NativeProResult) => void = () => {};
+    vi.mocked(deps.readAccess).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    vi.mocked(deps.bridge.proOffering).mockImplementationOnce(() => new Promise(resolve => { finishOffer = resolve; }));
+    vi.mocked(deps.bridge.purchasePro).mockImplementationOnce(() => new Promise(resolve => { finishPurchase = resolve; }));
+    host.props([]).native.onBuy?.();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishRead(access("locked"));
+    await settle();
+    expect(deps.bridge.proOffering).toHaveBeenCalled();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishOffer(offer);
+    await settle();
+    expect(deps.bridge.purchasePro).toHaveBeenCalledOnce();
+    expect(host.props([]).purchase).toEqual({ state: "pending" });
+    finishPurchase(owned);
+    await vi.waitFor(() => expect(host.props([]).purchase.state).toBe("success"));
+  });
+  it.each([
+    { settles: "cancelled" as const, purchase: { state: "idle" }, verified: 0, events: ["purchase_started", "purchase_cancelled"] },
+    { settles: "purchased" as const, purchase: { state: "success", confirmed: true }, verified: 1, events: ["purchase_started", "purchase_completed"] },
+  ])("the page keeps waiting for as long as native says the purchase is in flight, then takes the real $settles", async (expected) => {
+    // A sheet left up for a long time: many bounded waits, each joining the same native purchase.
+    // Nothing ends the attempt but StoreKit's own answer, so a late confirmation is verified and
+    // counted and a late cancel is one cancel; no wait ever ends as a cancel or a verify state.
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    const waits = 25;
+    const bridge = vi.mocked(deps.bridge.purchasePro);
+    for (let i = 0; i < waits; i++) bridge.mockResolvedValueOnce(noSignal("unsettled"));
+    bridge.mockResolvedValueOnce(expected.settles === "cancelled" ? noSignal("cancelled") : owned);
+    host.props([]).native.onBuy?.();
+    // (The held-join case above shows the screen waiting between joins; resolved mocks settle at once.)
+    for (let i = 0; i < 24; i++) await settle();
+    expect(bridge).toHaveBeenCalledTimes(1 + waits);
+    expect(bridge.mock.calls.slice(1).every(([, options]) => options?.join === true)).toBe(true);
+    expect(host.props([]).purchase).toEqual(expected.purchase);
+    expect(host.settings().pro?.verificationRequired).toBeUndefined();
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledTimes(expected.verified);
+    expect(names()).toEqual(expected.events);
+  });
+});
+
+describe("a store refusal before any charge, and Verify purchase that always answers (ISS-0138)", () => {
+  const noSignal = (outcome: NativeProResult["outcome"]): NativeProResult => ({ outcome, receipt: "noSignal" });
+  const events = () => {
+    const track = vi.fn();
+    return { track, names: () => track.mock.calls.map(([name, props]) => [name, props]) };
+  };
+  /** A signed-in Buy whose native reply is held until `finish`. */
+  async function heldBuy() {
+    const { track, names } = events();
+    const h = await harness({ analytics: { track } });
+    h.setAccount(user);
+    await h.settle();
+    let finish!: (value: NativeProResult) => void;
+    vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    h.host.props([]).native.onBuy?.();
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    return { ...h, names, finish: (value: NativeProResult) => finish(value) };
+  }
+  /** The controller re-reads its confirmation on every foreground: cleared, then confirmed. */
+  function reconfirm(h: Awaited<ReturnType<typeof heldBuy>>) {
+    h.setAccount({ ...user, confirmed: false });
+    h.setAccount(user);
+  }
+  it("the same account re-confirming while Apple's sheet is up does not orphan a refused purchase", async () => {
+    // Build 14: the re-confirmation bumped the host's epoch, the refused reply landed in the
+    // "account replaced" branch and became "Your purchase needs to be verified." with a Verify
+    // purchase that did nothing, and no outcome event. Nothing was charged.
+    const h = await heldBuy();
+    reconfirm(h);
+    h.finish(noSignal("unavailable"));
+    await h.settle();
+    expect(h.host.props([]).purchase).toEqual({ state: "failed", notCharged: true });
+    expect(h.host.settings().pro?.verificationRequired).toBeUndefined();
+    expect(h.host.settings().pro?.notCharged).toBe(true);
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    expect(h.names()).toEqual([
+      ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3" }],
+      ["purchase_failed", { purchase_origin: "unknown", product: "still-pro-v3", reason: "not_allowed" }],
+    ]);
+    // Get Still Pro is back: Try again is a new Buy.
+    h.host.settings().pro?.onRetry?.();
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledTimes(2);
+  });
+  it("the same account re-confirming while Apple's sheet is up keeps a store failure on the device rule", async () => {
+    const h = await heldBuy();
+    vi.mocked(h.deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
+    reconfirm(h);
+    h.finish(noSignal("failed"));
+    await h.settle();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual({ state: "failed" });
+    expect(h.host.settings().pro?.verificationRequired).toBeUndefined();
+    expect(h.names()).toEqual([
+      ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3" }],
+      ["purchase_failed", { purchase_origin: "unknown", product: "still-pro-v3", reason: "store_error" }],
+    ]);
+  });
+  it("the same account re-confirming while Apple's sheet is up still links a confirmed purchase to it", async () => {
+    const h = await heldBuy();
+    reconfirm(h);
+    h.finish(owned);
+    await vi.waitFor(() => expect(h.host.settings().link).toEqual({ state: "linked", email: user.email }));
+    expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(h.deps.linkPurchase).toHaveBeenCalledOnce();
+    expect(h.names()).toEqual([
+      ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3" }],
+      ["purchase_completed", { purchase_origin: "unknown", product: "still-pro-v3" }],
+    ]);
+  });
+  it("a replaced account during Apple's sheet still reports the refusal once and says nothing was charged", async () => {
+    const h = await heldBuy();
+    h.setAccount(null);
+    h.finish(noSignal("unavailable"));
+    await h.settle();
+    expect(h.host.props([]).purchase).toEqual({ state: "failed", notCharged: true });
+    expect(h.names().map(([name]) => name)).toEqual(["purchase_started", "purchase_failed"]);
+  });
+  it("Verify purchase that cannot verify says so, keeps Restore purchase, and verifies again on Try again", async () => {
+    // Ask to Buy, approval not there yet: the hold stands, and the tap must answer (build 14
+    // showed nothing and asked no one).
+    const { track, names } = events();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(noSignal("pending"));
+    // The store accepted; the device holds nothing yet, so the verification holds.
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValueOnce(access("verification_required"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "pending", verificationRequired: true });
+    expect(host.props([]).restore).toBeUndefined();
+    // Verify purchase before the approval: the verification finds nothing to verify.
+    vi.mocked(deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("Apple purchase requires verification"));
+    host.props([]).native.onVerify?.();
+    await settle();
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
+    // Said as the purchase the device cannot confirm; the hold, Verify purchase and Restore
+    // purchase (no restore line holds the screen) all stay.
+    expect(host.props([]).purchase).toEqual({ state: "failed", verificationRequired: true });
+    expect(host.props([]).restore).toBeUndefined();
+    expect(host.props([]).native.onVerify).toBeTypeOf("function");
+    expect(host.settings().pro?.state).toBe("failed");
+    expect(host.settings().pro?.verificationRequired).toBe(true);
+    // The approval lands: the settings card's Try again verifies and Still Pro is ready.
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValue(access("purchased"));
+    host.settings().pro?.onRetry?.();
+    await settle();
+    expect(deps.verifyLocalPurchase).toHaveBeenCalledTimes(3);
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(host.settings().pro?.verificationRequired).toBeUndefined();
+    // One outcome for the attempt (pending); the later verification adds none.
+    expect(names().map(([name]) => name)).toEqual(["purchase_started", "purchase_pending"]);
+  });
+  it("a confirmed purchase after a replaced account is verified on the device, counted once and linked to no one", async () => {
+    const h = await heldBuy();
+    h.setAccount(null);
+    h.finish(owned);
+    await h.settle();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(h.deps.linkPurchase).not.toHaveBeenCalled();
+    expect(h.names().map(([name]) => name)).toEqual(["purchase_started", "purchase_completed"]);
+  });
+  it("a verification that fails after a replaced account still reports the attempt once and keeps its recovery", async () => {
+    const h = await heldBuy();
+    vi.mocked(h.deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("offline"));
+    h.setAccount(null);
+    h.finish(owned);
+    await h.settle();
+    expect(h.host.props([]).purchase).toEqual({ state: "pending", verificationRequired: true });
+    expect(h.names().map(([name]) => name)).toEqual(["purchase_started", "purchase_pending"]);
+  });
+});
+
+describe("one outcome event per purchase attempt (ISS-0140)", () => {
+  const attempt = { purchase_origin: "unknown", product: "still-pro-v3" } as const;
+  it.each([
+    { reply: owned, verified: access("purchased"), outcome: ["purchase_completed", attempt] },
+    { reply: { outcome: "cancelled", receipt: "noSignal" } as NativeProResult, verified: access("purchased"), outcome: ["purchase_cancelled", attempt] },
+    { reply: { outcome: "pending", receipt: "noSignal" } as NativeProResult, verified: access("verification_required"), outcome: ["purchase_pending", attempt] },
+    // Owned through a pending answer (an unclear pre-purchase check, possibly an older purchase):
+    // a generic accepted right, never a sale; the store's own unresolved answer (owner ruling).
+    { reply: { outcome: "pending", receipt: "noSignal" } as NativeProResult, verified: access("purchased"), outcome: ["purchase_pending", attempt] },
+    { reply: { outcome: "unavailable", receipt: "noSignal" } as NativeProResult, verified: access("purchased"), outcome: ["purchase_failed", { ...attempt, reason: "not_allowed" }] },
+    { reply: { outcome: "staleIdentity", receipt: "noSignal" } as NativeProResult, verified: access("purchased"), outcome: ["purchase_failed", { ...attempt, reason: "not_allowed" }] },
+    // The page's own rescue of a failed answer: owned on the device, not a purchase the store
+    // reported for this attempt (a conclusive rescue is already `purchased` natively).
+    { reply: { outcome: "failed", receipt: "noSignal" } as NativeProResult, verified: access("purchased"), outcome: ["purchase_pending", attempt] },
+    { reply: { outcome: "failed", receipt: "noSignal" } as NativeProResult, verified: null, outcome: ["purchase_failed", { ...attempt, reason: "store_error" }] },
+    // The store itself confirmed a transaction, but the device verification held: still the
+    // page's unresolved state, one event.
+    { reply: owned, verified: access("verification_required"), outcome: ["purchase_pending", attempt] },
+  ])("native $reply.outcome verified as $verified.states.instagram.explore reports $outcome.0 once", async ({ reply, verified, outcome }) => {
+    const track = vi.fn();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce(reply);
+    if (verified) vi.mocked(deps.verifyLocalPurchase).mockResolvedValue(verified);
+    else vi.mocked(deps.verifyLocalPurchase).mockRejectedValue(new Error("Apple purchase requires verification"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(track.mock.calls).toEqual([["purchase_started", attempt], outcome]);
+    // Verify purchase or a refresh afterwards adds no second outcome for the same attempt.
+    host.props([]).native.onVerify?.();
+    await settle();
+    await host.refresh();
+    expect(track.mock.calls.length).toBe(2);
+  });
+  it("a Buy the store answers as already owned reports no purchase outcome: nothing was sold", async () => {
+    // The store's pre-flight found the receipt (no sheet, no charge). Still Pro is shown, but a
+    // generic accepted right is never a sale (ADR 0004), so neither completed nor pending is said.
+    const track = vi.fn();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce({ ...owned, outcome: "restored" });
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "success", confirmed: true });
+    expect(track.mock.calls).toEqual([["purchase_started", attempt]]);
+  });
+  it("a Buy the store answers as already owned reports nothing even when its device check fails", async () => {
+    // That attempt never became a purchase; a verification that could not run is a verification
+    // matter (the hold and Verify purchase stay), not a purchase outcome.
+    const track = vi.fn();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.purchasePro).mockResolvedValueOnce({ ...owned, outcome: "restored" });
+    vi.mocked(deps.verifyLocalPurchase).mockRejectedValueOnce(new Error("offline"));
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "failed", verificationRequired: true });
+    expect(track.mock.calls).toEqual([["purchase_started", attempt]]);
+    vi.mocked(deps.verifyLocalPurchase).mockResolvedValueOnce(access("verification_required"));
+    host.props([]).native.onVerify?.();
+    await settle();
+    expect(track.mock.calls.length).toBe(1);
+  });
+  it("a Buy the host refused before the store (a changed offer) reports nothing: the attempt never started", async () => {
+    const track = vi.fn();
+    const { host, deps, settle } = await harness({ analytics: { track } });
+    vi.mocked(deps.bridge.proOffering).mockResolvedValueOnce({ ...offer, price: "$10.99" });
+    host.props([]).native.onBuy?.();
+    await settle();
+    expect(host.props([]).purchase).toEqual({ state: "failed", notCharged: true });
+    expect(deps.bridge.purchasePro).not.toHaveBeenCalled();
+    expect(track).not.toHaveBeenCalled();
+  });
+});
+
+describe("a held right is verified by the screen itself (ISS-0137)", () => {
+  /** Access reads "verify again": a purchase on this device with no current signed right. */
+  async function held(overrides: Partial<AppleProHostDeps> = {}) {
+    const h = await harness({
+      readAccess: vi.fn(async () => access("verification_required")),
+      ...overrides,
+    });
+    return h;
+  }
+  it("a screen that reads verify again verifies the device once the launch's attempt has settled, and shows Still Pro", async () => {
+    // iPhone fresh install (build 14): the launch verification ran during onboarding and never
+    // reached the settings screen, which kept "Still Pro needs to be verified again" until a
+    // relaunch. The screen now verifies the device itself.
+    let launched!: () => void;
+    const launch = new Promise<void>((resolve) => { launched = resolve; });
+    const h = await held({ launchVerification: () => launch });
+    expect(h.host.settings().pro?.ownership).toBe("verify");
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    launched();
+    await vi.waitFor(() => expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    await h.settle();
+    expect(h.host.settings().pro?.ownership).toBe("owned");
+    expect(h.host.props([]).access.state).toBe("owned");
+  });
+  it("a launch verification that failed does not stop the screen's own", async () => {
+    const h = await held({ launchVerification: () => Promise.reject(new Error("offline at launch")) });
+    await vi.waitFor(() => expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    await h.settle();
+    expect(h.host.settings().pro?.ownership).toBe("owned");
+  });
+  it("without a launch verification the screen verifies at once; nothing to verify keeps the card, and each return to the foreground tries again", async () => {
+    const h = await held();
+    await vi.waitFor(() => expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    expect(h.host.settings().pro?.ownership).toBe("owned");
+    const again = await held({ verifyLocalPurchase: vi.fn(async () => { throw new Error("Apple purchase requires verification"); }) });
+    await vi.waitFor(() => expect(again.deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    await again.settle();
+    expect(again.host.settings().pro?.ownership).toBe("verify");
+    expect(again.host.props([]).purchase).toEqual({ state: "idle" });
+    // Within the minute a return to the foreground asks nothing again (a server that keeps
+    // refusing is not asked at every foreground); after it, it does.
+    await again.host.refresh();
+    await again.settle();
+    expect(again.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + HELD_VERIFICATION_INTERVAL_MS);
+    try {
+      await again.host.refresh();
+      await vi.waitFor(() => expect(again.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2));
+    } finally {
+      now.mockRestore();
+    }
+    expect(again.host.settings().pro?.ownership).toBe("verify");
+  });
+  it("a refresh that runs while the launch attempt is still pending neither loses nor doubles the screen's own verification", async () => {
+    let launched!: () => void;
+    const launch = new Promise<void>((resolve) => { launched = resolve; });
+    const h = await held({ launchVerification: () => launch });
+    // A confirmation landing (accountChanged runs a refresh) while the launch attempt is pending.
+    await h.host.refresh();
+    await h.host.refresh();
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    launched();
+    await vi.waitFor(() => expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce());
+    await h.settle();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(h.host.settings().pro?.ownership).toBe("owned");
+  });
+  it("a launch attempt that installed the right is read from the cache, never verified a second time", async () => {
+    let launched!: () => void;
+    const launch = new Promise<void>((resolve) => { launched = resolve; });
+    const readAccess = vi.fn(async () => access("verification_required"));
+    const h = await held({ readAccess, launchVerification: () => launch });
+    expect(h.host.settings().pro?.ownership).toBe("verify");
+    // The launch verification installed the right; its own re-read fills the cache.
+    readAccess.mockResolvedValue(access("purchased"));
+    launched();
+    await h.settle();
+    await h.settle();
+    expect(h.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    expect(h.host.settings().pro?.ownership).toBe("owned");
+  });
+  it("two refreshes landing on verify again at once verify the device once", async () => {
+    let finish!: (value: BenefitAccessSnapshot) => void;
+    const h = await held({
+      verifyLocalPurchase: vi.fn(() => new Promise<BenefitAccessSnapshot>((resolve) => { finish = resolve; })),
+    });
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    await h.host.refresh();
+    expect(h.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    finish(access("purchased"));
+    await h.settle();
+  });
+  it("owned, locked, a historical holder's sign-in prompt and a purchase awaiting verification verify nothing extra", async () => {
+    const none = await harness();
+    expect(none.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    const owner = await harness({ readAccess: vi.fn(async () => access("purchased")) });
+    expect(owner.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    // ISS-0132: signed out with a historical still_sync purchase and nothing owned: the screen
+    // asks to sign in and verifies nothing.
+    const historical = await harness({ readHistoricalPurchase: vi.fn(async () => true), canSignIn: () => true });
+    expect(historical.host.settings().pro?.onSignInToRestore).toBeTypeOf("function");
+    await historical.host.refresh();
+    expect(historical.deps.verifyLocalPurchase).not.toHaveBeenCalled();
+    // A purchase awaiting verification already verifies through its own read.
+    const pending = await harness();
+    vi.mocked(pending.deps.bridge.purchasePro).mockResolvedValueOnce({ outcome: "pending", receipt: "noSignal" });
+    vi.mocked(pending.deps.verifyLocalPurchase).mockResolvedValue(access("verification_required"));
+    pending.host.props([]).native.onBuy?.();
+    await pending.settle();
+    expect(pending.deps.verifyLocalPurchase).toHaveBeenCalledOnce();
+    await pending.host.refresh();
+    expect(pending.deps.verifyLocalPurchase).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Apple trial and plan controls", () => {
+  const catalog = {
+    lifetime: offer,
+    monthly: { ...offer, kind: "monthly", price: "$0.99", productId: "still_pro_monthly", packageId: "$rc_monthly" },
+    yearly: { ...offer, kind: "yearly", price: "$5.99", productId: "still_pro_yearly", packageId: "$rc_annual" },
+  } as const;
+  const subscription = { store: "apple", term: "yearly", auto_renew: true,
+    expires_at: Date.now() + 86_400_000, billing_retry: false } as const;
+  const facts = { trial: "never", apple_backup_trial_enabled: false, subscription: null } as const;
+  const available = { ...access("locked"), offer: facts };
+  const lifetime = { ...access("purchased"), term: "lifetime" } as const;
+  const trial = { ...access("purchased"), term: "trial", endsAt: Date.now() + 86400000,
+    accountHoldsProFor: user.id, offer: { ...facts, trial: "running" } } as const;
+  const subscriber = { ...access("purchased"), term: "subscription", endsAt: subscription.expires_at,
+    offer: { ...facts, trial: "used", subscription } } as const;
+  async function setup(initial: BenefitAccessSnapshot = available) {
+    let current = initial;
+    const start = vi.fn(async (_holder: string) => {
+      current = trial;
+      return { status: "active" } as const;
+    });
+    const track = vi.fn(), exposed = vi.fn(async () => {}), manage = vi.fn(async () => true);
+    const h = await harness({
+      analytics: { track }, canSignIn: () => true,
+      readAccess: async () => current, refreshAccountAccess: async () => current,
+      verifyLocalPurchase: async () => current,
+      plans: { prepare: () => start, manage, assign: async () => ({ variant: "lifetime_first", exposed }) },
+    });
+    h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+    await h.host.refresh();
+    return { ...h, track, start, manage, exposed, setAccess(next: BenefitAccessSnapshot) { current = next; } };
+  }
+
+  it.each(["monthly", "yearly", "lifetime"] as const)("reports %s as the plan a purchase was started for", async term => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onBuyPlan?.(term);
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalled());
+    expect(h.track.mock.calls.filter(([name]) => name === "purchase_started")).toEqual([
+      ["purchase_started", { purchase_origin: "unknown", product: "still-pro-v3", term }],
+    ]);
+    h.host.stop();
+  });
+  it("keeps Restore success until a signed-out read loses the last right", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.setAccess({ ...lifetime, accountHoldsProFor: user.id });
+    h.host.settings().pro?.onRestore?.();
+    await vi.waitFor(() => expect(h.host.settings().restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).not.toHaveBeenCalled();
+    h.setAccount(null);
+    h.host.observeAccess(access("checking"));
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.host.observeAccess(lifetime);
+    expect(h.host.settings().restore?.state).toBe("restored");
+    h.setAccess(available);
+    await h.host.refresh();
+    expect(h.host.settings().pro?.ownership).toBe("none");
+    expect(h.host.settings().restore).toBeUndefined();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
+  it("measures a visible Settings card once and continues a signed-out trial once after the code", async () => {
+    const h = await setup();
+    h.host.settingsShown();
+    h.host.settingsShown();
+    expect(h.track.mock.calls).toEqual([["offer_shown", { placement: "settings", offer: "trial", where: "app" }]]);
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.deps.signIn).toHaveBeenCalledWith("trial");
+    expect(h.start).not.toHaveBeenCalled();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    h.host.trialVerified(user.id);
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
+  });
+  it.each(["sharing", "off", "withdrawn", "replay", "already_used", "not_eligible", "outage"] as const)(
+    "delivers Apple Settings trial events through the actual consent boundary (%s)", async mode => {
+      // Keep the WebView package outside core's rootDir, as in the Settings host tests.
+      const path = resolve(import.meta.dirname, "../../../../app-webview/src/apple-plan-actions.ts");
+      const { createApplePlanActions } = await import(/* @vite-ignore */ path);
+      const account = vectors.account;
+      const store = new Map<string, unknown>();
+      const fetch = vi.fn(async () => { throw new TypeError("offline"); });
+      const analytics = createAppAnalytics({
+        config: { key: "phc_test", host: "https://us.i.posthog.com" },
+        permission: async () => TEST_PERMISSION, privacyPolicy: TEST_PRIVACY_POLICY, subjects: TEST_SUBJECTS,
+        store: { get: async key => structuredClone(store.get(key)),
+          set: async (key, value) => { store.set(key, structuredClone(value)); } },
+        bridge: {
+          analyticsContext: async () => ({
+            platform: "macos", appVersion: "3.2.0", device: "desktop",
+            installId: TEST_PERMISSION.provider.deviceId, anchorId: TEST_PERMISSION.provider.anonymousId,
+            created: true, returning: false, previousVersion: null,
+            consent: mode !== "off", noticeSeen: true, extensionEnabled: false,
+          }),
+          setAnalyticsConsent: async enabled => enabled, acknowledgeAnalyticsNotice: async () => {},
+        },
+        fetch,
+      });
+      await analytics.identifyAccount(account);
+      await analytics.start();
+
+      // Only production grants can count. Sign a synthetic trial locally and keep all IO in memory.
+      const key = crypto.getRandomValues(new Uint8Array(32));
+      const publicKeyHex = bytesToHex(await ed.getPublicKeyAsync(key));
+      const envelope = JSON.parse(vectors.vectors.find(v => v.name === "trial-account-12-days")!.envelope);
+      const payload = Buffer.from(envelope.payload, "base64url").toString().replace('"sandbox"', '"production"');
+      const signature = encodeAccessBase64(await ed.signAsync(accessSigningBytes(payload, 2), key));
+      const proof = JSON.stringify({ ...envelope, signature, payload: encodeAccessBase64(new TextEncoder().encode(payload)) });
+      const invoke = vi.fn(async () => {
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          const context = Response.json({ error: mode }, { status: mode === "outage" ? 503 : 409 });
+          return { data: null, error: { context } };
+        }
+        if (mode === "withdrawn") analytics.adoptCommittedConsent(false);
+        return { error: null, data: { started: mode !== "replay", access: {
+          schema: 2, environment: "production", status: "verified", issuer_time: vectors.verifiedAt,
+          proofs: [proof], revocations: [], offer: trial.offer,
+        } } };
+      });
+      let current: BenefitAccessSnapshot = available;
+      const plans: NonNullable<AppleProHostDeps["plans"]> = createApplePlanActions({
+        client: { functions: { invoke }, auth: {
+          getSession: async () => ({ data: { session: { user: { id: account }, access_token: "synthetic" } } }),
+          getClaims: async () => ({ data: { claims: { sub: account, session_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } } }),
+        } },
+        bridge: { proBuild: async () => ({ surface: "apple_macos_host", build: "3.2.0" }) },
+        trust: { environment: "production", keys: [{ kid: envelope.kid, publicKeyHex, environment: "production", purpose: "access" }] },
+        epoch: () => 1, routeProfile: "production", analytics,
+        async refresh(afterGrant: boolean) {
+          if (afterGrant) current = { ...trial, accountHoldsProFor: account };
+          return current;
+        },
+      });
+      const h = await harness({ plans, analytics: analytics.ui, readAccess: async () => current,
+        refreshAccountAccess: async () => current, verifyLocalPurchase: async () => current });
+      try {
+        h.deps.bridge.proOfferings = vi.fn(async () => catalog);
+        h.setAccount({ ...user, id: account });
+        await h.host.refresh();
+        h.host.settingsShown();
+        h.host.settingsShown();
+        const events = () => (store.get(QUEUE_KEY) as { event: string; properties: Record<string, unknown> }[] ?? []);
+        const tap = h.host.settings().pro?.plans?.onTrial;
+        tap?.();
+        tap?.();
+        if (mode === "already_used" || mode === "not_eligible" || mode === "outage") {
+          await vi.waitFor(() => expect(h.host.props([]).plans?.trial).toBe(mode === "outage" ? "failed" : "idle"));
+          await vi.waitFor(() => expect(events().filter(row => row.event === "trial_start_failed")).toMatchObject([
+            { properties: { reason: mode === "outage" ? "not_available" : mode } },
+          ]));
+          expect(events().some(row => row.event === "trial_started")).toBe(false);
+          expect(h.host.settings().pro?.ownership).toBe("none");
+          const expected = mode === "outage" ? "trial_available" : mode === "already_used" ? "plans_only" : "unknown";
+          expect(h.host.settings().pro?.plans?.offer.state).toBe(expected);
+          expect(h.host.props([]).plans?.offer.state).toBe(expected);
+          if (mode === "not_eligible") expect(h.host.settings().pro?.channel).toBe("unavailable");
+          expect(invoke).toHaveBeenCalledOnce();
+          expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+          return;
+        }
+        await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+        expect(invoke.mock.calls).toEqual([["start-trial", expect.objectContaining({
+          body: { access_schema: 2, surface: "apple_macos_host", build: "3.2.0" },
+        })]]);
+        if (mode === "off" || mode === "withdrawn") {
+          const priorRequests = fetch.mock.calls.length;
+          await plans.assign();
+          expect(events()).toEqual([]);
+          expect(fetch).toHaveBeenCalledTimes(mode === "off" ? 0 : priorRequests);
+        } else {
+          await vi.waitFor(() => expect(events().filter(row => row.event === "offer_tapped")).toHaveLength(1));
+          if (mode === "sharing") await vi.waitFor(() => expect(events().some(row => row.event === "trial_started")).toBe(true));
+          expect(events().filter(row => row.event === "offer_shown")).toMatchObject([
+            { properties: { placement: "settings", offer: "trial", where: "app" } },
+          ]);
+          expect(events().filter(row => row.event === "trial_started")).toMatchObject(mode === "sharing"
+            ? [{ properties: { distinct_id: testSubjectFor(account), where: "app" } }] : []);
+          expect(events().some(row => row.event === "paywall_viewed" || row.event === "trial_start_failed")).toBe(false);
+          expect(JSON.stringify(events())).not.toContain(account);
+        }
+      } finally { h.host.stop(); }
+    },
+  );
+  it.each(["already_used", "not_eligible", "not_available"] as const)(
+    "keeps the welcome trial result scoped to the account after %s", async reason => {
+      const h = await setup();
+      const request = vi.fn(async () => ({ status: "failed", reason } as const));
+      vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(request);
+      h.setAccount(user);
+      await h.host.refresh();
+      const savedTap = h.host.settings().pro?.plans?.onTrial;
+      h.host.setupTrial();
+      await h.settle();
+      expect(request).toHaveBeenCalledOnce();
+      expect(h.host.settings().pro?.ownership).toBe("none");
+      const result = h.host.props([]).plans!;
+      if (reason === "not_available") {
+        expect(result.trial).toBe("failed");
+        expect(result.offer.state).toBe("trial_available");
+        savedTap?.();
+        await h.settle();
+        expect(request).toHaveBeenCalledTimes(2);
+      } else {
+        expect(result.offer).toEqual(reason === "already_used" ? { state: "plans_only", reason: "used" } : { state: "unknown" });
+        expect(result.onTrial).toBeUndefined();
+        savedTap?.();
+        h.host.setupTrial();
+        h.host.trialVerified(user.id, true);
+        await h.settle();
+        expect(request).toHaveBeenCalledOnce();
+        h.setAccess(lifetime);
+        await h.host.refresh();
+        expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+      }
+      h.setAccess(available);
+      h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+      await h.host.refresh();
+      expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+      expect(h.host.props([]).plans?.trial).toBe("idle");
+      h.host.stop();
+    },
+  );
+  it.each([false, true])("keeps the trial started on the verified code revision (resumed: %s)", async resumed => {
+    const h = await setup();
+    if (!resumed) h.host.setupTrial();
+    h.setAccount(user); // Entering the session publishes the account before code verification finishes.
+    await h.host.refresh();
+    // The controller advances the revision and calls the trial continuation before Svelte's effect.
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, revision: 2 });
+    h.host.trialVerified(user.id, resumed);
+    h.host.accountChanged();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    await vi.waitFor(() => expect(h.host.props([]).plans?.offer.state).toBe("trial_ending"));
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("ignores a stale trial refusal on a later sign-in revision of the same account", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    h.setAccount({ ...user, revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
+  it("drops a late trial refusal when the holder changes before the account effect", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(async () => ({ status: "failed", reason: "already_used" }));
+    h.host.setupTrial();
+    vi.spyOn(h.deps, "account").mockReturnValue({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    await h.settle();
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.accountChanged();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    h.host.stop();
+  });
+  it("ignores a late trial refusal after changing accounts without an intervening sign-out", async () => {
+    const h = await setup();
+    let finish!: () => void;
+    const pending = new Promise<{ status: "failed"; reason: "already_used" }>(resolve => {
+      finish = () => resolve({ status: "failed", reason: "already_used" });
+    });
+    vi.spyOn(h.deps.plans!, "prepare").mockReturnValue(() => pending);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.setupTrial();
+    expect(h.host.props([]).plans?.trial).toBe("busy");
+    h.setAccount({ ...user, id: "00000000-0000-4000-8000-000000000003", revision: 2 });
+    finish();
+    await h.settle();
+    expect(h.host.props([]).plans?.trial).toBe("idle");
+    expect(h.host.props([]).plans?.offer.state).toBe("trial_available");
+    h.host.stop();
+  });
+  it("drops the pending trial on dismissal and starts explicitly on a later signed-in tap", async () => {
+    const h = await setup();
+    h.host.setupTrial();
+    h.host.signInDismissed();
+    h.setAccount(user);
+    h.host.trialVerified(user.id);
+    await h.host.refresh();
+    expect(h.start).not.toHaveBeenCalled();
+    h.host.settings().pro?.plans?.onTrial?.();
+    expect(h.start).toHaveBeenCalledOnce();
+    h.host.stop();
+  });
+  it("measures the plans page separately from a card and exposes E2 after opening", async () => {
+    const h = await setup();
+    h.host.settings().pro?.plans?.onPlans?.();
+    await h.settle();
+    expect(h.track.mock.calls.some(([name]) => name === "paywall_viewed")).toBe(false);
+    expect(h.exposed).not.toHaveBeenCalled();
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
+    expect(h.host.props([]).plans?.variant).toBe("lifetime_first");
+    expect(h.track).toHaveBeenCalledWith("paywall_viewed", { where: "app", trigger: "upgrade_button" });
+    expect(h.exposed).toHaveBeenCalledOnce();
+    expect(h.track.mock.invocationCallOrder.at(-1)).toBeLessThan(h.exposed.mock.invocationCallOrder[0]!);
+    h.host.props([]).onPlansVisibility?.(false);
+    h.host.props([]).onPlansVisibility?.(true);
+    await h.settle();
+    expect(h.exposed).toHaveBeenCalledOnce();
+    h.host.close();
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name === "paywall_dismissed")).toEqual([
+      ["paywall_dismissed", { where: "app", trigger: "upgrade_button" }],
+    ]);
+    h.host.stop();
+  });
+  it("pairs a visible setup visit, but never a hidden one or an account switch", async () => {
+    const h = await setup();
+    h.host.show();
+    h.host.close();
+    expect(h.track).not.toHaveBeenCalled();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.close();
+    h.host.show();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.setAccount(user);
+    h.host.close();
+    const props = { trigger: "setup_card", where: "app" };
+    expect(h.track.mock.calls).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props], ["paywall_viewed", props],
+    ]);
+    h.host.stop();
+  });
+  it.each(["trial_ending", "trial_ended"] as const)("pairs the original %s offer when closed", async trigger => {
+    const h = await setup(trigger === "trial_ending" ? trial : {
+      ...trial, ...access("verification_required"), term: "trial", endsAt: 1,
+      offer: { ...facts, trial: "used" },
+    });
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.props([]).onBack?.();
+    const props = { trigger, where: "app" };
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", props], ["paywall_dismissed", props],
+    ]);
+    h.host.stop();
+  });
+  it("allows an upgrade from a trial and does not accept the old trial as a paid purchase", async () => {
+    const h = await setup(trial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ ...owned, productId: "still_pro_yearly" });
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await vi.waitFor(() => expect(h.deps.bridge.purchasePro).toHaveBeenCalledWith(catalog.yearly));
+    expect(h.host.props([]).purchase.confirmed).not.toBe(true);
+    expect(h.host.props([]).purchase.verificationRequired).toBe(true);
+    expect(h.track.mock.calls.some(([name]) => name === "purchase_completed")).toBe(false);
+    h.host.stop();
+  });
+  it("refuses a second subscription and opens Apple settings only after verified lifetime", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.settings().pro?.plans?.onPlans?.();
+    h.host.props([]).onPlansVisibility?.(true);
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    vi.mocked(h.deps.bridge.purchasePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return owned;
+    });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.manage).toHaveBeenCalledWith("apple", user.id, "lifetime_purchase"));
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledExactlyOnceWith(offer);
+    expect(h.host.props([]).purchase.confirmed).toBe(true);
+    h.host.close();
+    expect(h.track.mock.calls.filter(([name]) => name.startsWith("paywall_"))).toEqual([
+      ["paywall_viewed", { trigger: "upgrade_button", where: "app" }],
+    ]);
+    h.host.stop();
+  });
+  it.each([trial, subscriber])("checks the device for lifetime even with an existing $term", async initial => {
+    const h = await setup(initial);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.restorePro).mockImplementationOnce(async () => {
+      h.setAccess(lifetime);
+      return { ...owned, outcome: "restored" } as const;
+    });
+    h.host.props([]).native.onRestore?.();
+    await vi.waitFor(() => expect(h.host.props([]).restore?.state).toBe("restored"));
+    expect(h.deps.bridge.restorePro).toHaveBeenCalledOnce();
+    expect(h.host.props([]).plans?.offer.state).toBe("owned_lifetime");
+    h.host.close();
+    expect(h.host.props([]).restore).toBeUndefined();
+    h.host.stop();
+  });
+  it("does not put a failed lifetime upgrade into permanent verification for the old subscription", async () => {
+    const h = await setup(subscriber);
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.purchasePro).mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
+    h.host.props([]).plans?.onBuyPlan?.("lifetime");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.state).toBe("failed"));
+    expect(h.host.props([]).purchase.verificationRequired).toBeFalsy();
+    expect(h.host.props([]).plans?.offer.state).toBe("subscribed");
+    h.host.settings().pro?.onRetry?.();
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).toHaveBeenCalledTimes(1);
+    h.host.stop();
+  });
+  it("cancels an undispatched Buy when the customer closes during the price read", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    h.host.props([]).plans?.onPlans?.();
+    let finish!: (result: typeof catalog) => void;
+    vi.mocked(h.deps.bridge.proOfferings!).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    h.host.props([]).plans?.onBuyPlan?.("yearly");
+    await h.settle();
+    h.host.close();
+    finish(catalog);
+    await h.settle();
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    expect(h.host.props([]).purchase.state).toBe("idle");
+    h.host.stop();
+  });
+  it("continues a saved trial request after a relaunch without reusing a tap", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    const prepare = vi.spyOn(h.deps.plans!, "prepare");
+    h.host.trialVerified(user.id, true);
+    await h.settle();
+    expect(prepare).toHaveBeenCalledExactlyOnceWith("resumed");
+    expect(h.start).toHaveBeenCalledExactlyOnceWith(user.id);
+    h.host.stop();
+  });
+  it("never starts the store when the selected price changed after display", async () => {
+    const h = await setup();
+    h.setAccount(user);
+    await h.host.refresh();
+    vi.mocked(h.deps.bridge.proOfferings!).mockResolvedValueOnce({ ...catalog, monthly: { ...catalog.monthly, price: "$1.09" } });
+    h.host.props([]).plans?.onBuyPlan?.("monthly");
+    await vi.waitFor(() => expect(h.host.props([]).purchase.notCharged).toBe(true));
+    expect(h.deps.bridge.purchasePro).not.toHaveBeenCalled();
+    h.host.stop();
   });
 });

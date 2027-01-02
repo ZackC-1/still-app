@@ -26,7 +26,7 @@ describe("controlled D01 presentation", () => {
     const view = render(DesktopPopup, { props });
     const card = screen.getByRole("region", { name: "Still Pro" });
     const saved = await storage.get();
-    props.account = { status: { tone: "pending", text: "Syncing your settings." } };
+    props.account = { status: { tone: "pending", text: "Syncing" } };
     await view.rerender(props);
     expect(screen.getByRole("region", { name: "Still Pro" })).toBe(card);
     expect(within(card).getByRole("button", { name: "Get Still Pro" })).toHaveAccessibleDescription("Opens the Still app");
@@ -680,5 +680,30 @@ describe("controlled D01 presentation", () => {
     await fireEvent.click(related());
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(seePro).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Settings sync box on each desktop host", () => {
+  it.each([
+    ["Chrome", { browser: "Chrome" }, false],
+    ["Firefox", { browser: "Firefox" }, false],
+    ["Safari on the Mac", { browser: "Chrome", appHandoff: true }, true],
+  ] as const)("%s mounts the shared sync box with its own handoff and tag", async (_name, host, handoff) => {
+    const { props } = await fixture("purchased");
+    Object.assign(props, host);
+    const view = render(DesktopPopup, { props });
+    const box = () => screen.getByRole("heading", { name: "Settings sync" }).closest("section")!;
+    expect(box()).toHaveClass("card", "card-stack");
+    expect(within(box()).getByText("Still Pro on this device")).toBeInTheDocument();
+    const signIn = within(box()).getByRole("button", { name: /^Sign in/ });
+    if (handoff) expect(signIn).toHaveAccessibleDescription("Opens the Still app");
+    else expect(signIn).not.toHaveAccessibleDescription();
+    // The popup still passes stillProTag(access, account) for the account it shows.
+    await view.rerender({
+      ...props,
+      account: { address: "person@still.test", holdsPro: true, status: { tone: "success", text: "Synced" } },
+    });
+    expect(within(box()).getByText("Still Pro User")).toBeInTheDocument();
+    expect(within(box()).queryByRole("button", { name: /^Sign in/ })).toBeNull();
   });
 });

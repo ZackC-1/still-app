@@ -1,12 +1,15 @@
 import { parseAccountSyncStatus } from "@still/core/sync";
 import {
   ANALYTICS_MESSAGE_KIND,
+  OFFER_ANALYTICS_ENABLED,
   createExtensionAnalyticsHost,
+  createLegacyExtensionAnalyticsHost,
   createPageAnalytics as createSharedPageAnalytics,
   isAnalyticsId,
   isDeviceClass,
   privacyPolicyReady,
   readAnalyticsPermission,
+  analyticsPlanForAccess,
   type AnalyticsDevice,
   type AnalyticsConfig,
   type AnalyticsKeyValue,
@@ -14,6 +17,7 @@ import {
   type ExtensionAnalyticsHostDeps,
   type MessageSender,
 } from "@still/core/analytics";
+import { parseNativeBenefitReply } from "./native-benefits.js";
 import type { UiAnalytics } from "@still/core/ui";
 
 // Product analytics for the Safari extension (iPhone and Mac), over core's shared extension host.
@@ -33,12 +37,14 @@ interface NativeAnalytics {
   /** Compiled into the native handler, so it cannot confuse an iPad for a Mac. */
   readonly platform: "ios" | "macos" | null;
   readonly device: AnalyticsDevice | null;
+  /** When the Apple app stamped `installed` (ms), or null before the app has. */
+  readonly installedAt: number | null;
 }
 
 export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
   const analytics = (reply as { analytics?: unknown } | null)?.analytics;
   if (typeof analytics !== "object" || analytics === null) return null;
-  const { installId, anchorId, consent, platform, device } =
+  const { installId, anchorId, consent, platform, device, installedAt } =
     analytics as Record<string, unknown>;
   if (!isAnalyticsId(installId) || !isAnalyticsId(anchorId)) return null;
   return {
@@ -47,6 +53,10 @@ export function parseNativeAnalytics(reply: unknown): NativeAnalytics | null {
     consent: consent === true, // fails closed if the field is ever missing
     platform: platform === "ios" || platform === "macos" ? platform : null,
     device: isDeviceClass(device) ? device : null,
+    installedAt:
+      typeof installedAt === "number" && Number.isSafeInteger(installedAt) && installedAt > 0
+        ? installedAt
+        : null,
   };
 }
 
@@ -54,6 +64,7 @@ export interface SafariAnalyticsDeps extends Pick<
   ExtensionAnalyticsHostDeps,
   "permission" | "privacyPolicy" | "envelope" | "subjects"
 > {
+  readonly reportPlan?: boolean;
   readonly config: AnalyticsConfig;
   readonly appVersion: string;
   readonly sendNative: SendNative;
@@ -79,6 +90,32 @@ export interface SafariBackgroundAnalytics {
   onStart(): void;
   readonly listener: ExtensionAnalyticsHost["listener"];
   stop(): void;
+}
+
+/** The app's signed-in account in a `getAccountSyncStatus` reply: null when signed out, undefined
+ * when the reply cannot be read. */
+function accountOf(reply: unknown): string | null | undefined {
+  const status = (reply as { accountSyncStatus?: unknown } | null)?.accountSyncStatus;
+  return status === null ? null : parseAccountSyncStatus(status)?.accountId;
+}
+
+interface NativeAccessScope {
+  readonly accountId: string | null;
+  readonly sessionId: string | null;
+  readonly generation: number;
+}
+
+/** Read only the scope from the existing native access lane. The identifiers remain local. */
+function accessScopeOf(reply: unknown): NativeAccessScope | null {
+  const envelope = (reply as { entitlement?: unknown } | null)?.entitlement;
+  if (typeof envelope !== "string") return null;
+  const value = JSON.parse(envelope) as { ok?: unknown; record?: Record<string, unknown> } | null;
+  if (value?.ok !== true || !value.record) return null;
+  const { generation, accountId, sessionId } = value.record;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return null;
+  if (accountId == null && sessionId == null) return { accountId: null, sessionId: null, generation };
+  if (!isAnalyticsId(accountId) || !isAnalyticsId(sessionId)) return null;
+  return { accountId: accountId.toLowerCase(), sessionId: sessionId.toLowerCase(), generation };
 }
 
 export function createSafariBackgroundAnalytics(
@@ -166,7 +203,8 @@ export function createSafariBackgroundAnalytics(
     metadataFlight = flight;
     return flight;
   };
-  const host = createExtensionAnalyticsHost({
+  const createHost = OFFER_ANALYTICS_ENABLED ? createExtensionAnalyticsHost : createLegacyExtensionAnalyticsHost;
+  const host = createHost({
     // The provisional value only classifies this as a Safari host. No observation/admission
     // is allowed until proveMetadata has established the actual emitted surface/device.
     get surface() {
@@ -182,6 +220,24 @@ export function createSafariBackgroundAnalytics(
     privacyPolicy: deps.privacyPolicy,
     permission,
     envelope: deps.envelope,
+    plan: deps.reportPlan ? async (accountId) => {
+      if (accountId === undefined) return;
+      return (await bounded(async () => {
+        // The authority's account and session can change while a native reply is in flight.
+        // Compare the projection's generation against the bound scope on both sides of the read.
+        const readScope = async () => accessScopeOf(await deps.sendNative({ kind: "getAccess" }));
+        const before = await readScope();
+        if (!before || before.accountId !== accountId || stopped) return;
+        const access = parseNativeBenefitReply(await deps.sendNative({ kind: "getBenefitAccess" }));
+        if (access.generation !== before.generation || stopped) return;
+        const after = await readScope();
+        if (after?.accountId !== before.accountId || after.sessionId !== before.sessionId ||
+            after.generation !== before.generation || stopped) return;
+        const displayed = accountOf(await deps.sendNative({ kind: "getAccountSyncStatus" }));
+        const displayedAccount = displayed === null ? null : displayed?.toLowerCase();
+        if (!stopped && displayedAccount === accountId) return analyticsPlanForAccess(access);
+      })) ?? undefined;
+    } : undefined,
     // One fresh App Group read per check once the surface is proven (it is cached for the life of
     // the background); the first check reads again after the native context read.
     consent: async () => {
@@ -199,6 +255,10 @@ export function createSafariBackgroundAnalytics(
         created: false,
         returning: false,
       };
+    },
+    installedAt: async (deviceId) => {
+      const reply = await bounded(() => deps.sendNative({ kind: "analyticsContext", deviceId }));
+      return parseNativeAnalytics(reply)?.installedAt ?? null;
     },
     noticeApplies: false,
     // V3 builds: signed-in use reports under the device's identity the app was issued (owner
@@ -224,12 +284,14 @@ export function createSafariBackgroundAnalytics(
       ? captured
       : null;
   };
-  // The observation to carry on with, or null to drop the work (ISS-0115). A popup that wakes the
-  // background races the start's own account check, and whichever confirms "signed out" first
-  // fences what was observed before it, the popup's `opened` included. The client keeps such work
-  // only when every confirmation since it was observed let go of nobody and the permission is the
-  // very one it arrived under (client.revive); a sign-out of anyone, a deletion or a sharing change
-  // still drops it, and a turn-on is never recorded under an earlier origin's ids.
+  // The observation to carry on with, or null to drop the work (ISS-0115, ISS-0127). A popup that
+  // wakes the background races the start's own account check, and whichever confirms the account
+  // first fences what was observed before it, the popup's `opened` included. The client keeps such
+  // work only when every confirmation since it was observed left its owner as it was (a sign-out of
+  // nobody, or the identity already stored for the same account) and the permission is the very
+  // one it arrived under (client.revive); a sign-out of anyone, another account or identity, a
+  // deletion or a sharing change still drops it, and a turn-on is never recorded under an earlier
+  // origin's ids.
   const revive = async (observation: Captured | null): Promise<Captured | null> =>
     !stopped && observation ? host.client.revive(observation) : null;
   // Account checks (the start's, each page event's, each flush's) read the app's account at once,
@@ -256,16 +318,24 @@ export function createSafariBackgroundAnalytics(
     if (stopped) return null;
     if (sequence !== accountSequence) {
       // Overtaken by a newer check: this answer is not applied. The work is kept only when this
-      // check's own answer was a readable "signed out" (the app named someone, or could not be
-      // read, for it: dropped), and then only once every newer check has finished, if the device
-      // is still signed out with nothing held and nothing but sign-outs of nobody fenced it
-      // (revive). Otherwise it is dropped, as before.
-      if ((reply as { accountSyncStatus?: unknown } | null)?.accountSyncStatus !== null) return null;
+      // check's own answer was readable (an unreadable one is dropped), and then only once every
+      // newer check has finished, if the device is still as that answer said: signed out with
+      // nothing held (ISS-0115), or signed in as the same account (ISS-0127). Even then, only when
+      // nothing but confirmations that left its owner as it was fenced it (revive). Otherwise it
+      // is dropped, as before.
+      const userId = accountOf(reply);
+      if (userId === undefined) return null;
       for (let tail = latestCheck; ; tail = latestCheck) {
         await tail;
         if (tail === latestCheck) break;
       }
-      if (stopped || !(await host.client.lettingGoOfNobody())) return null;
+      if (
+        stopped ||
+        !(userId === null
+          ? await host.client.lettingGoOfNobody()
+          : (await host.client.accountInForce()) === userId.toLowerCase())
+      )
+        return null;
       return revive(await observation);
     }
     const next = applying.then(() => applyAccount(observation, reply));
@@ -275,10 +345,7 @@ export function createSafariBackgroundAnalytics(
   const applyAccount = async (observation: Observation, reply: unknown): Promise<Captured | null> => {
     let captured = await revive(await observation);
     if (!captured) return null;
-    const status = (reply as { accountSyncStatus?: unknown } | null)
-      ?.accountSyncStatus;
-    const userId =
-      status === null ? null : parseAccountSyncStatus(status)?.accountId;
+    const userId = accountOf(reply);
     if (userId === undefined) return null; // unreadable is never confirmed signed-out
     // A repeated confirmed null answer must not retire the observation on every popup.
     if (userId === null) {
@@ -345,7 +412,7 @@ export function createSafariBackgroundAnalytics(
         (message as { kind?: unknown }).kind !== ANALYTICS_MESSAGE_KIND
       )
         return false;
-      // Kept even if the start's sign-out lands while it is read: syncAccount decides (revive).
+      // Kept even if the start's confirmation lands while it is read: syncAccount decides (revive).
       const observation = host.client.observe();
       run(async () => {
         const confirmed = await revive(await syncAccount(observation));

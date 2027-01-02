@@ -59,6 +59,14 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             message = request?.userInfo?["message"]
         }
 
+        if let request = message as? [String: Any], request.count == 1, request["kind"] as? String == "settingsPopupSync" {
+            Task {
+                let completed = await PopupSettingsSync.configured()?.exchange() ?? false
+                Self.complete(context, payload: ["synced": completed])
+            }
+            return
+        }
+
         // App hand-off lane: {kind:"openAppRoute", route:"pro"|"sync"} opens this app at one fixed
         // destination (StillAppRoute). Never a URL from the message. On the Mac the handler opens
         // the containing app directly; an iPhone or iPad extension cannot open its app, so it
@@ -74,7 +82,11 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         // fall through to the settings bridge, which ignores them without writing.
         let payload: [String: Any]
         if let statusReply = message.flatMap({ accountSyncStatus.readReply(rawBody: $0) }) {
-            payload = statusReply
+            if statusReply["accountSyncStatus"] is String, let ack = PopupSettingsSync.lastAcknowledgement() {
+                payload = statusReply.merging(["popupAck": ack]) { existing, _ in existing }
+            } else {
+                payload = statusReply
+            }
         } else if let analyticsReply = message.flatMap({
             analytics.extensionReply(
                 rawBody: $0, platform: AnalyticsIdentityStore.platformName, device: Self.deviceClass)

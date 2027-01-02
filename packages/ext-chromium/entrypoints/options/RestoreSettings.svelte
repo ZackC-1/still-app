@@ -41,11 +41,13 @@
     onServiceChange,
     onFeatureChange,
     sectionMemory,
+    proInterest,
     services,
     features,
     labels,
     phone,
     proReturnGuidance,
+    onOpenLockedPro,
     platformKnown,
     commandsDisabled,
     sync,
@@ -93,11 +95,13 @@
   {onServiceChange}
   {onFeatureChange}
   {sectionMemory}
+  {proInterest}
   {services}
   {features}
   {labels}
   {phone}
   {proReturnGuidance}
+  onOpenLockedPro={/* @still-paid */ onOpenLockedPro}
   {platformKnown}
   {commandsDisabled}
   {sync}

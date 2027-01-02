@@ -24,7 +24,7 @@ function host(file = "facebook.html", href = "https://www.facebook.com/") {
 const hidden = (id: string) =>
   getComputedStyle(document.getElementById(id)!).display === "none";
 describe("captured Facebook Reels through maintained extension entry and atomic settings authority", () => {
-  it("legacy entry keeps settings watch after hydration and normal stop releases its resources", async () => {
+  it("legacy entry watches settings through hydration and normal stop releases its resources", async () => {
     const h = await host("facebook.html");
     const player = document.getElementById("keep-sponsored-post")!;
     let release!: () => void;
@@ -34,7 +34,7 @@ describe("captured Facebook Reels through maintained extension entry and atomic 
       }),
     );
     const script = await h.start(false);
-    expect(h.listeners.size).toBe(2);
+    expect(h.listeners.size).toBe(4);
     release();
     await tick();
     expect(h.listeners.size).toBe(4);

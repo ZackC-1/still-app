@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import config, {
   declaresFirefoxAndroid,
-  FIREFOX_2X_DESCRIPTION,
+  DESKTOP_STORE_DESCRIPTION,
   FIREFOX_ANDROID_RELEASE_DEFERRED,
   FIREFOX_V3_DESCRIPTION,
   firefoxAndroidSettings,
@@ -96,16 +96,14 @@ describe("Firefox manifest compatibility", () => {
     const manifest = stillManifest("firefox", qa2x);
     expect(manifest).toHaveProperty("browser_specific_settings.gecko.id", "still-qa-sandbox@chartash.com");
     expect(manifest).not.toHaveProperty("browser_specific_settings.gecko_android");
-    expect(manifest.description).toBe(FIREFOX_2X_DESCRIPTION);
+    expect(manifest.description).toBe(DESKTOP_STORE_DESCRIPTION);
   });
 
   it("names Firefox on Android in the summary only for builds listed for Android", () => {
-    // The 2.x store summary, byte-for-byte as it shipped before Firefox for Android. While Android
-    // is deferred, V3 store builds keep it too (owner decision, 20 Oct 2026).
-    const shipped2x =
-      "Remove YouTube Shorts and Instagram & Facebook Reels, and block the TikTok website. Free, with no timers or stats. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Desktop Firefox.";
+    const desktopDescription =
+      "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.";
     for (const env of [CONFIGURED_2X, UNCONFIGURED, CONFIGURED_V3, RELEASE_V3]) {
-      expect(stillManifest("firefox", env).description, JSON.stringify(env)).toBe(shipped2x);
+      expect(stillManifest("firefox", env).description, JSON.stringify(env)).toBe(desktopDescription);
       expect(stillManifest("firefox", env).description).not.toContain("Android");
     }
     // The sandbox QA package, listed for Android, keeps the V3 wording unchanged.
@@ -153,15 +151,15 @@ describe("Firefox manifest compatibility", () => {
     expect(JSON.stringify(manifest)).not.toContain("declarativeNetRequest");
   });
 
-  it("keeps the Chromium manifest exactly as it was: no Firefox or Android key leaks into it", () => {
+  it("uses the Chromium store copy and keeps Firefox and Android fields out", () => {
     const chrome = stillManifest("chrome", UNCONFIGURED);
     expect(stillManifest("chrome", CONFIGURED_V3)).toEqual(chrome);
     expect(chrome).not.toHaveProperty("browser_specific_settings");
     expect(JSON.stringify(chrome)).not.toContain("gecko");
     expect(chrome).toEqual({
-      name: "Still: Remove Shorts & Reels, Stop Scrolling",
+      name: "Still: Reels & Shorts Blocker",
       description:
-        "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac.",
+        "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.",
       permissions: ["storage", "alarms", "declarativeNetRequestWithHostAccess"],
       host_permissions: FOUR_HOSTS,
       action: { default_title: "Still" },
@@ -210,20 +208,12 @@ describe("Firefox manifest compatibility", () => {
       expect(stillManifest("firefox", env).description.length).toBeLessThanOrEqual(250);
   });
 
-  it("opens Settings in its own tab on Firefox only (ISS-0097)", () => {
+  it("opens Settings in its own tab on every browser (ISS-0097, ISS-0130)", () => {
     // What WXT generates from the options entrypoint before the hook runs.
     const generated = () => ({ options_ui: { page: "options.html", open_in_tab: false } });
-    expect(settingsPageHost("firefox", generated()).options_ui).toEqual({
-      page: "options.html",
-      open_in_tab: true,
-    });
-    for (const browser of ["chrome", "chromium", "edge", "safari"])
-      expect(settingsPageHost(browser, generated()).options_ui).toEqual({
-        page: "options.html",
-        open_in_tab: false,
-      });
+    expect(settingsPageHost(generated()).options_ui).toEqual({ page: "options.html", open_in_tab: true });
     // A build without an options entrypoint has nothing to place.
-    expect(settingsPageHost("firefox", {})).toEqual({});
+    expect(settingsPageHost({})).toEqual({});
   });
 
   describe("the manifest the build generates (config.manifest, then build:manifestGenerated)", () => {
@@ -253,7 +243,7 @@ describe("Firefox manifest compatibility", () => {
         expect(manifest.browser_specific_settings).toEqual(firefoxBrowserSpecificSettings);
         expect(manifest).not.toHaveProperty("browser_specific_settings.gecko_android");
         expect(manifest.options_ui).toEqual({ page: "options.html", open_in_tab: true });
-        expect(manifest.description).toBe(FIREFOX_2X_DESCRIPTION);
+        expect(manifest.description).toBe(DESKTOP_STORE_DESCRIPTION);
       }
     });
 
@@ -269,10 +259,10 @@ describe("Firefox manifest compatibility", () => {
     const hooks = config.hooks as Record<string, (wxt: unknown, manifest: unknown) => unknown>;
     const hook = hooks["build:manifestGenerated"];
     if (typeof hook !== "function") throw new Error("the build:manifestGenerated hook is not wired");
-    for (const [browser, open] of [["firefox", true], ["chrome", false]] as const) {
+    for (const browser of ["firefox", "chrome"]) {
       const manifest = { options_ui: { page: "options.html", open_in_tab: false } };
       await hook({ config: { browser } }, manifest);
-      expect(manifest.options_ui.open_in_tab).toBe(open);
+      expect(manifest.options_ui.open_in_tab).toBe(true);
     }
   });
 });

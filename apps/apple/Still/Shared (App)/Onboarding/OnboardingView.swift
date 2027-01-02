@@ -27,8 +27,7 @@ struct OnboardingView: View {
   /// Open where the user enables the extension: Safari settings on macOS, the Settings app on iOS
   /// (straight on Still's Safari extension page from iOS 26.2).
   var openEnableLocation: () -> Void = {}
-  /// Where the closure above lands, declared by whoever implements it. The button's label and the
-  /// steps are both written from this, so neither can describe a screen the button does not open.
+  /// The button label follows the native destination. The instructions also give the manual path.
   var enableLocation: EnableLocation = .safariExtensionSettings
   /// Called when the user finishes — the presenter marks the gate complete and dismisses.
   var onComplete: () -> Void = {}
@@ -158,7 +157,7 @@ struct OnboardingView: View {
         .font(.still(size: OnboardingLayout.enableTitleSize, weight: .semibold, relativeTo: .title))
         .kerning(Self.tracking(OnboardingLayout.enableTitleSize))
         .multilineTextAlignment(.center)
-      Text("Turn on the Still extension in Safari.")
+      setupInstruction(OnboardingCopy.safariSubheading)
         .font(.still(size: OnboardingLayout.enableSubtitleSize, relativeTo: .body))
         .foregroundColor(Self.secondaryText)
         .multilineTextAlignment(.center)
@@ -183,7 +182,7 @@ struct OnboardingView: View {
                 width: Self.points(OnboardingLayout.stepNumberSize),
                 height: Self.points(OnboardingLayout.stepNumberSize))
               .background(Circle().fill(Self.stillBlue))
-            Text(line)
+            setupInstruction(line)
               .font(.still(size: OnboardingLayout.stepsFontSize, relativeTo: .callout))
               .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
@@ -313,10 +312,25 @@ struct OnboardingView: View {
     .background(Capsule().fill(Self.well))
   }
 
-  /// Guided steps for enabling the extension, written for where the button below them lands. The
-  /// copy lives in StillKit (`OnboardingCopy`), where `swift test` proves the per-destination
-  /// variants, that step 1 still names the button below it, and that the name matches where that
-  /// button goes; this only resolves the OS generation for the walk-through.
+  /// Preserve the manual steps as a single wrapping line of text for VoiceOver and Dynamic Type.
+  private func setupInstruction(_ line: String) -> Text {
+    var result = Text("")
+    for (index, word) in line.split(separator: " ").enumerated() {
+      if index > 0 { result = result + Text(" ") }
+      let name = word.trimmingCharacters(in: .punctuationCharacters)
+      let text = Text(verbatim: String(word))
+      switch name {
+      case "Apps", "Settings", "Safari", "Extensions", "Still":
+        result = result + text.bold()
+      case "YouTube", "Instagram", "Facebook", "TikTok":
+        result = result + Text(Image(decorative: "Setup" + name)) + Text(" ") + text.bold()
+      default:
+        result = result + text
+      }
+    }
+    return result
+  }
+
   private var enableSteps: [String] {
     #if os(iOS)
     if #available(iOS 18.0, *) {

@@ -118,63 +118,84 @@ describe("ruling 9: Share usage data sits below Help", () => {
   });
 });
 
-describe("ruling 10: the Help card's links in two columns", () => {
+describe("ruling 10, as changed by #613 F (owner, 8 Dec): the Help card's links in two columns", () => {
   describe.each(["ios", "mac"] as const)("Apple app (%s)", (platform) => {
-    it("signed out: Setup guide and Safari setup on the left; Privacy policy, then Contact support with the address, on the right", async () => {
+    it("signed out: Setup guide | Privacy policy, then Safari setup | Contact support, with no printed address", async () => {
       render(AppleSettings, { props: await appleProps(platform, false) });
       expect(column("left")).toEqual(["Setup guide", "Safari setup"]);
-      expect(column("right")).toEqual([
-        "Privacy policy",
-        `Contact support + ${SUPPORT_EMAIL}`,
-      ]);
+      expect(column("right")).toEqual(["Privacy policy", "Contact support"]);
       expect(tabOrder()).toEqual([
         "Setup guide",
-        "Safari setup",
         "Privacy policy",
+        "Safari setup",
         "Contact support",
       ]);
+      expect(within(help()).queryByText(SUPPORT_EMAIL)).toBeNull();
     });
 
-    it("signed in: Delete account closes the left column and stays last in Tab order", async () => {
+    it("signed in: Sign out under Safari setup, Delete account beside it in the right column, last in Tab order", async () => {
       render(AppleSettings, { props: await appleProps(platform, true) });
-      expect(column("left")).toEqual(["Setup guide", "Safari setup", "Delete account"]);
-      expect(column("right")).toEqual([
-        "Privacy policy",
-        `Contact support + ${SUPPORT_EMAIL}`,
-      ]);
+      expect(column("left")).toEqual(["Setup guide", "Safari setup", "Sign out"]);
+      expect(column("right")).toEqual(["Privacy policy", "Contact support", "Delete account"]);
       expect(tabOrder()).toEqual([
         "Setup guide",
-        "Safari setup",
         "Privacy policy",
+        "Safari setup",
         "Contact support",
+        "Sign out",
         "Delete account",
       ]);
+      expect(within(help()).queryByText(SUPPORT_EMAIL)).toBeNull();
+    });
+
+    it("signed in with no sign-out handler: no Sign out, and Delete account keeps the right column", async () => {
+      const props = await appleProps(platform, true);
+      props.sync = { account: { ...ACCOUNT, onSignOut: undefined } };
+      render(AppleSettings, { props });
+      expect(column("left")).toEqual(["Setup guide", "Safari setup"]);
+      expect(column("right")).toEqual(["Privacy policy", "Contact support", "Delete account"]);
+      expect(tabOrder().at(-1)).toBe("Delete account");
     });
   });
 
-  it("Chrome and Firefox Settings, signed out: Setup guide on the left; Privacy policy, then Contact support with the address, on the right", async () => {
+  it("Chrome and Firefox Settings, signed out: Setup guide | Privacy policy, then Contact support alone on the left", async () => {
     render(ExtensionSettings, { props: await browserProps(false) });
-    expect(column("left")).toEqual(["Setup guide"]);
-    expect(column("right")).toEqual([
-      "Privacy policy",
-      `Contact support + ${SUPPORT_EMAIL}`,
-    ]);
+    expect(column("left")).toEqual(["Setup guide", "Contact support"]);
+    expect(column("right")).toEqual(["Privacy policy"]);
     expect(tabOrder()).toEqual(["Setup guide", "Privacy policy", "Contact support"]);
+    expect(within(help()).queryByText(SUPPORT_EMAIL)).toBeNull();
   });
 
-  it("Chrome and Firefox Settings, signed in: Delete account under Setup guide, last in Tab order", async () => {
+  it("Chrome and Firefox Settings, signed in: Sign out | Delete account on the third row, Delete account last in Tab order", async () => {
     render(ExtensionSettings, { props: await browserProps(true) });
-    expect(column("left")).toEqual(["Setup guide", "Delete account"]);
-    expect(column("right")).toEqual([
-      "Privacy policy",
-      `Contact support + ${SUPPORT_EMAIL}`,
-    ]);
+    expect(column("left")).toEqual(["Setup guide", "Contact support", "Sign out"]);
+    expect(column("right")).toEqual(["Privacy policy", "Delete account"]);
+    expect(cells().find((cell) => cell.text === "Delete account")?.row).toBe("3");
     expect(tabOrder()).toEqual([
       "Setup guide",
       "Privacy policy",
       "Contact support",
+      "Sign out",
       "Delete account",
     ]);
+  });
+
+  it("Chrome and Firefox Settings, signed in with no sign-out handler: Delete account keeps the right column", async () => {
+    const props = await browserProps(true);
+    props.sync = { account: { ...ACCOUNT, onSignOut: undefined } };
+    render(ExtensionSettings, { props });
+    expect(column("left")).toEqual(["Setup guide", "Contact support"]);
+    expect(column("right")).toEqual(["Privacy policy", "Delete account"]);
+  });
+
+  it("the plain support address and its wrapper are gone from the Settings stylesheet", () => {
+    const css = source("design/tokens/components.css");
+    expect(css).not.toMatch(/\.help-contact/);
+    // The "Checkout finished" page still prints the address, so its select-all rule stays.
+    expect(css).toMatch(/^\.support-address \{ -webkit-user-select: all; user-select: all; \}$/m);
+    for (const file of ["AppleSettings.svelte", "ExtensionSettings.svelte"]) {
+      expect(source(file)).not.toMatch(/SUPPORT_EMAIL|support-address|help-contact/);
+    }
   });
 
   it("every cell sits in its own row of one column", async () => {
@@ -212,27 +233,28 @@ describe("ruling 10: the Help card's links in two columns", () => {
   });
 });
 
-describe("ruling 11: no divider above Sign out in the app's sync card", () => {
-  it("the signed-in card's Sign out group carries no divider or extra space", () => {
+describe("#613 F (owner, 8 Dec): Sign out left the sync card for the Help links", () => {
+  it("the signed-in card draws no Sign out or Delete account, even with handlers", () => {
     render(SyncCard, {
-      props: { account: { address: ACCOUNT.address, confirmed: true, onSignOut: vi.fn() } },
+      props: {
+        account: {
+          address: ACCOUNT.address,
+          confirmed: true,
+          onSignOut: vi.fn(),
+          onDeleteAccount: vi.fn(),
+        },
+      },
     });
-    const group = screen.getByRole("button", { name: "Sign out" }).parentElement!;
-    // The popup's own account row is the class "account" (pinned below); this group is not one.
-    expect(group).not.toHaveClass("account");
-    expect(group).toHaveClass("sync-account");
-    const css = source("design/tokens/components.css");
-    const rule = css.match(/^\.sync-account \{([^}]*)\}/m)?.[1] ?? "";
-    expect(rule).not.toBe("");
-    expect(rule).not.toMatch(/border|padding|margin/);
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete account" })).toBeNull();
+    expect(source("design/tokens/components.css")).not.toMatch(/\.sync-account/);
   });
 
   it("signed in with Still Pro, the same", () => {
     render(SyncCard, {
       props: { stillPro: "account", account: { address: ACCOUNT.address, confirmed: true, holdsPro: true, onSignOut: vi.fn() } },
     });
-    const group = screen.getByRole("button", { name: "Sign out" }).parentElement!;
-    expect(group).not.toHaveClass("account");
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 });
 

@@ -1,12 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { App } from "@still/core/ui";
-  import { createExtensionUiController } from "@still/core/ui";
+  import { committedToggleReporter, createExtensionUiController, proInterestReporter } from "@still/core/ui";
   import type {
     CommittedPopupBinding,
-    CommittedPopupToggle,
   } from "@still/core/ui";
-  import { PAID_TIER_ENABLED, SERVICE_IDS, type ServiceId } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, SERVICE_IDS, type FeatureId, type ServiceId } from "@still/shared-types";
   import {
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
@@ -19,21 +18,28 @@
   import { emailConsent } from "../../lib/email-consent.js";
   import { extensionNoticePermissions, extensionNoticeStorage, watchEmailPermissionNotice } from "../../lib/data-permission.js";
   import { surfaceGuidance } from "../../lib/surface-guidance.js";
-  import { createPageAnalytics } from "../../lib/analytics.js";
+  import { createPageAnalytics, observeCheckoutReturn } from "../../lib/analytics.js";
   import { modernSettingsRuntime } from "../../lib/modern-settings-runtime.js";
   import { observeDirectControls } from "@still/core/ui/v3/direct-control-observer";
   import { reportDirectControl } from "../../lib/invitation-client.js";
-  import { bindProOptionsNavigation } from "../../lib/pro-navigation.js";
+  import { bindProOptionsNavigation, type ProNavigationTrigger } from "../../lib/pro-navigation.js";
   import { runtimePlatformAnswerFor, type RuntimePlatform } from "../../lib/runtime-platform.js";
   import { settingsFeatures, settingsPhone } from "../../lib/settings-features.js";
   import { browser } from "wxt/browser";
+  import type { BrowserProPage } from "../../lib/browser-pro-page.svelte.js";
 
   let optionsRoot: HTMLElement;
+  let pendingPlans: { trigger?: ProNavigationTrigger; feature?: FeatureId } | undefined;
   onMount(() => {
     if (
       !(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY) ||
       import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true"
-    ) return bindProOptionsNavigation(optionsRoot);
+    ) return bindProOptionsNavigation(optionsRoot, PAID_TIER_ENABLED && purchase?.checkout.createPlanCheckout
+      ? (trigger, feature) => {
+          if (browserProPage) browserProPage.openPlans(trigger, feature);
+          else pendingPlans = { trigger, feature };
+        }
+      : undefined, FEATURE_REGISTRY);
   });
 
   // An extension page like the popup, so it gets the same purchase-spine injection (plan U6):
@@ -71,8 +77,17 @@
   // Firefox: a withdrawn email permission signed the account out of sync; say so (data-permission.ts).
   if (import.meta.env.FIREFOX)
     controller.addTeardown(watchEmailPermissionNotice(controller, extensionNoticeStorage(), extensionNoticePermissions()));
-  // This page owns its controller: stop the account poll when the page's view is destroyed.
-  onDestroy(() => controller.dispose());
+  // Paid-tier builds only: the page's one browser Pro flow (#625), created by the lazy paid
+  // Settings loader the first time it runs and kept across card remounts.
+  let browserProPage: BrowserProPage | undefined;
+  let destroyed = false;
+  // This page owns its controller and its browser Pro flow: stop them when the page's view is
+  // destroyed.
+  onDestroy(() => {
+    destroyed = true;
+    browserProPage?.stop();
+    controller.dispose();
+  });
   // Phone surfaces hide the switches that cannot act there (lib/settings-features.ts): drawn as
   // phone rows until Firefox's own answer says desktop, however late. Chromium draws every row.
   let platformAnswer = $state<RuntimePlatform | null>(null);
@@ -82,19 +97,8 @@
   let features = $derived(settingsFeatures(Boolean(import.meta.env.FIREFOX), platformAnswer));
   let phone = $derived(settingsPhone(Boolean(import.meta.env.FIREFOX), platformAnswer));
   const onRestore = purchase ? restoreHandler(controller) : undefined;
-  const onCommittedPopupToggle = ({
-    service,
-    enabled,
-  }: CommittedPopupToggle) => {
-    if (service === undefined)
-      analytics.track("global_toggled", { enabled, where: "options" });
-    else
-      analytics.track("service_toggled", {
-        service,
-        enabled,
-        where: "options",
-      });
-  };
+  const onCommittedPopupToggle = committedToggleReporter(analytics, "options");
+  const proInterest = proInterestReporter(analytics, "options");
   // V3 builds load the settings page through a wrapper that adds the site access warning
   // (ISS-0037): InformationalProSettings in paid-tier builds, otherwise RestoreSettings with its
   // free-period "Restore purchase" link (owner decisions 62 and 73; bound only where the build has
@@ -111,16 +115,31 @@
       import.meta.env.VITE_MODERN_SETTINGS_SYNC_ENABLED === "true") &&
     PAID_TIER_ENABLED && settingsRuntime.atomicLocal
     ? () =>
-        import("./InformationalProSettings.svelte").then((module) => {
-          // Paid-tier builds only (this branch folds away otherwise): the Still Pro card's Buy,
-          // Restore and re-checks over this page's controller and the existing checkout seam.
-          module.bindBrowserPro(
-            purchase
-              ? { controller, checkout: purchase.checkout, analytics, permission: purchase.dataPermission }
-              : undefined,
-          );
-          return module;
-        })
+        Promise.all([import("./InformationalProSettings.svelte"), import("../../lib/browser-pro-page.svelte.js")])
+          .then(([module, pages]) => {
+            // Paid-tier builds only (this branch folds away otherwise): the Still Pro card's Buy,
+            // Restore and re-checks over this page's controller and the existing checkout seam,
+            // created once per page (a card remount reloads settings, never the flow). App loads
+            // settings only with a committed binding; a page destroyed meanwhile creates none.
+            if (!destroyed && committedPopupBinding)
+              browserProPage ??= pages.createBrowserProPage({
+                controller,
+                access: committedPopupBinding,
+                proInterest,
+                ...(purchase
+                  ? { flow: {
+                      checkout: purchase.checkout, analytics, permission: purchase.dataPermission,
+                      observeCheckoutReturn: () => observeCheckoutReturn(Boolean(import.meta.env.FIREFOX)),
+                    } }
+                  : {}),
+              });
+            if (pendingPlans && browserProPage) {
+              browserProPage.openPlans(pendingPlans.trigger, pendingPlans.feature);
+              pendingPlans = undefined;
+            }
+            module.bindBrowserProPage(browserProPage);
+            return module;
+          })
     : v3Settings
     ? () =>
         import("./RestoreSettings.svelte").then((module) => {
@@ -177,6 +196,7 @@
           loadSettings,
           help,
           sectionMemory,
+          proInterest,
           features,
           phone,
           // The Still Pro value list waits for Firefox's device answer (ISS-0032).

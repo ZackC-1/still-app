@@ -5,11 +5,15 @@
   import {
     createProOfferLatch,
     proAccessChecking,
-    proKnownMissing,
+    proAccessVerdict,
+    proOfferLatchKey,
     stillProTag,
+  } from "./pro-access-verdict.js";
+  import {
     proRowsDormant,
     rowsFor,
   } from "./presentation.js";
+  import { observePopupOffer, popupOfferAccess, popupOfferVisible } from "./popup-offer.js";
   import PopupProCard from "./PopupProCard.svelte";
   import { DESKTOP_LAYOUT_ONLY_PRO } from "../../entitlement/access-policy.js";
   import type { MobilePopupProps } from "./mobile-presentation.js";
@@ -19,8 +23,7 @@
   import Toggle from "./Toggle.svelte";
   import FeatureRow from "./FeatureRow.svelte";
   import Glyph from "./Glyph.svelte";
-  import StillProTag from "./StillProTag.svelte";
-  import SyncSummary from "./SyncSummary.svelte";
+  import PopupSyncBox from "./PopupSyncBox.svelte";
   import "./design/styles.css";
 
   let {
@@ -29,6 +32,9 @@
     host,
     channelReady = false,
     onSeePro,
+    proInterest,
+    plans,
+    onOfferShown,
     appHandoff,
     proOfferReady = true,
     setup,
@@ -63,12 +69,6 @@
     facebook: "Still on Facebook",
     tiktok: "TikTok website",
   };
-  const statusGlyph = {
-    pending: "spinner",
-    success: "check",
-    failed: "alert",
-    caution: "clock",
-  } as const;
   const setupCopy = {
     safari: [
       "Still can’t block distractions yet",
@@ -83,34 +83,26 @@
   } as const;
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, account?.address ?? null));
-  let knownMissing = $derived(proKnownMissing(shownAccess));
+  let shownAccess = $derived(popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans));
+  let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
-  let stillPro = $derived(stillProTag(access, account));
-  let appActionReady = $derived(
-    host === "safari" && Boolean(onSeePro) && knownMissing,
-  );
-  let browserActionReady = $derived(
-    host === "firefox" && Boolean(onSeePro) && knownMissing,
-  );
+  let stillPro = $derived(stillProTag(proAccessVerdict(access), account));
+  let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
   let invitationReady = $derived(
     invitation?.identity.surface ===
       (host === "safari" ? "safari" : "firefox-android") &&
       (host !== "firefox" || channelReady) &&
-      !(host === "safari" && invitation?.kind === "rating") &&
       !setup &&
       !["pending", "failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   // Get Still Pro and the feature locks open the full offer (Firefox's Settings page or the Still
   // app); the popup never starts a payment itself (ISS-0032).
   function openPro() {
-    if (appActionReady || browserActionReady) onSeePro?.();
+    if (proDestinationReady) onSeePro?.();
   }
   // Safari actions hand off to the Still app unless the host says otherwise.
   let handoff = $derived(appHandoff ?? host === "safari");
-  /** Safari, signed out holding Still Pro: the tag sits in the right column above Sign in. */
-  let tagAboveSignIn = $derived(Boolean(stillPro) && !account && Boolean(onSignIn) && handoff);
   // A normal settings refresh does not change Pro access. Keep its offer mounted while syncing;
   // setup and sync failures still take priority, and the destination checks sales readiness.
   let popupClear = $derived(
@@ -118,22 +110,28 @@
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   let proCardShown = $derived(
-    (appActionReady || browserActionReady) && proOfferReady && popupClear,
+    !setup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear),
   );
+  let popupRoot = $state<HTMLDivElement>();
+  $effect(() => {
+    if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+  });
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
-    Boolean(onSeePro) && proOfferReady && proAccessChecking(shownAccess) && popupClear,
+    Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
   );
   let syncInvitationShown = $derived(
     !account && invitationReady && invitation?.kind === "sync" && invitationVisible(invitation),
   );
   function toggleSection(service: ServiceId) {
     open = open === service ? null : service;
+    if (open === service) proInterest?.sectionOpened(service);
     sectionMemory?.write(open);
   }
 </script>
 
 <div
+  bind:this={popupRoot}
   class="still-ui app"
   data-density="compact"
   class:app-handoff={handoff}
@@ -261,9 +259,12 @@
                         onFeatureChange(row.id, next);
                     }}
                     host={host === "safari" ? "safari" : "browser"}
-                    onLock={appActionReady || browserActionReady
-                      ? openPro
-                      : undefined}
+                    onLock={proDestinationReady
+                  ? () => {
+                      proInterest?.lockTapped(row.id, !plans);
+                      openPro();
+                    }
+                  : undefined}
                   />
                 {/each}
               </div>
@@ -275,63 +276,14 @@
   </div>
   <PopupInvitation presentation={invitationReady && (invitation?.kind !== "sync" || !account) ? invitation : undefined} />
   {#if !syncInvitationShown}
-  <section class="card card-stack">
-    <div class="sync-row" class:pro-signed-out={tagAboveSignIn}>
-      <div class="sync-row-text">
-        <!-- The Still Pro tag sits on the heading row, right-aligned (owner, 19 Oct). In Safari,
-          signed out, it moves to the right column, directly above Sign in and level with the
-          heading, so the heading stays on one line (owner, 21 Oct; the pro-signed-out grid). -->
-        <div class="offer-head">
-          <h2 class="sync-row-title">Settings sync</h2>
-          {#if stillPro && !tagAboveSignIn}<StillProTag kind={stillPro} />{/if}
-        </div>
-        {#if account?.address}<p class="muted sync-row-sub account-line">
-            <span class="account-address">{account.address}</span>
-          </p>{:else if !account}<p class="muted sync-row-sub">
-            Sync settings across devices and browsers. Free.
-          </p>{/if}
-      </div>
-      {#if !account && onSignIn}<div
-          class:popup-action={handoff}
-        >{#if tagAboveSignIn && stillPro}<StillProTag kind={stillPro} />{/if}<button
-          type="button"
-          class="primary inline"
-          aria-describedby={handoff ? "popup-signin-handoff" : undefined}
-          onclick={onSignIn}
-          >Sign in</button
-        >
-        {#if handoff}<p class="handoff" id="popup-signin-handoff">
-          Opens the Still app
-        </p>{/if}
-        </div>{/if}
-    </div>
-    {#if account?.status}
-      <div
-        class="status-line"
-        data-tone={account.status.tone}
-        role={account.status.tone === "failed" ? "alert" : "status"}
-      >
-        {#if account.status.tone !== "info"}<span class="glyph"
-            ><Glyph name={statusGlyph[account.status.tone]} /></span
-          >{/if}
-        <div class="status-body">
-          <SyncSummary
-            text={account.status.text}
-            tone={account.status.tone}
-            lastSyncedAt={account.lastSyncedAt}
-          />{#if account.status.retry}<button
-              type="button"
-              class="link status-action"
-              onclick={account.status.retry}>Try again</button
-            >{/if}
-        </div>
-      </div>
-    {/if}
-    {#if accountActions}{@render accountActions()}{/if}
-  </section>
+    <PopupSyncBox {account} {stillPro} {onSignIn} appHandoff={handoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
-      onOpen={openPro}
+      {plans}
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openPro();
+      }}
       appHandoff={handoff}
     />{:else if proCheckingShown}<PopupProCard checking />{/if}
   <footer class="popup-footer">

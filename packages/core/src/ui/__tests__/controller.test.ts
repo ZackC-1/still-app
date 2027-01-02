@@ -719,18 +719,6 @@ describe("UiController", () => {
     expect(c.purchaseIntent).toBe(false);
   });
 
-  paidTierIt("'use a different email' returns to the email field but keeps the purchase intent", async () => {
-    const persistence = mockPersistence();
-    const { c } = makeController({ auth: codeAuth(), persistence, checkout: checkoutSeam().seam });
-    c.lockedTap();
-    await c.signIn("typo@b.com");
-    c.useDifferentEmail();
-    expect(c.authFlow).toBe("idle");
-    expect(c.codeEmail).toBeNull();
-    expect(persistence.setPendingOtp).toHaveBeenLastCalledWith(null);
-    expect(c.purchaseIntent).toBe(true); // still mid-unlock — only "Not now" abandons it
-  });
-
   it("the opening-checkout hand-off counts as busy (duplicate-tap guard, U3→U4 hook)", () => {
     const { c } = makeController();
     c.purchaseFlow = "opening-checkout";

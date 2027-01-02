@@ -76,7 +76,7 @@ Deno.test({
     }
     const invalid = await request(
       "reconcile-entitlement",
-      { access_schema: 2 },
+      { access_schema: 3 },
       first.bearer,
     );
     assert(

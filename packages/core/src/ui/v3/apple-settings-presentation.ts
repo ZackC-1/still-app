@@ -11,13 +11,18 @@ import type {
 /** Supplied trusted native offer/ports; optional sync identity never authorizes purchase. */
 export interface NativeProOfferCardProps extends Omit<
   ProOfferCardProps,
-  "confirmedAccount" | "onSignIn" | "offer"
+  "confirmedAccount" | "onSignIn" | "offer" | "plans"
 > {
+  plans?: import("./offer-presentation.js").OfferPresentation;
   offer?: { price: string; priceNote?: string };
   /** Signed local fulfillment is pending; recovery is separate from a new acquisition. */
   verificationRequired?: boolean;
   /** With a failed state: the App Store never started this purchase, so nothing was charged. */
   notCharged?: boolean;
+  /** ISS-0132: signed out with a historical purchase. The card shows only "Bought Still Pro
+   * before? Sign in to restore it." and a Sign in button that calls this; no Get Still Pro, no
+   * Restore purchase. */
+  onSignInToRestore?: () => void;
 }
 
 type AppleSettingsAccount = Omit<
@@ -47,6 +52,7 @@ export interface AppleSettingsProps extends Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"
@@ -64,9 +70,9 @@ export interface AppleSettingsProps extends Pick<
   };
   /**
    * Absent while no trusted paid producer is supplied; never fabricate an offer. The held
-   * flags are not caller inputs: AppleSettings derives `accessChecking` (any Pro row
-   * "checking") and `accessVerify` (any Pro row "verification_required") separately from
-   * `access.states`, plus `accessHeld`/`restoreHeld` from rights not known missing and Restore.
+   * flags are not caller inputs: AppleSettings takes `accessChecking` (any Pro row "checking")
+   * and `accessVerify` (any Pro row "verification_required") from `proAccessHolds` of the
+   * access verdict, plus `accessHeld`/`restoreHeld` from rights not known missing and Restore.
    */
   pro?: Omit<
     NativeProOfferCardProps,

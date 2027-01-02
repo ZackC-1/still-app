@@ -3030,7 +3030,7 @@
     "paid-build"
    ],
    "twin": null,
-   "v1Case": "d18-09"
+   "v1Case": null
   },
   {
    "id": "d18-10",
@@ -3410,7 +3410,7 @@
     "browser-restore-in-free-period"
    ],
    "twin": null,
-   "v1Case": "d18-22"
+   "v1Case": null
   },
   {
    "id": "d18-23",

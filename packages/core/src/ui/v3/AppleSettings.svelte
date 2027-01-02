@@ -1,13 +1,12 @@
 <script lang="ts">
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, type FeatureId } from "@still/shared-types";
   import { DESKTOP_LAYOUT_ONLY_PRO } from "../../entitlement/access-policy.js";
   import { onDestroy } from "svelte";
   import type { AppleSettingsProps } from "./apple-settings-presentation.js";
   import Toggle from "./Toggle.svelte";
   import SettingsSiteList from "./SettingsSiteList.svelte";
   import SyncCard from "./SyncCard.svelte";
-  import { stillProTag } from "./presentation.js";
-  import { SUPPORT_EMAIL } from "../config.js";
+  import { proAccessHolds, proAccessVerdict, stillProTag } from "./pro-access-verdict.js";
   import NativeProOfferCard from "./NativeProOfferCard.svelte";
   import RestoreStatusCard from "./RestoreStatusCard.svelte";
   import AccountLinkCard from "./AccountLinkCard.svelte";
@@ -24,6 +23,7 @@
     onServiceChange,
     onFeatureChange,
     sectionMemory,
+    proInterest,
     services,
     features,
     labels,
@@ -129,33 +129,12 @@
         (!features || features.includes(row.id)),
     ).map((row) => row.id),
   );
-  let accessChecking = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "checking",
-    ),
-  );
-  let accessVerify = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" && access.states[row.id] === "verification_required",
-    ),
-  );
+  let verdict = $derived(proAccessVerdict(access));
+  let holds = $derived(proAccessHolds(verdict));
+  let accessChecking = $derived(holds.checking);
+  let accessVerify = $derived(holds.verify);
   let accessHeld = $derived(accessChecking || accessVerify);
-  let knownMissing = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "locked",
-    ) &&
-      !FEATURE_REGISTRY.some(
-        (row) =>
-          row.tier === "pro" &&
-          [
-            "checking",
-            "verification_required",
-            "purchased",
-            "protected",
-          ].includes(access.states[row.id]),
-      ),
-  );
+  let knownMissing = $derived(verdict === "known_missing");
   let restoreHeld = $derived(
     restore?.state === "checking" ||
       restore?.state === "verify" ||
@@ -188,20 +167,12 @@
       (!sharing?.withdrawal || sharing.withdrawal === "none") &&
       sync.account?.status?.tone !== "failed",
   );
-  let proSection: HTMLDivElement | undefined = $state();
-  function revealPro() {
+  /** A locked row opens the full Still Pro screen; only its explicit Buy starts a purchase. */
+  function openLockedPro(opener: HTMLElement, feature: FeatureId) {
     if (!proActionReady) return;
-    if (platform === "mac") {
-      pro?.onBuy?.();
-      return;
-    }
-    const card = proSection?.querySelector<HTMLElement>(
-      '[aria-label="Still Pro"]',
-    );
-    if (!card) return;
-    card.setAttribute("tabindex", "-1");
-    card.scrollIntoView?.({ block: "center" });
-    card.focus({ preventScroll: true });
+    // WebKit does not focus a tapped button. Focus it, so Close can return to this row.
+    opener.focus({ preventScroll: true });
+    pro?.onBuy?.(feature);
   }
   // Free period only: the compiled paid flag is off and no paid producer is supplied. With paid on
   // and no producer there is nothing to show, never this link. Inert while a Restore is held, as
@@ -224,11 +195,14 @@
 </script>
 
 {#snippet proCard()}
-  <!-- Owned: no card (owner, 19 Oct); the sync card's Still Pro tag is the signal. -->
-  {#if pro && pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))}
+  {@const offer = pro?.plans?.offer}
+  {@const needsStatus = offer && (offer.state === "trial_active" || offer.state === "trial_ending" ||
+    offer.state === "trial_ended" || offer.state === "plan_ended" || offer.state === "subscribed" ||
+    (offer.state === "owned_lifetime" && offer.renewalReminder))}
+  {#if pro && (needsStatus || (pro.ownership !== "owned" && (pro.ownership !== "verify" || (!restore && pro.onRestore))))}
     <!-- Checking and verify stay separate so the card shows the matching presentation;
       accessHeld covers only rights not known missing for any other reason. -->
-    <div class="pro-slot" bind:this={proSection} style="display:contents;">
+    <div class="pro-slot" style="display:contents;">
       <NativeProOfferCard
         {...pro}
         {phone}
@@ -251,7 +225,7 @@
         {setup.detail}
       </p>
       <ol
-        style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
+        style="margin:0;padding-inline-start:calc(20px * var(--text-scale, 1));display:flex;flex-direction:column;gap:6px;font-size:calc(14px * var(--text-scale, 1));line-height:1.4;color:var(--ink);"
       >
         {#each setup.steps as step, index (index)}<li>{step}</li>{/each}
       </ol>
@@ -282,16 +256,17 @@
     {onServiceChange}
     {onFeatureChange}
     {sectionMemory}
+    {proInterest}
     {services}
     {labels}
     features={supportedRows}
     unsupportedText="Not available on this device."
-    onProAction={proActionReady ? revealPro : undefined}
+    onProAction={proActionReady ? openLockedPro : undefined}
   />
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and sync status, beside the
     Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->
   <SyncCard
-    stillPro={stillProTag(access, sync.account)}
+    stillPro={stillProTag(verdict, sync.account)}
     onSignIn={sync.onSignIn}
     invitation={showInvitation && !linkInvitation?.signedIn
       ? { onAccept: linkInvitation?.onLink, onDismiss: linkInvitation?.onDismiss }
@@ -303,7 +278,6 @@
           confirmed: sync.account.confirmed,
           status: sync.account.status,
           lastSyncedAt: sync.account.lastSyncedAt,
-          onSignOut: sync.account.onSignOut,
         }
       : undefined}
   />
@@ -353,12 +327,13 @@
         ? requestRestoreAction
         : undefined}
     />{/if}
-  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. Delete account lives
-    here as a plain link since 19 Oct (owner: no need to highlight it), not in the sync card.
-    "Safari setup" (ISS-0075, owner 19 Oct) opens the app's own "Turn on Still in Safari" sheet.
-    Two columns since 21 Oct (owner): Setup guide, Safari setup and Delete account on the left;
-    Privacy policy, then Contact support with its address, on the right. Delete account comes last
-    in the markup so it stays last in Tab order; the data attributes place each cell. -->
+  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. "Safari setup" (ISS-0075,
+    owner 19 Oct) opens the app's own "Turn on Still in Safari" sheet. Two columns, in reading and
+    Tab order (#613 F, owner 8 Dec): Setup guide and Privacy policy; Safari setup and Contact
+    support; then, signed in, Sign out and Delete account. Sign out moved here from the sync card;
+    Delete account keeps the right column even without Sign out, so the data attributes place each
+    cell. Contact support opens the mail app with the support address filled in, so the address is
+    no longer printed under it. -->
   <section class="card card-stack help" aria-label="Help">
     <button
       type="button"
@@ -367,6 +342,14 @@
       data-help-row="1"
       disabled={!help.onGuide}
       onclick={help.onGuide}>Setup guide</button
+    >
+    <button
+      type="button"
+      class="link"
+      data-help-column="right"
+      data-help-row="1"
+      disabled={!help.onPrivacy}
+      onclick={help.onPrivacy}>Privacy policy</button
     >
     <button
       type="button"
@@ -380,23 +363,21 @@
       type="button"
       class="link"
       data-help-column="right"
-      data-help-row="1"
-      disabled={!help.onPrivacy}
-      onclick={help.onPrivacy}>Privacy policy</button
+      data-help-row="2"
+      disabled={!help.onSupport}
+      onclick={help.onSupport}>Contact support</button
     >
-    <div class="help-contact" data-help-column="right" data-help-row="2">
-      <button
-        type="button"
-        class="link"
-        disabled={!help.onSupport}
-        onclick={help.onSupport}>Contact support</button
-      >
-      <p class="muted sync-row-sub support-address">{SUPPORT_EMAIL}</p>
-    </div>
-    {#if validDeleteAccount(sync.account)}<button
+    {#if sync.account?.onSignOut}<button
         type="button"
         class="link"
         data-help-column="left"
+        data-help-row="3"
+        onclick={sync.account.onSignOut}>Sign out</button
+      >{/if}
+    {#if validDeleteAccount(sync.account)}<button
+        type="button"
+        class="link"
+        data-help-column="right"
         data-help-row="3"
         onclick={openDelete}>Delete account</button
       >{/if}
@@ -408,7 +389,9 @@
   <ConfirmationDialog
     open={confirming}
     title="Delete your account?"
-    body="This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device."
+    body={"This deletes your account and the settings synced to it. Settings on this device stay. A Still Pro purchase made in the Still app keeps working on that device." +
+      (pro?.plans && ("subscription" in pro.plans.offer && pro.plans.offer.subscription?.store === "apple" || pro.plans.twoRenewals)
+        ? " Deleting your account won’t cancel your Apple subscription. Cancel it in your Apple settings." : "")}
     confirmLabel="Delete account"
     onConfirm={deleteConfirmation}
     onCancel={cancelDelete}

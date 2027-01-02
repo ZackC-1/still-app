@@ -14,6 +14,7 @@ import {
   createAppleOnboardingHost,
   runAppleOnboardingFirst,
   type AppleOnboardingHostBridge,
+  type AppleSetupOffer,
   type AppleOnboardingScreens,
 } from "./apple-onboarding-host.js";
 
@@ -112,6 +113,7 @@ interface Wiring {
     bridge: Pick<NativeBridge, "onboardingState" | "completeOnboarding" | "observeSafariSetup">;
     target: HTMLElement;
     showSettings: () => void;
+    offer?: AppleSetupOffer;
     open?: (destination: NativeOpenDestination) => Promise<boolean>;
   }): Promise<"onboarding" | "settings">;
   D12_WEB_ONBOARDING_MARKER: string;
@@ -127,6 +129,7 @@ afterEach(() => {
 async function launch(
   bridge: Pick<NativeBridge, "onboardingState" | "completeOnboarding" | "observeSafariSetup">,
   open?: (destination: NativeOpenDestination) => Promise<boolean>,
+  offer?: AppleSetupOffer,
 ) {
   const { showAppleOnboardingFirst } = (await import(/* @vite-ignore */ WIRING_PATH)) as Wiring;
   const target = document.createElement("div");
@@ -137,7 +140,7 @@ async function launch(
     settings.textContent = "SETTINGS SCREEN";
     target.append(settings);
   });
-  const result = await showAppleOnboardingFirst({ bridge, target, showSettings, open });
+  const result = await showAppleOnboardingFirst({ bridge, target, showSettings, open, offer });
   return { result, target, view: within(target), showSettings };
 }
 
@@ -208,6 +211,9 @@ describe("the D12 flow in the web view", () => {
     expect(result).toBe("onboarding");
     expect(view.getByRole("heading", { name: "Welcome to Still" })).toBeInTheDocument();
     expect(view.getByText("Step 1 of 3")).toBeInTheDocument();
+    expect(target).toHaveTextContent("Still removes distractions like YouTube Shorts, Instagram + Facebook Reels and TikTok from Safari.");
+    expect(target).toHaveTextContent("Still does not function inside your YouTube, Instagram, Facebook or TikTok apps.");
+    expect(target.querySelectorAll(".ob-service svg")).toHaveLength(8);
     expect(showSettings).not.toHaveBeenCalled();
 
     await fireEvent.click(view.getByRole("button", { name: "Continue" }));
@@ -215,9 +221,9 @@ describe("the D12 flow in the web view", () => {
     for (const line of [
       "Open the Settings app.",
       "Go to Apps, then Safari, then Extensions.",
-      "Turn on Still and allow it on every website.",
+      "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
     ])
-      expect(view.getByText(line)).toBeInTheDocument();
+      expect(view.getByRole("list")).toHaveTextContent(line);
     // "Open Settings" opens Still's page in the Settings app through the fixed native destination.
     await fireEvent.click(view.getByRole("button", { name: "Open Settings" }));
     await waitFor(() => expect(app.native.opened).toEqual(["settingsAppStillPage"]));
@@ -225,8 +231,9 @@ describe("the D12 flow in the web view", () => {
     expect(view.queryByText("Still is on in Safari.")).toBeNull();
 
     await fireEvent.click(view.getByRole("button", { name: "I’ve turned it on" }));
-    await view.findByRole("heading", { name: "You’re set" });
+    await view.findByRole("heading", { name: "Distractions are now cleared away" });
     expect(view.getByText("Step 3 of 3")).toBeInTheDocument();
+    expect(view.queryByText(/sync/i)).toBeNull();
     expect(view.queryByRole("heading", { name: "Help improve Still?" })).toBeNull();
     // iOS has no public way to open Safari itself, so the button never pretends to.
     expect(view.getByRole("button", { name: "Open Safari" })).toBeDisabled();
@@ -252,11 +259,44 @@ describe("the D12 flow in the web view", () => {
     expect(onboardingShown(again.target)).toBe(false);
   });
 
+  it.each(["control", "holdout", undefined] as const)(
+    "measures an assigned E1 placement only on the last step (%s)", async (variant) => {
+      const app = fakeAppleHost({ presenter: "web" });
+      const offer = { variant, usageAllowed: () => true, onExposed: vi.fn(), onTryFree: vi.fn(), onSeePlans: vi.fn() };
+      const { view, showSettings } = await launch(app.bridge, app.open, offer);
+      await fireEvent.click(view.getByRole("button", { name: "Continue" }));
+      expect(offer.onExposed).not.toHaveBeenCalled();
+      await fireEvent.click(view.getByRole("button", { name: "I’ve turned it on" }));
+      await view.findByRole("heading", { name: "Distractions are now cleared away" });
+      if (variant === "holdout") {
+        expect(view.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+        expect(view.queryByText(/Still Pro|See plans/)).toBeNull();
+      } else {
+        expect(view.getByText("30 days · No payment required")).toBeInTheDocument();
+        expect(view.getAllByText("Free blocking of short video always works for free.")).toHaveLength(1);
+        await fireEvent.click(view.getByRole("button", { name: "Try Still Pro free" }));
+        window.dispatchEvent(new Event("focus"));
+        document.dispatchEvent(new Event("visibilitychange"));
+        expect(offer.onTryFree).toHaveBeenCalledOnce();
+        expect(showSettings).not.toHaveBeenCalled();
+        await fireEvent.click(view.getByRole("button", { name: "See plans" }));
+        expect(offer.onSeePlans).toHaveBeenCalledOnce();
+      }
+      expect(app.native.completed).toBe(false);
+      await fireEvent.click(view.getByRole("button", { name: "Back" }));
+      await fireEvent.click(view.getByRole("button", { name: "I’ve turned it on" }));
+      if (variant) expect(offer.onExposed).toHaveBeenCalledExactlyOnceWith(variant);
+      else expect(offer.onExposed).not.toHaveBeenCalled();
+      await fireEvent.click(view.getByRole("button", { name: "Go to Settings" }));
+      await waitFor(() => expect(showSettings).toHaveBeenCalledOnce());
+    },
+  );
+
   it("iOS 15-17 use the approved older Settings path", async () => {
     const app = fakeAppleHost({ presenter: "web", platform: "ios", osMajorVersion: 17 });
     const { view } = await launch(app.bridge);
     await fireEvent.click(view.getByRole("button", { name: "Continue" }));
-    expect(await view.findByText("Go to Safari, then Extensions.")).toBeInTheDocument();
+    expect(await view.findByRole("list")).toHaveTextContent("Go to Safari, then Extensions.");
   });
 
   it("settings never mount before the native gate confirms; a failure keeps onboarding with retry", async () => {
@@ -291,8 +331,8 @@ describe("the D12 flow in the web view", () => {
     const { view } = await launch(app.bridge, app.open);
     await fireEvent.click(view.getByRole("button", { name: "Continue" }));
     await view.findByRole("heading", { name: "Turn on Still in Safari" });
-    for (const line of ["Open Safari, then Settings, then Extensions.", "Turn on Still.", "Allow it on every website."])
-      expect(view.getByText(line)).toBeInTheDocument();
+    for (const line of ["Open Safari, then Settings, then Extensions.", "Turn on Still.", "Allow it on YouTube, Instagram, Facebook and TikTok."])
+      expect(view.getByRole("list")).toHaveTextContent(line);
     await waitFor(() => expect(app.kinds()).toContain("safariSetupState"));
     expect(view.queryByText("Still is on in Safari.")).toBeNull();
     expect(view.queryByRole("button", { name: "Continue" })).toBeNull();
@@ -338,7 +378,6 @@ describe("the D12 flow in the web view", () => {
           completeOnboarding: async () => true,
           observeSafariSetup: async () => observation,
         },
-        consent: { purposesVerified: false },
         onDone: vi.fn(),
       });
       await host.start();
@@ -364,7 +403,7 @@ describe("fixed native destinations", () => {
     await fireEvent.click(view.getByRole("button", { name: "Continue" }));
     expect(await view.findByText("Still is on in Safari.")).toBeInTheDocument();
     await fireEvent.click(view.getByRole("button", { name: "Continue" }));
-    await view.findByRole("heading", { name: "You’re set" });
+    await view.findByRole("heading", { name: "Distractions are now cleared away" });
     await fireEvent.click(view.getByRole("button", { name: "Open Safari" }));
     await waitFor(() => expect(showSettings).toHaveBeenCalledOnce());
     await waitFor(() => expect(app.native.opened).toEqual(["safari"]));
@@ -495,7 +534,7 @@ describe("runAppleOnboardingFirst", () => {
       showSettings: vi.fn(),
     };
     await expect(
-      runAppleOnboardingFirst({ bridge: bridge(true), consent: { purposesVerified: false } }, screens),
+      runAppleOnboardingFirst({ bridge: bridge(true) }, screens),
     ).rejects.toThrow("mount failed");
     expect(screens.showSettings).toHaveBeenCalledOnce();
   });
@@ -515,7 +554,7 @@ describe("runAppleOnboardingFirst", () => {
       showSettings: () => order.push("settings"),
     };
     const result = await runAppleOnboardingFirst(
-      { bridge: bridge(true), consent: { purposesVerified: false }, destinations: ["settings"] },
+      { bridge: bridge(true), destinations: ["settings"] },
       screens,
     );
     expect(result).toBe("onboarding");
@@ -535,7 +574,6 @@ describe("runAppleOnboardingFirst", () => {
     const completeOnboarding = vi.fn(async () => true);
     const host = createAppleOnboardingHost({
       bridge: { ...bridge(true), completeOnboarding },
-      consent: { purposesVerified: false },
       destinations: ["settings"],
       onDone,
     });
@@ -543,7 +581,7 @@ describe("runAppleOnboardingFirst", () => {
     const props = () => (host.view.visible ? host.view.props : undefined)!;
     props().onContinue?.();
     props().onAssertEnabled?.();
-    expect(props().step).toBe(4);
+    expect(props().step).toBe(3);
     expect(props().onOpenSafari).toBeUndefined();
     expect(props().onGoToSettings).toBeTypeOf("function");
     props().onGoToSettings?.();
@@ -565,8 +603,7 @@ describe("entry wiring", () => {
     expect(screens).toMatch(/\} catch \{\s*showSettings\(\);\s*\}/);
     expect(screens).toMatch(/void mountAppleSettings\(adapter\)\.catch\(/);
     const wiring = readFileSync(WIRING_PATH, "utf8");
-    // No consent producer exists yet: no committer, no purposes, the question is skipped.
-    expect(wiring).toContain("consent: { purposesVerified: false }");
+    expect(wiring).not.toContain("consent:");
     expect(wiring).not.toMatch(/sharing\s*:/);
     expect(wiring).not.toMatch(/purposes\s*:/);
   });

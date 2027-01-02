@@ -32,7 +32,7 @@ Every step names **Who**, **Where**, **Verify** and **Undo**, and carries one st
 | **Done** | Finished and recorded; re-check only if something changed. |
 | **Owner** | The owner does it in a portal or decides it. |
 | **Engineering** | A coding agent or engineer does it through a reviewed PR or a read-only check. |
-| **Owner approval** | Engineering starts a protected GitHub workflow run; the owner reads its plan and approves it. Agents never approve. |
+| **Owner approval** | Engineering starts a protected GitHub workflow run; the owner reads its plan and approves it. Agents never approve. Since 21 Dec 2026 (owner decision) these runs need no approval: engineering runs plan-only, then apply. |
 
 Portal steps are written click by click. Menu names follow each portal as of October 2026; if a label
 has moved, the ids and values are what matter. Each portal section ends with **It should look like**
@@ -188,7 +188,9 @@ All writes go through the protected **Supabase production deploy** workflow
 the dashboard SQL editor or a linked checkout against production. There is no automatic rollback; a
 failed apply is fixed forward with a reviewed change.
 
-**How the owner approves a run (every "Owner approval" step in this phase):**
+**How the owner approves a run (every "Owner approval" step in this phase):** historical. Since
+21 Dec 2026 the `supabase-production` environment has no required reviewer, so step 3 no longer
+applies; engineering runs plan-only, then apply, and reads the closing record.
 1. Open the run link engineering sends (GitHub, the repository, Actions, "Supabase production deploy").
 2. Open the **plan** job's summary. Check the commit, the operation name and, for migrations, the
    exact file names. Engineering always runs `mode=plan-only` first, then `mode=apply`.
@@ -249,7 +251,7 @@ listed).
 - Undo: `operation=analytics-subjects-switch policy_mode=disable mode=apply`.
 
 **2.6 Paid cutoff and production sales on** · Owner, Owner approval
-- Order: after Phases 3 and 4, final package verification and the cross-system check (V50 to V55), after existing QA purchase tests are finished, and before Apple submission. The operation still refuses production apply until a reviewed release change removes its provisional final-version hold. Check actual packaged strings first. Positive production-bound TestFlight/review purchase proof follows this admission plus the separate review switch while store publication remains held; it cannot be required before admission.
+- Order: after Phases 3 and 4, final package verification and the cross-system check (V50 to V55), after existing QA purchase tests are finished, and before Apple submission. The provisional final-version hold was removed on 24 October 2026 by a reviewed release change, after the packaged strings were checked (Chrome and Firefox 3.0.0, iPhone and Mac 3.0 build 12). Positive production-bound TestFlight/review purchase proof follows this admission plus the separate review switch while store publication remains held; it cannot be required before admission.
 - Where: `operation=production-sales-policy policy_mode=on` with the verified current
   `policy_expected_revision` and reviewed exact build strings; [procedure](production-sales-policy.md). Body: `salesEnabled: true`; channels `apple` and `web`
   enabled with offer `still-pro-v3`; approved builds only the 3.0 builds (plan D9). The first

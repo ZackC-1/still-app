@@ -167,7 +167,7 @@ describe("actual desktop presentation on the maintained authority", () => {
     expect(saved.sites["youtube.shorts"]).toBe(true);
   });
 
-  it("saves the free core feature without changing its service or reporting a feature analytics event", async () => {
+  it("reports the committed free feature and leaves its site enabled", async () => {
     const f = await browser();
     const state = capture();
     await flush();
@@ -193,7 +193,7 @@ describe("actual desktop presentation on the maintained authority", () => {
       ],
     ).toBe(true);
     expect(legacy).not.toHaveBeenCalled();
-    expect(view.telemetry).not.toHaveBeenCalled();
+    expect(view.telemetry).toHaveBeenCalledExactlyOnceWith({ feature: "youtube.shorts", enabled: false });
     await fireEvent.click(
       screen.getByRole("button", { name: "Instagram Blocker" }),
     );
@@ -391,16 +391,21 @@ describe("actual desktop presentation on the maintained authority", () => {
     expect(status.querySelector("time")?.textContent).toBe(`${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
     state.controller.pendingUpload = true;
     await tick();
-    expect(status.textContent).toContain(STRINGS.sync.syncing);
-    // A space separates the visible label from the time ("Last synced Dec 31", not "Last syncedDec 31").
-    expect(status.textContent!.replace(/\s+/g, " ")).toContain(`${STRINGS.sync.lastSynced} ${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
-    expect(status.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
+    // #613 G: in progress, the heading row says "Syncing" beside the spinner, with no time.
+    const syncing = screen.getByText(STRINGS.sync.syncing).closest('[role="status"]')!;
+    expect(syncing).toHaveClass("sync-head-status");
+    expect(syncing.textContent!.trim()).toBe(STRINGS.sync.syncing);
+    expect(document.querySelector("time")).toBeNull();
     expect(screen.queryByText(STRINGS.sync.synced)).toBeNull();
     state.controller.cloudReachable = false;
     await tick();
-    expect(status.getAttribute("role")).toBe("alert");
-    expect(within(status as HTMLElement).getByRole("button", { name: "Try again" })).toBeEnabled();
-    expect(status.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
+    // The failed line, under the address, keeps Try again and the labelled time.
+    const failed = screen.getByRole("alert");
+    expect(failed).toHaveClass("status-line");
+    expect(within(failed).getByRole("button", { name: "Try again" })).toBeEnabled();
+    // A space separates the visible label from the time ("Last synced Dec 31", not "Last syncedDec 31").
+    expect(failed.textContent!.replace(/\s+/g, " ")).toContain(`${STRINGS.sync.lastSynced} ${new Date(61000).toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${new Date(61000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
+    expect(failed.querySelector("time")?.dateTime).toBe(new Date(61000).toISOString());
     state.controller.lastSyncedAt = null;
     await tick();
     expect(document.querySelector("time")).toBeNull();
@@ -1179,7 +1184,9 @@ describe("retained local-only authority in the actual desktop host", () => {
     expect(saved).toMatchObject({ settings: { globalOn: true, services: { facebook: false, tiktok: false },
       clocks: { globalOn: { localStep: 1 }, "sites.youtube.shorts": { localStep: 1 } } },
       atomic: { ownership: "unknown", sequence: 2, pending: [], paused: null } });
-    expect(telemetry).toHaveBeenCalledExactlyOnceWith({ enabled: true });
+    await waitFor(() => expect(telemetry).toHaveBeenCalledTimes(2));
+    expect(telemetry).toHaveBeenNthCalledWith(1, { enabled: true });
+    expect(telemetry).toHaveBeenNthCalledWith(2, { feature: "youtube.shorts", enabled: false });
     view.unmount(); state.binding.stop();
     const reopened = capture(); await flush();
     expect(reopened.binding.current().commandAvailability).toBe("ready");

@@ -1,5 +1,7 @@
+import { paidMarkup } from "./paid-markup.js";
 import { readFileSync } from "node:fs";
 import { defineConfig } from "wxt";
+import { PAID_TIER_ENABLED } from "@still/shared-types/entitlement";
 
 export const firefoxBrowserSpecificSettings = {
   gecko: {
@@ -123,21 +125,12 @@ export function qaPackageVersion(env: ManifestBuildEnv, storeVersion: string): s
 const storeVersion = (): string =>
   JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 
-/** The shipped desktop Firefox summary: every build without `gecko_android` (2.x, and V3 store builds while Android is deferred). */
-export const FIREFOX_2X_DESCRIPTION =
-  "Remove YouTube Shorts and Instagram & Facebook Reels, and block the TikTok website. Free, with no timers or stats. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Desktop Firefox.";
+export const DESKTOP_STORE_DESCRIPTION =
+  "Break the short-form video habit. Hide YouTube Shorts, Instagram & Facebook Reels, and TikTok. Free to use.";
+
 /** The V3 Firefox summary, with the owner-approved Firefox on Android wording: builds listed for Android only. */
 export const FIREFOX_V3_DESCRIPTION =
   "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Sign in free to sync your settings with Chrome and with Safari on iPhone, iPad and Mac. Works in Safari on iPhone and iPad, and in Firefox on Android.";
-
-/**
- * The Firefox summary follows the same rule as `gecko_android`: Android is named only where listed.
- * While Firefox for Android is deferred, V3 store builds keep the shipped desktop summary; the V3
- * wording waits for the Android update (owner decision, 20 Oct 2026).
- */
-export function firefoxDescriptionFor(env: ManifestBuildEnv): string {
-  return declaresFirefoxAndroid(env) ? FIREFOX_V3_DESCRIPTION : FIREFOX_2X_DESCRIPTION;
-}
 
 // WebExtension build for Chromium (Chrome/Edge/Brave/Arc) AND Firefox — both MV3, same entrypoints.
 // Build Chromium with `wxt build` (→ dist/chrome-mv3) and Firefox with `wxt build -b firefox`
@@ -154,14 +147,9 @@ export function firefoxDescriptionFor(env: ManifestBuildEnv): string {
 export function stillManifest(browser: string, env: ManifestBuildEnv = process.env) {
   const isFirefox = browser === "firefox";
   return {
-    // Store-search copy (docs/release/store-listing-copy.md): the stores read the listing's name and
-    // summary from here. Firefox's validator caps the name at 45 characters; Chrome caps the
-    // description at 132 and AMO's summary at 250 (lib/__tests__/firefox-manifest.test.ts).
-    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : "Still: Remove Shorts & Reels, Stop Scrolling",
+    name: qaSandboxPackage(env) ? QA_SANDBOX_PACKAGE.name : "Still: Reels & Shorts Blocker",
     ...(qaSandboxPackage(env) ? { version: qaPackageVersion(env, storeVersion()) } : {}),
-    description: isFirefox
-      ? firefoxDescriptionFor(env)
-      : "Remove YouTube Shorts and Instagram & Facebook Reels. Block the TikTok website. Free, no timers. Syncs with Still on iPhone & Mac.",
+    description: isFirefox && declaresFirefoxAndroid(env) ? FIREFOX_V3_DESCRIPTION : DESKTOP_STORE_DESCRIPTION,
     permissions: [
       "storage",
       // Sends quietly recorded analytics at a random later time, so arrival never marks a site
@@ -203,31 +191,37 @@ export function stillManifest(browser: string, env: ManifestBuildEnv = process.e
 }
 
 /**
- * Where Still's Settings page opens (ISS-0097). With `open_in_tab: false`, desktop Firefox shows the
- * options page inside the Add-ons Manager, in a panel it grows to the page's full height. Anything
- * the page positions against its own viewport (the sign-in sheet, the Delete account and Stop
- * sharing confirmations) then lands at the bottom or the middle of that tall panel, often below the
- * fold, while the dimming scrim covers all of it: a grey page with no sheet. So Firefox opens
- * Settings in its own tab; `runtime.openOptionsPage` (the popup's Settings button, first-run's Open
- * Settings, the Still Pro hand-off) reuses an open one, provided its address still matches exactly,
- * which is why lib/pro-navigation.ts leaves the address plain once the hand-off is over. Chrome keeps
- * its embedded dialog, whose viewport is bounded and scrolls. Firefox for Android installs this same
- * manifest (the sandbox QA package while Android is deferred, or a side-loaded store package), so its
- * Settings open as a browser tab there too (otherwise Fenix shows the page inside its own add-on
- * settings screen); the Android emulator lane covers it.
+ * Where Still's Settings page opens: its own tab, on every browser this config builds. With
+ * `open_in_tab: false`, desktop Firefox shows the options page inside the Add-ons Manager, in a panel
+ * it grows to the page's full height (ISS-0097). Anything the page positions against its own
+ * viewport (the sign-in sheet, the Delete account and Stop sharing confirmations) then lands at the
+ * bottom or the middle of that tall panel, often below the fold, while the dimming scrim covers all
+ * of it: a grey page with no sheet. Chrome's embedded dialog on chrome://extensions failed outright
+ * in Chrome 156 (ISS-0130): first "This site can't be reached … ERR_FAILED", then no dialog at all,
+ * even from Chrome's own Extension options button, so the popup's Get Still Pro and Still settings,
+ * first-run's Open Settings and the TikTok blocked page's settings link all led nowhere, while the
+ * same page opened as a tab worked. `runtime.openOptionsPage` (each of those buttons, and the Still
+ * Pro hand-off) reuses an open Settings tab, provided its address still matches exactly, which is why
+ * lib/pro-navigation.ts leaves the address plain once the hand-off is over. Firefox for Android
+ * installs this same manifest (the sandbox QA package while Android is deferred, or a side-loaded
+ * store package), so its Settings open as a browser tab there too (otherwise Fenix shows the page
+ * inside its own add-on settings screen); the Android emulator lane covers it.
  * WXT writes `options_ui` from the entrypoint after merging `manifest`, so this runs on the
  * generated manifest (the `build:manifestGenerated` hook below).
  */
-export function settingsPageHost<M extends { options_ui?: { open_in_tab?: boolean } }>(
-  browser: string,
-  manifest: M,
-): M {
-  if (browser === "firefox" && manifest.options_ui) manifest.options_ui.open_in_tab = true;
+export function settingsPageHost<M extends { options_ui?: { open_in_tab?: boolean } }>(manifest: M): M {
+  if (manifest.options_ui) manifest.options_ui.open_in_tab = true;
   return manifest;
 }
 
 export default defineConfig({
   modules: ["@wxt-dev/module-svelte"],
+  vite: () => ({
+    plugins: PAID_TIER_ENABLED ? [] : [paidMarkup],
+    // Fold account-kind branches before chunk splitting so disabled pages retain the
+    // original session and proof bundles. Both consumers use the same flag outside WXT.
+    define: { "import.meta.env.STILL_PAID_ACCOUNT_SCOPE": JSON.stringify(PAID_TIER_ENABLED) },
+  }),
   svelte: {
     vite: {
       compilerOptions: {
@@ -248,8 +242,8 @@ export default defineConfig({
   manifestVersion: 3,
   manifest: ({ browser }) => stillManifest(browser),
   hooks: {
-    "build:manifestGenerated": (wxt, manifest) => {
-      settingsPageHost(wxt.config.browser, manifest);
+    "build:manifestGenerated": (_wxt, manifest) => {
+      settingsPageHost(manifest);
     },
   },
 });

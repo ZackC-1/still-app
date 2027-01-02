@@ -120,12 +120,13 @@
 .split-actions { display: grid; grid-template-columns: 2fr 1fr; gap: var(--space-2); }
 .split-actions > button { min-block-size: var(--tap-target); }
 /* The Help card is condensed (owner, 19 Oct): tighter gap and padding, link-sized text. */
-/* Help (owner, 21 Oct): two columns of links. Each host places its cells with data-help-column and
-   data-help-row, so the markup keeps Delete account last in Tab order. Above 1.5x text the cells
-   stack in one column, in markup order. The canvas rhythm (owner, 22 Oct): 12px above and below,
-   10px between rows, link-sized rows and the address 2px under Contact support. Each link's hit
-   area is the shared invisible ::before (below), reaching 5px, half the row gap, past the link, so
-   no link takes a click on its neighbour's label. */
+/* Help (owner, 21 Oct): two columns of links. The markup is in reading and Tab order, ending on
+   Delete account (#613 F, owner 8 Dec); each host places its cells with data-help-column and
+   data-help-row, so Delete account keeps the right column even without Sign out. Above 1.5x text
+   the cells stack in one column, in markup order. The canvas rhythm (owner, 22 Oct): 12px above and
+   below, 10px between rows, link-sized rows. Each link's hit area is the shared invisible ::before
+   (below), reaching 5px, half the row gap, past the link, so no link takes a click on its
+   neighbour's label. */
 .card-stack.help { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 10px var(--space-4); padding: var(--space-3) var(--space-4); --hit-reach: 5px; }
 .card-stack.help > [data-help-column="left"] { grid-column: 1; }
 .card-stack.help > [data-help-column="right"] { grid-column: 2; }
@@ -139,10 +140,6 @@
    A control already taller than the target gets no extra area. */
 :is(.card-stack.help .link, .option-row .lock-pro)::before { content: ""; position: absolute; inset-block: max(calc(-1 * var(--hit-reach, 22px)), min(0px, calc((var(--tap-target) - 100%) / -2))); }
 .card-stack.help .link::before { inset-inline: calc(-1 * var(--space-1)); }
-.help-contact { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
-/* position: relative paints the address above Contact support's hit area, so a click on the address
-   selects it (ISS-0112, owner, 20 Oct) instead of opening email. */
-.help-contact > .sync-row-sub { position: relative; margin: 0; line-height: 1.4; overflow-wrap: anywhere; }
 html[data-still-text-scale="large"] .card-stack.help { grid-template-columns: minmax(0, 1fr); }
 html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; grid-row: auto; }
 .section-label { margin: 0; font-size: calc(13px * var(--text-scale, 1)); font-weight: 600; letter-spacing: 0.01em; color: var(--ink-secondary); }
@@ -151,8 +148,6 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 .setting-row .row-title { font-size: calc(15px * var(--text-scale, 1)); font-weight: 600; }
 .setting-row .row-sub { font-size: calc(13px * var(--text-scale, 1)); color: var(--ink-secondary); }
 .account { display: flex; flex-direction: column; gap: var(--space-2); margin-block-start: var(--space-1); padding-block-start: var(--space-3); border-block-start: 1px solid var(--border); }
-/* The sync card's Sign out group: no divider or extra space above it (owner, 21 Oct). */
-.sync-account { display: flex; flex-direction: column; gap: var(--space-2); }
 .muted { color: var(--ink-secondary); margin: 0; }
 .synced { color: var(--ink); margin: 0; font-weight: 500; }
 .error { color: var(--danger); margin: 0; }
@@ -225,10 +220,11 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 .sync-row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-inline-size: 0; }
 .sync-row-title { margin: 0; font-size: calc(15px * var(--text-scale, 1)); font-weight: 600; }
 .sync-row-sub { font-size: calc(13px * var(--text-scale, 1)); line-height: 1.35; }
-/* ISS-0112: the support address under "Contact support" is one selectable unit. A click, a Mac
-   double-click or an iPhone long-press takes the whole address; WebKit's and Chrome's word rule
-   would otherwise stop at "@" and ".", and a click beside the text took only a line break. Scoped
-   to this one element; the rest of the UI keeps ordinary selection. */
+/* ISS-0112: a printed support address is one selectable unit. A click, a Mac double-click or an
+   iPhone long-press takes the whole address; WebKit's and Chrome's word rule would otherwise stop at
+   "@" and ".", and a click beside the text took only a line break. Scoped to this one element; the
+   rest of the UI keeps ordinary selection. Since #613 F only the "Checkout finished" page prints the
+   address; the Settings pages' Contact support opens the mail app instead. */
 .support-address { -webkit-user-select: all; user-select: all; }
 .primary.inline { white-space: nowrap; min-inline-size: max-content; flex: none; min-block-size: 36px; padding: var(--space-2) var(--space-3); font-size: calc(14px * var(--text-scale, 1)); }
 /* Footer links sit well inside the popup's edges so a sheet's rounded corners (iPhone Safari) never
@@ -333,6 +329,19 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
    Sign in when signed out. A long address wraps under its own line; the tag never shrinks. */
 .account-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
 .account-line > .account-address { min-inline-size: 0; overflow-wrap: anywhere; }
+/* #613 E and G (owner, 8 Dec): signed in, the Still Pro tag sits at the right edge of the address
+   row, on the Settings sync card and in the popups. The card's address row is 16px, weight 500, in
+   the ink colour (.synced); the popups' is 14px (.sync-row-account). */
+.account-line > .still-pro-tag { margin-inline-start: auto; }
+.card-stack.sync .account-line { font-size: calc(16px * var(--text-scale, 1)); }
+.sync-row-account { margin: 2px 0 0; font-size: calc(14px * var(--text-scale, 1)); font-weight: 500; line-height: 1.4; color: var(--ink); }
+/* The signed-in heading row's sync status (SyncHeadStatus): 13px, the glyph 6px before the words.
+   Success is the success-green check, "Synced" in the ink and the time in the secondary ink; in
+   progress, the spinner and the words are all the secondary ink. */
+.sync-head-status { display: inline-flex; align-items: center; gap: 6px; font-size: calc(13px * var(--text-scale, 1)); line-height: 1.4; color: var(--ink); }
+.sync-head-status > .glyph { display: inline-flex; flex: none; color: var(--status-success); }
+.sync-head-status[data-tone="pending"], .sync-head-status[data-tone="pending"] > .glyph { color: var(--ink-secondary); }
+.sync-head-status[data-tone="pending"] > .glyph { animation: still-spin 900ms linear infinite; }
 /* Line height 1.4 as on the canvas (the tag box is 20.8px tall at 12px), so the heading row it sits
    on keeps the canvas height. "Still Pro on this device" is the neutral boxed tag; only "Still Pro
    User" (StillProTag kind "account") is green. */
@@ -381,6 +390,15 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 .offer-list li { display: flex; gap: 6px; align-items: baseline; }
 .offer-list li::before { content: ""; flex: none; inline-size: 5px; block-size: 5px; border-radius: 999px; background: var(--ink-secondary); transform: translateY(-2px); }
 .offer-site { font-size: calc(12px * var(--text-scale, 1)); font-weight: 600; color: var(--ink-secondary); margin: var(--space-1) 0 0; }
+/* The Apple apps' Still Pro screen (#613 A3): each heading is the site's 22px logo, then "{Site} Blocking"
+   in 14px ink. The Chrome and Firefox Settings card keeps the plain .offer-site heading above. */
+.offer-site.with-logo { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-1) 0 6px; font-size: calc(14px * var(--text-scale, 1)); font-weight: 600; color: var(--ink); }
+.offer-site.with-logo img { display: block; flex: none; inline-size: 22px; block-size: 22px; }
+/* The Apple apps' Still Pro screen (#613 A2): Get Still Pro over "{price} · Lifetime access", centred, 1px
+   apart, in a 54px button. Line height 1.2 keeps the two lines inside the 54px with 9px padding. */
+.primary.block.pro-buy { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-block-size: 54px; padding: 9px var(--space-4); line-height: 1.2; }
+.pro-buy .pro-buy-title { font-size: calc(16px * var(--text-scale, 1)); font-weight: 600; color: var(--on-blue); }
+.pro-buy .pro-buy-term { font-size: calc(13px * var(--text-scale, 1)); font-weight: 500; color: var(--on-blue-secondary); }
 .still-ui .primary[aria-busy="true"] { cursor: progress; opacity: 0.75; }
 /* Settings Still Pro card (ISS-0032): what the extras hide, by site, then the one-time terms. */
 .value-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
@@ -442,7 +460,7 @@ html[data-still-text-scale="large"] .card-stack.help > * { grid-column: auto; gr
 
 @media (prefers-reduced-motion: reduce) {
   .still-ui *, .still-ui *::before, .still-ui *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
-  .status-line[data-tone="pending"] .glyph { animation: none; }
+  .status-line[data-tone="pending"] .glyph, .sync-head-status[data-tone="pending"] > .glyph { animation: none; }
 }
 
 /* Safari actions keep their destination caption directly below their own button. */

@@ -14,6 +14,7 @@ import ExtensionSettings from "./ExtensionSettings.svelte";
 import SharingCard from "./SharingCard.svelte";
 import { formatSyncTime } from "./sync-time.js";
 import { SUPPORT_EMAIL } from "../config.js";
+import type { ExtensionSettingsProps } from "./extension-settings-presentation.js";
 
 /** A lock reveals the existing Pro card; only its explicit Buy requests a purchase. */
 async function requestThroughLock(feature = "Comments") {
@@ -214,7 +215,7 @@ describe("controlled D03 extension settings", () => {
     view.unmount();
   });
 
-  it("puts the last sync time on the synced line under the address, the one place it appears", async () => {
+  it("puts the last sync time on the heading row, right of Settings sync, the one place it appears (#613 E)", async () => {
     const { props } = await fixture();
     const syncedAt = Date.now();
     props.sync.account = {
@@ -231,11 +232,14 @@ describe("controlled D03 extension settings", () => {
     );
     expect(formatSyncTime(new Date(syncedAt))).toMatch(/^Today at /);
     expect(document.querySelectorAll("time")).toHaveLength(1);
-    // The address line comes first, the synced line under it.
+    // #613 E (owner, 8 Dec): the status shares the heading row; the address row follows it.
+    const heading = within(card).getByRole("heading", { name: "Settings sync" });
+    expect(status.parentElement).toBe(heading.parentElement);
     const address = within(card).getByText("fixture@still.test");
     expect(
-      address.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING,
+      status.compareDocumentPosition(address) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(card.querySelector(".status-line")).toBeNull();
 
     props.sync.account = { ...props.sync.account, lastSyncedAt: null };
     await view.rerender(props);
@@ -1098,16 +1102,130 @@ describe("free-period Restore purchase link (owner decisions 62 and 73)", () => 
     },
   );
 
-  it("shows the support address as plain text right after Contact support (ISS-0112)", async () => {
+  it("prints no support address: Contact support opens the mail app instead (#613 F)", async () => {
     const { props } = await fixture();
     render(ExtensionSettings, { props });
     const help = screen.getByRole("region", { name: "Help" });
     const button = within(help).getByRole("button", { name: "Contact support" });
-    expect(button.nextElementSibling?.textContent).toBe(SUPPORT_EMAIL);
-    expect(within(help).getByText(SUPPORT_EMAIL)).toBeVisible();
+    expect(within(help).queryByText(SUPPORT_EMAIL)).toBeNull();
+    expect(help.querySelector(".support-address, .help-contact")).toBeNull();
     expect(within(help).queryByRole("link")).toBeNull();
-    // One selectable unit (user-select: all), and only the address (Playwright measures it).
-    expect(within(help).getByText(SUPPORT_EMAIL)).toHaveClass("support-address");
-    expect(help.querySelectorAll(".support-address")).toHaveLength(1);
+    await fireEvent.click(button);
+    expect(props.help.onSupport).toHaveBeenCalledOnce();
+  });
+});
+
+describe("#613 E and F (owner, 8 Dec): Chrome, Firefox and Safari Settings sync card and links", () => {
+  const ADDRESS = "person@still.test";
+  const signedIn = (
+    status: NonNullable<NonNullable<ExtensionSettingsProps["sync"]["account"]>["status"]>,
+    lastSyncedAt: number | null = null,
+  ) => ({
+    address: ADDRESS,
+    confirmed: true,
+    identity: "account-a",
+    revision: 1,
+    lastSyncedAt,
+    status,
+    onSignOut: vi.fn(),
+    onDeleteAccount: vi.fn(),
+  });
+  const card = () => document.querySelector<HTMLElement>('[data-still-card="sync"]')!;
+  const headingRow = () => within(card()).getByRole("heading", { name: "Settings sync" }).parentElement!;
+  const addressRow = () => within(card()).getByText(ADDRESS).parentElement!;
+  const help = () => screen.getByRole("region", { name: "Help" });
+
+  it("success: the check and Synced · {time} close the heading row; the address row follows", async () => {
+    const { props } = await fixture();
+    const time = Date.now();
+    props.sync = { account: signedIn({ tone: "success", text: "Synced" }, time) };
+    render(ExtensionSettings, { props });
+    const status = within(headingRow()).getByRole("status");
+    expect(status).toHaveClass("sync-head-status");
+    expect(headingRow().lastElementChild).toBe(status);
+    expect(status.querySelector("svg")!.getAttribute("width")).toBe("16");
+    expect(status.querySelector(".sr-only")!.textContent!.trim()).toBe("Last synced");
+    expect(status.querySelector("time")!.dateTime).toBe(new Date(time).toISOString());
+    expect(headingRow().nextElementSibling).toBe(addressRow());
+    expect(card().querySelector(".status-line")).toBeNull();
+  });
+
+  it.each(["Syncing", "Checking sync…"])("in progress (%s): spinner and words on the heading row, no time", async (text) => {
+    const { props } = await fixture();
+    props.sync = { account: signedIn({ tone: "pending", text }, Date.now()) };
+    render(ExtensionSettings, { props });
+    const status = within(headingRow()).getByRole("status");
+    expect(status.dataset.tone).toBe("pending");
+    expect(status.textContent!.trim()).toBe(text);
+    expect(status.querySelector("svg")!.getAttribute("width")).toBe("14");
+    expect(status.querySelector("time")).toBeNull();
+  });
+
+  it("failed: the line with Try again stays under the address", async () => {
+    const { props } = await fixture();
+    const retry = vi.fn();
+    props.sync = {
+      account: signedIn(
+        { tone: "failed", text: "Sync didn’t finish. Settings are saved on this device.", actionLabel: "Try again", onAction: retry },
+        Date.now(),
+      ),
+    };
+    render(ExtensionSettings, { props });
+    expect(within(headingRow()).queryByRole("status")).toBeNull();
+    const failed = within(card()).getByRole("alert");
+    expect(addressRow().nextElementSibling).toBe(failed);
+    await fireEvent.click(within(failed).getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("Sign out works from the links box and is gone from the card", async () => {
+    const { props } = await fixture();
+    const account = signedIn({ tone: "success", text: "Synced" });
+    props.sync = { account };
+    render(ExtensionSettings, { props });
+    expect(within(card()).queryByRole("button", { name: "Sign out" })).toBeNull();
+    await fireEvent.click(within(help()).getByRole("button", { name: "Sign out" }));
+    expect(account.onSignOut).toHaveBeenCalledOnce();
+    expect(account.onDeleteAccount).not.toHaveBeenCalled();
+  });
+
+  it("Delete account works from the links box, after its confirmation", async () => {
+    const { props } = await fixture();
+    const account = signedIn({ tone: "success", text: "Synced" });
+    props.sync = { account };
+    render(ExtensionSettings, { props });
+    await fireEvent.click(within(help()).getByRole("button", { name: "Delete account" }));
+    expect(account.onDeleteAccount).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Delete your account?" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Delete account" }));
+    expect(account.onDeleteAccount).toHaveBeenCalledOnce();
+    expect(account.onSignOut).not.toHaveBeenCalled();
+  });
+
+  it("Tab order: Setup guide, Privacy policy, Contact support, Sign out, Delete account", async () => {
+    const { props } = await fixture();
+    props.sync = { account: signedIn({ tone: "success", text: "Synced" }) };
+    render(ExtensionSettings, { props });
+    expect(help().querySelector("[tabindex]")).toBeNull();
+    expect(within(help()).getAllByRole("button").map((b) => b.textContent!.trim())).toEqual([
+      "Setup guide",
+      "Privacy policy",
+      "Contact support",
+      "Sign out",
+      "Delete account",
+    ]);
+  });
+
+  it("an account managed elsewhere (no handlers, as on Safari) shows neither Sign out nor Delete account", async () => {
+    const { props } = await fixture();
+    props.sync = { account: { address: ADDRESS, confirmed: false, status: { tone: "success", text: "Synced" } } };
+    render(ExtensionSettings, { props });
+    expect(within(help()).queryByRole("button", { name: "Sign out" })).toBeNull();
+    expect(within(help()).queryByRole("button", { name: "Delete account" })).toBeNull();
+    expect(within(help()).getAllByRole("button").map((b) => b.textContent!.trim())).toEqual([
+      "Setup guide",
+      "Privacy policy",
+      "Contact support",
+    ]);
   });
 });

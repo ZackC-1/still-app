@@ -70,6 +70,8 @@ One settings document belongs to each Supabase account UUID; there is no separat
 profile. Entitlements are separate from settings and never accepted from client-writable preferences.
 Migration `0012_profiles_write_free_sync.sql` allows authenticated users to sync without an entitlement.
 
+In builds with popup-driven Safari sync, open the updated Still app once to make an existing sign-in available to Safari. After that, opening the popup fetches account settings and changing a switch sends the edit even with the app closed. Offline edits stay saved locally and retry on the next popup or app use.
+
 Initial account reconciliation is deliberately more precise than “latest device clock wins”:
 
 | Situation | Result |
@@ -103,15 +105,27 @@ purchases follow Apple's refund process). One qualifying purchase covers support
 through the approved Restore flow. Free blocking and sync never require Pro. Full contract:
 [V3 release record](release/history/v3/README.md).
 
+Trial and plans (approved 21 Dec 2026, not yet built): Still Pro gains a 30-day free trial of the
+extras and monthly and yearly subscriptions beside lifetime, which the offer recommends. Prices
+come from each store, never from app code. When a trial or subscription ends, the Pro extras turn
+off and free blocking and sync keep working. Past buyers keep lifetime access to every Pro feature
+and are never offered a subscription. Behavior per surface, server changes and rollout:
+[the Still Pro build plan](plans/2026-12-22-1432-feat-still-pro-offer-build-plan.md). The trial follows the signed-in account and ends without charging. Apple purchase and Restore remain available without sign-in under [ADR 0008](adr/0008-account-trial-and-subscriptions.md). This
+section becomes the shipped description only when those builds are released.
+
 Apple purchase and sign-in (V3, [ADR 0005](adr/0005-apple-still-pro-purchase-starts-with-sign-in.md)):
-signed out, Get Still Pro in the iPhone and Mac apps opens the email-code sign-in first, with
-"Sign in first, so Still Pro stays with your account." and a "Buy without an account" link that
-goes straight to Apple's sheet. Cancelling opens no Apple sheet. After sign-in the purchase continues
+signed out, Get Still Pro in the iPhone and Mac apps opens the email-code sign-in first ("Sign In
+to get Still Pro"), with a "Buy without an account" link that goes straight to Apple's sheet; the
+email and code steps are the same size (#613). Cancelling opens no Apple sheet. After sign-in the purchase continues
 without a second tap and, once verified, is linked to that account (same account and session,
 purchased not family-shared, same ownership revision; otherwise Still Pro stays on the device only).
 A failed link keeps Still Pro on the device and offers Try again. Restore works signed out. A signed-out
 holder sees "Sign in to keep Still Pro with your account." with Sign in and Not now. The Safari
-popup's Get Still Pro opens the app; Chrome and Firefox purchases already need an account.
+popup's Get Still Pro opens the app; Chrome and Firefox purchases already need an account. On the
+Chrome and Firefox Settings page, signed out, Get Still Pro opens the same sign-in panel with the
+email notice above Send code (no separate notice step; settings-sync and Restore sign-ins keep
+theirs), and once signed in the panel shows the price and a Get Still Pro that opens checkout in a
+new tab (#613).
 
 ## Retained purchase infrastructure
 

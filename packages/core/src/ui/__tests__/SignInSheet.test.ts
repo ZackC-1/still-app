@@ -59,9 +59,12 @@ describe("sign-in form submission", () => {
     await screen.findByText(STRINGS.codeAuth.wrongCode);
   });
 
-  it("keeps resend, change-address, skip and cancel separate from verification", async () => {
+  it("keeps resend, skip and cancel separate from verification", async () => {
     const auth = codeAuth();
     const { c, onDismiss, onSkip } = mount(auth);
+    // The skip belongs to the email step.
+    await fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    expect(onSkip).toHaveBeenCalledTimes(1);
     const email = screen.getByLabelText(STRINGS.auth.emailLabel);
     await fireEvent.input(email, { target: { value: "reader@example.test" } });
     await submit(email);
@@ -71,13 +74,32 @@ describe("sign-in form submission", () => {
     await fireEvent.click(await screen.findByRole("button", { name: STRINGS.codeAuth.resend }));
     expect(auth.requestCode).toHaveBeenCalledTimes(2);
     expect(auth.verifyCode).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: STRINGS.codeAuth.differentEmail }));
-    expect(auth.verifyCode).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: STRINGS.auth.cancel }));
     expect(onSkip).toHaveBeenCalledTimes(1);
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(auth.requestCode).toHaveBeenCalledTimes(2);
+    expect(auth.verifyCode).not.toHaveBeenCalled();
+  });
+
+  // #613 B3 and B4 (purchase review board, 8 Dec 2026): one prompt line naming the address, and no
+  // "Use a different email". Someone who typed the wrong address cancels and starts again.
+  it("the code step: one prompt line, then the field, Verify code, Send a new code and Cancel", async () => {
+    const auth = codeAuth();
+    mount(auth);
+    const email = screen.getByLabelText(STRINGS.auth.emailLabel);
+    await fireEvent.input(email, { target: { value: "reader@example.test" } });
+    await submit(email);
+    await screen.findByLabelText(STRINGS.codeAuth.codeLabel);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelector(".code-prompt")?.textContent?.trim()).toBe(
+      "Enter the 6\u2011digit code sent to reader@example.test.",
+    );
+    expect(screen.queryByText(/Check your email/)).toBeNull();
+    expect(screen.queryByText(/^Sent to/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Use a different email" })).toBeNull();
+    expect([...dialog.querySelectorAll("input, button")].map(el => el.getAttribute("aria-label") ?? el.textContent?.trim()))
+      .toEqual([STRINGS.codeAuth.codeLabel, STRINGS.codeAuth.verify, expect.stringMatching(/^Send a new code/), STRINGS.auth.cancel]);
   });
 
   it("preserves magic-link submission for hosts without code capability", async () => {

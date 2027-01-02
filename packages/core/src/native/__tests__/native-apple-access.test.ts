@@ -149,3 +149,16 @@ it("reads purchaser-only local provenance through its dedicated closed observati
       host(async () => reply).bridge.observeAppleLinkAccess(),
     ).rejects.toThrow();
 });
+
+it("only schema 2 permits a shorter native subscription receipt", async () => {
+  const short = { ...ack, schema: 2, expiresAt: now + 2 * 86_400_000 };
+  expect(parseNativeAppleAccessCommit(short)).toEqual(short);
+  for (const bad of [{ ...short, schema: 1 }, { ...short, expiresAt: now }, { ...short, expiresAt: ack.expiresAt + 1 }]) {
+    expect(() => parseNativeAppleAccessCommit(bad)).toThrow();
+  }
+  const right = { localRight: ack.localRight, ownershipRevision: 1, verifiedAt: now, expiresAt: short.expiresAt,
+    localProofIdentity: identity, status: "purchased", linkedAccount: null };
+  const answer = { schema: 2, generation: 1, rights: [right] };
+  await expect(host(async () => answer).bridge.observeAppleAccess()).resolves.toEqual(answer);
+  await expect(host(async () => ({ ...answer, schema: 1 })).bridge.observeAppleAccess()).rejects.toThrow();
+});

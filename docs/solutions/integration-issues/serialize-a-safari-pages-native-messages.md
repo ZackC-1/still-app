@@ -69,6 +69,8 @@ nothing replays it ([lost settings replies](../logic-errors/treat-a-lost-setting
 
 - Any new Safari page code that calls the app natively uses `sendSafariNativeMessage`, not
   `browser.runtime.sendNativeMessage` directly.
+- The signed-out popup can finish its status poll as soon as the app explicitly reports a null account.
+  Only a signed-in reply needs the second settings read for comparison; an unavailable reply remains an error.
 - Synthetic Safari hosts in tests should model latency and overlap. A host that answers instantly
   and tolerates overlap hid this for several releases. `safari-native.fixture.ts` has a
   `host: { latencyMs, busy: "reject" }` mode and a `nativeReads` mode that sends page reads to the

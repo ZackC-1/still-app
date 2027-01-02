@@ -1,3 +1,5 @@
+import { applePeriod } from "./apple-access-store.ts";
+import { isAppleSubscription } from "./apple-products.ts";
 import type postgres from "postgres";
 import type { AccountRight } from "./access-issuer.ts";
 import type { VerifiedAppleTransaction } from "./apple-access.ts";
@@ -6,7 +8,7 @@ import type { AppleAccessCommit, AppleAccessLink, AppleAccessStore } from "./app
 const uuid = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
 const safe = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 function validate(tx: VerifiedAppleTransaction): void {
-  if (tx.environment !== "sandbox" || tx.productId !== "still_pro_v3" || !/^[0-9a-f]{64}$/.test(tx.key)) {
+  if (tx.environment !== "sandbox" || (tx.productId !== "still_pro_v3" && !isAppleSubscription(tx.productId)) || !/^[0-9a-f]{64}$/.test(tx.key)) {
     throw new Error("Invalid Apple review transaction");
   }
 }
@@ -24,7 +26,10 @@ export class PgAppleReviewAccessStore implements AppleAccessStore {
   async commit(tx: VerifiedAppleTransaction, token: string, link?: AppleAccessLink): Promise<AppleAccessCommit> {
     validate(tx);
     if (link || !uuid(token)) throw new Error("Apple review cannot link an account");
-    const rows = await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_sandbox_review_observation(
+    const rows = isAppleSubscription(tx.productId)
+      ? await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_sandbox_review_subscription(
+        ${tx.key}, ${token}::uuid, ${tx.active}, ${this.sql.json(applePeriod(tx))}::jsonb) as result`
+      : await this.sql<{ result: AppleAccessCommit }[]>`select public.commit_apple_sandbox_review_observation(
       ${tx.key}, ${token}::uuid, ${tx.active}) as result`;
     const result = rows[0]?.result;
     if (result?.status === "stale" || result?.status === "revoked") return result;

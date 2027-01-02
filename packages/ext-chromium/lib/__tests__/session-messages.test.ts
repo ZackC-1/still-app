@@ -3,6 +3,7 @@ import type { ExtensionSession } from "@still/core/sync";
 import {
   SESSION_MESSAGE_KIND,
   createSessionMessageRouter,
+  createTrialPendingRouter,
   isExtensionPageSender,
   isSessionRequest,
   unavailableResponse,
@@ -32,6 +33,7 @@ function sessionStub(): ExtensionSession {
     reconcile: vi.fn(async () => "entitled" as const),
     restore: vi.fn(async () => "not-entitled" as const),
     createCheckout: vi.fn(async () => ({ kind: "checkout-url" as const, url: "https://checkout" })),
+    claimCheckoutCompletion: vi.fn(async () => true),
     setPendingOtp: vi.fn(async () => {}),
     setPurchaseIntent: vi.fn(async () => {}),
     setCheckoutPending: vi.fn(async () => {}),
@@ -53,6 +55,7 @@ const requests: SessionRequest[] = [
   { kind: SESSION_MESSAGE_KIND, action: "reconcile" },
   { kind: SESSION_MESSAGE_KIND, action: "restore" },
   { kind: SESSION_MESSAGE_KIND, action: "createCheckout" },
+  { kind: SESSION_MESSAGE_KIND, action: "claimCheckoutCompletion", operationId: "11111111-1111-4111-8111-111111111111", startedAt: 2, returned: true, permissionOrigin: "33333333-3333-4333-8333-333333333333" },
   { kind: SESSION_MESSAGE_KIND, action: "setPendingOtp", pending: { email: "a@example.com", requestedAt: 1 } },
   { kind: SESSION_MESSAGE_KIND, action: "setPurchaseIntent", active: true },
   { kind: SESSION_MESSAGE_KIND, action: "setCheckoutPending", pending: { startedAt: 1, tabId: 2 } },
@@ -85,6 +88,7 @@ describe("session protocol registry", () => {
       "entitled",
       "not-entitled",
       { kind: "checkout-url", url: "https://checkout" },
+      true,
       "ok",
       "ok",
       "ok",
@@ -101,16 +105,47 @@ describe("session protocol registry", () => {
     expect(session.reconcile).toHaveBeenCalledOnce();
     expect(session.restore).toHaveBeenCalledOnce();
     expect(session.createCheckout).toHaveBeenCalledOnce();
+    expect(session.claimCheckoutCompletion).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111", 2, true, "33333333-3333-4333-8333-333333333333");
     expect(session.setPendingOtp).toHaveBeenCalledWith({ email: "a@example.com", requestedAt: 1 });
     expect(session.setPurchaseIntent).toHaveBeenCalledWith(true);
     expect(session.setCheckoutPending).toHaveBeenCalledWith({ startedAt: 1, tabId: 2 });
   });
+
+  it.each([{ incognito: true }, { tab: { incognito: true } }])(
+    "refuses checkout analytics claims from private extension pages (%j)", (privateSender) => {
+      const session = sessionStub();
+      const router = createSessionMessageRouter(session, "still", "chrome-extension://still/");
+      const request = requests.find(({ action }) => action === "claimCheckoutCompletion");
+      expect(router(request, { id: "still", url: "chrome-extension://still/options.html", ...privateSender }, vi.fn())).toBe(false);
+      expect(session.claimCheckoutCompletion).not.toHaveBeenCalled();
+    },
+  );
 
   it("returns each action's registry-owned unavailable answer without a session", async () => {
     const router = createSessionMessageRouter(null, "still", "chrome-extension://still/");
     for (const request of requests) {
       await expect(sendThrough(router, request)).resolves.toEqual(unavailableResponse(request.action));
     }
+  });
+
+  it("keeps trial sign-in off the legacy channel and permits trusted extension pages only", async () => {
+    const session = sessionStub();
+    const legacy = createSessionMessageRouter(session, "still", "chrome-extension://still/");
+    const router = createTrialPendingRouter(session, "still", "chrome-extension://still/");
+    const pending = { email: "a@example.com", requestedAt: 2, purpose: "trial" } as const;
+    const request = { kind: SESSION_MESSAGE_KIND, action: "setPendingOtp", pending } as const;
+    expect(isSessionRequest(request)).toBe(false);
+    await expect(sendThrough(legacy, request)).resolves.toBeUndefined();
+    const page = { id: "still", url: "chrome-extension://still/options.html" };
+    for (const invalid of [
+      { ...request, kind: "other" }, { ...request, action: "verifyCode" },
+      { ...request, pending: null }, { ...request, pending: { ...pending, purpose: "link" } },
+      { ...request, pending: { ...pending, email: 1 } }, { ...request, pending: { ...pending, requestedAt: "now" } },
+    ]) expect(router(invalid, page, vi.fn())).toBe(false);
+    await expect(sendThrough(router, request, { id: "still", url: "https://www.youtube.com/" })).resolves.toBeUndefined();
+    expect(session.setPendingOtp).not.toHaveBeenCalled();
+    await expect(sendThrough(router, request)).resolves.toBe("ok");
+    expect(session.setPendingOtp).toHaveBeenCalledExactlyOnceWith(pending);
   });
 
   it("rejects unknown and malformed actions before privileged dispatch", () => {

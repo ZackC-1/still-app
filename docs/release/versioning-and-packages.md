@@ -26,7 +26,18 @@ node scripts/release/version.mjs set apple 2.2           # x.y or x.y.z
 node scripts/release/version.mjs bump-build             # appleBuild + 1, then syncs
 node scripts/release/version.mjs check                  # exits 1 if any consumer disagrees
 node scripts/release/version.mjs sync                   # rewrite consumers from version.json
+node scripts/release/sales-admission.mjs sync           # regenerate the sales list, SQL and pins
 ```
+
+A new `extension` or `apple` version cannot sell Still Pro until the production sales policy admits
+it, and the policy matches the version string exactly. The version commands that write consumers
+also append the paid version and regenerate the production SQL and pins. Commit the generated files
+with the version change and apply the policy to production before any store submission. Follow
+[Every new version must be admitted before it ships](production-sales-policy.md#every-new-version-must-be-admitted-before-it-ships).
+`pnpm test:release` fails while `version.json` is missing from the reviewed list, and while any
+committed `version.json` with `paidTier` true is. Those history checks read every revision reachable
+from the checked-out commit, so build store packages only from commits reachable from `main`: a
+package built from an unmerged branch is invisible to them.
 
 `appleBuild` only ever goes up and is never reset when `apple` changes. A test reads every committed
 revision of `version.json` and fails if the number ever fell. Every App Store Connect upload needs a
@@ -95,7 +106,7 @@ Supplied by the owner at build time:
 | `VITE_POSTHOG_KEY`, `VITE_POSTHOG_HOST` | repository variables | `--env` | exported or `packages/app-webview/.env` and `packages/ext-safari/.env` |
 | `VITE_MODERN_SETTINGS_SYNC_ENABLED` = `true` | repository variable (owner setting; today it may be unset) | `--env VITE_MODERN_SETTINGS_SYNC_ENABLED=true` | exported, or in both packages' `.env`; the guard refuses anything else |
 | Server digests (`ACCESS_PROOF_ENVIRONMENT`, `ACCESS_PROOF_KEY_ID`, `ACCESS_PROOF_PUBLIC_KEY_HEX` entries of `supabase secrets list -o json`) | `chrome-release` environment variable `ACCESS_PROOF_SERVER_DIGESTS_JSON` | `--server-secrets-json <file>` | `ACCESS_SERVER_DIGESTS_FILE=<file>` |
-| `REVENUECAT_PUBLIC_API_KEY` (production Apple app, not Test Store) | n/a | n/a | `apps/apple/Still/Config/Secrets.local.xcconfig` (gitignored); the committed `Secrets.xcconfig` keeps it empty |
+| `REVENUECAT_PUBLIC_API_KEY` (production Apple app, not Test Store) | n/a | n/a | exported, or `apps/apple/Still/Config/Secrets.local.xcconfig` (gitignored); the committed `Secrets.xcconfig` keeps it empty. `release-apple.yml` exports the `apple-release` environment variable of the same name. `archive.sh` refuses with neither |
 | `VITE_REVIEW_SIGNIN_EMAIL` | never | never | exported or `packages/app-webview/.env` only |
 
 A paid release line's Chrome and Firefox packages must be configured with

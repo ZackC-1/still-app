@@ -1,8 +1,10 @@
 <script lang="ts">
+  import TrialStatusCard from "./TrialStatusCard.svelte";
   import type { NativeProOfferCardProps } from "./apple-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
   let {
     ownership,
+    plans,
     channel,
     offer,
     accessHeld = false,
@@ -15,8 +17,20 @@
     onBuy,
     onRestore,
     onRetry,
+    onSignInToRestore,
   }: NativeProOfferCardProps = $props();
   let held = $derived(accessHeld || accessChecking || accessVerify);
+  // ISS-0132: signed out with a historical purchase and nothing owned. Only the sign-in prompt:
+  // that purchase is restored through the account, so no Get Still Pro and no Restore purchase.
+  let signInToRestore = $derived(
+    ownership === "none" &&
+      !held &&
+      !restoreHeld &&
+      !verificationRequired &&
+      Boolean(onSignInToRestore) &&
+      state !== "pending" &&
+      state !== "success",
+  );
   let ready = $derived(
     ownership === "none" &&
       !held &&
@@ -38,15 +52,24 @@
   let restoreReady = $derived(
     Boolean(onRestore) && !restoreHeld && state !== "pending",
   );
+  // The card is showing Get Still Pro (its ready branch, idle or waiting): the branches above it
+  // in the markup (verification, checking, sign in to restore) are not showing.
+  let buyShown = $derived(ready && !verificationRequired && !signInToRestore);
 </script>
 
 <section class="card card-stack" aria-label="Still Pro">
-  <!-- The app card is heading, "One-time purchase. Lifetime access.", Get Still Pro and Restore
-    purchase (owner, 12 Oct 2026, ISS-0029 item 11): no device line or refund note. No Still Pro
+  <!-- The app card is heading, Get Still Pro and "One-time purchase. Lifetime access." (owner,
+    12 Oct 2026, ISS-0029 item 11; Restore purchase left it on 8 Dec, #613 H): no device line or
+    refund note. No Still Pro
     surface states a number of extras (owner rule, 12 Oct 2026). -->
   <!-- Mirrors ProOfferCard: verify and failed ownership or a failed purchase show their own
     state, never the spinner. A residual held access counts as checking unless verify is held. -->
-  {#if ownership === "owned"}
+  {#if plans && plans.offer.state !== "unknown" && !restoreHeld && state !== "pending" &&
+      !verificationRequired && !signInToRestore &&
+      (((ownership === "owned" || ownership === "none") && !held) ||
+        ((plans.offer.state === "trial_ended" || plans.offer.state === "plan_ended") && !accessChecking))}
+    <TrialStatusCard model={plans} placement="settings" host="apple" />
+  {:else if ownership === "owned" && (!plans || (plans.offer.state === "owned_lifetime" && !verificationRequired))}
     <div class="offer-head">
       <h2 class="card-title">Still Pro</h2>
       <span class="access-tag boxed success">Still Pro Purchased</span>
@@ -62,6 +85,21 @@
         <span>Your purchase needs to be verified.</span>
       </div>
     </div>
+    {#if state === "failed"}
+      <!-- The verification could not run (ISS-0138: nothing on this device yet, offline, or
+        refused): the same answer the purchase screen gives, so a tap on Verify purchase is never
+        silent, with Restore purchase still the way back below. -->
+      <div class="status-line" data-tone="failed" role="alert">
+        <span class="glyph"><Glyph name="alert" size={16} /></span>
+        <div class="status-body">
+          <span>The purchase wasn’t confirmed.</span><span
+            class="muted"
+            style="font-size:calc(12.5px * var(--text-scale, 1));"
+            >If you were charged, Restore purchase will find it.</span
+          >
+        </div>
+      </div>
+    {/if}
   {:else if (ownership === "checking" || accessChecking || (accessHeld && !accessVerify)) && ownership !== "verify" && ownership !== "failed" && state !== "failed"}
     <h2 class="card-title">Still Pro</h2>
     <div class="status-line" data-tone="pending" role="status">
@@ -76,7 +114,17 @@
     </div>
   {:else}
     <div class="offer-head"><h2 class="card-title">Still Pro</h2></div>
-    {#if ready}
+    {#if signInToRestore}
+      <!-- ISS-0132 (owner, 6 Nov 2026): the line, then Sign in, and nothing else. -->
+      <p class="card-body">Bought Still Pro before? Sign in to restore it.</p>
+      <button
+        type="button"
+        class="primary block"
+        onclick={() => {
+          if (signInToRestore) onSignInToRestore?.();
+        }}>Sign in</button
+      >
+    {:else if ready}
       <button
         type="button"
         class="primary block"
@@ -155,7 +203,10 @@
       </div>
     {/if}
   {/if}
-  {#if ownership !== "owned"}<button
+  <!-- #613 H (owner, 8 Dec 2026: "remove the restore purchase option. that can remain on the next
+    screen"): no Restore purchase beside Get Still Pro. Every other state keeps it, as their
+    wording points at it; the Still Pro screen keeps it in every state it has it. -->
+  {#if ownership !== "owned" && !signInToRestore && !buyShown}<button
       type="button"
       class="link"
       disabled={!restoreReady}

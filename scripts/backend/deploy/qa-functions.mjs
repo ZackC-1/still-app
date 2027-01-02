@@ -1,4 +1,4 @@
-// One protected operation: deploy the eight sealed sandbox functions. No migrations,
+// One protected operation: deploy the fixed set of sealed sandbox functions. No migrations,
 // secrets, provider settings, registry rows or production function bodies are written.
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -29,7 +29,7 @@ import {
 export const QA_OPERATION = "qa-sandbox-functions";
 export const QA_KIND = "supabase-exact-qa-functions";
 export const QA_GATE =
-  "scripts/backend/deploy/verify/0021_qa_sandbox_access.sql";
+  "scripts/backend/deploy/verify/qa-sandbox-access.sql";
 export const PREREQUISITES =
   "scripts/backend/deploy/verify/qa-function-prerequisites.sql";
 const ROLE_FACTS = "scripts/backend/deploy/sql/role-facts.sql";
@@ -62,6 +62,7 @@ export const REQUIRED_SECRETS = Object.freeze([
     "STRIPE_WEBHOOK_SECRET",
     "STRIPE_API_VERSION",
     "STRIPE_PRICE_ID",
+    "STRIPE_PRICE_AMOUNT_MINOR",
     "STRIPE_PRODUCT_ID",
     "REVENUECAT_STRIPE_PUBLIC_API_KEY",
     "WEB_RETURN_ORIGIN",
@@ -213,6 +214,7 @@ export async function prepareQaSource(
         "packages/core/src",
         "packages/shared-types/src",
         "scripts/backend",
+        "scripts/release/sales-list.mjs",
         ".github/workflows",
       ]],
       ["tar", ["-xf", archive, "-C", sourceDir]],
@@ -248,7 +250,7 @@ export async function createQaFunctionPlan({
   if (!same(history, await migrationsAt(git, workflowRevision))) {
     refuse("qa-history-differs");
   }
-  for (const version of ["0015", "0016", "0019", "0020", "0021"]) {
+  for (const version of ["0015", "0016", "0019", "0020", "0021", "0031"]) {
     if (!history.some((item) => item.version === version)) {
       refuse("qa-prerequisite-history-missing");
     }
@@ -579,9 +581,8 @@ export async function runQaFunctionOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("qa-owner-approval-missing");
+    if (!protection.ok) refuse("qa-environment-protection-missing");
     const git = makeGit(exec, cwd);
     await checkFreshness({ git, plan, tipRef: "refs/remotes/origin/main" });
     for (const file of plan.files) {
@@ -713,7 +714,7 @@ export async function runQaFunctionOperation({
 export function renderQaPlan(plan) {
   return `## Fixed sandbox function ${plan.mode} plan\n\n` +
     `- Commit: \`${plan.revision}\`; digest: \`${plan.digest}\`.\n` +
-    `- Exactly eight sealed QA uploads; production functions, SQL, secrets and registry unchanged.\n` +
+    `- Deploy ${plan.bundles.functions.length} sealed QA uploads. Production functions, SQL, secrets and registry stay unchanged.\n` +
     `- Approved baseline: \`${
       plan.baselineSha256 ??
         "not supplied; read-only baseline operation required"

@@ -13,4 +13,7 @@
 //                   interface, not only behind a privacy-policy link.
 //   * "opt-in":     an explicit, affirmative yes before anything is collected. What Firefox asks
 //                   for.
+//
+// A purchase sign-in on either browser has no separate step (#613 C): its notice sits on the email
+// step and the click on Send code is the agreement (UiController.emailNoticeOnEmailStep).
 export type EmailConsent = "none" | "disclosure" | "opt-in";

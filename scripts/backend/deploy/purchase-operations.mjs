@@ -1,18 +1,17 @@
-// Four owner-approved operations that put Still's production purchase routes, their function
-// secrets, and the App Review sign-in route on the hosted project through the protected `Supabase
-// production deploy` workflow. Nothing here is done with the Supabase CLI or by hand, and every write
-// waits for the owner's approval.
+// The protected operations for production purchase routes, secrets, cancellation retries and App
+// Review sign-in route on the hosted project through the protected `Supabase production deploy`
+// workflow. Nothing here is done with the Supabase CLI or by hand, and every write runs only from
+// main, inside the protected environment, after a plan-only run (no owner approval since 21 Dec 2026).
 //
 //   1. purchase-functions                (mode apply)
 //      Deploys exactly the routes in PURCHASE_FUNCTIONS (qa-function-bundles.mjs), in that order:
-//      product-policy, export-user-data, verify-apple-access, link-apple-access,
-//      reconcile-entitlement, create-web-checkout, complete-web-checkout, revenuecat-webhook,
-//      then stripe-webhook. Each is a sealed
-//      single-file bundle built from the planned commit and read back byte for byte; a route
-//      already at that source is left alone.
+//      policy and export, the cancellation worker and account deletion, Apple verification,
+//      account access, trial and subscription management, then completion and both webhooks
+//      before the checkout writer. Each sealed bundle comes from the planned commit and is
+//      read back byte for byte. A route already at that source is left alone.
 //   2. purchase-functions-sync-settings  (mode apply)
 //      The same, for sync-settings alone. It serves the released 2.x apps' free sync, so it is a
-//      separate run with its own owner approval. Its gate also requires migration 0024 (the
+//      separate run with its own plan. Its gate also requires migration 0024 (the
 //      released-app settings guard) in the hosted history.
 //   3. purchase-secrets                  (mode apply; rotate to replace values)
 //      Copies GitHub environment secrets named PROD_<NAME> to the function secrets <NAME> that the
@@ -21,11 +20,14 @@
 //   4. review-signin-function            (mode apply)
 //      Deploys review-signin alone (verify_jwt false), the same way as sync-settings: a sealed
 //      single-file bundle from the planned commit, read back byte for byte, left alone if already at
-//      that source. Its own owner approval. It checks that REVIEW_SIGNIN_EMAIL, REVIEW_SIGNIN_CODE and
+//      that source. Its own run and plan. It checks that REVIEW_SIGNIN_EMAIL, REVIEW_SIGNIN_CODE and
 //      ENTITLEMENT_WRITER_DB_URL are set by name only. The Management API still sends a digest of
 //      every secret to the runner (over TLS); this operation drops those digests in memory without
 //      recording or comparing them, never sees or writes a value, and its preservation check
 //      compares secret names only.
+//   5. purchase-retry-schedule            (mode baseline-only or apply)
+//      Checks migrations 0031, 0033 and 0034, the deployed worker and the private relay first. Apply binds
+//      the verified project to a fixed scheduler command and reads both back. No route upload.
 //
 // Hard gates, all checked read-only before the first write (any failure stops the run and names
 // fixed codes only):
@@ -56,9 +58,9 @@ import {
   ENVIRONMENT_NAME,
   isLoopback,
   migrationsAt,
-  OWNER_REVIEWER_ID,
   parseDbUrl,
   parseHistory,
+  pgEnv,
   readProtection,
   Refusal,
   requireProductionContext,
@@ -82,13 +84,14 @@ import {
   readback,
   secretInventory,
 } from "./qa-functions.mjs";
-import { cleanEdges, managementApi } from "./qa-secrets.mjs";
+import { cleanEdges, managementApi, OFFER_INPUTS, offerValueIssues, RECURRING_PRICE_INPUTS } from "./qa-secrets.mjs";
 
 export const PURCHASE_KIND = "supabase-purchase-operations";
 export const FUNCTIONS_OP = "purchase-functions";
 export const SYNC_OP = "purchase-functions-sync-settings";
 export const SECRETS_OP = "purchase-secrets";
 export const REVIEW_OP = "review-signin-function";
+export const RETRY_OP = "purchase-retry-schedule";
 
 /**
  * The closed operations; apply purchase secrets before deploying purchase functions.
@@ -113,6 +116,12 @@ export const PURCHASE_OPERATIONS = Object.freeze({
     set: REVIEW_SIGNIN_BUNDLE_SET,
     secretNamesOnly: true,
   }),
+  [RETRY_OP]: Object.freeze({
+    modes: Object.freeze(["plan-only", "baseline-only", "apply"]),
+    // Compile the identical upload as purchase-functions. This operation can only read it back.
+    set: PURCHASE_BUNDLE_SET,
+    secretNamesOnly: true,
+  }),
 });
 export const isPurchaseOperation = (name) =>
   Object.hasOwn(PURCHASE_OPERATIONS, String(name ?? ""));
@@ -120,12 +129,18 @@ export const isPurchaseOperation = (name) =>
 /** The released-app settings guard every route operation needs in the hosted history first. */
 export const SYNC_GUARD_MIGRATION = "0024";
 
+function hasRouteMigrations(operation, versions) {
+  return Array.isArray(versions) && versions.includes(SYNC_GUARD_MIGRATION) &&
+    (operation === SYNC_OP || versions.includes("0031"));
+}
+
 /**
  * Required secrets must exist before any route is deployed. Checked by name only; the runtime
  * validates values. Shared database sign-ins are provisioned by their own protected operations.
  */
 export const ROUTE_SECRETS = Object.freeze({
   [FUNCTIONS_OP]: PURCHASE_ROUTE_SECRETS,
+  [RETRY_OP]: PURCHASE_ROUTE_SECRETS,
   [SYNC_OP]: Object.freeze(["SETTINGS_WRITER_DB_URL"]),
   [REVIEW_OP]: Object.freeze(["ENTITLEMENT_WRITER_DB_URL", "REVIEW_SIGNIN_CODE", "REVIEW_SIGNIN_EMAIL"]),
 });
@@ -166,10 +181,13 @@ export const STAGED_SECRETS = Object.freeze([
   staged("STRIPE_WEBHOOK_SECRET", true),
   staged("STRIPE_API_VERSION", true),
   staged("STRIPE_PRICE_ID", true),
+  staged("STRIPE_PRICE_AMOUNT_MINOR", true),
+  staged("STRIPE_RETIRED_PRICE_IDS", false),
   staged("STRIPE_PRODUCT_ID", true),
   staged("REVENUECAT_STRIPE_PUBLIC_API_KEY", true),
   staged("WEB_RETURN_ORIGIN", true),
   staged("WEB_RETURN_PATHS_JSON", true),
+  ...OFFER_INPUTS.map((name) => staged(name, false)),
 ]);
 /** Written by the operation itself with a fixed, nonsecret value; never staged. */
 export const FIXED_SECRETS = Object.freeze([
@@ -194,6 +212,7 @@ export const SECRET_GROUPS = Object.freeze([
     "ACCESS_PROOF_PUBLIC_KEY_HEX",
   ]),
   Object.freeze(["APP_STORE_SERVER_KEY_ID", "APP_STORE_SERVER_PRIVATE_KEY"]),
+  RECURRING_PRICE_INPUTS,
 ]);
 const JSON_LISTS = ["ACCESS_APPLE_PRODUCTS_JSON", "ACCESS_PROVIDER_PRODUCTS_JSON"];
 /** The only function secrets purchase-secrets ever writes. */
@@ -212,7 +231,26 @@ for (const name of WRITABLE_SECRETS) {
 /** The Secrets-only token (read and write project secrets; no database or function access). */
 export const SECRETS_TOKEN_ENV = "SUPABASE_QA_SECRETS_ACCESS_TOKEN";
 export const FUNCTIONS_TOKEN_ENV = "SUPABASE_PRODUCTION_ACCESS_TOKEN";
+const RETRY_ROUTE = "retry-web-cancellations";
+const RETRY_GATES = Object.freeze([
+  "scripts/backend/deploy/verify/0031_access_right_terms.sql",
+  "scripts/backend/deploy/verify/0033_cancellation_retry_relay.sql",
+  "scripts/backend/deploy/verify/0034_cancellation_retry_rotation.sql",
+]);
+const RETRY_SQL = Object.freeze({
+  check: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.check.sql",
+    sha256: "bf50ddc461fb3621486e298b4ba2a313d4503a52c96fe1fee018497723a4d5b0" }),
+  activate: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql",
+    sha256: "67c4e19ccb7e94a2ad7080c01966e1f2678fbe75da30a8ff4e6e541487ad7c29" }),
+  verify: Object.freeze({ path: "scripts/backend/deploy/operations/purchase-retry-schedule.verify.sql",
+    sha256: "8df011f92d56f6658b82d07d94b459f1fddcdef95114f8d68cc3b385bdb4544f" }),
+});
+export const RETRY_TOOLING = Object.freeze([...RETRY_GATES, ...Object.values(RETRY_SQL).map((pin) => pin.path)]);
 const HISTORY_SQL = "scripts/backend/deploy/sql/migration-history.sql";
+/** Read-only count of checkout operations still on a fingerprint the server has not adopted (0030). */
+const UNADOPTED_SQL = "scripts/backend/deploy/sql/purchase-unadopted-operations.sql";
+/** The browser Still Pro price label the planned commit builds into the next extension release. */
+export const WEB_PRICE_LABEL = "packages/ext-chromium/lib/still-pro-web-price.json";
 export const PURCHASE_TOOLING = Object.freeze(
   [
     ...new Set([
@@ -226,6 +264,7 @@ export const PURCHASE_TOOLING = Object.freeze(
       "scripts/backend/deploy/qa-secrets-operation.mjs",
       "scripts/backend/plan.mjs",
       HISTORY_SQL,
+      UNADOPTED_SQL,
     ]),
   ].sort(),
 );
@@ -322,7 +361,7 @@ export async function createPurchasePlan({
     refuse("purchase-commit-not-on-main");
   }
   const versions = (await migrationsAt(git, revision)).map((item) => item.version);
-  if (spec.set && !versions.includes(SYNC_GUARD_MIGRATION)) {
+  if (spec.set && !hasRouteMigrations(operation, versions)) {
     refuse("purchase-prerequisite-history-missing");
   }
   if (!sourceDir || (spec.set && !artifactDir)) {
@@ -335,6 +374,7 @@ export async function createPurchasePlan({
   const paths = [
     ...new Set([
       ...PURCHASE_TOOLING,
+      ...(operation === RETRY_OP ? RETRY_TOOLING : []),
       ...(bundles ? bundles.sources.map((item) => item.path) : []),
     ]),
   ].sort();
@@ -347,6 +387,8 @@ export async function createPurchasePlan({
     }
     files.push({ path, sha256: sha256(source) });
   }
+  if (operation === RETRY_OP && Object.values(RETRY_SQL).some((pin) =>
+    files.find((file) => file.path === pin.path)?.sha256 !== pin.sha256)) refuse("retry-sql-unpinned");
   const manifest = {
     protocol: 1,
     kind: PURCHASE_KIND,
@@ -364,6 +406,8 @@ export async function createPurchasePlan({
     migrations: spec.set ? versions : [],
     requiredSecrets: spec.set ? [...ROUTE_SECRETS[operation]] : [],
     secrets: spec.set ? null : secretsManifest(),
+    // The committed browser price label (public), for the price-switch check (switchLabelIssues).
+    webPriceLabel: spec.set ? null : webPriceLabelAmount(await git.blob(revision, WEB_PRICE_LABEL) ?? ""),
     recovery:
       "stop; a run that began writing records outcome-unknown; recover with a reviewed fix-forward through the same operation; never blindly retry",
   };
@@ -440,7 +484,7 @@ export function validateStaged(values) {
     }
   }
   if (incomplete.length) refuse("purchase-stage-group-incomplete", incomplete);
-  const invalid = [];
+  const invalid = offerValueIssues((name) => values.get(name)).map(from);
   const publicHex = values.get("ACCESS_PROOF_PUBLIC_KEY_HEX");
   const publicOk = publicHex === undefined || /^[0-9a-f]{64}$/.test(publicHex);
   if (!publicOk) invalid.push(from("ACCESS_PROOF_PUBLIC_KEY_HEX"));
@@ -468,11 +512,20 @@ export function validateStaged(values) {
     STRIPE_WEBHOOK_SECRET: /^whsec_[A-Za-z0-9]{1,240}$/,
     STRIPE_API_VERSION: /^2026-09-30\.endive$/,
     STRIPE_PRICE_ID: /^price_[A-Za-z0-9]{1,200}$/,
+    STRIPE_PRICE_AMOUNT_MINOR: /^[1-9][0-9]{0,8}$/,
     STRIPE_PRODUCT_ID: /^prod_[A-Za-z0-9]{1,200}$/,
     REVENUECAT_STRIPE_PUBLIC_API_KEY: /^(?!(?:appl_|goog_|amzn_|sk_|rk_|pk_))[A-Za-z0-9_-]{1,1024}$/,
   };
   for (const [name, shape] of Object.entries(shapes)) {
     if (values.has(name) && !shape.test(values.get(name))) invalid.push(from(name));
+  }
+  if (values.has("STRIPE_PRICE_AMOUNT_MINOR") && Number(values.get("STRIPE_PRICE_AMOUNT_MINOR")) > MAX_PRICE_AMOUNT_MINOR) {
+    invalid.push(from("STRIPE_PRICE_AMOUNT_MINOR"));
+  }
+  // Staged in canonical form (no spaces), so the grow-only check can match the current value's digest.
+  if (values.has("STRIPE_RETIRED_PRICE_IDS") &&
+    retiredPriceIds(values.get("STRIPE_RETIRED_PRICE_IDS"), values.get("STRIPE_PRICE_ID"))?.join(",") !== values.get("STRIPE_RETIRED_PRICE_IDS")) {
+    invalid.push(from("STRIPE_RETIRED_PRICE_IDS"));
   }
   if (values.has("WEB_RETURN_ORIGIN")) {
     try {
@@ -494,6 +547,152 @@ export function validateStaged(values) {
   if (mismatch) refuse("purchase-access-key-pair-mismatch");
 }
 
+/** Largest accepted STRIPE_PRICE_AMOUNT_MINOR, the same bound the checkout runtime applies. */
+export const MAX_PRICE_AMOUNT_MINOR = 100_000_000;
+const MAX_RETIRED_PRICES = 32;
+
+/** STRIPE_RETIRED_PRICE_IDS as a list (comma-separated live price IDs, the same grammar the runtime
+ * parses), or null when malformed, duplicated, too long or naming the active price. */
+export function retiredPriceIds(text, activePriceId) {
+  if (typeof text !== "string" || text.trim() === "") return [];
+  const ids = text.split(",").map((id) => id.trim());
+  if (ids.length > MAX_RETIRED_PRICES || ids.some((id, i) => !/^price_[A-Za-z0-9]{1,200}$/.test(id) ||
+    id === activePriceId || ids.indexOf(id) !== i)) return null;
+  return ids;
+}
+
+/**
+ * Changing the live Stripe price must never stop recognising past web buyers or strand a checkout.
+ * Checked on digests only (the operation never reads a current value):
+ *   - Replacing STRIPE_PRICE_ID needs STRIPE_RETIRED_PRICE_IDS, STRIPE_PRICE_AMOUNT_MINOR and
+ *     ACCESS_PROVIDER_PRODUCTS_JSON staged in the same run; the outgoing price (matched by its
+ *     digest) must be in the staged retired list; and the staged mapping list must name the new
+ *     price once and every retired price once, with no other Stripe price.
+ *   - The retired list only grows: replacing it, the current value must be a whole-entry prefix of the
+ *     staged one (matched by digest), so no retired price is ever dropped.
+ *   - A new STRIPE_PRICE_AMOUNT_MINOR without a new STRIPE_PRICE_ID is a correction: a Stripe Price's
+ *     unit amount never changes, so the only reason to change the amount alone is that the current
+ *     value is wrong (and the server's pre-claim check, verifyActivePrice, is then refusing every
+ *     sale). It is allowed in rotate, but only on its own: every other staged value must be unchanged.
+ *     The amount is outside both configuration fingerprints, and each checkout records its own Price
+ *     and amount, so a correction strands no checkout; staged together with other changes it could
+ *     hide a half-staged switch or a fingerprint change that does. A wrong correction is never
+ *     charged either: the pre-claim check refuses a checkout unless the amount matches Stripe.
+ * Returns refusal codes (names and fixed rules only). A switch is also refused while any checkout
+ * operation could be stranded by it (unadoptedOperationIssues) or while its new amount is below the
+ * committed browser price label (switchLabelIssues), both checked in the apply step.
+ */
+export function priceSwitchIssues(digest, values) {
+  const issues = [];
+  const priceChanges = values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
+    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
+  const retiredText = values.get("STRIPE_RETIRED_PRICE_IDS");
+  const retired = retiredText === undefined ? null : retiredPriceIds(retiredText, values.get("STRIPE_PRICE_ID"));
+  // Prices omitted from this run still participate in the collision check. A digest of a CSV
+  // cannot prove non-membership, so require the retired list when installing a new recurring ID.
+  for (const name of ["STRIPE_MONTHLY_PRICE_ID", "STRIPE_YEARLY_PRICE_ID"]) {
+    const id = values.get(name);
+    const recurring = id === undefined ? digest.get(name) : sha256(id);
+    if (!recurring) continue;
+    if (recurring === digest.get("STRIPE_PRICE_ID") ||
+        (values.has("STRIPE_PRICE_ID") && recurring === sha256(values.get("STRIPE_PRICE_ID"))) ||
+        retired?.some((price) => recurring === sha256(price))) {
+      issues.push("price-switch-recurring-lifetime-overlap");
+    }
+    if (id !== undefined && recurring !== digest.get(name) && digest.has("STRIPE_RETIRED_PRICE_IDS") && !retiredText) {
+      issues.push("price-switch-needs:PROD_STRIPE_RETIRED_PRICE_IDS");
+    }
+  }
+  if (priceChanges) {
+    for (const name of ["STRIPE_RETIRED_PRICE_IDS", "STRIPE_PRICE_AMOUNT_MINOR", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
+      if (!values.has(name)) issues.push(`price-switch-needs:${STAGE_PREFIX}${name}`);
+    }
+    if (retired && !retired.some((id) => sha256(id) === digest.get("STRIPE_PRICE_ID"))) {
+      issues.push("price-switch-outgoing-price-not-retired");
+    }
+    if (retired && values.has("ACCESS_PROVIDER_PRODUCTS_JSON")) {
+      let mappings;
+      try { mappings = JSON.parse(values.get("ACCESS_PROVIDER_PRODUCTS_JSON")); } catch { mappings = null; }
+      const stripe = Array.isArray(mappings) ? mappings.filter((m) => m?.store === "stripe").map((m) => m.store_identifier) : null;
+      const wanted = [values.get("STRIPE_PRICE_ID"), ...retired];
+      if (!stripe || stripe.length !== wanted.length || wanted.some((id) => stripe.filter((s) => s === id).length !== 1)) {
+        issues.push("price-switch-mappings-must-name-active-and-retired-prices");
+      }
+    }
+  }
+  if (!priceChanges && values.has("STRIPE_PRICE_AMOUNT_MINOR") && digest.has("STRIPE_PRICE_AMOUNT_MINOR") &&
+    digest.get("STRIPE_PRICE_AMOUNT_MINOR") !== sha256(values.get("STRIPE_PRICE_AMOUNT_MINOR"))) {
+    // An amount correction stands alone: any other staged value that differs from its current one
+    // (or has none yet) refuses it, by name only.
+    const others = [...values.keys()].filter((name) => name !== "STRIPE_PRICE_AMOUNT_MINOR" &&
+      digest.get(name) !== sha256(values.get(name))).sort();
+    if (others.length) issues.push(...others.map((name) => `price-amount-correction-must-stand-alone:${STAGE_PREFIX}${name}`));
+  }
+  if (retired && digest.has("STRIPE_RETIRED_PRICE_IDS") && digest.get("STRIPE_RETIRED_PRICE_IDS") !== sha256(retiredText)) {
+    const prefixes = retired.map((_, i) => retired.slice(0, i + 1).join(","));
+    if (!prefixes.some((prefix) => sha256(prefix) === digest.get("STRIPE_RETIRED_PRICE_IDS"))) {
+      issues.push("retired-prices-may-only-grow");
+    }
+  }
+  return issues;
+}
+
+/** True when this run replaces the live STRIPE_PRICE_ID (matched by digest). */
+export function switchesPrice(digest, values) {
+  return values.has("STRIPE_PRICE_ID") && digest.has("STRIPE_PRICE_ID") &&
+    digest.get("STRIPE_PRICE_ID") !== sha256(values.get("STRIPE_PRICE_ID"));
+}
+
+/**
+ * Refusal codes from the read-only purchase-unadopted-operations.sql answer. A Price switch changes
+ * the legacy configuration fingerprint that checkout operations created before migration 0030 carry;
+ * the checkout server moves them to the current fingerprint (its adoption sweep) while the legacy one
+ * still matches, recording each legacy fingerprint it swept. A switch is refused until a sweep has run
+ * at least once, and while any unresolved operation still carries a recorded legacy fingerprint (the
+ * old code wrote it after the sweep): the switch would strand it, its refund or completion would fail
+ * and its holder could not buy again. Operations stranded earlier on other fingerprints, and resolved
+ * ones, do not count: the switch changes nothing for them.
+ */
+export function unadoptedOperationIssues(line) {
+  let answer;
+  try { answer = JSON.parse(String(line).trim()); } catch { answer = null; }
+  if (!answer || typeof answer !== "object" || typeof answer.swept !== "boolean" ||
+    !Number.isSafeInteger(answer.unadopted) || answer.unadopted < 0) {
+    return ["unadopted-operations-unreadable"];
+  }
+  if (!answer.swept) return ["checkout-binding-never-adopted"];
+  return answer.unadopted === 0 ? [] : ["checkout-operations-not-adopted"];
+}
+
+/**
+ * Refusal codes for a Price switch's staged STRIPE_PRICE_AMOUNT_MINOR against the committed browser
+ * label (the label's still-pro-v3 USD amount, or null when unreadable). The deploy's purchase gate
+ * already fails an amount above the label in every run; it cannot tell a switch from any other run, so
+ * only a note marks an amount below the label there. Here the switch is known: its new amount must
+ * not be below the committed label either, because the next extension release would show customers
+ * more than the new price. A decrease commits the new label before this rotation (and releases it
+ * after); an increase commits and releases it before. Names and fixed rules only, never an amount.
+ */
+export function switchLabelIssues(amountText, label) {
+  if (!Number.isSafeInteger(label) || label <= 0) return ["price-switch-web-price-label-unreadable"];
+  // A missing or malformed amount is refused by validateStaged and priceSwitchIssues already.
+  if (!/^[1-9][0-9]{0,8}$/.test(String(amountText ?? ""))) return [];
+  const amount = Number(amountText);
+  if (amount > label) return ["price-switch-amount-above-web-price-label"];
+  if (amount < label) return ["price-switch-amount-below-web-price-label"];
+  return [];
+}
+
+/** The label's still-pro-v3 USD amount in minor units, or null when the file has none. Public. */
+export function webPriceLabelAmount(bytes) {
+  try {
+    const entry = JSON.parse(String(bytes))?.["still-pro-v3"];
+    return entry?.currency === "USD" && Number.isSafeInteger(entry.amountMinor) && entry.amountMinor > 0 ? entry.amountMinor : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Decides every name before any write. apply installs absent names and refuses a different existing
  * value; rotate replaces only names that already hold a value. Returns the write list.
@@ -503,6 +702,7 @@ export function decideSecrets(mode, digest, values) {
   const conflicts = [];
   const noCurrent = [];
   const missing = [];
+  const switchingPrice = switchesPrice(digest, values);
   const consider = (name, value, required) => {
     const present = digest.get(name);
     if (value === undefined) {
@@ -512,7 +712,9 @@ export function decideSecrets(mode, digest, values) {
       return;
     }
     if (!present) {
-      if (mode === "rotate") noCurrent.push(name);
+      // The first price switch creates the retired list in the same atomic write that replaces the
+      // price (priceSwitchIssues checks the pair); every other rotate needs a current value.
+      if (mode === "rotate" && !(name === "STRIPE_RETIRED_PRICE_IDS" && switchingPrice)) noCurrent.push(name);
       else items.push({ name, action: "install", value });
     } else if (present === sha256(value)) items.push({ name, action: "none" });
     else if (mode === "apply") conflicts.push(name);
@@ -534,6 +736,8 @@ export function decideSecrets(mode, digest, values) {
     );
   }
   if (conflicts.length) refuse("purchase-secret-exists", conflicts);
+  const unsafe = priceSwitchIssues(digest, values);
+  if (unsafe.length) refuse("purchase-price-switch-unsafe", unsafe);
   for (const item of items) {
     if (["install", "replace"].includes(item.action)) assertWritableSecret(item.name);
   }
@@ -549,6 +753,9 @@ const NOOP = { none: "unchanged", keep: "kept", absent: "absent" };
 function recoveryFor(receipt) {
   if (!receipt.writeAttempted) {
     return "Nothing was written. Correct the named problem, then create a new plan and approve it again.";
+  }
+  if (receipt.operation === RETRY_OP) {
+    return "Stop and run the protected baseline-only check. Verify the schedule and project binding before any further change.";
   }
   if (receipt.operation === SECRETS_OP) {
     return "Stop; do not re-run apply. Names marked outcome-unknown may or may not have changed. Check them privately (names and dashboard only), then recover with a separately approved purchase-secrets rotate; a leaked value is rotated at its provider first.";
@@ -567,13 +774,15 @@ function assertPlanShape(plan) {
   if (
     plan?.kind !== PURCHASE_KIND || !spec ||
     plan.environment !== ENVIRONMENT_NAME ||
-    !["apply", "rotate"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    !["apply", "rotate", "baseline-only"].includes(plan.mode) || !spec.modes.includes(plan.mode) ||
+    (plan.operation === RETRY_OP && (RETRY_GATES.some(path => !plan.files?.some(file => file.path === path)) ||
+      Object.values(RETRY_SQL).some((pin) => !plan.files.some((file) => file.path === pin.path && file.sha256 === pin.sha256)))) ||
     plan.policyMode !== "none" || !validRef(plan.projectRef) ||
     (spec.set !== null) !== (plan.bundles !== null) ||
     (spec.set
       ? plan.secrets !== null ||
         !same(plan.requiredSecrets, ROUTE_SECRETS[plan.operation]) ||
-        !Array.isArray(plan.migrations) || !plan.migrations.includes(SYNC_GUARD_MIGRATION) ||
+        !hasRouteMigrations(plan.operation, plan.migrations) ||
         plan.bundles.kind !== spec.set.kind ||
         // Exactly the operation's closed routes and verify_jwt: no added, dropped or moved route.
         !same(
@@ -581,7 +790,9 @@ function assertPlanShape(plan) {
           spec.set.routes.map(({ name, verifyJwt }) => ({ name, verifyJwt })),
         )
       : !same(plan.secrets, secretsManifest()) || !same(plan.migrations, []) ||
-        !same(plan.requiredSecrets, []))
+        !same(plan.requiredSecrets, []) ||
+        (plan.webPriceLabel !== null && !(Number.isSafeInteger(plan.webPriceLabel) && plan.webPriceLabel > 0))) ||
+    (spec.set !== null && plan.webPriceLabel !== null)
   ) refuse("purchase-plan-invalid");
   return spec;
 }
@@ -636,9 +847,8 @@ export async function runPurchaseOperation({
       repository: env.GITHUB_REPOSITORY,
       token: env.GH_TOKEN,
       runId: env.GITHUB_RUN_ID,
-      includeApprovals: true,
     });
-    if (!protection.ok) refuse("purchase-owner-approval-missing");
+    if (!protection.ok) refuse("purchase-environment-protection-missing");
     await checkSource(plan, sourceDir);
     const conn = parseDbUrl(env.SUPABASE_DB_URL);
     assertQaTarget(plan.projectRef, conn);
@@ -652,7 +862,10 @@ export async function runPurchaseOperation({
         receipt, step, progress });
     } else {
       values = readStaged(env);
-      await writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values });
+      // Read-only, and only for a Price switch: every checkout operation must be on an adopted
+      // fingerprint first (unadoptedOperationIssues).
+      const unadopted = () => runReadOnlySql({ exec, conn, target: "production", cwd, file: join(sourceDir, UNADOPTED_SQL) });
+      await writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values, unadopted });
     }
     if (receipt.status !== "no-change") receipt.status = "verified";
     await progress();
@@ -716,6 +929,13 @@ async function deployFunctions({
   codes.push(...purchaseRouteIssues(history, plan.migrations, await listSecrets(), plan.requiredSecrets));
   if (codes.length) refuse("purchase-gate-failed", codes);
 
+  if (plan.operation === RETRY_OP) {
+    const upload = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    const matchingRoute = async () => deployedMatches(api, upload, await bundleBytes(upload),
+      (await listFunctions()).find((item) => item.slug === RETRY_ROUTE));
+    return scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute });
+  }
+
   for (const upload of plan.bundles.functions) step(upload.name, "pending");
   await progress();
   for (const upload of plan.bundles.functions) {
@@ -731,6 +951,46 @@ async function deployFunctions({
       listSecrets, current });
   }
   if (receipt.steps.every((item) => item.outcome === "unchanged")) receipt.status = "no-change";
+}
+
+/** Readiness and activation never upload a function, install an extension or change an ACL. */
+async function scheduleRetries({ exec, conn, cwd, sourceDir, plan, receipt, step, progress, matchingRoute }) {
+  const vars = { STILL_OPERATION_RETRY_PROJECT_REF: plan.projectRef };
+  const read = (path, inputs = vars) => runReadOnlySql({
+    exec, conn, target: "production", cwd, file: join(sourceDir, path), vars: inputs,
+  });
+  const version = await exec("psql", ["--version"], { cwd });
+  if (version.code !== 0 || !(Number(/^psql \(PostgreSQL\) (\d+)/.exec(String(version.stdout))?.[1]) >= 16)) {
+    refuse("retry-psql-too-old");
+  }
+  for (const gate of RETRY_GATES) {
+    if (await read(gate, {}) !== "[]") refuse("retry-migration-unverified");
+  }
+  if (!await matchingRoute()) refuse("retry-route-differs");
+  step(RETRY_ROUTE, "verified");
+  const state = await read(RETRY_SQL.check.path);
+  if (["pg-cron-missing", "legacy-bound", "relay-unsafe", "target-mismatch", "schedule-mismatch"].includes(state)) {
+    refuse("retry-" + state);
+  }
+  if (!["ready", "active"].includes(state)) refuse("retry-check-invalid");
+  step("retry-prerequisites", state);
+  if (plan.mode === "baseline-only") return;
+  if (state === "active") {
+    receipt.status = "no-change";
+    return;
+  }
+  step("retry-schedule", OUTCOME_UNKNOWN);
+  receipt.writeAttempted = true;
+  receipt.status = "activating";
+  await progress();
+  const written = await exec("psql", [
+    "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate",
+    "--single-transaction", "-c", "set local statement_timeout = '60s'", "-c", "set local lock_timeout = '10s'",
+    "-f", join(sourceDir, RETRY_SQL.activate.path),
+  ], { cwd, env: { ...pgEnv(conn, "production"), ...vars } });
+  if (written.code !== 0 || String(written.stdout).trim() !== "t") refuse("retry-activation-failed");
+  if (await read(RETRY_SQL.verify.path) !== "t" || !await matchingRoute()) refuse("retry-readback-failed");
+  step("retry-schedule", "verified");
 }
 
 /**
@@ -792,7 +1052,7 @@ async function deployRoute({
   await progress();
 }
 
-async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values }) {
+async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, values, unadopted }) {
   // The Secrets-only token must not reach functions.
   const probe = await secretsTokenProbe({
     fetchImpl,
@@ -805,6 +1065,10 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
   const before = await api.list();
   const digest = new Map(before.map((item) => [item.name, item.digest]));
   const items = decideSecrets(plan.mode, digest, values);
+  if (switchesPrice(digest, values)) {
+    const issues = [...switchLabelIssues(values.get("STRIPE_PRICE_AMOUNT_MINOR"), plan.webPriceLabel), ...unadoptedOperationIssues(await unadopted())];
+    if (issues.length) refuse("purchase-price-switch-unsafe", issues);
+  }
   for (const item of items) step(item.name, NOOP[item.action] ?? `pending-${item.action}`);
   for (const name of SHARED_SECRETS) {
     step(name, digest.has(name) ? "present-not-managed" : "absent-not-managed");
@@ -840,6 +1104,8 @@ async function writeSecrets({ plan, env, fetchImpl, receipt, step, progress, val
 // ── Public records (names, outcomes, counts and fixed codes only) ─────────────────────────────
 
 const DESCRIPTIONS = {
+  [RETRY_OP]:
+    "Check migrations 0031, 0033 and 0034, the exact handler and private relay. Apply authorizes only pending retries every 15 minutes. No credentials enter the HTTP queue. Baseline-only reads the prerequisites without changing them.",
   [FUNCTIONS_OP]:
     "Deploy exactly these routes, in this order, as sealed single-file bundles from this commit, each read back byte for byte. A route already at this source is left alone.",
   [SYNC_OP]:
@@ -864,7 +1130,10 @@ export function renderPurchasePlan(plan) {
     `- Digest: \`${plan.digest}\`; commit \`${plan.revision}\` on main (workflow from \`${plan.workflowRevision}\`)${plan.onFirstParent ? "" : " ⚠️ reached main through a merged branch; allowed only because every bound file is identical"}; project ref bound.`,
     `- What it does: ${what}`,
   ];
-  if (plan.bundles) {
+  if (plan.operation === RETRY_OP) {
+    const worker = plan.bundles.functions.find(({ name }) => name === RETRY_ROUTE);
+    lines.push(`- Verify \`${worker.name}\` against \`${worker.sha256}\` with gateway JWT disabled. No function, secret, extension or grant changes.`);
+  } else if (plan.bundles) {
     lines.push(
       `- Routes, in order: ${plan.bundles.functions.map((f) => `\`${f.name}\` (verify_jwt ${f.verifyJwt}) \`${f.sha256.slice(0, 12)}…\``).join(", ")} (${plan.bundles.sources.length} bound source files).`,
       `- Refuses before any write unless the hosted migration history holds all ${plan.migrations.length} migrations at this commit (last \`${plan.migrations.at(-1)}\`${plan.operation === SYNC_OP ? `; sync-settings needs \`${SYNC_GUARD_MIGRATION}\`` : ""}) and these secrets exist: ${plan.requiredSecrets.map((name) => `\`${name}\``).join(", ")}.`,
@@ -932,7 +1201,7 @@ export function rehearsalApi(projectRef) {
   for (const [slug, version, verifyJwt] of [
     ["reconcile-entitlement", 5, true], ["create-web-checkout", 2, true],
     ["export-user-data", 4, true], ["revenuecat-webhook", 3, false], ["sync-settings", 7, true],
-    ["review-signin", 9, false],
+    ["review-signin", 9, false], ["delete-user", 18, true],
   ]) {
     functions.set(slug, {
       id: `rehearsal-${nextId++}`, slug, name: slug, status: "ACTIVE", version, verify_jwt: verifyJwt,
@@ -1001,16 +1270,13 @@ export function rehearsalApi(projectRef) {
     if (url === `${github}/environments/${envName}`) {
       return json(200, {
         id: 1, name: ENVIRONMENT_NAME, can_admins_bypass: false,
-        protection_rules: [{ type: "required_reviewers", prevent_self_review: false,
-          reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }] }],
+        // No required reviewer: the owner approval gate was removed on 21 Dec 2026.
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
       });
     }
     if (url === `${github}/environments/${envName}/deployment-branch-policies?per_page=100`) {
       return json(200, { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] });
-    }
-    if (url === `${github}/actions/runs/1/approvals`) {
-      return json(200, [{ state: "approved", user: { id: OWNER_REVIEWER_ID }, environments: [{ id: 1 }] }]);
     }
     return json(404, { message: "not found" });
   };
@@ -1055,6 +1321,8 @@ export function syntheticStaged() {
     PROD_STRIPE_WEBHOOK_SECRET: `whsec_rehearsal${tag()}`,
     PROD_STRIPE_API_VERSION: "2026-09-30.endive",
     PROD_STRIPE_PRICE_ID: `price_rehearsal${tag()}`,
+    // Eight random digits (within the accepted bound), so the no-value-in-output check cannot match by chance.
+    PROD_STRIPE_PRICE_AMOUNT_MINOR: String(10_000_000 + (randomBytes(4).readUInt32BE() % 89_999_999)),
     PROD_STRIPE_PRODUCT_ID: `prod_rehearsal${tag()}`,
     PROD_REVENUECAT_STRIPE_PUBLIC_API_KEY: `strp_rehearsal${tag()}`,
     PROD_WEB_RETURN_ORIGIN: "https://rehearsal.invalid",
@@ -1063,7 +1331,7 @@ export function syntheticStaged() {
 }
 
 /**
- * Plan-job rehearsal of all three operations through the exact module code path, against the
+ * Plan-job rehearsal of the purchase operations through the exact module code path, against the
  * runner's throwaway database (every migration at the commit applied) with the Management API and
  * GitHub stubbed in memory. Synthetic bundles stand in for the real ones (the plan job has already
  * compiled the real ones through the bundle compiler, which has its own tests).
@@ -1106,10 +1374,11 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     siblingPlan(plan, {
       operation,
       mode,
-      bundles: bundles[operation] ?? null,
+      bundles: bundles[operation === RETRY_OP ? FUNCTIONS_OP : operation] ?? null,
       migrations: operation === SECRETS_OP ? [] : history,
       requiredSecrets: operation === SECRETS_OP ? [] : [...ROUTE_SECRETS[operation]],
       secrets: operation === SECRETS_OP ? secretsManifest() : null,
+      webPriceLabel: operation === SECRETS_OP ? plan.webPriceLabel ?? null : null,
       ...changes,
     });
   const stagedValues = syntheticStaged();
@@ -1133,10 +1402,10 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     ...extra,
   });
   const receipts = [];
-  const operate = async (p, extra, fetchImpl = api.fetchImpl) => {
+  const operate = async (p, extra, fetchImpl = api.fetchImpl, execution = run) => {
     const receipt = await runPurchaseOperation({
       plan: p, env: envFor(p, extra), platform: "linux", cwd, sourceDir: dir, artifactDir,
-      exec: run, fetchImpl, verifyBundles: async () => true,
+      exec: execution, fetchImpl, verifyBundles: async () => true,
     });
     receipts.push(receipt);
     return receipt;
@@ -1233,10 +1502,38 @@ export async function runPurchaseReplay({ exec, plan, dir, conn, cwd, log = () =
     deployed.status === "verified" && deployed.steps.map((s) => s.name).join(",") === order.join(",") &&
       api.calls.deploys === order.length && version("sync-settings") === 7 &&
       version("reconcile-entitlement") === 6 && version("product-policy") === 1 &&
+      version("delete-user") === 19 && version("retry-web-cancellations") === 1 &&
       PURCHASE_BUNDLE_SET.routes.every((route) => api.functions.get(route.name)?.verify_jwt === route.verifyJwt) &&
       (await operate(functionsPlan)).status === "no-change",
     issues(deployed),
   );
+
+  if (plan.operation === RETRY_OP) {
+    // Never register a real cron job in a plan job, even on a throwaway database. Rehearse the
+    // exact operation with the real 0031, 0033 and 0034 gates and model only the three scheduler SQL responses.
+    let active = false;
+    let writes = 0;
+    const isolated = (cmd, args, opts) => {
+      const file = cmd === "psql" && args.includes("-f") ? args[args.indexOf("-f") + 1] : null;
+      const reply = (stdout) => ({ code: 0, stdout, stderr: "" });
+      if (file === join(dir, RETRY_SQL.check.path)) return reply(active ? "active" : "ready");
+      if (file === join(dir, RETRY_SQL.verify.path)) return reply(active ? "t" : "f");
+      if (file === join(dir, RETRY_SQL.activate.path)) {
+        writes++;
+        active = true;
+        return reply("t");
+      }
+      return run(cmd, args, opts);
+    };
+    const check = await operate(planFor(RETRY_OP, "baseline-only"), {}, api.fetchImpl, isolated);
+    const job = planFor(RETRY_OP, "apply");
+    const activation = await operate(job, {}, api.fetchImpl, isolated);
+    const repeat = await operate(job, {}, api.fetchImpl, isolated);
+    prove("purchase-retry-schedule: read-only preflight, one simulated activation, verified repeat",
+      check.status === "verified" && !check.writeAttempted && activation.status === "verified" &&
+      activation.writeAttempted && repeat.status === "no-change" && !repeat.writeAttempted && writes === 1 &&
+      api.calls.deploys === order.length, [check, activation, repeat].map(issues).join(" / "));
+  }
 
   const syncPlan = planFor(SYNC_OP, "apply");
   const synced = await operate(syncPlan);

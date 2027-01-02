@@ -2599,16 +2599,31 @@ function protectedEnvironment() {
   };
 }
 
-test("environment protection must be owner-only reviewer, no admin bypass, main only", () => {
+// No owner approval gate since 21 Dec 2026: the environment needs no required reviewer.
+function unreviewedEnvironment() {
+  const f = protectedEnvironment();
+  f.environment.protection_rules = [{ type: "branch_policy" }];
+  return f;
+}
+
+test("environment protection: no admin bypass, main only; a reviewer rule is optional but owner-only", () => {
   assert.deepEqual(checkProtection(protectedEnvironment()), {
     ok: true,
     issues: [],
     warnings: [],
   });
+  assert.deepEqual(checkProtection(unreviewedEnvironment()), {
+    ok: true,
+    issues: [],
+    warnings: [],
+  });
+  const noRules = protectedEnvironment();
+  delete noRules.environment.protection_rules;
+  assert.equal(checkProtection(noRules).ok, true);
   const cases = [
     [(f) => (f.environment = null), "environment-missing"],
     [
-      (f) => (f.environment.protection_rules = []),
+      (f) => (f.environment.protection_rules[0].reviewers = []),
       "required-reviewer-not-exactly-owner",
     ],
     [
@@ -2663,25 +2678,58 @@ test("environment protection must be owner-only reviewer, no admin bypass, main 
     assert.equal(result.ok, false);
     assert.ok(result.issues.includes(issue), `${issue}: ${result.issues}`);
   }
+  // Without a reviewer rule the branch and bypass checks still refuse.
+  for (const [mutate, issue] of [
+    [(f) => (f.environment.can_admins_bypass = true), "admin-bypass-not-disabled"],
+    [(f) => delete f.environment.can_admins_bypass, "admin-bypass-not-disabled"],
+    [
+      (f) => (f.environment.deployment_branch_policy = null),
+      "deployment-branches-not-main-only",
+    ],
+    [
+      (f) =>
+        (f.environment.deployment_branch_policy = {
+          protected_branches: true,
+          custom_branch_policies: false,
+        }),
+      "deployment-branches-not-main-only",
+    ],
+    [
+      (f) =>
+        f.branches.branch_policies.push({ name: "release/*", type: "branch" }),
+      "deployment-branches-not-main-only",
+    ],
+  ]) {
+    const f = unreviewedEnvironment();
+    mutate(f);
+    assert.deepEqual(checkProtection(f).issues, [issue]);
+  }
   const selfReview = protectedEnvironment();
   selfReview.environment.protection_rules[0].prevent_self_review = true;
   assert.equal(checkProtection(selfReview).ok, true);
   assert.equal(checkProtection(selfReview).warnings.length, 1);
 });
 
-test("apply phase also requires the owner's actual approval of this run", () => {
+test("no approval record is required by default; requireOwnerApproval keeps the per-run owner gate", () => {
   const approved = {
     state: "approved",
     user: { id: 257643931 },
     environments: [{ id: 9 }],
   };
+  // Default: approvals are not consulted, present or not.
+  for (const approvals of [undefined, [], [{ ...approved, user: { id: 5 } }]]) {
+    assert.equal(checkProtection({ ...protectedEnvironment(), approvals }).ok, true);
+    assert.equal(checkProtection({ ...unreviewedEnvironment(), approvals }).ok, true);
+  }
+  const strict = { requireOwnerApproval: true };
   assert.equal(
-    checkProtection({ ...protectedEnvironment(), approvals: [approved] }).ok,
+    checkProtection({ ...protectedEnvironment(), ...strict, approvals: [approved] }).ok,
     true,
   );
   assert.equal(
     checkProtection({
       ...protectedEnvironment(),
+      ...strict,
       approvals: [approved, approved],
     }).ok,
     true,
@@ -2692,12 +2740,18 @@ test("apply phase also requires the owner's actual approval of this run", () => 
     [{ ...approved, environments: [{ id: 10 }] }],
     [approved, { ...approved, state: "rejected" }],
     null,
+    undefined,
   ]) {
     assert.deepEqual(
-      checkProtection({ ...protectedEnvironment(), approvals }).issues,
+      checkProtection({ ...protectedEnvironment(), ...strict, approvals }).issues,
       ["owner-approval-not-observed"],
     );
   }
+  // The per-run gate still needs the owner as the required reviewer.
+  assert.ok(
+    checkProtection({ ...unreviewedEnvironment(), ...strict, approvals: [approved] })
+      .issues.includes("required-reviewer-not-exactly-owner"),
+  );
 });
 
 test("protection readback is GET-only, fails closed on errors and treats 404 as missing", async () => {
@@ -2731,10 +2785,29 @@ test("protection readback is GET-only, fails closed on errors and treats 404 as 
     repository: "ZackC-1/still-app",
     token: "t",
     runId: "77",
-    includeApprovals: true,
   });
   assert.equal(result.ok, true);
   assert.equal(seen[0][1].headers.Authorization, "Bearer t");
+  assert.ok(
+    !seen.some(([url]) => url.includes("/approvals")),
+    "no approval record is read by default",
+  );
+  seen.length = 0;
+  const strict = await readProtection({
+    fetchImpl,
+    repository: "ZackC-1/still-app",
+    token: "t",
+    runId: "77",
+    requireOwnerApproval: true,
+  });
+  assert.equal(strict.ok, true);
+  assert.ok(seen.some(([url]) => url.endsWith("/actions/runs/77/approvals")));
+  f.environment.protection_rules = [{ type: "branch_policy" }];
+  assert.equal(
+    (await readProtection({ fetchImpl, repository: "ZackC-1/still-app", runId: "77" })).ok,
+    true,
+    "an environment without a required reviewer passes",
+  );
   const missing = await readProtection({
     fetchImpl: async () => ({ ok: false, status: 404 }),
     repository: "o/r",
@@ -2866,4 +2939,57 @@ test("the deploy CLI still plans migrations and writes a closing record as a sub
   );
   assert.equal(closing.status, 0, closing.stderr);
   assert.match(closing.stdout, /## Deploy closing record/);
+});
+
+test("0030 pins every routine it creates at the exact body, and its adoption sweep yields before deadlock detection", async () => {
+  const read = (path) => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
+  const source = await read("supabase/migrations/0030_production_checkout_prices.sql");
+  const gate = await read("scripts/backend/deploy/verify/0030_production_checkout_prices.sql");
+  assert.equal(lintVerificationSql(gate), true);
+  const bodies = [...source.matchAll(/create function ([\w.]+)\(([^)]*)\)[\s\S]*?as \$\$([\s\S]*?)\$\$;/g)];
+  assert.deepEqual(bodies.map((m) => m[1]).sort(), [...routinesChanged(source)].sort());
+  assert.equal(bodies.length, 6);
+  const terms = await read("supabase/migrations/0031_access_right_terms.sql");
+  const upgraded = new Map([...terms.matchAll(/create or replace function ([\w.]+)\(([^)]*)\)[\s\S]*?as \$\$([\s\S]*?)\$\$;/g)]
+    .map(([, name, , body]) => [name, createHash("md5").update(body).digest("hex")]));
+  for (const [, name, , body] of bodies) {
+    const pin = createHash("md5").update(body).digest("hex");
+    const expected = upgraded.has(name)
+      ? `case when exists(select from supabase_migrations.schema_migrations where version='0031') then '${upgraded.get(name)}' else '${pin}' end`
+      : `'${pin}'`;
+    const row = gate.split("\n").find((line) => line.startsWith(` ('${name}(`));
+    assert.ok(row?.includes(`)',${expected},`), name);
+  }
+  // A sweep waiting on a busy row must give up before PostgreSQL's deadlock check (deadlock_timeout,
+  // 1s by default) could choose the other transaction, such as an account deletion, as the victim.
+  const adopt = bodies.find((m) => m[1] === "public.production_adopt_checkout_binding")[3];
+  const [, value, unit] = /set_config\('lock_timeout','(\d+)(ms|s)',true\)/.exec(adopt);
+  assert.ok(Number(value) * (unit === "s" ? 1000 : 1) < 1000);
+});
+
+test("checkout rehearsal seeds historical buyers before comparing the rights migration snapshots", async () => {
+  const workflow = await readFile(new URL("../../../.github/workflows/supabase-production-checkout-rehearsal.yml", import.meta.url), "utf8");
+  const steps = [
+    "supabase db reset --local --no-seed --version 0030",
+    "supabase/tests/access_right_terms_seed.sql",
+    "snapshot_rights before",
+    "supabase migration up --local",
+    "snapshot_rights after",
+    'cmp -s "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after"',
+    "STILL_ACCESS_RIGHT_TERMS_TEST_DATABASE_URL=",
+    "supabase/tests/access_right_terms_test.ts",
+    "STILL_LIFECYCLE_TEST_DATABASE_URL=",
+    "supabase/tests/lifecycle_daily_view_test.ts",
+    "supabase db reset --local --no-seed --version 0030",
+  ];
+  let offset = 0;
+  for (const step of steps) {
+    const index = workflow.indexOf(step, offset);
+    assert.ok(index >= 0, `Missing or out-of-order rehearsal step: ${step}`);
+    offset = index + step.length;
+  }
+  const snapshot = workflow.match(/snapshot_rights\(\) \{([\s\S]+?)\n {10}\}/)?.[1] ?? "";
+  assert.match(snapshot, /for stem in 0031_access_right_terms 0032_lifecycle_daily_view/);
+  assert.ok(snapshot.includes("verify/${stem}.invariant.sql"));
+  assert.match(snapshot, /parseRowCounts\(readFileSync/);
 });

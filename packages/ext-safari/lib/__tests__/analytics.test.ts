@@ -1,3 +1,4 @@
+import { ACCESS_BENEFITS, initialAccessSnapshot } from "@still/core/entitlement";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ANALYTICS_MESSAGE_KIND,
@@ -54,6 +55,11 @@ function setup(
     accountWait?: Promise<void>;
     installId?: string;
     anchorId?: string;
+    installedAt?: unknown;
+    reportPlan?: boolean;
+    activeTrial?: boolean;
+    benefitRead?: () => Promise<void>;
+    captureBenefitsBeforePause?: boolean;
   } = {},
   local = memory(),
   policy: AnalyticsPrivacyPolicy = TEST_PRIVACY_POLICY,
@@ -67,6 +73,9 @@ function setup(
   let consent = native.consent ?? true;
   let account: string | null = native.signedIn ? ACCOUNT : null;
   let clock = 1_000_000;
+  let purchased = false;
+  let generation = 1;
+  let sessionId = INSTALL;
   const sendNative = vi.fn(async (message: Record<string, unknown>) => {
     if (native.available === false) throw new Error("no app");
     if (message.kind === "analyticsContext") {
@@ -78,8 +87,23 @@ function setup(
           consent,
           platform: native.platform,
           device: native.device,
+          installedAt: native.installedAt,
         },
       };
+    }
+    if (native.reportPlan && message.kind === "getAccess") {
+      return { entitlement: JSON.stringify({
+        ok: true, record: { accountId: account, sessionId: account ? sessionId : null, generation },
+      }) };
+    }
+    if (native.reportPlan && message.kind === "getBenefitAccess") {
+      if (!native.captureBenefitsBeforePause) await native.benefitRead?.();
+      const snapshot = { ...initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) }), generation };
+      const states = Object.fromEntries(Object.entries(snapshot.states).map(([key, state]) =>
+        [key, state === "checking" ? (purchased ? "purchased" : "locked") : state]));
+      if (native.captureBenefitsBeforePause) await native.benefitRead?.();
+      const term = native.activeTrial ? { term: "trial", endsAt: clock + 86_400_000 } : {};
+      return { entitlement: JSON.stringify({ ok: true, snapshot: { ...snapshot, ...term, states } }) };
     }
     if (message.kind === "getAccountSyncStatus") {
       await native.accountWait;
@@ -101,6 +125,7 @@ function setup(
   const bg = createSafariBackgroundAnalytics({
     config,
     appVersion: "2.1.0",
+    reportPlan: native.reportPlan,
     privacyPolicy: HOST_TEST.inject ? policy : undefined,
     envelope: { build_channel: "test" },
     permission: HOST_TEST.inject
@@ -138,6 +163,10 @@ function setup(
           properties: Record<string, unknown>;
         }[]
       | undefined) ?? [];
+  const setAccount = (value: string | null) => {
+    if (account !== value) generation++;
+    account = value;
+  };
   return {
     bg,
     local,
@@ -146,13 +175,93 @@ function setup(
     events,
     sendNative,
     setConsent: (v: boolean) => void (consent = v),
-    setSignedIn: (v: boolean) => void (account = v ? ACCOUNT : null),
-    setAccount: (value: string | null) => void (account = value),
+    setPurchased: (value: boolean) => void (purchased = value),
+    replaceSession: () => { sessionId = ANCHOR; generation++; },
+    setSignedIn: (v: boolean) => setAccount(v ? ACCOUNT : null),
+    setAccount,
     advance: (ms: number) => void (clock += ms),
   };
 }
 
 describe("Safari extension analytics", () => {
+  it("uses the verified trial term on an offer impression without sending its deadline", async () => {
+    const t = setup({ reportPlan: true, signedIn: true, activeTrial: true });
+    t.setPurchased(true);
+    t.bg.onStart();
+    const page = createSafariPageAnalytics(message => t.send({ kind: ANALYTICS_MESSAGE_KIND, ...message }, PAGE));
+    await vi.waitFor(() => expect(t.sendNative).toHaveBeenCalledWith({ kind: "getAccountSyncStatus" }));
+    page.track("offer_shown", { placement: "trial_ending", offer: "plans", where: "popup" });
+    await vi.waitFor(() => {
+      const properties = t.events().find(event => event.event === "offer_shown")?.properties;
+      expect(properties).toMatchObject({ plan: "trial", placement: "trial_ending" });
+      expect(properties).not.toHaveProperty("endsAt");
+    });
+  });
+
+  it("reads the app's plan again when native access changes within one worker session", async () => {
+    const t = setup({ reportPlan: true, signedIn: true });
+    t.setPurchased(true);
+    t.bg.onStart();
+    const opened = () => t.send({ kind: ANALYTICS_MESSAGE_KIND, action: "track", name: "opened", props: { where: "popup" } }, PAGE);
+    await vi.waitFor(async () => {
+      await opened();
+      expect(t.events().some((event) => event.event === "opened" && event.properties.plan === "pro")).toBe(true);
+    });
+    const priorReads = t.sendNative.mock.calls.filter(([message]) => message.kind === "getBenefitAccess").length;
+
+    t.setPurchased(false);
+    t.setSignedIn(false);
+    await vi.waitFor(async () => {
+      await opened();
+      const events = t.events().filter((event) => event.event === "opened");
+      expect(events.at(-1)?.properties).toMatchObject({ plan: "free", signed_in: false });
+    });
+    expect(t.sendNative.mock.calls.filter(([message]) => message.kind === "getBenefitAccess").length)
+      .toBeGreaterThan(priorReads);
+  });
+
+  it.each(["account", "session"] as const)("omits the plan if the native benefit reply crosses a %s change", async (changed) => {
+    let hold = false;
+    let entered!: () => void;
+    const reading = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const t = setup({
+      reportPlan: true,
+      signedIn: true,
+      // Let the same-account replacement exercise the scope reread with an in-flight old result.
+      captureBenefitsBeforePause: changed === "session",
+      benefitRead: async () => {
+        if (!hold) return;
+        hold = false;
+        entered();
+        await pending;
+      },
+    });
+    const opened = () => t.send({ kind: ANALYTICS_MESSAGE_KIND, action: "track", name: "opened", props: { where: "popup" } }, PAGE);
+    t.bg.onStart();
+    await vi.waitFor(async () => {
+      await opened();
+      expect(t.events().some((event) => event.event === "opened" && event.properties.plan === "free")).toBe(true);
+    });
+    const countBefore = t.events().filter((event) => event.event === "opened").length;
+    const scopeReads = () => t.sendNative.mock.calls.filter(([message]) => message.kind === "getAccess").length;
+    const priorScopeReads = scopeReads();
+    hold = true;
+    const event = opened();
+    await reading;
+    if (changed === "account") t.setAccount("44444444-4444-4444-8444-444444444444");
+    else t.replaceSession();
+    t.setPurchased(true);
+    release();
+    await event;
+    const observations = t.events().filter((event) => event.event === "opened");
+    expect(observations).toHaveLength(countBefore + 1);
+    expect(scopeReads() - priorScopeReads).toBe(changed === "session" ? 2 : 1);
+    expect(observations.at(-1)?.properties).not.toHaveProperty("plan");
+    expect(observations.some((entry) => entry.properties.plan === "pro")).toBe(false);
+  });
+
   it("reports under the fresh provider scope, with the right surface, never as the signed-in account", async () => {
     const { bg, events } = setup({ signedIn: true, os: "mac" });
     bg.onStart();
@@ -187,6 +296,42 @@ describe("Safari extension analytics", () => {
     }
     expect(JSON.stringify(events())).not.toContain(ACCOUNT);
     expect(JSON.stringify(events())).not.toContain("$anon_distinct_id");
+  });
+
+  it.each([
+    ["on the same day", 400_000, true],
+    ["after now", 2_000_000, false],
+    ["from the previous day", -86_400_000, false],
+    ["unreadable", "400000", false],
+  ])("raises the day-only setup stamps to the app's install stamp when it is %s", async (_, installedAt, floored) => {
+    const { bg, events } = setup({ installedAt });
+    bg.onStart();
+    await vi.waitFor(
+      () => {
+        bg.onActivity();
+        expect(events().map((e) => e.event)).toContain("active");
+      },
+      { timeout: 4_000, interval: 20 },
+    );
+    const at = (name: string) => Date.parse((events().find((e) => e.event === name) as unknown as { timestamp: string }).timestamp);
+    const midnight = at("active");
+    expect(midnight).toBeLessThan(400_000);
+    for (const name of ["setup_step", "setup_completed"])
+      expect(at(name)).toBe(floored ? 400_001 : midnight);
+  });
+
+  it("reads a stamp written after background startup when setup is first observed", async () => {
+    const native = { installedAt: undefined as number | undefined };
+    const { bg, events, sendNative } = setup(native);
+    bg.onStart();
+    await vi.waitFor(() => expect(sendNative).toHaveBeenCalledWith({ kind: "analyticsContext" }));
+    native.installedAt = 400_000;
+    await vi.waitFor(() => {
+      bg.onActivity();
+      expect(events().map((entry) => entry.event)).toContain("setup_completed");
+    });
+    const setupEvent = events().find((entry) => entry.event === "setup_completed");
+    expect(setupEvent).toMatchObject({ timestamp: new Date(400_001).toISOString() });
   });
 
   it("the extension never reports the download itself: that is the app's", async () => {
@@ -292,6 +437,7 @@ describe("Safari extension analytics", () => {
       consent: false,
       platform: null,
       device: null, // no field: off
+      installedAt: null,
     });
     expect(
       parseNativeAnalytics({

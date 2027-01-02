@@ -12,6 +12,7 @@
 //    look clickable (F-3).
 import { describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import { PAID_TIER_ENABLED } from "@still/shared-types";
 import { render, screen } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -73,7 +74,7 @@ describe("canvas: the locked Still Pro row", () => {
     expect(dormant.container.querySelector(".option-row")).toHaveAttribute("data-inactive", "true");
   });
 
-  it("styles the chip as the canvas pill: 32px, bordered, 13px semibold ink", () => {
+  it("keeps the bordered 32px pill in normal ink unless the paid tier is enabled", () => {
     const chip = rule(".option-row .lock-pro");
     for (const declaration of [
       "gap: 6px;",
@@ -86,6 +87,11 @@ describe("canvas: the locked Still Pro row", () => {
       "color: var(--ink);",
     ])
       expect(chip).toContain(declaration);
+    const view = render(FeatureRow, { props: lockedRow() });
+    const button = screen.getByRole("button");
+    expect(button.style.color).toBe(PAID_TIER_ENABLED ? "var(--link)" : "");
+    expect(button.textContent?.trim()).toBe(PAID_TIER_ENABLED ? "Pro" : "Still Pro");
+    view.unmount();
     // The visible pill is 32px; the hit area stays a full tap target without growing the row.
     expect(chip).not.toContain("min-block-size: var(--tap-target)");
     // Scrolled into view, a pill is never left a fraction of a pixel under the page's edge.
@@ -176,5 +182,44 @@ describe("canvas: the popup footer (R2)", () => {
     expect(footer).toContain("font-size: calc(14px * var(--text-scale, 1));");
     expect(footer).toContain("padding-block: var(--space-1);");
     expect(footer).toContain("padding-inline: var(--space-4);");
+  });
+});
+
+// Issue #613 G (owner, 8 Dec 2026, comment 20: "edit this container to match the iphone and mac
+// containers"): signed in, every popup's sync box takes the Settings sync card's heading row.
+describe("canvas: the popup's signed-in sync box (#613 G)", () => {
+  it("puts the status on the heading row with the card's rhythm: wrap, baseline, 4px 12px", () => {
+    expect(rule(".offer-head")).toContain("align-items: baseline;");
+    expect(rule(".offer-head")).toContain("justify-content: space-between;");
+    expect(rule(".offer-head")).toContain("gap: var(--space-1) var(--space-3);");
+    const status = rule(".sync-head-status");
+    expect(status).toContain("font-size: calc(13px * var(--text-scale, 1));");
+    expect(status).toContain("gap: 6px;");
+    // Both popups render the one shared sync box (#629), which owns the heading-row status and
+    // drops the separate line for it.
+    const box = source("PopupSyncBox.svelte");
+    expect(box).toContain('import SyncHeadStatus, { onHeadingRow } from "./SyncHeadStatus.svelte";');
+    expect(box).toContain("{#if account?.status && !headStatus}");
+    // No style block and no stylesheet import of its own: the popups load the global stylesheet,
+    // and either would change the built CSS. Comments are stripped first, because the box's header
+    // comment names the rule.
+    const code = box.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    expect(code).not.toContain("<style");
+    expect(code).not.toContain("styles.css");
+    for (const file of ["DesktopPopup.svelte", "MobilePopup.svelte"]) {
+      const text = source(file);
+      expect(text).toContain('import PopupSyncBox from "./PopupSyncBox.svelte";');
+      expect(text).toContain("<PopupSyncBox ");
+    }
+  });
+
+  it("draws the address row 2px down at 14px, weight 500, the ink, wrapping with 4px 8px, the tag at its right edge", () => {
+    const row = rule(".sync-row-account");
+    expect(row).toContain("margin: 2px 0 0;");
+    expect(row).toContain("font-size: calc(14px * var(--text-scale, 1));");
+    expect(row).toContain("font-weight: 500;");
+    expect(row).toContain("color: var(--ink);");
+    expect(rule(".account-line")).toContain("display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2);");
+    expect(rule(".account-line > .still-pro-tag")).toContain("margin-inline-start: auto;");
   });
 });

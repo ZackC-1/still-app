@@ -1,8 +1,6 @@
 {
   "identifier" : "A12B380E-CC56-424D-8C3A-91BF83FD2FA0",
-  "nonRenewingSubscriptions" : [
-
-  ],
+  "nonRenewingSubscriptions" : [],
   "products" : [
     {
       "displayPrice" : "1.99",
@@ -33,6 +31,21 @@
       "productID" : "still_pro_v3",
       "referenceName" : "Still Pro V3",
       "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "0.00",
+      "familyShareable" : false,
+      "internalID" : "D42CC467-7792-4ED5-8B98-C33E4204924C",
+      "localizations" : [
+        {
+          "description" : "Local StoreKit test product.",
+          "displayName" : "Still Pro 30-day Trial",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "still_pro_trial_30d",
+      "referenceName" : "Still Pro 30-day Trial",
+      "type" : "NonConsumable"
     }
   ],
   "settings" : {
@@ -42,12 +55,60 @@
     "_lastSynchronizedDate" : 0,
     "_locale" : "en_US",
     "_storefront" : "USA",
-    "_storeKitErrors" : [
-
-    ]
+    "_storeKitErrors" : []
   },
   "subscriptionGroups" : [
-
+    {
+      "id" : "501",
+      "localizations" : [],
+      "name" : "Still Pro",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "5.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "75156634-E234-4EB8-9D27-DC18A423D3D1",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Local StoreKit test product.",
+              "displayName" : "Still Pro Yearly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "still_pro_yearly",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Still Pro Yearly",
+          "subscriptionGroupID" : "501",
+          "type" : "RecurringSubscription",
+          "winbackOffers" : []
+        },
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "0.99",
+          "familyShareable" : false,
+          "groupNumber" : 2,
+          "internalID" : "1316479C-B83D-4A5D-9EB4-83A79BC49D50",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Local StoreKit test product.",
+              "displayName" : "Still Pro Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "still_pro_monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Still Pro Monthly",
+          "subscriptionGroupID" : "501",
+          "type" : "RecurringSubscription",
+          "winbackOffers" : []
+        }
+      ]
+    }
   ],
   "version" : {
     "major" : 3,

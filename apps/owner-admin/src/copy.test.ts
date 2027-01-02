@@ -34,11 +34,15 @@ describe("owner page copy", () => {
       APPROVED.signIn.sendError,
       APPROVED.signIn.invalidEmail,
       APPROVED.signIn.emailLabel,
-      APPROVED.signIn.differentEmail,
       APPROVED.signIn.signOut,
     ]) {
       expect(shipped, line).toContain(line);
     }
+    // The shared sign-in panel dropped "Use a different email" (purchase review board, #613 B4:
+    // the code step ends with Send a new code and Cancel). This page's own sign-in was not on the
+    // board and keeps its button, so its words are pinned here instead of matched to the panel's.
+    expect(APPROVED.signIn.differentEmail).toBe("Use a different email");
+    expect(shipped).not.toContain(APPROVED.signIn.differentEmail);
     // The prompt is the shipped sync prompt's first sentence, 6‑digit with its non-breaking hyphen.
     expect(STRINGS.auth.prompt.startsWith(APPROVED.signIn.prompt)).toBe(true);
   });

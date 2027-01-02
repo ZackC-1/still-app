@@ -132,3 +132,16 @@ describe("Chrome (no DataPermission)", () => {
     expect(send).toHaveBeenLastCalledWith({ kind: "still:session", action: "restore" });
   });
 });
+
+it("rechecks a withdrawn Firefox grant immediately before dispatching a selected plan", async () => {
+  const grant = permission({ purchase: true });
+  const deps = createExtensionPurchaseDeps(recordingSender());
+  const createPlanCheckout = vi.fn(async () => ({ kind: "unavailable" as const }));
+  const guarded = withDataPermission({ ...deps, checkout: { ...deps.checkout, createPlanCheckout } }, grant.value);
+  await guarded.checkout.createPlanCheckout!("yearly", 1499);
+  expect(createPlanCheckout).toHaveBeenCalledWith("yearly", 1499);
+  grant.grants.purchase = false;
+  expect(await guarded.checkout.createPlanCheckout!("monthly", 199)).toEqual({ kind: "unavailable" });
+  expect(createPlanCheckout).toHaveBeenCalledOnce();
+  expect(grant.log).toEqual(["granted:purchase", "granted:purchase"]);
+});

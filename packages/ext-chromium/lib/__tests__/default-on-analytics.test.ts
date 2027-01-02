@@ -15,8 +15,8 @@ import {
   withCheckoutAnalytics,
   type AnalyticsKeyValue,
 } from "@still/core/analytics";
-import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, type BackgroundAnalyticsDeps } from "../analytics.js";
-import { createDefaultOnBackgroundAnalytics } from "../default-on-analytics.js";
+import { ANALYTICS_MESSAGE_KIND, createBackgroundAnalytics, observeCheckoutReturn, type BackgroundAnalyticsDeps } from "../analytics.js";
+import { createDefaultOnBackgroundAnalytics, prepareBrowserCheckoutMeasurement } from "../default-on-analytics.js";
 
 // A V3 build: the default-on basis is compiled in (core build-basis.ts reads the build flags).
 vi.mock("../../../core/src/analytics/build-basis.js", () => ({ USAGE_ON_BY_DEFAULT_BUILD: true }));
@@ -49,6 +49,7 @@ function setup(
     local?: ReturnType<typeof memory>;
     issueSubject?: BackgroundAnalyticsDeps["issueSubject"];
     reportPurchases?: () => void;
+    plan?: BackgroundAnalyticsDeps["plan"];
     production?: boolean;
   } = {},
 ) {
@@ -74,6 +75,7 @@ function setup(
     uuid: () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
     issueSubject: over.issueSubject,
     reportPurchases: over.reportPurchases,
+    plan: over.plan,
   };
   const bg = factory(deps, RUNTIME_ID, ORIGIN);
   const send = (message: Record<string, unknown>) =>
@@ -135,16 +137,76 @@ describe("root cause: the 2.x wrapper supplies no permission or policy, so nothi
 });
 
 describe("V3 Chrome: on by default, with the switch as the one control", () => {
+  it.each([true, false])("shows the current sharing choice (%s) when the first account answer interrupts the settings read", async (enabled) => {
+    const local = memory(enabled ? {} : { [CONSENT_KEY]: false });
+    const read = local.get.bind(local);
+    let entered!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    local.get = async (key) => {
+      if (key === CONSENT_KEY) {
+        entered();
+        await gate;
+      }
+      return read(key);
+    };
+    const t = setup(createDefaultOnBackgroundAnalytics, { local });
+    let signedOut!: (account: null) => void;
+    t.bg.onStart(new Promise<null>((resolve) => { signedOut = resolve; }));
+    const firstScreen = t.send({ action: "sharing" });
+    await reading;
+    signedOut(null);
+    await t.settle();
+    release();
+    expect(await firstScreen).toEqual({ enabled, noticeNeeded: false });
+    expect(t.fetch).not.toHaveBeenCalled();
+  });
+
+  it("consumes a dismissal once under the original worker observation and never sends its ticket", async () => {
+    const t = setup(createDefaultOnBackgroundAnalytics);
+    await install(t);
+    const props = { trigger: "popup_card", where: "options" };
+    expect(await t.send({ action: "track", name: "paywall_dismissed", props })).toBeUndefined();
+    const ticket = await t.send({ action: "track", name: "paywall_viewed", props, pairDismissal: true });
+    expect(typeof ticket).toBe("string");
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(true);
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(false);
+    await t.bg.flushWhenReady();
+    expect(t.sent().filter(name => name.startsWith("paywall_"))).toEqual(["paywall_viewed", "paywall_dismissed"]);
+    expect(t.bodies()).not.toContain(String(ticket));
+    expect(t.bodies()).not.toContain("pairDismissal");
+  });
+
+  it.each(["permission", "identity"])("drops a paywall dismissal after %s changes", async change => {
+    const t = setup(createDefaultOnBackgroundAnalytics);
+    await install(t);
+    const props = { trigger: "setup_card", where: "options" };
+    const ticket = await t.send({ action: "track", name: "paywall_viewed", props, pairDismissal: true });
+    expect(typeof ticket).toBe("string");
+    if (change === "identity") {
+      await t.send({ action: "identify", userId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    } else {
+      await t.send({ action: "setSharing", enabled: false });
+      await t.send({ action: "setSharing", enabled: true });
+    }
+    expect(await t.send({ action: "dismissPaywall", ticket })).toBe(false);
+    await t.bg.flushWhenReady();
+    expect(t.sent()).not.toContain("paywall_dismissed");
+  });
+
   it("delivers offer and purchase actions through the actual V3 wrapper, then stops after withdrawal", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics);
     await install(t);
     await t.send({ action: "track", name: "paywall_viewed", props: { trigger: "settings_card", where: "options" } });
     await t.send({ action: "track", name: "purchase_started", props: { purchase_origin: "web", product: "still-pro-v3" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.flushWhenReady();
-    expect(t.sent()).toEqual(expect.arrayContaining(["paywall_viewed", "purchase_started"]));
+    expect(t.sent()).toEqual(expect.arrayContaining(["paywall_viewed", "purchase_started", "checkout_handoff"]));
     await t.send({ action: "setSharing", enabled: false });
     t.fetch.mockClear();
     await t.send({ action: "track", name: "purchase_started", props: { purchase_origin: "web", product: "still-pro-v3" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.flushWhenReady();
     expect(t.fetch).not.toHaveBeenCalled();
   });
@@ -214,11 +276,123 @@ describe("V3 Chrome: on by default, with the switch as the one control", () => {
   });
 });
 
+it("a cold worker prepares its checkout claim after confirming the original account", async () => {
+  const account = "11111111-1111-4111-8111-111111111111";
+  const subject = "22222222-2222-4222-8222-222222222222";
+  const issueSubject = vi.fn(async () => ({ state: "active" as const, subject }));
+  const earlier = setup(createDefaultOnBackgroundAnalytics, { issueSubject });
+  await earlier.send({ action: "identify", userId: account });
+  expect(earlier.bg.client.accountConfirmed).toBe(true);
+  const permissionOrigin = earlier.permission()!.origin;
+  const t = setup(createDefaultOnBackgroundAnalytics, { issueSubject, local: earlier.local });
+  let answer!: (value: string) => void;
+  t.bg.onStart(new Promise<string>((resolve) => { answer = resolve; }));
+  try {
+    const prepared = vi.fn();
+    const pending = prepareBrowserCheckoutMeasurement(t.bg, {
+      accountId: account, permissionOrigin, returned: true, current: async () => true,
+    }).then(report => { prepared(); return report; });
+    await t.settle();
+    expect(prepared).not.toHaveBeenCalled();
+    answer(account);
+    const report = await pending;
+    expect(report).toBeTypeOf("function");
+    if (typeof report === "function") await report();
+    await t.bg.client.flush();
+    expect(t.sent().slice(-2)).toEqual(["checkout_returned", "purchase_completed"]);
+    expect(t.bodies()).toContain(subject);
+    expect(t.bodies()).not.toContain(account);
+    expect(issueSubject).toHaveBeenCalledTimes(1);
+  } finally {
+    t.bg.stop();
+    earlier.bg.stop();
+  }
+});
+
+it("keeps an unknown return under the usage origin from before the access read", async () => {
+  const t = setup(createDefaultOnBackgroundAnalytics);
+  vi.stubGlobal("chrome", { storage: { local: { get: async (key: string) => ({ [key]: t.local.data[key] }) } } });
+  try {
+    t.bg.onStart(null);
+    await t.bg.flushWhenReady();
+    const previous = await observeCheckoutReturn(false, t.send);
+    expect(previous?.permissionOrigin).toBe(t.permission()?.origin);
+    await t.send({ action: "setSharing", enabled: false });
+    expect(await observeCheckoutReturn(false, t.send)).toBeNull();
+    await t.send({ action: "setSharing", enabled: true });
+    previous?.reportUnknown();
+    await t.settle();
+    await t.bg.flushWhenReady();
+    expect(t.sent()).not.toContain("checkout_returned");
+    const current = await observeCheckoutReturn(false, t.send);
+    current?.reportUnknown();
+    await t.settle();
+    await t.bg.flushWhenReady();
+    expect(t.sent()).toContain("checkout_returned");
+    expect(t.bodies()).toContain('"outcome":"unknown"');
+  } finally {
+    t.bg.stop();
+    vi.unstubAllGlobals();
+  }
+});
+
 describe("V3 Firefox: follows the optional technicalAndInteraction permission", () => {
+  it("uses the current Firefox purchase grant when a queued checkout result is delivered", async () => {
+    let granted = true;
+    vi.stubGlobal("chrome", { permissions: { getAll: async () => ({
+      data_collection: granted
+        ? ["technicalAndInteraction", "financialAndPaymentInfo"]
+        : ["technicalAndInteraction"],
+    }) } });
+    const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: true });
+    try {
+      t.bg.onStart(null);
+      await t.bg.flushWhenReady();
+      await t.bg.client.track("checkout_returned", { outcome: "success" });
+      await t.bg.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+      granted = false;
+      await t.bg.flushWhenReady();
+      expect(t.sent()).toEqual(["checkout_returned"]);
+      expect(t.bodies()).toContain('"outcome":"unknown"');
+      expect(t.bodies()).not.toContain('"outcome":"success"');
+    } finally {
+      t.bg.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads the plan only inside analytics for a device with both Firefox grants", async () => {
+    const grants = ["technicalAndInteraction"];
+    const getAll = vi.fn(async () => ({ data_collection: [...grants] }));
+    const plan = vi.fn(() => "free" as const);
+    vi.stubGlobal("chrome", { permissions: { getAll } });
+    const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: true, plan });
+    try {
+      t.bg.onStart(null);
+      await t.bg.flushWhenReady();
+      expect(getAll).not.toHaveBeenCalled();
+
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.sent()).toContain("opened");
+      expect(plan).not.toHaveBeenCalled();
+      expect(t.bodies()).not.toContain('"plan"');
+
+      grants.push("financialAndPaymentInfo");
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await t.bg.flushWhenReady();
+      expect(t.bodies()).toContain('"plan":"free"');
+    } finally {
+      t.bg.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("off when the install prompt did not grant it: nothing queued, sent or written", async () => {
     const t = setup(createDefaultOnBackgroundAnalytics, { isFirefox: true, granted: false });
     await install(t);
     await t.send({ action: "track", name: "opened", props: { where: "options" } });
+    await t.send({ action: "track", name: "checkout_handoff", props: { stage: "tab_opened" } });
     await t.bg.client.flush();
     expect(t.fetch).not.toHaveBeenCalled();
     expect(t.queue()).toEqual([]);
@@ -746,6 +920,62 @@ describe("ISS-0115 (22 Oct): a popup that wakes the service worker keeps its ope
     expect(woken.sent()).not.toContain("opened");
     expect(sentAs(woken).every(([, id]) => id === other.provider.anonymousId)).toBe(true);
     expect(woken.bodies()).not.toContain(oldId);
+  });
+
+  // ISS-0127: the same race while signed in. The start re-confirms the identity already stored.
+  const ACCOUNT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const SUBJECT = "5ab5ec7a-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const OTHER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const OTHER_SUBJECT = "5ab5ec7b-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  /** Signed in here (after `earlier`, if given), reported under the account's identity, then the
+   * worker is unloaded; a new one starts with its account read in flight. */
+  const signedIn = async (isFirefox = false, earlier?: string) => {
+    const issueSubject = vi.fn(async (_proof: unknown, _signal?: AbortSignal, account?: string) => ({
+      state: "active" as const,
+      subject: account === OTHER ? OTHER_SUBJECT : SUBJECT,
+    }));
+    const t = setup(createDefaultOnBackgroundAnalytics, { issueSubject, isFirefox, granted: true });
+    await install(t);
+    await expectInstallReported(t);
+    for (const account of [earlier, ACCOUNT]) {
+      if (!account) continue;
+      await t.send({ action: "identify", userId: account });
+      await t.send({ action: "track", name: "opened", props: { where: "options" } });
+      await vi.waitFor(async () => {
+        await t.bg.flushWhenReady();
+        expect(t.bodies()).toContain(account === OTHER ? OTHER_SUBJECT : SUBJECT);
+      });
+    }
+    t.bg.stop();
+    const woken = setup(createDefaultOnBackgroundAnalytics, { local: t.local, issueSubject, isFirefox, granted: true });
+    let answer!: (account: string | null) => void;
+    woken.bg.onStart(new Promise<string | null>((resolve) => (answer = resolve)));
+    return { woken, answer, anonymousId: t.permission()!.provider.anonymousId };
+  };
+
+  for (const isFirefox of [false, true])
+    it(`V3 ${isFirefox ? "Firefox" : "Chrome"}, signed in: a woken worker reports the popup's opened under the identity it already reported as`, async () => {
+      const { woken, answer, anonymousId } = await signedIn(isFirefox);
+      const opened = woken.send(OPENED);
+      answer(ACCOUNT); // the start: the same account, still signed in
+      await opened;
+      await woken.send(TOGGLED);
+      await woken.bg.flushWhenReady();
+      expect(sentAs(woken)).toEqual(expect.arrayContaining([["opened", SUBJECT], ["master_toggled", SUBJECT]]));
+      expect(woken.bodies()).not.toContain(ACCOUNT);
+      expect(woken.bodies()).not.toContain(anonymousId);
+    });
+
+  it("NEGATIVE CONTROL: V3 Chrome, a woken worker that confirms another account's identity drops the event observed before it", async () => {
+    const { woken, answer } = await signedIn(false, OTHER);
+    const opened = woken.send(OPENED); // possibly the earlier account's use
+    answer(OTHER); // signed in as the other account (its identity is cached here) while the worker slept
+    await opened;
+    await woken.send(TOGGLED); // after the other account is confirmed: its use
+    await woken.bg.flushWhenReady();
+    expect(sentAs(woken)).toContainEqual(["master_toggled", OTHER_SUBJECT]);
+    expect(woken.sent()).not.toContain("opened");
+    expect(woken.bodies()).not.toContain(SUBJECT);
   });
 
   it("NEGATIVE CONTROL: V3 Chrome, a woken worker that signs out an account with a stored per-device identity drops the event", async () => {

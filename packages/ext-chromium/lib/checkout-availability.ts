@@ -1,3 +1,4 @@
+import { isWebAmount, isWebPlanTerm } from "./checkout-plan.js";
 import { createExtensionSession, type ExtensionSession, type ExtensionSessionDeps } from "@still/core/sync";
 import {
   SESSION_MESSAGE_KIND,
@@ -40,9 +41,21 @@ export function createCheckoutAvailabilityRouter(
   check: () => Promise<boolean>,
   runtimeId: string,
   extensionOrigin: string,
+  checkout?: ExtensionSession["createCheckout"],
 ): SessionMessageListener {
   return (message, sender, sendResponse) => {
-    if (!isCheckoutAvailableRequest(message) || !isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (!isExtensionPageSender(sender, runtimeId, extensionOrigin)) return false;
+    if (checkout && message && typeof message === "object") {
+      const m = message as Record<string, unknown>;
+      if (m.kind === SESSION_MESSAGE_KIND && m.action === "createPlanCheckout") {
+        if (sender.incognito || (sender.tab as { incognito?: boolean } | undefined)?.incognito ||
+            Object.keys(m).length !== 4 || !isWebPlanTerm(m.term) || !isWebAmount(m.amountMinor)) return false;
+        void checkout({ term: m.term, amountMinor: m.amountMinor })
+          .catch(() => ({ kind: "unavailable" })).then(sendResponse).catch(() => {});
+        return true;
+      }
+    }
+    if (!isCheckoutAvailableRequest(message)) return false;
     void check()
       .then((allowed) => allowed === true, () => false)
       .then(sendResponse)
@@ -85,6 +98,8 @@ export function createSessionWithCheckoutAvailability(
    * error reads the same. Absent, a signed-out page is never offered Buy.
    */
   conclusivelySignedOut: () => Promise<boolean> = async () => false,
+  /** Chrome only (lib/checkout-warmup.ts): wakes the checkout function while a signed-in card asks. */
+  warmCheckout?: () => void,
 ): ExtensionSession {
   const operation = deps.stores.checkoutOperation;
   const pending = deps.stores.checkoutPending;
@@ -122,11 +137,14 @@ export function createSessionWithCheckoutAvailability(
       // this route has a sales allowance at all; no policy request is made for that page, so a
       // remote sales-off switch is only seen after sign-in, when the signed-in answer (and
       // createCheckout itself) asks the fresh allowance. An unknown account state is "no".
-      async () => (await session.getState()).userId !== null
-        ? (await salesAllowed()) === true
-        : (await conclusivelySignedOut()) === true,
+      async () => {
+        if ((await session.getState()).userId === null) return (await conclusivelySignedOut()) === true;
+        warmCheckout?.();
+        return (await salesAllowed()) === true;
+      },
       host.runtime.id,
       host.runtime.getURL(""),
+      (selection) => session.createCheckout(selection),
     ));
   }
   return session;

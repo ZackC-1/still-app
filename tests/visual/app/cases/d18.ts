@@ -1,12 +1,7 @@
 // D18–D20, D24, D25 purchase and Restore: ui_kits/still-app/d18-purchase.html + Purchase.babel.
 import PurchaseView from "../../../../packages/core/src/ui/v3/PurchaseView.svelte";
-import PurchaseSignInSheet from "../../../../packages/core/src/ui/v3/PurchaseSignInSheet.svelte";
 import CheckoutReturn from "../../../../packages/core/src/ui/v3/CheckoutReturn.svelte";
 import type { PurchaseViewProps } from "../../../../packages/core/src/ui/v3/purchase-presentation.js";
-import type {
-  PurchaseSignInOperation,
-  PurchaseSignInSheetProps,
-} from "../../../../packages/core/src/ui/v3/purchase-signin-presentation.js";
 import type { CheckoutReturnProps } from "../../../../packages/core/src/ui/v3/checkout-return-presentation.js";
 import { noop } from "../fixtures.js";
 import type {
@@ -14,7 +9,6 @@ import type {
   Rendered,
   ScreenCases,
   VisualCase,
-  Deviation,
 } from "../types.js";
 
 const screen = "d18-d20-d24-d25-purchase-and-restore";
@@ -98,32 +92,6 @@ const view =
   (props: PurchaseViewProps): (() => Rendered) =>
   () => ({ component: PurchaseView, props: { ...props } });
 
-/** SignInToBuy: the signed-out Still Pro view with the sign-in sheet open at the email step. */
-function signIn(purpose: "purchase" | "restore"): () => Rendered {
-  const operation: PurchaseSignInOperation = {
-    requestId: "request-1",
-    ownerId: "owner-1",
-    purpose,
-  };
-  const port = { operation, verified: true, onRequest: noop };
-  return () => ({
-    component: PurchaseSignInSheet,
-    props: {
-      open: true,
-      operation,
-      observation: { operation, verified: true, state: "email" },
-      email: "",
-      code: "",
-      emailInput: port,
-      codeInput: port,
-      send: port,
-      verify: port,
-      dismiss: port,
-      background: browserView(),
-    } satisfies PurchaseSignInSheetProps,
-  });
-}
-
 /** ReturnPage({ state }). */
 function checkoutReturn(
   state: "confirming" | "ready" | "unconfirmed" | "cancelled",
@@ -198,27 +166,6 @@ function frame(
   };
 }
 
-// Owner decision 16 keeps the sheet's accessible behaviour: the email field takes focus when the
-// sheet opens, and the Still Pro view behind the sheet is inert. The references draw neither.
-const SIGN_IN_DEVIATIONS: Deviation[] = [
-  {
-    reason:
-      "owner decision 16: email field autofocus ring (the reference draws no focus)",
-    selector: 'input[type="email"]',
-    pad: 6,
-  },
-  {
-    reason:
-      "owner decision 16: inert background, so Back to settings renders disabled (grey) where the reference link is blue",
-    selector: ".ob-top .link",
-  },
-  {
-    reason:
-      "latest reference includes a demonstration-only code banner; its omission reduces and repositions the real sign-in sheet",
-    selector: ".sheet",
-    pad: 48,
-  },
-];
 // The latest references retain review-only demonstration labels; shipped pages never draw them.
 const DEMO_MARK =
   "reference draws the review-only demonstration label that the shipped page never renders";
@@ -295,16 +242,6 @@ const cases: VisualCase[] = [
     "dark",
     proTab(420, 820),
     view(browserView({ channel: "unverified" })),
-  ),
-  frame(
-    9,
-    "09-sign-in-to-continue-420-820.png",
-    "Sign in to continue",
-    "PurchaseSignInSheet",
-    "light",
-    proTab(420, 820),
-    signIn("purchase"),
-    { deviations: SIGN_IN_DEVIATIONS },
   ),
   frame(
     11,
@@ -454,16 +391,6 @@ const cases: VisualCase[] = [
     ),
   ),
   frame(
-    22,
-    "22-browser-sign-in-to-restore-420-820.png",
-    "Browser · sign in to restore",
-    "PurchaseSignInSheet",
-    "dark",
-    proTab(420, 820),
-    signIn("restore"),
-    { deviations: SIGN_IN_DEVIATIONS },
-  ),
-  frame(
     23,
     "23-iphone-se-xxxlarge-375-667-text-1-35.png",
     "iPhone SE · xxxLarge",
@@ -495,7 +422,11 @@ export const D18: ScreenCases = {
   page: "ui_kits/still-app/d18-purchase.html",
   cases,
   unmapped: {
+    "09-sign-in-to-continue-420-820.png":
+      "the browser purchase sign-in is the shared SignInSheet with purchase wording, captured by the #613 board cases (Sheet-BrowserEmail, Sheet-BrowserCode); the never-shipped sheet this frame mounted was deleted (#630)",
     "10-payment-provider-not-drawn.png":
       "placeholder for the payment provider's own checkout page; Still never draws it, so there is no component to mount",
+    "22-browser-sign-in-to-restore-420-820.png":
+      "the browser restore sign-in is the shared SignInSheet with the restore title; the never-shipped sheet this frame mounted was deleted (#630)",
   },
 };

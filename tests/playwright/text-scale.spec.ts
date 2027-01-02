@@ -191,7 +191,7 @@ async function sweepEverySection(page: Page, where: string): Promise<number> {
       await expect(control).toBeInViewport({ ratio: 0.99 }); // sub-pixel rounding
       if (!(await control.evaluate((element) => element.classList.contains("lock-pro")))) continue;
       locked++;
-      await expect(control).toHaveText("Still Pro");
+      await expect(control).toHaveText(PAID_TIER_ENABLED ? "Pro" : "Still Pro");
       const cut = await control.evaluate((element) => element.scrollWidth > element.clientWidth + 0.5);
       expect(cut, `${where}: a "Still Pro" label is cut short`).toBe(false);
     }
@@ -259,8 +259,9 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
 
   test("the Help card keeps two columns of links with clear hit areas, and one column above 1.5×", async () => {
     test.setTimeout(240_000);
-    // Owner, 21 Oct: Setup guide on the left; Privacy policy, then Contact support with its
-    // address, on the right. Signed out in this lane, so Delete account is absent.
+    // #613 F (owner, 8 Dec): Setup guide and Privacy policy on the first row, Contact support alone
+    // under Setup guide, and no printed address. Signed out in this lane, so Sign out and Delete
+    // account are absent.
     for (const [fontSize, columns] of [
       [16, 2],
       [24, 2],
@@ -281,24 +282,23 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
           const setup = await box("Setup guide");
           const privacy = await box("Privacy policy");
           const contact = await box("Contact support");
-          const address = await help.getByText(/@/).boundingBox();
-          expect(address!.y, `address under Contact support, ${where}`).toBeGreaterThanOrEqual(contact.y + contact.height - 1);
+          await expect(help.getByText(/@/), `no printed address, ${where}`).toHaveCount(0);
           expect(contact.y, `Contact support under Privacy policy, ${where}`).toBeGreaterThanOrEqual(privacy.y + privacy.height - 1);
           if (columns === 2) {
             expect(Math.abs(setup.y - privacy.y), where).toBeLessThan(1);
             expect(privacy.x, where).toBeGreaterThan(setup.x + setup.width);
-            expect(Math.abs(contact.x - privacy.x), where).toBeLessThan(1);
+            expect(Math.abs(contact.x - setup.x), `Contact support in the left column, ${where}`).toBeLessThan(1);
           } else {
             expect(Math.abs(setup.x - privacy.x), where).toBeLessThan(1);
             expect(privacy.y, where).toBeGreaterThanOrEqual(setup.y + setup.height - 1);
           }
           // Each link's invisible hit area is at least 24px tall, and none of them takes a click on
-          // another link's label or on the support address (ISS-0112: the address stays selectable).
+          // another link's label.
           // Measured last: it scrolls the card into view.
           const { heights, stolen } = await helpHitAreas(page);
           for (const name of ["Setup guide", "Privacy policy", "Contact support"])
             expect(heights[name], `${name} hit area, ${where}`).toBeGreaterThanOrEqual(24);
-          expect(stolen, `labels and address taken by another hit area, ${where}`).toEqual([]);
+          expect(stolen, `labels taken by another hit area, ${where}`).toEqual([]);
           await expectNoSidewaysOverflow(page);
           await page.close();
         }
@@ -471,10 +471,8 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
     }
   });
 
-  test("at 2× the rating card and everything under it stay reachable, and nothing reaches sideways", async () => {
-    // The card needs a week-old install and a fresh owner allowance from the network, so the
-    // background's two answers are given here instead: it reserved a rating card for this opening,
-    // and the reservation committed. Everything the popup draws is the real card.
+  test("at 2× the sync invitation and everything under it stay reachable, and nothing reaches sideways", async () => {
+    // Supply the same sync reservation and commit the worker returns after three direct edits.
     const browser = await launchWithFontSize(32);
     try {
       const page = await browser.context.newPage();
@@ -492,7 +490,7 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
           if (ask.op === "present")
             return Promise.resolve({
               status: "present",
-              card: { installation: "text-scale-check", reservation: { kind: "rating", generation: 1 } },
+              card: { installation: "text-scale-check", reservation: { kind: "sync", generation: 1 } },
             });
           if (ask.op === "commit") return Promise.resolve({ status: "commit", committed: true });
           return send(message, ...rest);
@@ -501,12 +499,12 @@ test.describe("Chrome Font size reaches the V3 screens", () => {
       await page.goto(`chrome-extension://${browser.id}/popup.html`);
       await page.bringToFront();
       await expect.poll(() => textScale(page)).toBe("2");
-      const card = page.getByRole("region", { name: "Enjoying Still?" });
+      const card = page.getByRole("region", { name: "Settings sync" });
       await expect(card).toBeVisible();
       await expectOnlyTheDocumentScrolls(page, true);
       await expectNoSidewaysOverflow(page);
       await expectEveryControlReachable(page);
-      for (const name of ["Rate Still", "Not now"]) {
+      for (const name of ["Sign in", "Not now"]) {
         const button = card.getByRole("button", { name });
         await button.scrollIntoViewIfNeeded();
         await expect(button).toBeInViewport({ ratio: 0.99 }); // sub-pixel rounding
@@ -647,6 +645,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
         const page = await openPage(browser, path, width, 900);
         const where = `${path} ${width}px wide`;
         const expanders = page.locator(".still-ui button.expander");
+        await expect(expanders.first(), where).toBeVisible({ timeout: 15_000 });
         let measured = 0;
         for (let index = 0; index < (await expanders.count()); index++) {
           const expander = expanders.nth(index);
@@ -714,6 +713,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
           await expect.poll(() => textScale(page)).toBe(fontSize === 24 ? "1.5" : "2");
           const where = `popup ${width}px wide at ${fontSize}px`;
           const expanders = page.locator(".still-ui button.expander");
+          await expect(expanders.first(), where).toBeVisible({ timeout: 15_000 });
           let locked = 0;
           for (let index = 0; index < (await expanders.count()); index++) {
             const expander = expanders.nth(index);
@@ -734,7 +734,7 @@ test.describe("paid tier on: locked rows at large text keep their names readable
             );
             for (const row of rows) {
               expect(row.switches, `${where}: ${row.name} shows no switch (ISS-0122)`).toBe(0);
-              expect(row.pill, `${where}: ${row.name}`).toBe("Still Pro");
+              expect(row.pill, `${where}: ${row.name}`).toBe("Pro");
               expect(row.nameWidth, `${where}: ${row.name} keeps a readable name`).toBeGreaterThanOrEqual(120);
             }
             locked += rows.length;

@@ -49,6 +49,8 @@ export {
   type PendingOtpRecord,
   type CheckoutPendingRecord,
   type CheckoutOperationRecord,
+  type CheckoutMeasurementRecord,
+  type CheckoutAnalyticsScope,
   type SessionReconcileOutcome,
   type NudgeOutcome,
   type ResumeOutcome,
@@ -75,3 +77,7 @@ export {
   type SettingsOrderedField,
   type SettingsOrderedFields,
 } from "./field-order.js";
+
+export { createSupabaseTrialStarter } from "./start-trial.js";
+// Trial requests carry optional analytics. Keep them out of the content-facing entitlement exports.
+export type { TrialOutcome, TrialStarterDeps } from "../entitlement/start-trial.js";

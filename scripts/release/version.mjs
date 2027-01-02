@@ -13,7 +13,8 @@
 //   node scripts/release/version.mjs set extension <x.y.z>   refuses to go backwards, then sync
 //   node scripts/release/version.mjs set apple <x.y[.z]>     refuses to go backwards, then sync
 //
-// The consumers are package.json files and the Xcode project. Nothing here talks to a store.
+// The consumers are package.json files and the Xcode project. The writing commands also
+// regenerate the reviewed production sales list, SQL templates and pins. Nothing here talks to a store.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -93,6 +94,19 @@ export function isShallow(root = ROOT) {
 }
 
 /**
+ * Every committed revision of one tracked file reachable from HEAD, oldest first, as { hash, text }.
+ * Full history: a revision that lived only on a branch merged into main is included, even when the
+ * merge result hides it, because a package may have been built from it. Store packages must come
+ * from commits reachable from main, or these checks never see them. Throws on a shallow clone: a
+ * truncated history would make any check over it pass vacuously.
+ */
+export function committedRevisions(path, root = ROOT) {
+  if (isShallow(root)) throw new Error(`this is a shallow clone, so the history of ${path} cannot be checked; fetch full history (git fetch --unshallow, or fetch-depth: 0 in CI)`);
+  return gitText(root, ["log", "--full-history", "--format=%H", "--reverse", "--", path]).split("\n").filter(Boolean)
+    .map((hash) => ({ hash, text: gitText(root, ["show", `${hash}:${path}`]) }));
+}
+
+/**
  * The build counter must never fall: not between any two committed revisions of version.json, not
  * below main when origin/main is known, not below the working copy's last commit. Throws when the
  * history cannot be trusted (a shallow clone), so a truncated CI checkout fails loudly instead of
@@ -102,8 +116,8 @@ export function assertBuildHistory(root = ROOT) {
   if (isShallow(root)) throw new Error("this is a shallow clone, so the build-counter history cannot be checked; fetch full history (git fetch --unshallow, or fetch-depth: 0 in CI)");
   const read = (ref) => JSON.parse(gitText(root, ["show", `${ref}:version.json`])).appleBuild;
   let previous = 0;
-  for (const hash of gitText(root, ["log", "--format=%H", "--reverse", "--", "version.json"]).split("\n").filter(Boolean)) {
-    const value = read(hash);
+  for (const { hash, text } of committedRevisions("version.json", root)) {
+    const value = JSON.parse(text).appleBuild;
     if (value < previous) throw new Error(`appleBuild fell from ${previous} to ${value} at ${hash}`);
     previous = value;
   }
@@ -157,6 +171,15 @@ export function setVersion(channel, version, root = ROOT) {
   sync(root);
 }
 
+function syncSalesList() {
+  try {
+    execFileSync(process.execPath, [join(ROOT, "scripts/release/sales-admission.mjs"), "sync"], { cwd: ROOT, stdio: "inherit" });
+  } catch {
+    process.stderr.write("the version consumers were written, but the sales list was not; fix the message above and run node scripts/release/sales-admission.mjs sync\n");
+    process.exitCode = 1;
+  }
+}
+
 function main([command, ...args]) {
   if (command === "check") {
     const problems = findMismatches();
@@ -167,10 +190,14 @@ function main([command, ...args]) {
   } else if (command === "sync") {
     sync();
     process.stdout.write("synced\n");
-  } else if (command === "bump-build") process.stdout.write(`appleBuild is now ${bumpBuild()}\n`);
-  else if (command === "set") {
+    syncSalesList();
+  } else if (command === "bump-build") {
+    process.stdout.write(`appleBuild is now ${bumpBuild()}\n`);
+    syncSalesList();
+  } else if (command === "set") {
     setVersion(args[0], args[1]);
     process.stdout.write(`${args[0]} is now ${args[1]}\n`);
+    syncSalesList();
   } else {
     process.stderr.write("usage: version.mjs check | sync | bump-build | set extension <x.y.z> | set apple <x.y[.z]>\n");
     process.exitCode = 2;

@@ -1,6 +1,6 @@
 <script lang="ts">
   import SiteAccessCard from "./SiteAccessCard.svelte";
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { PAID_TIER_ENABLED } from "@still/shared-types";
   import type { ExtensionSettingsProps } from "./extension-settings-presentation.js";
   import Toggle from "./Toggle.svelte";
   import Glyph from "./Glyph.svelte";
@@ -8,9 +8,11 @@
   import {
     createProOfferLatch,
     proAccessChecking,
-    proKnownMissing,
+    proAccessHolds,
+    proAccessVerdict,
+    proOfferLatchKey,
     stillProTag,
-  } from "./presentation.js";
+  } from "./pro-access-verdict.js";
   import PopupProCard from "./PopupProCard.svelte";
   import SyncCard from "./SyncCard.svelte";
   import ProOfferCard from "./ProOfferCard.svelte";
@@ -19,7 +21,6 @@
   import SharingCard from "./SharingCard.svelte";
   import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import { SHARED_DATA_COPY } from "./withdrawal-copy.js";
-  import { SUPPORT_EMAIL } from "../config.js";
   import "./design/styles.css";
   let {
     settings,
@@ -34,10 +35,12 @@
     labels,
     phone = false,
     proReturnGuidance,
+    onOpenLockedPro,
     platformKnown = true,
     sync,
     pro,
     proHandoff,
+    proInterest,
     restore,
     onRestore,
     link,
@@ -65,37 +68,25 @@
     if (deleteTarget && !deleteTargetCurrent) deleteTarget = null;
   });
   // Purchase entries read the real snapshot: nothing here asks for money while Still is unsure.
-  let knownMissing = $derived(proKnownMissing(access));
-  let accessHeld = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" &&
-        ["checking", "verification_required"].includes(access.states[row.id]),
-    ),
-  );
-  let accessChecking = $derived(
-    FEATURE_REGISTRY.some(
-      (row) => row.tier === "pro" && access.states[row.id] === "checking",
-    ),
-  );
-  let accessVerify = $derived(
-    FEATURE_REGISTRY.some(
-      (row) =>
-        row.tier === "pro" && access.states[row.id] === "verification_required",
-    ),
-  );
+  let verdict = $derived(proAccessVerdict(access));
+  let knownMissing = $derived(verdict === "known_missing");
+  let holds = $derived(proAccessHolds(verdict));
+  let accessHeld = $derived(holds.checking || holds.verify);
+  let accessChecking = $derived(holds.checking);
+  let accessVerify = $derived(holds.verify);
   // The rows, and Safari's app hand-off (which takes no money here), draw from the latched access:
   // a sync or setting change re-confirms access and never takes the lock chips or the hand-off
   // card away (ISS-0032). The Still Pro card above keeps its own held "checking" state meanwhile.
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, sync.account?.identity ?? sync.account?.address ?? null));
+  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(sync.account)));
+  let shownVerdict = $derived(proAccessVerdict(shownAccess));
   // Safari (no `pro` producer): the Still app owns Still Pro, so the settings page shows the same
   // compact card as the Safari popup, and it and the lock chips open the app (ISS-0032).
   let handoffReady = $derived(
-    !pro && Boolean(proHandoff) && proKnownMissing(shownAccess),
+    !pro && Boolean(proHandoff) && shownVerdict === "known_missing",
   );
   let handoffChecking = $derived(
-    !pro && Boolean(proHandoff) && proAccessChecking(shownAccess),
+    !pro && Boolean(proHandoff) && proAccessChecking(shownVerdict),
   );
   function openHandoff() {
     if (handoffReady) proHandoff?.();
@@ -263,8 +254,9 @@
     {features}
     {labels}
     {unsupportedText}
+    {proInterest}
     onProAction={proActionReady
-      ? revealPro
+      ? (PAID_TIER_ENABLED ? onOpenLockedPro ?? revealPro : revealPro)
       : handoffReady
         ? openHandoff
         : undefined}
@@ -273,7 +265,7 @@
   <!-- Purchased (ISS-0032): the sync card keeps its own heading and the account's sync status,
     beside the Still Pro card's "Purchased" (no merged "Still Pro and sync" card). -->
   <SyncCard
-    stillPro={stillProTag(access, sync.account)}
+    stillPro={stillProTag(verdict, sync.account)}
     onSignIn={sync.onSignIn}
     notice={sync.notice}
     appHandoff={sync.appHandoff}
@@ -281,7 +273,9 @@
     account={sync.account
       ? {
           ...sync.account,
-          // Delete account moved to the Help card (owner, 19 Oct); the card never shows it.
+          // Sign out and Delete account live in the Help card (owner, 19 Oct and 8 Dec, #613 F);
+          // the card never shows them.
+          onSignOut: undefined,
           onDeleteAccount: undefined,
           sharedData: sync.account.sharedData
             ? {
@@ -294,8 +288,8 @@
         }
       : undefined}
   />
-  <!-- Owned: no card (owner, 19 Oct); the sync card's Still Pro tag is the signal. -->
-  {#if pro && pro.ownership !== "owned" && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
+  <!-- Owned cards carry plan status and subscription management when supplied by the host. -->
+  {#if pro && ((PAID_TIER_ENABLED && pro.plans) || pro.ownership !== "owned") && (pro.ownership !== "none" || knownMissing || accessHeld || (pro.state && pro.state !== "idle"))}
     <div class="pro-slot" bind:this={proSection} style="display:contents;">
       <ProOfferCard
         {...pro}
@@ -315,7 +309,13 @@
     </div>
   {/if}
   {#if handoffReady}
-    <PopupProCard onOpen={openHandoff} appHandoff />
+    <PopupProCard
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openHandoff();
+      }}
+      appHandoff
+    />
   {:else if handoffChecking}
     <PopupProCard checking />
   {/if}
@@ -333,11 +333,12 @@
   {/if}
   {#if restore}<RestoreStatusCard {...restore} />{/if}
   {#if link}<AccountLinkCard {...link} />{/if}
-  <!-- Help (owner, 12 Oct): the three links only, no heading, divider or note. Delete account
-    lives here as a plain link since 19 Oct (owner: no need to highlight it), not in the sync card.
-    Two columns since 21 Oct (owner): Setup guide and Delete account on the left; Privacy policy,
-    then Contact support with its address, on the right. Delete account comes last in the markup so
-    it stays last in Tab order; the data attributes place each cell. -->
+  <!-- Help (owner, 12 Oct): the links only, no heading, divider or note. Two columns, in reading
+    and Tab order (#613 F, owner 8 Dec): Setup guide and Privacy policy; Contact support alone on
+    the left; then, signed in, Sign out and Delete account. Sign out moved here from the sync card;
+    Delete account keeps the right column even without Sign out, so the data attributes place each
+    cell. Contact support opens the mail app with the support address filled in, so the address is
+    no longer printed under it. -->
   <section class="card card-stack help" aria-label="Help">
     <button
       type="button"
@@ -355,20 +356,26 @@
       disabled={!help.onPrivacy}
       onclick={help.onPrivacy}>Privacy policy</button
     >
-    <div class="help-contact" data-help-column="right" data-help-row="2">
-      <button
-        type="button"
-        class="link"
-        disabled={!help.onSupport}
-        onclick={help.onSupport}>Contact support</button
-      >
-      <p class="muted sync-row-sub support-address">{SUPPORT_EMAIL}</p>
-    </div>
-    {#if sync.account?.onDeleteAccount}<button
+    <button
+      type="button"
+      class="link"
+      data-help-column="left"
+      data-help-row="2"
+      disabled={!help.onSupport}
+      onclick={help.onSupport}>Contact support</button
+    >
+    {#if sync.account?.onSignOut}<button
         type="button"
         class="link"
         data-help-column="left"
-        data-help-row="2"
+        data-help-row="3"
+        onclick={sync.account.onSignOut}>Sign out</button
+      >{/if}
+    {#if sync.account?.onDeleteAccount}<button
+        type="button"
+        class="link"
+        data-help-column="right"
+        data-help-row="3"
         onclick={openDelete}>Delete account</button
       >{/if}
   </section>

@@ -2,8 +2,8 @@
 
 > **Shipped 2.x:** All four blocking services and optional settings sync are free. Sign-in gates
 > sync only. Both paid-tier flags are disabled.
-> **V3 direction (approved, in preparation):** free core unchanged, plus an optional one-time-purchase
-> Still Pro tier — see the [V3 release record](docs/release/history/v3/README.md).
+> **V3 direction (approved, in preparation):** free core unchanged, plus an optional Still Pro tier
+> (lifetime purchase; trial and monthly and yearly plans approved 21 Dec 2026) — see the [V3 release record](docs/release/history/v3/README.md).
 
 Shared domain vocabulary for this project — entities, named processes, and status concepts with
 project-specific meaning. Seeded with core domain vocabulary, then accretes as ce-compound and
@@ -26,16 +26,29 @@ deliberately finite and enumerated; claims about coverage say "every supported s
 "everywhere," because the difference is a support burden and a review risk, not a style preference.
 
 ### Still Pro
-The optional paid tier: a one-time purchase ($9.99 US-base lifetime, approved V3 direction), never a
-subscription, covering twelve extras — YouTube Related videos, end-of-video suggestions, autoplay
+The optional paid tier, covering twelve extras — YouTube Related videos, end-of-video suggestions, autoplay
 prevention, comments hiding, live chat hiding; Instagram Explore, Stories/Highlights, suggested
 accounts, Threads links; Facebook Stories, Video tab, sidebar ads. Dormant in shipped 2.x builds.
+V3 sells it as a one-time lifetime purchase. From the owner decision of 21 Dec 2026 it is also sold
+as monthly and yearly subscriptions after a 30-day **Still Pro trial**; the offer recommends
+lifetime. Every way of holding Still Pro grants the same extras.
+
+A **Still Pro trial** is time-limited Still Pro access to the extras, at most once per account, that
+ends on its own. Ending a trial or a subscription turns off only the Pro extras; free blocking and
+sync never depend on either. A lifetime right is never shortened or replaced by a trial or
+subscription. *Avoid:* "free plan" for the trial (the free plan is free Still, with no time limit).
 
 Pro is a property of an Entitlement, not of an account: Apple receipt ownership can work without
 an account, while an account carries entitlement between supported surfaces. On Apple (V3), Get
 Still Pro offers sign-in first, skippable with "Buy without an account", and a purchase started
 signed in is linked to that account; Restore never needs sign-in (ADR 0005). Shipped 2.x access
 requires neither form of entitlement, and free blocking and sync never require Pro.
+
+### Term
+
+How long an access right lasts. A trial ends 30 days after the server starts it. A subscription
+grants monthly or yearly access through the paid period and may renew. Lifetime has no end date.
+Overlapping rights keep their own terms. See [ADR 0008](docs/adr/0008-account-trial-and-subscriptions.md).
 
 ### Entitlement
 The fact that Pro is unlocked, together with where that fact came from.
@@ -57,6 +70,16 @@ narrow and fails closed: it is scoped to a single address, is disabled entirely 
 is absent, refuses unknown addresses indistinguishably from unconfigured ones, and sends no email on
 this path. It is expected to be retired once the review that needs it concludes; leaving it live past
 that is a standing risk, not a convenience.
+
+### QA sandbox
+The paid test lane for purchase and access flows, isolated by its own functions, tables and writer
+role but hosted inside the production backend project and database.
+*Avoid:* staging, test environment (as if separate from production)
+
+Isolation here is by role and table, not by project. Anything run in the sandbox (a test checkout,
+a sign-in, a sandbox deploy) writes to the production database and goes through the same protected
+production deploy process. So the sandbox is not a place to try something when production writes are
+ruled out. Purchase-path changes are then measured locally instead.
 
 ## Implementation vocabulary
 
@@ -88,6 +111,10 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   shares purchase authority with Safari. See [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-server.md)
   for receipt/server authority and [purchase identifiers](docs/monetization-design.md#purchase-identifiers)
   for the separate V3 and historical catalog. Neither is a requirement for free blocking or sync.
+- **Pro access verdict** (`core/ui/v3/pro-access-verdict.ts`): the one display reading of the twelve
+  Still Pro rows of an access snapshot. Surfaces read it only through its named mappings and never
+  re-read the rows. Display only: it grants nothing, and commands still validate against the
+  snapshot (ADR 0003).
 - **Apple session orchestrator** (`core/sync/apple-session.ts`) — the tested auth/purchase/
   entitlement spine of the WKWebView app: sign-in exchange, double-charge + offline guards,
   pending-vs-authority purchase states, restore, Ask-to-Buy recheck, teardown parity. The
@@ -108,6 +135,12 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   work captured before a network wait is discarded when the generation moved. Shared by the
   Apple session orchestrator and the Extension session orchestrator; each host's own gate
   conditions stay in its host.
+- **Purchase warm-up** (`StillKit/ApplePurchaseWarmupCache`) — the Apple app's read-only early
+  ownership check when the Still Pro screen asks for the offer. The next Get Still Pro tap may use
+  the result once, within 30 seconds, under exactly the store identity that read it. An identity
+  change made by the app moves the identity generation. A warm-up forget (leaving the foreground,
+  Restore, any purchase outcome, or a receipt change) moves the epoch and voids reads in flight.
+  This read-only cache is independent of analytics **Forget** and never writes entitlement.
 - **App-Group bridge** — the Swift↔web↔extension seam on Apple: settings lane (`SettingsBridge`,
   sync metadata/epochs and local timestamp ordering) + entitlement lane (`EntitlementBridge`,
   app-written after receipt or server confirmation through `StampPolicy`). Safari reads entitlement;
@@ -117,6 +150,14 @@ are governed by [ADR 0003](docs/adr/0003-entitlement-authority-receipt-and-serve
   POST-only → Bearer shape → `verifyJwt` (HS256/ES256 + defense-in-depth claims) → UUID subject.
   The subject UUID never comes from the request body (KTD5 IDOR defense); handler bodies receive
   only what the gate proved. `AuthDeps` is the shared auth slice per-function Deps extend.
+  Paid routes then build an **account fence** (`accountFence`, same file) after their rate limit and
+  body checks: `confirm()` asks the sign-in service live, `current()` re-reads the latest result
+  without I/O, `grant()` is confirm → the route's sales or membership gate → current, and
+  `grantReusing()` skips the live lookup and is allowed only before steps that write nothing
+  lasting. The latest confirmation wins. `reconcileScopedAccess`, `processManagedCheckout` and
+  Apple fulfillment require one. Production reconcile passes `tokenOnlyFence` (verified token only,
+  no live lookup); the payment webhook and accountless Apple verification pass `refusingFence`
+  (never grants).
 - **Design contract** — the visual invariants every distributed UI host (extension popups/options,
   WKWebView app, native onboarding, docs pages) must share: self-hosted InterVariable, Still Blue,
   system dark mode, no CSS `zoom`. Enforced as file-content assertions in

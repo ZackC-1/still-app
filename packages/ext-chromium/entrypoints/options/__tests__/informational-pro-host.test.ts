@@ -77,24 +77,27 @@ async function host(state: AccessState = "locked", modern = true, configured = t
   };
 }
 
-const money = (messages: Record<string, unknown>[]) => messages.filter(message => ["createCheckout", "setCheckoutPending", "restore"].includes(String(message.action)) || (message.action === "setPurchaseIntent" && message.active !== false));
+const money = (messages: Record<string, unknown>[]) => messages.filter(message => ["createCheckout", "createPlanCheckout", "setCheckoutPending", "restore"].includes(String(message.action)) || (message.action === "setPurchaseIntent" && message.active !== false));
 
 describe("actual paid-V3 informational options destination", () => {
-  it("mounts the compact unverified Pro card from the current access authority, focuses it, and never uses the legacy Boolean Restore", async () => {
+  it("opens plans from a locked control even without checkout and never uses the legacy Boolean Restore", async () => {
     const f = await host(); const before = structuredClone(f.store);
     render(OptionsApp);
     const region = await screen.findByRole("region", { name: "Still Pro" });
-    expect(await within(region).findByText("Still Pro can’t be bought here yet.")).toBeTruthy();
+    expect(await within(region).findByText("Try Still Pro free")).toBeTruthy();
     expect(within(region).queryByRole("button", { name: "Get Still Pro" })).toBeNull();
     expect(within(region).queryByText("Related videos")).toBeNull();
     const youtube = screen.getByRole("button", { name: "YouTube Blocker" });
     if (youtube.getAttribute("aria-expanded") !== "true") await fireEvent.click(youtube);
     await fireEvent.click(await screen.findByRole("button", { name: "Comments. Included in Still Pro. See Still Pro" }));
-    expect(document.activeElement).toBe(region);
+    const heading = await screen.findByRole("heading", { name: "Still Pro", level: 1 });
+    expect(document.activeElement).toBe(heading);
+    expect(await screen.findByText("Still Pro can’t be bought here yet.")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Back to Still settings" }));
     expect(f.messages.filter(message => message.kind === "observeBenefits")).toHaveLength(1);
     // Signed out, Restore is the scoped re-check behind the normal sign-in; the legacy `restore`
     // answer (deliberately "entitled" here) is never asked.
-    await fireEvent.click(within(region).getByRole("button", { name: "Restore purchase" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Restore purchase" }));
     await screen.findByRole("dialog", { name: "Your email is only for sign-in" });
     expect(f.store).toEqual(before);
     expect(money(f.messages)).toEqual([]);
@@ -114,8 +117,10 @@ describe("actual paid-V3 informational options destination", () => {
     for (const instance of mounted.instances.splice(0)) await unmount(instance);
     document.body.innerHTML = "";
     render(OptionsApp);
+    const heading = await screen.findByRole("heading", { name: "Still Pro", level: 1 });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    await fireEvent.click(screen.getByRole("button", { name: "Back to Still settings" }));
     const region = await screen.findByRole("region", { name: "Still Pro" });
-    await waitFor(() => expect(document.activeElement).toBe(region));
     expect(Boolean(screen.queryByText(/To return to Still’s controls/))).toBe(name === "Firefox" && android);
     expect(within(region).queryByRole("button", { name: "Get Still Pro" })).toBeNull();
     expect(money(f.messages)).toEqual([]);
@@ -148,8 +153,8 @@ describe("actual paid-V3 informational options destination", () => {
     if (["unsupported", "protected"].includes(state))
       await waitFor(() => expect(screen.queryByRole("region", { name: "Still Pro" })).toBeNull());
     else if (state === "purchased") {
-      // Owned (owner, 19 Oct): no Still Pro card; the sync card's heading carries the tag.
-      await waitFor(() => expect(screen.queryByRole("region", { name: "Still Pro" })).toBeNull());
+      await screen.findByText("You have Still Pro for life.");
+      expect(screen.queryByRole("button", { name: /See plans|Try Still Pro free/ })).toBeNull();
       const sync = screen.getByRole("heading", { name: "Settings sync" }).closest("section")!;
       // Signed out here, so the tag is the device's (ISS-0105, owner 21 Oct).
       await within(sync).findByText("Still Pro on this device");
@@ -181,7 +186,7 @@ describe("actual paid-V3 informational options destination", () => {
     const f = await host();
     render(OptionsApp);
     const region = await screen.findByRole("region", { name: "Still Pro" });
-    await within(region).findByText("Still Pro can’t be bought here yet.");
+    await within(region).findByText("Try Still Pro free");
     const youtube = screen.getByRole("button", { name: "YouTube Blocker" });
     if (youtube.getAttribute("aria-expanded") !== "true") await fireEvent.click(youtube);
     const lock = screen.getByRole("button", { name: "Comments. Included in Still Pro. See Still Pro" });

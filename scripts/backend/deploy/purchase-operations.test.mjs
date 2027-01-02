@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { test } from "node:test";
 import {
   checkFreshness,
@@ -29,6 +29,7 @@ import {
   PURCHASE_KIND,
   PURCHASE_OPERATIONS,
   PURCHASE_TOOLING,
+  RETRY_TOOLING,
   PRESENCE_ONLY_SECRETS,
   readStaged,
   rehearsalApi,
@@ -51,6 +52,11 @@ import {
   syntheticStaged,
   validateStaged,
   WRITABLE_SECRETS,
+  priceSwitchIssues,
+  switchLabelIssues,
+  unadoptedOperationIssues,
+  WEB_PRICE_LABEL,
+  webPriceLabelAmount,
 } from "./purchase-operations.mjs";
 import {
   PURCHASE_BUNDLE_SET,
@@ -75,7 +81,8 @@ async function put(root, path, bytes) {
   await writeFile(join(root, path), bytes);
 }
 
-const MIGRATIONS = ["0023_qa_settings_notifications", "0024_legacy_settings_guard_non_retryable"];
+const RETRY_OP = "purchase-retry-schedule";
+const MIGRATIONS = ["0023_qa_settings_notifications", "0024_legacy_settings_guard_non_retryable", "0031_access_right_terms"];
 
 /** A throwaway repository with the real tooling and placeholder migrations. */
 async function repo(t, { migrations = MIGRATIONS } = {}) {
@@ -85,11 +92,12 @@ async function repo(t, { migrations = MIGRATIONS } = {}) {
   git(root, "config", "user.email", "test@example.invalid");
   git(root, "config", "user.name", "Test");
   git(root, "config", "commit.gpgsign", "false");
-  for (const path of PURCHASE_TOOLING) await put(root, path, await real(path));
+  for (const path of [...PURCHASE_TOOLING, ...RETRY_TOOLING]) await put(root, path, await real(path));
   await put(root, "supabase/config.toml", 'project_id = "still-app"\n');
   for (const name of migrations) await put(root, `supabase/migrations/${name}.sql`, "select 1;\n");
   await put(root, "packages/core/src/index.ts", "export {};\n");
   await put(root, "packages/shared-types/src/index.ts", "export {};\n");
+  await put(root, WEB_PRICE_LABEL, await real(WEB_PRICE_LABEL));
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "base");
   return { root, head: git(root, "rev-parse", "HEAD") };
@@ -145,14 +153,43 @@ function refusesSync(fn, category, codes) {
 }
 
 /** The hosted history the read-only gate sees. */
-function database({ history = ["0023", "0024"] } = {}) {
-  const state = { history, files: [] };
+function database({ history = ["0023", "0024", "0031"], unadopted = 0, swept = true } = {}) {
+  const state = { history, files: [], unadopted, swept, gate: "[]", transport: "ready", writes: 0, readback: "t" };
   const exec = async (cmd, args, opts) => {
     if (cmd !== "psql") return defaultExec(cmd, args, opts);
+    if (args[0] === "--version") return { code: 0, stdout: "psql (PostgreSQL) " + (state.psql ?? 17), stderr: "" };
     const file = args.includes("-f") ? basename(args[args.indexOf("-f") + 1]) : null;
     state.files.push(file);
+    const reply = (stdout) => ({ code: 0, stdout: stdout + "\n", stderr: "" });
+    if (file === "0031_access_right_terms.sql" || file === "0033_cancellation_retry_relay.sql" ||
+        file === "0034_cancellation_retry_rotation.sql") {
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      if (file.startsWith("0034")) return reply(state.rotationGate ?? "[]");
+      return reply(file.startsWith("0033") ? state.relayGate ?? "[]" : state.gate);
+    }
+    if (file?.startsWith("purchase-retry-schedule.")) {
+      assert.ok(!args.join(" ").includes(REF));
+      assert.equal(opts.env.STILL_OPERATION_RETRY_PROJECT_REF, REF);
+      assert.equal(opts.env.GH_TOKEN, undefined);
+      assert.equal(opts.env[FUNCTIONS_TOKEN_ENV], undefined);
+      if (file === "purchase-retry-schedule.activate.sql") {
+        assert.ok(args.includes("--single-transaction"));
+        assert.ok(args.includes("VERBOSITY=sqlstate"));
+        state.writes++;
+        if (state.fail) return { code: 1, stdout: "", stderr: "admin-password" };
+        state.transport = "active";
+        return reply("t");
+      }
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      if (file === "purchase-retry-schedule.check.sql") return reply(state.transport);
+      if (file === "purchase-retry-schedule.verify.sql") return reply(state.readback);
+    }
     if (file === "migration-history.sql") {
       return { code: 0, stdout: `${JSON.stringify(state.history.map((version) => ({ version, name: "m" })))}\n`, stderr: "" };
+    }
+    if (file === "purchase-unadopted-operations.sql") {
+      assert.ok(args.includes("set session characteristics as transaction read only"));
+      return { code: 0, stdout: `${JSON.stringify({ swept: state.swept, unadopted: state.unadopted })}\n`, stderr: "" };
     }
     return { code: 3, stdout: "", stderr: "ERROR:  42P01" };
   };
@@ -186,6 +223,7 @@ async function harness(t, options = {}) {
   const made = {};
   for (const operation of Object.keys(PURCHASE_OPERATIONS)) {
     made[operation] = await plan(t, root, head, { operation });
+    if (operation === RETRY_OP) made.baseline = await plan(t, root, head, { operation, mode: "baseline-only" });
     if (operation === SECRETS_OP) {
       made.rotate = await plan(t, root, head, { operation, mode: "rotate" });
     }
@@ -217,7 +255,7 @@ async function harness(t, options = {}) {
 // ── Closed lists ─────────────────────────────────────────────────────────────────────────────
 
 test("the operations, secret names and groups are closed lists with no QA or platform name", () => {
-  assert.deepEqual(Object.keys(PURCHASE_OPERATIONS), [FUNCTIONS_OP, SYNC_OP, SECRETS_OP, REVIEW_OP]);
+  assert.deepEqual(Object.keys(PURCHASE_OPERATIONS), [FUNCTIONS_OP, SYNC_OP, SECRETS_OP, REVIEW_OP, RETRY_OP]);
   assert.equal(REVIEW_OP, "review-signin-function");
   assert.equal(PURCHASE_OPERATIONS[FUNCTIONS_OP].set, PURCHASE_BUNDLE_SET);
   assert.equal(PURCHASE_OPERATIONS[SYNC_OP].set, SYNC_SETTINGS_BUNDLE_SET);
@@ -253,10 +291,18 @@ test("the operations, secret names and groups are closed lists with no QA or pla
       ["STRIPE_WEBHOOK_SECRET", true],
       ["STRIPE_API_VERSION", true],
       ["STRIPE_PRICE_ID", true],
+      ["STRIPE_PRICE_AMOUNT_MINOR", true],
+      ["STRIPE_RETIRED_PRICE_IDS", false],
       ["STRIPE_PRODUCT_ID", true],
       ["REVENUECAT_STRIPE_PUBLIC_API_KEY", true],
       ["WEB_RETURN_ORIGIN", true],
       ["WEB_RETURN_PATHS_JSON", true],
+      ["TRIAL_ENABLED", false],
+      ["APPLE_BACKUP_TRIAL_ENABLED", false],
+      ["STRIPE_MONTHLY_PRICE_ID", false],
+      ["STRIPE_MONTHLY_PRICE_AMOUNT_MINOR", false],
+      ["STRIPE_YEARLY_PRICE_ID", false],
+      ["STRIPE_YEARLY_PRICE_AMOUNT_MINOR", false],
     ],
   );
   for (const { name, from } of STAGED_SECRETS) assert.equal(from, `${STAGE_PREFIX}${name}`);
@@ -295,6 +341,8 @@ test("every staged name is one the production routes actually read", async () =>
     "supabase/functions/product-policy/index.ts",
     "supabase/functions/sync-settings/index.ts",
     "supabase/functions/review-signin/index.ts",
+    "supabase/functions/start-trial/index.ts",
+    "supabase/functions/start-trial/runtime.ts",
   ].map(real))).join("\n");
   for (const name of [...WRITABLE_SECRETS, ...SHARED_SECRETS, ...PRESENCE_ONLY_SECRETS]) {
     assert.ok(sources.includes(`"${name}"`), `${name} is read by a production purchase route`);
@@ -311,7 +359,7 @@ test("the bound tooling covers the whole import closure of the apply process", a
     seen.add(path);
     const text = (await real(path)).toString("utf8");
     for (const m of text.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*)["'](\.\.?\/[^"']+)["']/g)) {
-      const target = m[1].startsWith("../") ? `scripts/backend/${m[1].slice(3)}` : `${dir}${m[1].slice(2)}`;
+      const target = posix.normalize(posix.join(posix.dirname(path), m[1]));
       queue.push(target);
     }
   }
@@ -327,7 +375,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   assert.equal(functions.kind, PURCHASE_KIND);
   assert.equal(functions.revision, head);
   assert.deepEqual(functions.bundles.functions.map((f) => [f.name, f.verifyJwt]), PURCHASE_FUNCTIONS.map((f) => [f.name, f.verifyJwt]));
-  assert.deepEqual(functions.migrations, ["0023", "0024"]);
+  assert.deepEqual(functions.migrations, ["0023", "0024", "0031"]);
   assert.deepEqual(functions.requiredSecrets, [...ROUTE_SECRETS[FUNCTIONS_OP]]);
   assert.equal(functions.secrets, null);
   for (const path of PURCHASE_TOOLING) assert.ok(functions.files.some((f) => f.path === path), path);
@@ -337,7 +385,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   const review = (await plan(t, root, head, { operation: REVIEW_OP })).plan;
   assert.deepEqual(review.bundles.functions.map((f) => [f.name, f.verifyJwt]), [["review-signin", false]]);
   assert.equal(review.bundles.kind, REVIEW_SIGNIN_BUNDLE_SET.kind);
-  assert.deepEqual(review.migrations, ["0023", "0024"]);
+  assert.deepEqual(review.migrations, ["0023", "0024", "0031"]);
   assert.deepEqual(review.requiredSecrets, [...ROUTE_SECRETS[REVIEW_OP]]);
   assert.equal(review.secrets, null);
   assert.equal((await plan(t, root, head, { operation: REVIEW_OP, mode: "plan-only" })).plan.mode, "plan-only");
@@ -351,7 +399,7 @@ test("the plan binds the operation, the commit on main, the routes or secret nam
   assert.equal(again.digest, functions.digest);
 });
 
-test("the plan refuses unknown operations, wrong modes and inputs, a commit off main and a missing 0024", async (t) => {
+test("the plan refuses unknown operations, wrong modes and inputs, a commit off main and missing route migrations", async (t) => {
   const { root, head } = await repo(t);
   await refuses(plan(t, root, head, { operation: "purchase-other" }), "purchase-operation-unknown");
   await refuses(plan(t, root, head, { mode: "rotate" }), "purchase-input-invalid");
@@ -378,6 +426,10 @@ test("the plan refuses unknown operations, wrong modes and inputs, a commit off 
   const side = git(root, "rev-parse", "HEAD");
   git(root, "checkout", "-q", "main");
   await refuses(plan(t, root, side), "purchase-commit-not-on-main");
+  const preTrial = await repo(t, { migrations: MIGRATIONS.slice(0, -1) });
+  for (const operation of [FUNCTIONS_OP, REVIEW_OP]) {
+    await refuses(plan(t, preTrial.root, preTrial.head, { operation }), "purchase-prerequisite-history-missing");
+  }
   const old = await repo(t, { migrations: ["0023_qa_settings_notifications"] });
   await refuses(plan(t, old.root, old.head), "purchase-prerequisite-history-missing");
   await refuses(plan(t, old.root, old.head, { operation: SYNC_OP }), "purchase-prerequisite-history-missing");
@@ -409,13 +461,17 @@ test("purchase-functions deploys exactly its routes in order with their verify_j
   assert.deepEqual(deployed.steps.map((s) => [s.name, s.outcome]), [
     ["product-policy", "created"],
     ["export-user-data", "deployed"],
+    ["retry-web-cancellations", "created"],
+    ["delete-user", "deployed"],
     ["verify-apple-access", "created"],
     ["link-apple-access", "created"],
     ["reconcile-entitlement", "deployed"],
-    ["create-web-checkout", "deployed"],
+    ["start-trial", "created"],
+    ["manage-web-subscription", "created"],
     ["complete-web-checkout", "created"],
     ["revenuecat-webhook", "deployed"],
     ["stripe-webhook", "created"],
+    ["create-web-checkout", "deployed"],
   ]);
   for (const { name, verifyJwt } of PURCHASE_FUNCTIONS) {
     assert.equal(h.api.functions.get(name).verify_jwt, verifyJwt, name);
@@ -439,10 +495,11 @@ test("every function step refuses before any write without its migrations, live 
   const pending = await h.run(FUNCTIONS_OP);
   assert.equal(pending.status, "stopped-before-write");
   assert.ok(pending.issues.includes("purchase-gate-failed"));
+  assert.ok(pending.issues.includes("history_missing:0031"));
   assert.ok(pending.issues.includes(`history_missing:${SYNC_GUARD_MIGRATION}`));
   const pendingSync = await h.run(SYNC_OP);
   assert.ok(pendingSync.issues.includes(`history_missing:${SYNC_GUARD_MIGRATION}`));
-  h.db.state.history = ["0023", "0024"];
+  h.db.state.history = ["0023", "0024", "0031"];
   h.api.secrets.delete("PRODUCT_POLICY_READER_DB_URL");
   h.api.secrets.delete("SETTINGS_WRITER_DB_URL");
   const noReader = await h.run(FUNCTIONS_OP);
@@ -465,6 +522,7 @@ test("every function step refuses before any write without its migrations, live 
   for (const edit of [
     { requiredSecrets: [] },
     { migrations: ["0023"] },
+    { migrations: ["0023", "0024"] },
     { secrets: {} },
     { bundles: { ...p.bundles, kind: SYNC_SETTINGS_BUNDLE_SET.kind } },
   ]) {
@@ -492,7 +550,7 @@ test("a bad readback stops the run; later routes are never attempted and the rec
   const receipt = await h.run(FUNCTIONS_OP, {}, { fetchImpl: broken });
   assert.equal(receipt.status, "outcome-unknown");
   assert.deepEqual(receipt.steps.map((s) => s.outcome), [
-    "created", "deployed", "outcome-unknown", ...Array(6).fill("not-attempted"),
+    "created", "deployed", "created", "deployed", "outcome-unknown", ...Array(8).fill("not-attempted"),
   ]);
   assert.equal(h.api.functions.get("revenuecat-webhook").version, 3);
   assert.match(receipt.recovery, /never blindly retry/);
@@ -578,8 +636,8 @@ test("review-signin-function refuses before any write without its migrations, a 
   const values = reviewValues();
   for (const [name, value] of Object.entries(values)) h.api.secrets.set(name, value);
   const pending = await h.run(REVIEW_OP);
-  assert.deepEqual(pending.issues, ["purchase-gate-failed", `history_missing:${SYNC_GUARD_MIGRATION}`]);
-  h.db.state.history = ["0023", "0024"];
+  assert.deepEqual(pending.issues, ["purchase-gate-failed", `history_missing:${SYNC_GUARD_MIGRATION}`, "history_missing:0031"]);
+  h.db.state.history = ["0023", "0024", "0031"];
   const missing = [];
   for (const name of ROUTE_SECRETS[REVIEW_OP]) {
     const kept = h.api.secrets.get(name);
@@ -612,6 +670,7 @@ test("review-signin-function refuses before any write without its migrations, a 
     { bundles: { ...p.bundles, kind: SYNC_SETTINGS_BUNDLE_SET.kind } },
     { requiredSecrets: ["ENTITLEMENT_WRITER_DB_URL"] },
     { migrations: ["0023"] },
+    { migrations: ["0023", "0024"] },
   ]) {
     const edited = { ...p, ...edit };
     const receipt = await runPurchaseOperation({ plan: edited, env: context(edited), platform: "linux",
@@ -661,6 +720,13 @@ test("production staging rejects test keys, wrong provider keys, unsafe return l
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "//other.invalid", cancel: "/cancel" })],
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "/same", cancel: "/same" })],
     ["WEB_RETURN_PATHS_JSON", JSON.stringify({ success: "/ok", cancel: "/cancel", extra: "/bad" })],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "0"],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "15.00"],
+    ["STRIPE_PRICE_AMOUNT_MINOR", "100000001"],
+    ["STRIPE_RETIRED_PRICE_IDS", "price_SyntheticOld, price_SyntheticOlder"],
+    ["STRIPE_RETIRED_PRICE_IDS", "price_SyntheticOld,price_SyntheticOld"],
+    ["STRIPE_RETIRED_PRICE_IDS", "prod_SyntheticOld"],
+    ["STRIPE_RETIRED_PRICE_IDS", values.PROD_STRIPE_PRICE_ID],
   ]) {
     refusesSync(() => validateStaged(readStaged({ ...values, [`PROD_${name}`]: value })),
       "purchase-stage-value-invalid", [`PROD_${name}`]);
@@ -744,7 +810,7 @@ test("purchase-secrets apply writes once, verifies digests, and no value or dige
   }
 });
 
-test("purchase-secrets refuses before any write without a narrow token, a value, or owner approval", async (t) => {
+test("purchase-secrets refuses before any write without a narrow token, a value, or the planned digest", async (t) => {
   const h = await harness(t);
   const values = syntheticStaged();
   const broad = await h.run(SECRETS_OP, { ...values, [SECRETS_TOKEN_ENV]: "broad-token" });
@@ -840,4 +906,295 @@ test("the plan-job rehearsal proves every step through the exact module path, an
       conn: parseDbUrl(`postgresql://postgres:x@db.${REF}.supabase.co:5432/postgres`) }),
     "replay-not-local",
   );
+});
+
+// ── Switching the live Stripe price (digests only; values are synthetic) ─────────────────────────
+
+const OLD_PRICE = "price_SyntheticOld", NEW_PRICE = "price_SyntheticNew", OLDER_PRICE = "price_SyntheticOlder";
+const stripeEntry = (price, product) => ({ product_id: product, app_id: "app", store: "stripe", store_identifier: price, entitlement_lookup_key: "still_pro_v3", benefit_product: "still_pro_v3" });
+const legacyEntry = { product_id: "apple", app_id: "app", store: "app_store", store_identifier: "still_pro_v3", entitlement_lookup_key: "still_pro_v3" };
+function current(extra = {}) {
+  const every = new Map(STAGED_SECRETS.filter((s) => s.required).map((s) => [s.name, sha256(`old-${s.name}`)]));
+  every.set("ACCESS_PROOF_ENVIRONMENT", sha256("production"));
+  every.set("STRIPE_PRICE_ID", sha256(OLD_PRICE));
+  for (const [name, value] of Object.entries(extra)) every.set(name, sha256(value));
+  return every;
+}
+const switchTo = (patch = {}) => new Map(Object.entries({
+  STRIPE_PRICE_ID: NEW_PRICE, STRIPE_PRICE_AMOUNT_MINOR: "1500", STRIPE_RETIRED_PRICE_IDS: OLD_PRICE,
+  ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([legacyEntry, stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]), ...patch,
+}).filter(([, value]) => value !== undefined));
+
+test("rotating STRIPE_PRICE_ID is allowed only when the outgoing price is retired and still mapped", () => {
+  const items = decideSecrets("rotate", current(), switchTo());
+  for (const name of ["STRIPE_PRICE_ID", "STRIPE_PRICE_AMOUNT_MINOR", "STRIPE_RETIRED_PRICE_IDS", "ACCESS_PROVIDER_PRODUCTS_JSON"]) {
+    assert.ok(["replace", "install"].includes(items.find((i) => i.name === name).action), name);
+  }
+  // The outgoing price is not in the staged retired list.
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(NEW_PRICE, "rc-new")]) })),
+  "purchase-price-switch-unsafe", ["price-switch-outgoing-price-not-retired"]);
+  // The retired list, amount or mappings are not staged with the switch.
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_RETIRED_PRICE_IDS: undefined })),
+    "purchase-price-switch-unsafe", ["price-switch-needs:PROD_STRIPE_RETIRED_PRICE_IDS"]);
+  refusesSync(() => decideSecrets("rotate", current(), switchTo({ STRIPE_PRICE_AMOUNT_MINOR: undefined, ACCESS_PROVIDER_PRODUCTS_JSON: undefined })),
+    "purchase-price-switch-unsafe", ["price-switch-needs:PROD_ACCESS_PROVIDER_PRODUCTS_JSON", "price-switch-needs:PROD_STRIPE_PRICE_AMOUNT_MINOR"]);
+  // The mappings must name the new price and every retired price exactly once, and nothing else.
+  for (const list of [[stripeEntry(NEW_PRICE, "rc-new")], [stripeEntry(OLD_PRICE, "rc-old")],
+    [stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new"), stripeEntry(OLDER_PRICE, "rc-older")],
+    [stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new"), stripeEntry(NEW_PRICE, "rc-new-2")]]) {
+    refusesSync(() => decideSecrets("rotate", current(), switchTo({ ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify(list) })),
+      "purchase-price-switch-unsafe", ["price-switch-mappings-must-name-active-and-retired-prices"]);
+  }
+  // Restaging the same price is not a switch.
+  assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_PRICE_ID", OLD_PRICE]])), []);
+});
+
+test("a mistyped STRIPE_PRICE_AMOUNT_MINOR can be corrected alone in a rotation; a correction mixed with other changes is refused", () => {
+  const live = current({ STRIPE_PRICE_AMOUNT_MINOR: "899", STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE });
+  // The amount alone, or with the same price restaged: a correction, replaced by rotate.
+  for (const staged of [new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"]]), new Map([["STRIPE_PRICE_ID", OLD_PRICE], ["STRIPE_PRICE_AMOUNT_MINOR", "999"]])]) {
+    assert.deepEqual(priceSwitchIssues(live, staged), []);
+    assert.equal(decideSecrets("rotate", live, staged).find((i) => i.name === "STRIPE_PRICE_AMOUNT_MINOR").action, "replace");
+  }
+  // apply never replaces an existing value.
+  refusesSync(() => decideSecrets("apply", live, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"]])), "purchase-secret-exists", ["STRIPE_PRICE_AMOUNT_MINOR"]);
+  // Staged with any other change (a half-staged switch, a mapping or retired-list change, any other
+  // secret), the correction is refused by name: it must stand alone.
+  for (const [name, value] of [["ACCESS_PROVIDER_PRODUCTS_JSON", JSON.stringify([legacyEntry, stripeEntry(OLD_PRICE, "rc-old")])],
+    ["STRIPE_RETIRED_PRICE_IDS", `${OLDER_PRICE},price_SyntheticOldest`], ["STRIPE_PRODUCT_ID", "prod_SyntheticOther"]]) {
+    refusesSync(() => decideSecrets("rotate", live, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"], [name, value]])),
+      "purchase-price-switch-unsafe", [`price-amount-correction-must-stand-alone:PROD_${name}`]);
+  }
+  // The same amount restaged is no change; with a new price it is part of a switch.
+  assert.deepEqual(priceSwitchIssues(live, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "899"]])), []);
+  assert.deepEqual(priceSwitchIssues(current({ STRIPE_PRICE_AMOUNT_MINOR: "899" }), switchTo()), []);
+  // The first install (the one-time setup) has no current amount to protect.
+  const setup = current();
+  setup.delete("STRIPE_PRICE_AMOUNT_MINOR");
+  assert.deepEqual(priceSwitchIssues(setup, new Map([["STRIPE_PRICE_AMOUNT_MINOR", "999"]])), []);
+});
+
+test("an amount correction runs end to end without the price-switch database check", async (t) => {
+  const h = await harness(t, { unadopted: 5, swept: false });
+  const values = syntheticStaged();
+  assert.equal((await h.run(SECRETS_OP, values)).status, "verified");
+  const blank = Object.fromEntries(Object.keys(values).map((key) => [key, ""]));
+  const corrected = String(Number(values.PROD_STRIPE_PRICE_AMOUNT_MINOR) + 1);
+  const receipt = await h.run("rotate", { ...blank, PROD_STRIPE_PRICE_AMOUNT_MINOR: corrected });
+  assert.equal(receipt.status, "verified", receipt.issues.join(" "));
+  assert.equal(h.api.secrets.get("STRIPE_PRICE_AMOUNT_MINOR"), corrected);
+  assert.ok(!h.db.state.files.includes("purchase-unadopted-operations.sql"));
+});
+
+test("a price switch's new amount must equal the committed browser price label; the plan carries the label", async (t) => {
+  assert.deepEqual(switchLabelIssues("999", 999), []);
+  assert.deepEqual(switchLabelIssues("899", 999), ["price-switch-amount-below-web-price-label"]);
+  assert.deepEqual(switchLabelIssues("1500", 999), ["price-switch-amount-above-web-price-label"]);
+  assert.deepEqual(switchLabelIssues("999", null), ["price-switch-web-price-label-unreadable"]);
+  assert.equal(webPriceLabelAmount('{"still-pro-v3":{"currency":"USD","amountMinor":999}}'), 999);
+  for (const text of ["", "{}", '{"still-pro-v3":{"currency":"EUR","amountMinor":999}}', '{"still-pro-v3":{"currency":"USD","amountMinor":0}}']) {
+    assert.equal(webPriceLabelAmount(text), null);
+  }
+  const { root, head } = await repo(t);
+  const committed = webPriceLabelAmount(await real(WEB_PRICE_LABEL));
+  assert.ok(committed > 0);
+  assert.equal((await plan(t, root, head, { operation: SECRETS_OP, mode: "rotate" })).plan.webPriceLabel, committed);
+  assert.equal((await plan(t, root, head)).plan.webPriceLabel, null);
+});
+
+test("a price switch is refused until the adoption sweep has run, while any unresolved operation is on a swept legacy fingerprint, or below the committed label", async (t) => {
+  const label = webPriceLabelAmount(await real(WEB_PRICE_LABEL));
+  for (const [unadopted, swept, amount, expected] of [
+    [1, true, String(label), ["purchase-price-switch-unsafe", "checkout-operations-not-adopted"]],
+    [0, false, String(label), ["purchase-price-switch-unsafe", "checkout-binding-never-adopted"]],
+    [0, true, String(label - 1), ["purchase-price-switch-unsafe", "price-switch-amount-below-web-price-label"]],
+    [0, true, String(label), []]]) {
+    const h = await harness(t, { unadopted, swept });
+    const values = syntheticStaged();
+    assert.equal((await h.run(SECRETS_OP, values)).status, "verified");
+    const blank = Object.fromEntries(Object.keys(values).map((key) => [key, ""]));
+    const next = `${values.PROD_STRIPE_PRICE_ID}Next`;
+    const mapping = (price, product) => ({ product_id: product, app_id: "app", store: "stripe", store_identifier: price, entitlement_lookup_key: "still_pro_v3", benefit_product: "still_pro_v3" });
+    const before = new Map(h.api.secrets);
+    const receipt = await h.run("rotate", { ...blank, PROD_STRIPE_PRICE_ID: next, PROD_STRIPE_PRICE_AMOUNT_MINOR: amount,
+      PROD_STRIPE_RETIRED_PRICE_IDS: values.PROD_STRIPE_PRICE_ID,
+      PROD_ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([mapping(values.PROD_STRIPE_PRICE_ID, "rc-old"), mapping(next, "rc-new")]) });
+    assert.ok(h.db.state.files.includes("purchase-unadopted-operations.sql"));
+    if (expected.length) {
+      assert.deepEqual(receipt.issues, expected);
+      assert.equal(receipt.writeAttempted, false);
+      assert.deepEqual(new Map(h.api.secrets), before);
+    } else {
+      assert.equal(receipt.status, "verified", receipt.issues.join(" "));
+      assert.equal(h.api.secrets.get("STRIPE_PRICE_ID"), next);
+    }
+  }
+  // An unreadable answer refuses too; a rotation that is not a switch never asks.
+  assert.deepEqual(unadoptedOperationIssues("not json"), ["unadopted-operations-unreadable"]);
+  assert.deepEqual(unadoptedOperationIssues('{"unadopted":-1}'), ["unadopted-operations-unreadable"]);
+  assert.deepEqual(unadoptedOperationIssues('{"unadopted":0}'), ["unadopted-operations-unreadable"]);
+  assert.deepEqual(unadoptedOperationIssues('{"swept":false,"unadopted":0}'), ["checkout-binding-never-adopted"]);
+  assert.deepEqual(unadoptedOperationIssues('{"swept":true,"unadopted":0}'), []);
+  const h = await harness(t, { unadopted: 5 });
+  const values = syntheticStaged();
+  await h.run(SECRETS_OP, values);
+  const fresh = syntheticStaged();
+  const blank = Object.fromEntries(Object.keys(values).map((key) => [key, ""]));
+  const rotated = await h.run("rotate", { ...blank, PROD_APP_STORE_SERVER_KEY_ID: fresh.PROD_APP_STORE_SERVER_KEY_ID, PROD_APP_STORE_SERVER_PRIVATE_KEY: fresh.PROD_APP_STORE_SERVER_PRIVATE_KEY });
+  assert.equal(rotated.status, "verified", rotated.issues.join(" "));
+  assert.ok(!h.db.state.files.includes("purchase-unadopted-operations.sql"));
+});
+
+test("the retired price list only grows: a rotation can append, never drop or reorder", () => {
+  const existing = current({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE });
+  const grown = switchTo({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) });
+  assert.equal(decideSecrets("rotate", existing, grown).find((i) => i.name === "STRIPE_RETIRED_PRICE_IDS").action, "replace");
+  // Dropping the earlier retired price (its buyers would no longer be recognised) is refused.
+  refusesSync(() => decideSecrets("rotate", existing, switchTo()), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  refusesSync(() => decideSecrets("rotate", current({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest` }),
+    new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  // Reordering (every entry kept, plus the outgoing price appended) is refused: the current list is not a prefix.
+  const two = current({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest` });
+  const reordered = switchTo({ STRIPE_RETIRED_PRICE_IDS: `price_SyntheticOldest,${OLDER_PRICE},${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry("price_SyntheticOldest", "rc-oldest"), stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) });
+  refusesSync(() => decideSecrets("rotate", two, reordered), "purchase-price-switch-unsafe", ["retired-prices-may-only-grow"]);
+  // The same list in its original order, with the outgoing price appended, is accepted.
+  assert.deepEqual(priceSwitchIssues(two, switchTo({ STRIPE_RETIRED_PRICE_IDS: `${OLDER_PRICE},price_SyntheticOldest,${OLD_PRICE}`,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry("price_SyntheticOldest", "rc-oldest"), stripeEntry(OLDER_PRICE, "rc-older"), stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(NEW_PRICE, "rc-new")]) })), []);
+  // A first install of the list has nothing to preserve.
+  assert.deepEqual(priceSwitchIssues(current(), new Map([["STRIPE_RETIRED_PRICE_IDS", OLDER_PRICE]])), []);
+});
+
+test("optional offer inputs default off, preserve omitted live settings and protect lifetime prices", () => {
+  const offer = {
+    PROD_TRIAL_ENABLED: "true", PROD_APPLE_BACKUP_TRIAL_ENABLED: "false",
+    PROD_STRIPE_MONTHLY_PRICE_ID: "price_FakeMonthly", PROD_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+    PROD_STRIPE_YEARLY_PRICE_ID: "price_FakeYearly", PROD_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+  };
+  const staged = readStaged(offer);
+  validateStaged(staged);
+  const empty = readStaged(Object.fromEntries(Object.keys(offer).map(key => [key, ""])));
+  assert.equal(empty.size, 0);
+  const live = current(Object.fromEntries(staged));
+  for (const [name] of staged) {
+    const action = (digest, values) => decideSecrets("apply", digest, values).find(i => i.name === name).action;
+    assert.equal(action(current(), empty), "absent");
+    assert.equal(action(current(), staged), "install");
+    assert.equal(action(live, empty), "keep");
+  }
+  for (const patch of [
+    { PROD_TRIAL_ENABLED: "1" }, { PROD_APPLE_BACKUP_TRIAL_ENABLED: "TRUE" },
+    { PROD_STRIPE_YEARLY_PRICE_ID: "" }, { PROD_STRIPE_MONTHLY_PRICE_ID: "not-a-price" },
+    { PROD_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "100" }, { PROD_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "0599" },
+    { PROD_STRIPE_MONTHLY_PRICE_ID: offer.PROD_STRIPE_YEARLY_PRICE_ID },
+    { PROD_STRIPE_PRICE_ID: offer.PROD_STRIPE_MONTHLY_PRICE_ID },
+    { PROD_STRIPE_RETIRED_PRICE_IDS: offer.PROD_STRIPE_YEARLY_PRICE_ID },
+  ]) assert.throws(() => validateStaged(readStaged({ ...offer, ...patch })), /purchase-stage-/);
+  assert.throws(() => decideSecrets("apply", current(), readStaged({ ...offer, PROD_STRIPE_MONTHLY_PRICE_ID: OLD_PRICE })), /purchase-price-switch-unsafe/);
+  assert.throws(() => decideSecrets("apply", current({ STRIPE_RETIRED_PRICE_IDS: OLDER_PRICE }), staged), /purchase-price-switch-unsafe/);
+  assert.throws(() => decideSecrets("rotate", live, switchTo({ STRIPE_PRICE_ID: offer.PROD_STRIPE_YEARLY_PRICE_ID,
+    ACCESS_PROVIDER_PRODUCTS_JSON: JSON.stringify([stripeEntry(OLD_PRICE, "rc-old"), stripeEntry(offer.PROD_STRIPE_YEARLY_PRICE_ID, "rc-new")]) })),
+    /purchase-price-switch-unsafe/);
+});
+
+test("retry schedule preflight and activation check the protected route, 0031, 0033 and 0034 without deploying", async (t) => {
+  const h = await harness(t);
+  const { plan: p, sourceDir } = h.made[RETRY_OP];
+  assert.match(renderPurchasePlan(p), /every 15 minutes/);
+  for (const file of ["check", "activate", "verify"]) assert.ok(p.files.some(item => item.path.endsWith("purchase-retry-schedule." + file + ".sql")));
+  for (const name of ROUTE_SECRETS[FUNCTIONS_OP]) h.api.secrets.set(name, "synthetic-" + name);
+  assert.ok((await h.run(RETRY_OP)).issues.includes("retry-route-differs"));
+  assert.equal(h.api.calls.deploys, 0);
+  assert.equal((await h.run(FUNCTIONS_OP)).status, "verified");
+  const deployments = h.api.calls.deploys;
+  const state = h.db.state;
+  const refused = async (key, code, patch = {}) => {
+    const result = await h.run(key, patch);
+    assert.equal(result.status, "stopped-before-write");
+    assert.equal(result.writeAttempted, false);
+    assert.ok(result.issues.includes(code), result.issues.join(" "));
+  };
+  h.api.functions.get("retry-web-cancellations").verify_jwt = true;
+  await refused(RETRY_OP, "retry-route-differs");
+  h.api.functions.get("retry-web-cancellations").verify_jwt = false;
+  state.history = ["0023", "0024"];
+  await refused(RETRY_OP, "history_missing:0031");
+  state.history.push("0031");
+  state.psql = 15;
+  await refused(RETRY_OP, "retry-psql-too-old");
+  state.psql = 17;
+  state.gate = '["unexpected_routine_grant"]';
+  await refused(RETRY_OP, "retry-migration-unverified");
+  state.gate = "[]";
+  state.relayGate = '["reporting_role"]';
+  await refused(RETRY_OP, "retry-migration-unverified");
+  state.relayGate = "[]";
+  state.rotationGate = '["rotation_privilege"]';
+  await refused(RETRY_OP, "retry-migration-unverified");
+  state.rotationGate = "[]";
+  for (const status of ["pg-cron-missing", "legacy-bound", "relay-unsafe", "target-mismatch", "schedule-mismatch"]) {
+    state.transport = status;
+    for (const key of [RETRY_OP, "baseline"]) await refused(key, "retry-" + status);
+  }
+  state.transport = "admin-password";
+  await refused(RETRY_OP, "retry-check-invalid");
+  state.transport = "ready";
+  await refused(RETRY_OP, "purchase-target-invalid", { DEPLOY_MODE: "baseline-only" });
+  await refused(RETRY_OP, "plan-differs", { EXPECTED_PLAN_DIGEST: "a".repeat(64) });
+  const bypass = await h.run(RETRY_OP, {}, {
+    fetchImpl: async (url, init) => {
+      const response = await h.api.fetchImpl(url, init);
+      if (!url.endsWith("/environments/supabase-production")) return response;
+      return Response.json({ ...await response.json(), can_admins_bypass: true });
+    },
+  });
+  assert.equal(bypass.writeAttempted, false);
+  assert.deepEqual(bypass.issues, ["purchase-environment-protection-missing"]);
+  const baseline = await h.run("baseline");
+  assert.equal(baseline.status, "verified");
+  assert.equal(baseline.writeAttempted, false);
+  assert.equal(state.writes, 0);
+  const snapshots = [];
+  const applied = await h.run(RETRY_OP, {}, { onProgress: async r => snapshots.push(r) });
+  assert.equal(applied.status, "verified", applied.issues.join(" "));
+  assert.equal(applied.writeAttempted, true);
+  assert.equal(state.writes, 1);
+  assert.ok(snapshots.some(r => r.writeAttempted && r.steps.some(s => s.outcome === "outcome-unknown")));
+  assert.equal((await h.run(RETRY_OP)).status, "no-change");
+  assert.equal(state.writes, 1);
+  assert.equal(h.api.calls.deploys, deployments);
+  assert.equal(h.api.calls.secretPosts, 0);
+  state.transport = "ready";
+  state.readback = "f";
+  const drift = await h.run(RETRY_OP);
+  assert.equal(drift.status, "outcome-unknown");
+  assert.ok(drift.issues.includes("retry-readback-failed"));
+  state.transport = "ready";
+  state.fail = true;
+  assert.equal((await h.run(RETRY_OP)).status, "outcome-unknown");
+  await put(sourceDir, "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql", "select true;");
+  assert.equal((await h.run(RETRY_OP)).status, "stopped-before-write");
+  assert.equal(state.writes, 3);
+  const printed = [JSON.stringify(h.receipts), renderPurchasePlan(p), renderPurchaseFinal(drift)].join(" ");
+  for (const value of [REF, "admin-password", "functions-token", "synthetic-STRIPE_SECRET_API_KEY"]) assert.ok(!printed.includes(value));
+});
+
+test("retry schedule plan rehearses readback without scheduling or making a real request", async (t) => {
+  const { root, head } = await repo(t);
+  const { plan: p, sourceDir } = await plan(t, root, head, { operation: RETRY_OP, mode: "baseline-only" });
+  const db = database();
+  const conn = parseDbUrl("postgresql://postgres:postgres@127.0.0.1:54322/postgres");
+  const result = await runPurchaseReplay({ exec: db.exec, plan: p, dir: sourceDir, conn, cwd: root });
+  assert.equal(result.status, "verified", JSON.stringify(result.proofs.filter(proof => !proof.ok)));
+  assert.ok(result.proofs.some(proof => proof.name.startsWith(RETRY_OP)));
+  assert.equal(db.state.writes, 0);
+  await refuses(plan(t, root, head, { operation: RETRY_OP, mode: "rotate" }), "purchase-input-invalid");
+  await refuses(plan(t, root, head, { operation: RETRY_OP, baselineSha256: "a".repeat(64) }), "purchase-input-invalid");
+  const sql = "scripts/backend/deploy/operations/purchase-retry-schedule.activate.sql";
+  await put(root, sql, "select true;");
+  git(root, "add", sql);
+  git(root, "commit", "-q", "-m", "drift");
+  await refuses(plan(t, root, git(root, "rev-parse", "HEAD"), { operation: RETRY_OP }), "retry-sql-unpinned");
 });

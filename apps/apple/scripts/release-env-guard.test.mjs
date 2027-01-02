@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
@@ -207,6 +207,32 @@ describe("release env guard", () => {
     noSecrets(`${refused.stdout}${refused.stderr}`);
   });
 
+  test("an archive refuses without the app's public RevenueCat key, and never prints it", () => {
+    const dir = temp("still-rc-key-");
+    const local = join(dir, "Secrets.local.xcconfig");
+    const value = ["appl", "fixturepublickey"].join("_");
+    const check = (env = {}) => {
+      const r = spawnSync("bash", ["-c", 'source "$1"; release_revenuecat_key_guard "$2"', "guard", GUARD, local], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+      assert.ok(!(r.stdout + r.stderr).includes("fixturepublickey"), "the key was printed");
+      return r;
+    };
+    assert.equal(check().status, 1);
+    assert.match(check().stderr, /REVENUECAT_PUBLIC_API_KEY/);
+    assert.equal(check({ REVENUECAT_PUBLIC_API_KEY: ["sk", "fixturepublickey"].join("_") }).status, 1, "a secret key is refused");
+    assert.equal(check({ REVENUECAT_PUBLIC_API_KEY: value }).status, 0);
+    writeFileSync(local, "REVENUECAT_PUBLIC_API_KEY =\n");
+    assert.equal(check().status, 1, "an empty local value is not a key");
+    writeFileSync(local, `REVENUECAT_PUBLIC_API_KEY = ${value}\n`);
+    assert.equal(check().status, 0);
+  });
+
+  test("archive.sh asks for the RevenueCat key before it builds, and gives an exported one to Xcode", () => {
+    const text = readFileSync(ARCHIVE, "utf8");
+    const guard = text.indexOf('\nrelease_revenuecat_key_guard "$PROJECT_DIR/Config/Secrets.local.xcconfig" || exit 1\n');
+    assert.ok(guard > 0 && guard < text.indexOf("pnpm --filter"));
+    assert.match(text, /xcodebuild archive \\\n[\s\S]*?REVENUECAT_PUBLIC_API_KEY=\$REVENUECAT_PUBLIC_API_KEY/);
+  });
+
   test("archive.sh runs the guard before it builds anything", () => {
     const script = readFileSync(ARCHIVE, "utf8");
     const guard = script.indexOf("release_env_guard ");
@@ -294,10 +320,32 @@ describe("the web build stamp (a prebuilt app-webview/dist on the raw Xcode path
     noSecrets(`${r.stdout}${r.stderr}`);
   });
 
-  test("the Xcode web-UI copy phases leave the stamp out of the app bundle", () => {
-    const phases = readFileSync(PBXPROJ, "utf8").split("\n").filter((l) => l.includes("rsync -a --delete") && l.includes("app-webview/dist"));
+  test("both Xcode copy phases package only the self-contained app page", () => {
+    const phases = readFileSync(PBXPROJ, "utf8").split("\n")
+      .filter(line => line.includes("shellScript = ") && line.includes("app-webview/dist") && line.includes("/WebUI"));
     assert.equal(phases.length, 2);
-    for (const phase of phases) assert.ok(phase.includes("--exclude='.env-state'"));
+    for (const phase of phases) {
+      const script = JSON.parse(phase.trim().slice("shellScript = ".length, -1));
+      const root = temp("still-copy-webui-");
+      const srcRoot = join(root, "apps/apple/Still");
+      const dist = join(root, "packages/app-webview/dist");
+      const products = join(root, "products");
+      const dest = join(products, "resources/WebUI");
+      mkdirSync(srcRoot, { recursive: true });
+      mkdirSync(join(dist, "assets"), { recursive: true });
+      mkdirSync(join(dest, "assets"), { recursive: true });
+      writeFileSync(join(dist, "index.html"), "<script>0</script>");
+      writeFileSync(join(dist, ".env-state"), "build stamp");
+      writeFileSync(join(dist, "assets/current.js"), "0");
+      writeFileSync(join(dest, "assets/previous.js"), "previous build");
+      const copy = spawnSync("bash", ["-c", script], {
+        env: { PATH: process.env.PATH, SRCROOT: srcRoot, BUILT_PRODUCTS_DIR: products, UNLOCALIZED_RESOURCES_FOLDER_PATH: "resources" },
+        encoding: "utf8",
+      });
+      assert.equal(copy.status, 0, copy.stderr);
+      assert.deepEqual(readdirSync(dest), ["index.html"]);
+      assert.deepEqual(readFileSync(join(dest, "index.html")), readFileSync(join(dist, "index.html")));
+    }
   });
 });
 const TOKEN_MODERN_ON = () => "app-webview.configured=configured\napp-webview.modern=on\napp-webview.atomic=off\n";
@@ -501,5 +549,74 @@ describe("negative controls: each broken guard fails the matching test", () => {
       env,
     });
     assert.equal(unguarded.output.includes("fixture-secret-host"), true, "the control proves the check can fail");
+  });
+});
+
+describe("archive.sh runs to its end", () => {
+  /** archive.sh in a copy of the repository's layout, with every tool it calls replaced by a fake. */
+  function runArchive({ platform = "ios", env = {}, edit = (text) => text } = {}) {
+    const root = temp("still-archive-");
+    const scripts = join(root, "apps/apple/scripts");
+    const bin = join(root, "bin");
+    const dirs = [scripts, bin, "packages/app-webview/dist", "packages/ext-safari/dist/safari-mv3", "apps/apple/Still"];
+    for (const dir of dirs) mkdirSync(resolve(root, dir), { recursive: true });
+    for (const name of ["release-env-guard.sh", "modern-sync-shipped", "ExportOptions.plist"]) copyFileSync(join(SCRIPTS, name), join(scripts, name));
+    writeFileSync(join(scripts, "archive.sh"), edit(readFileSync(ARCHIVE, "utf8")));
+    const state = (name) => `${name}.configured=configured\n${name}.modern=on\n${name}.atomic=on\n`;
+    for (const name of ["app-webview", "ext-safari"]) writeFileSync(join(root, "packages", name, "package.json"), "{}\n");
+    writeFileSync(join(root, "packages/app-webview/dist/.env-state"), state("app-webview"));
+    writeFileSync(join(root, "packages/ext-safari/dist/safari-mv3/manifest.json"), "{}\n");
+    const calls = join(root, "calls");
+    const fake = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s|' ${name} "$@" >> "${calls}"; echo >> "${calls}"\n${body}\n`, { mode: 0o755 });
+    fake("node", `case "$1" in *release-env-state.mjs) printf '${state("app-webview")}${state("ext-safari")}' ;; esac`);
+    fake("pnpm", "");
+    fake("xcrun", "");
+    fake("xcodebuild", 'while [ $# -gt 0 ]; do if [ "$1" = -exportPath ]; then mkdir -p "$2"; : > "$2/Still.ipa"; : > "$2/Still.pkg"; fi; shift; done');
+    const r = spawnSync("bash", [join(scripts, "archive.sh")], {
+      encoding: "utf8",
+      // The system bash (3.2 on a Mac), in the UTF-8 locale GitHub's Mac uses.
+      env: {
+        PATH: `${bin}:/usr/bin:/bin`,
+        LC_ALL: "en_US.UTF-8",
+        ASC_KEY_ID: "FIXTUREKEY",
+        ASC_ISSUER_ID: "fixture-issuer",
+        ASC_KEY_PATH: join(root, "fixture-key"),
+        STILL_ARCHIVE_PLATFORM: platform,
+        STILL_WEB_BUNDLES: "prebuilt",
+        REVENUECAT_PUBLIC_API_KEY: ["appl", "fixture"].join("_"),
+        ...env,
+      },
+    });
+    return { status: r.status, output: r.stdout + r.stderr, calls: readFileSync(calls, "utf8").split("\n") };
+  }
+
+  for (const [platform, scheme, artifact] of [["ios", "Still (iOS)", "Still.ipa"], ["macos", "Still (macOS)", "Still.pkg"]])
+    test(`${platform}: archives, exports and reports the package, and restores the plists`, () => {
+      const { status, output, calls } = runArchive({ platform });
+      assert.equal(status, 0, output);
+      assert.match(output, new RegExp(`==> Exported: .*/${artifact}\\n`));
+      const [archive, exported] = calls.filter((c) => c.startsWith("xcodebuild|"));
+      assert.ok(archive.startsWith(`xcodebuild|archive|-scheme|${scheme}|`), archive);
+      assert.ok(exported.startsWith("xcodebuild|-exportArchive|"), exported);
+      assert.ok(calls.some((c) => c.includes("|apple-restore|")));
+      assert.ok(!calls.some((c) => c.startsWith("pnpm|") || c.startsWith("xcrun|")), "nothing is rebuilt or uploaded");
+    });
+
+  test("building the web bundles only ends well without a key", () => {
+    const { status, output, calls } = runArchive({ env: { STILL_WEB_BUNDLES: "only", ASC_KEY_ID: "", ASC_ISSUER_ID: "", ASC_KEY_PATH: "" } });
+    assert.equal(status, 0, output);
+    assert.ok(!calls.some((c) => c.startsWith("xcodebuild|")));
+  });
+
+  test("a script stopped by an unset variable fails, and still restores the plists", () => {
+    const { status, calls } = runArchive({ edit: (text) => text.replace("-scheme \"$SCHEME\"", "-scheme \"$NEVER_SET\"") });
+    assert.notEqual(status, 0);
+    assert.ok(calls.some((c) => c.includes("|apple-restore|")));
+  });
+
+  // Bash 3.2 reads the first byte of "…" as part of the name in "$SCHEME…".
+  test("no shell script puts a non-ASCII character straight after an unbraced variable", () => {
+    for (const name of readdirSync(SCRIPTS).filter((n) => n.endsWith(".sh")))
+      assert.doesNotMatch(readFileSync(join(SCRIPTS, name), "utf8"), /\$[A-Za-z_][A-Za-z0-9_]*[^ -~\s]/, name);
   });
 });

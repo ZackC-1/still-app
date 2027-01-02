@@ -31,6 +31,7 @@ export async function sendPurchaseAnalytics(
               app_version: claim.appVersion,
               purchase_origin: "web",
               product: "still-pro-v3",
+              ...(claim.event === "purchase_recorded" ? { term: claim.term } : {}),
             },
           },
         ],

@@ -1,5 +1,10 @@
 import type { BenefitAccessSnapshot, BenefitId, AccessState } from "@still/shared-types";
-import { initialAccessSnapshot, parseBenefitAccessSnapshot, type TrustedAccessContext } from "./access-policy.js";
+import { OFFER_DISPLAY_ENABLED as PAID_TIER_ENABLED, initialAccessSnapshot, parseBenefitAccessSnapshot, type TrustedAccessContext } from "./access-policy.js";
+
+function withoutOffer(snapshot: BenefitAccessSnapshot) {
+  const { term: _term, endsAt: _endsAt, offer: _offer, ...held } = snapshot;
+  return held;
+}
 
 export interface EntitlementAdapter {
   get(): Promise<boolean | null>;
@@ -161,12 +166,19 @@ export class EntitlementCache {
       if (epoch === this.accessEpoch) {
         const deadline = value.refreshAfterMs === null ? Infinity : startedWall + value.refreshAfterMs;
         if (Date.now() < startedWall || Date.now() >= deadline) throw new Error("Access observation expired");
+        // A minute-aligned countdown can cross a day with an otherwise identical snapshot.
+        const trialDayChanged = PAID_TIER_ENABLED && value.term === "trial" && value.endsAt != null &&
+          this.accessSnapshot.term === "trial" && this.accessSnapshot.endsAt === value.endsAt &&
+          Math.ceil((value.endsAt - startedWall) / 86_400_000) !== Math.ceil((value.endsAt - this.accessObservedWall) / 86_400_000);
         this.accessObservedWall = startedWall;
         this.accessRefreshDeadline = deadline;
         this.accessRetryDelay = null;
         this.accessFailures = 0;
         this.accessObserved = true;
-        this.applyAccess(value);
+        if (trialDayChanged) {
+          this.accessSnapshot = value;
+          for (const listener of [...this.accessListeners]) listener(this.accessSnapshot);
+        } else this.applyAccess(value);
       }
       return this.accessSnapshot;
     }).catch(() => {
@@ -224,7 +236,7 @@ export class EntitlementCache {
     const states = Object.fromEntries(Object.entries(this.accessSnapshot.states).map(([key, value]) => [key,
       value === "free" || value === "unsupported" ? value : preserveIndependent && this.accessSnapshot.independentProtection.includes(key as BenefitId) ? "protected" : "verification_required",
     ])) as BenefitAccessSnapshot["states"];
-    this.applyAccess({ ...this.accessSnapshot, states,
+    this.applyAccess({ ...(PAID_TIER_ENABLED ? withoutOffer(this.accessSnapshot) : this.accessSnapshot), states,
       independentProtection: preserveIndependent ? this.accessSnapshot.independentProtection : [],
       // A held answer is not an observation: whose Still Pro it is waits for the next one.
       accountHoldsPro: false,

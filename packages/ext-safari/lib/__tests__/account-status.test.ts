@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { AtomicSettingsWriter, InMemoryStorageAdapter } from "@still/core/storage";
 import { DEFAULT_SETTINGS } from "@still/shared-types";
 import { readAccountStatus } from "../account-status.js";
 
@@ -29,8 +30,9 @@ it("reports Safari settings that differ from the app as pending", async () => {
   await expect(readAccountStatus({ ...local, settings: { ...local.settings, globalOn: false } })).resolves.toMatchObject({ extensionMatchesApp: false, pendingUpload: true });
 });
 it("clears the old account on a native signed-out reply", async () => {
-  install(null);
+  const send = install(null);
   await expect(readAccountStatus(local)).resolves.toBeNull();
+  expect(send.mock.calls.map((call) => call[1].kind)).toEqual(["getAccountSyncStatus"]);
 });
 it("rejects corrupt or unavailable status instead of claiming signed-out or synced", async () => {
   install("broken");
@@ -60,4 +62,19 @@ it("reads the account and settings one after the other, never overlapping", asyn
   vi.stubGlobal("browser", { runtime: { sendNativeMessage: send } });
   await expect(readAccountStatus(local)).resolves.toMatchObject({ extensionMatchesApp: true });
   expect(peak).toBe(1);
+});
+
+it("uses only an acknowledgement for the active account, session and generation", async () => {
+  const storage = new InMemoryStorageAdapter(DEFAULT_SETTINGS);
+  const writer = new AtomicSettingsWriter(storage);
+  await writer.initialize("never-linked");
+  const record = await writer.enterScope(status.accountId,"22222222-2222-4222-8222-222222222222");
+  const scope = record.atomic!.scope;
+  for (const [reported, lastSyncedAt] of [[scope, 200], [{...scope,generation:scope.generation + 1}, 50]] as const) {
+    const send = vi.fn(async (_host: string, message: {kind: string}) => message.kind === "getAccountSyncStatus"
+      ? {accountSyncStatus: JSON.stringify(status), popupAck: {scope: reported, at: 200}}
+      : {settings: JSON.stringify(record)});
+    vi.stubGlobal("browser", {runtime: {sendNativeMessage: send}});
+    await expect(readAccountStatus(record)).resolves.toMatchObject({lastSyncedAt, extensionMatchesApp: true});
+  }
 });

@@ -2,17 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import {
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/svelte";
-vi.mock("@still/core/invitations/rating-hold", async (original) => ({
-  ...(await original<typeof import("../../invitations/rating-hold.js")>()),
-  reportRatingHold: vi.fn(),
-}));
-import { reportRatingHold } from "../../invitations/rating-hold.js";
 import { resolve } from "node:path";
 import type { Component } from "svelte";
 vi.mock("@still/shared-types", async (original) => ({
@@ -45,6 +41,9 @@ import {
   appleSettingsCacheOptions,
   createAppleSettingsAuthority,
 } from "./apple-settings-host.js";
+
+// Settings stays mounted but hidden behind the Still Pro screen: text queries read what a person sees.
+configure({ defaultIgnore: "script, style, [hidden] *" });
 
 const HOST_PATH = resolve(
   import.meta.dirname,
@@ -124,6 +123,8 @@ async function compose(
       ? { outcome: "pending", receipt: "noSignal" }
       : purchased,
   );
+  // Exactly what native's Still Pro Restore sends for an Apple Account that never bought Still Pro
+  // (ApplePurchaseActionResult.proRestore, pinned in StillKit's HistoricalPurchaseDeviceProofTests).
   const restore = vi.fn(async (): Promise<NativeProResult> => ({
     outcome: "nothing",
     receipt: "verifiedNotEntitled",
@@ -431,10 +432,12 @@ describe("Still Pro states no number of extras on any platform answer", () => {
 });
 
 describe("Apple settings to real native Pro screen integration", () => {
-  it("all twelve Mac locks open the full offer and Close preserves focus, section and free settings", async () => {
-    const f = await compose({ observeSetup: async () => ({
-      ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings",
-    }) });
+  it.each([
+    ["Mac", 12, { ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings" }],
+    // The three desktop-layout extras are hidden on iPhone and iPad.
+    ["iPhone", 9, { ok: true, platform: "ios", extensionStatus: "enabled", enableLocation: "settingsAppSafariExtensionPage" }],
+  ] satisfies [string, number, SafariSetupObservation][])("every %s lock (%i) opens the full offer and Close preserves focus, section and free settings", async (_name, count, observation) => {
+    const f = await compose({ observeSetup: async () => observation });
     await screen.findByRole("button", { name: "Get Still Pro" });
     const saved = f.cache.currentRecord();
     let visited = 0;
@@ -443,7 +446,8 @@ describe("Apple settings to real native Pro screen integration", () => {
       if (expander.getAttribute("aria-expanded") !== "true") await fireEvent.click(expander);
       const locks = within(expander.closest(".site-section") as HTMLElement).getAllByRole("button", { name: /^.+\. Included in Still Pro\./ });
       for (const lock of locks) {
-        lock.focus();
+        // A tap in WebKit leaves the button unfocused, so the row must take focus itself.
+        (document.activeElement as HTMLElement | null)?.blur();
         await fireEvent.click(lock);
         const close = await screen.findByRole("button", { name: "Close" });
         expect(close).toHaveFocus();
@@ -456,7 +460,7 @@ describe("Apple settings to real native Pro screen integration", () => {
         visited++;
       }
     }
-    expect(visited).toBe(12);
+    expect(visited).toBe(count);
     await fireEvent.click(screen.getByRole("switch", { name: "TikTok website" }));
     await waitFor(() => expect(screen.getByRole("switch", { name: "TikTok website" })).toHaveAttribute("aria-checked", "false"));
     expect(f.purchase).not.toHaveBeenCalled();
@@ -487,6 +491,46 @@ describe("Apple settings to real native Pro screen integration", () => {
         "No Still Pro purchase was found for this Apple Account.",
       ),
     ).toBeInTheDocument();
+    expect(f.restore).toHaveBeenCalledOnce();
+    expect(f.verifyLocalPurchase).not.toHaveBeenCalled();
+  });
+});
+
+// #613 "verify only" (owner comment 16: "can this deep link to step 2 of the iphone purchase
+// flow?"): Safari's Get Still Pro opens still://pro (pinned on the Safari side in ext-safari's
+// app-handoff and safari-v3-handoff tests, iPhone and Mac); here the app takes that route straight
+// to the Still Pro screen, step 2, with the price inside Get Still Pro and nothing bought yet.
+describe("still://pro, the Safari Get Still Pro hand-off, opens the Still Pro screen", () => {
+  it.each([
+    ["iPhone", { ok: true, platform: "ios", extensionStatus: "enabled", enableLocation: "settingsAppSafariExtensionPage" }],
+    ["Mac", { ok: true, platform: "macos", extensionStatus: "enabled", enableLocation: "safariExtensionSettings" }],
+  ] satisfies [string, SafariSetupObservation][])("%s", async (_name, observation) => {
+    const f = await compose({ observeSetup: async () => observation });
+    expect(screen.queryByRole("heading", { name: "Still Pro", level: 1 })).toBeNull();
+    f.setRoute(70);
+    window.dispatchEvent(new Event("still:route"));
+    await waitFor(() => expect(f.acknowledgments).toContain(70));
+    expect(await screen.findByRole("heading", { name: "Still Pro", level: 1 })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Close" })).toBeVisible();
+    const buy = await waitFor(() => {
+      const found = screen
+        .getAllByRole("button", { name: "Get Still Pro" })
+        .find((button) => button.classList.contains("pro-buy"));
+      expect(found).toBeDefined();
+      return found!;
+    });
+    expect(buy).toHaveAccessibleDescription("€9.99 · Lifetime access");
+    expect(f.purchase).not.toHaveBeenCalled();
+  });
+});
+
+describe("a conclusive no-purchase Restore (App Review's fresh account)", () => {
+  it("the Settings card's Restore says no purchase was found, never verify again", async () => {
+    const f = await compose();
+    await fireEvent.click(await screen.findByRole("button", { name: "Restore purchase" }));
+    expect(await screen.findByText("No Still Pro purchase was found for this Apple Account.")).toBeInTheDocument();
+    expect(screen.queryByText("Still Pro needs to be verified again.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Verify purchase" })).toBeNull();
     expect(f.restore).toHaveBeenCalledOnce();
     expect(f.verifyLocalPurchase).not.toHaveBeenCalled();
   });
@@ -548,7 +592,8 @@ describe("still://sync, the Safari popup's Sign in hand-off", () => {
 
 describe("mounted Apple host accepted access, provenance and verification recovery", () => {
   it("an accepted cache revocation updates an already open purchase view and removes linking", async () => {
-    const f = await compose({ initial: "purchased" });
+    // The revoked right cannot be verified again (the server refuses a refund), so the hold stands.
+    const f = await compose({ initial: "purchased", verificationFails: true });
     f.setRoute(11);
     window.dispatchEvent(new Event("still:route"));
     await screen.findByText("You have Still Pro.");
@@ -560,7 +605,10 @@ describe("mounted Apple host accepted access, provenance and verification recove
       screen.queryByRole("button", { name: "Link Still Pro to your account" }),
     ).toBeNull();
     expect(f.linkPurchase).not.toHaveBeenCalled();
-    expect(f.verifyLocalPurchase).not.toHaveBeenCalled();
+    // ISS-0137: a screen that reads "verify again" verifies the device once; nothing renews from
+    // the page's own older read.
+    await waitFor(() => expect(f.verifyLocalPurchase).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText("You have Still Pro.")).toBeNull();
   });
   it.each(["protected", "family", "account-only"] as const)(
     "%s benefits remain available without a purchaser-local link or sign-in prompt",
@@ -605,6 +653,41 @@ describe("mounted Apple host accepted access, provenance and verification recove
   });
 });
 
+describe("mounted settings that read verify again verify the device themselves (ISS-0137)", () => {
+  it("a return to the foreground verifies the held right and shows Still Pro without a relaunch", async () => {
+    // iPhone, build 14: the launch verification was lost during onboarding and the card kept
+    // "Still Pro needs to be verified again" until a force quit. The screen's own read now
+    // verifies the device, and the committed right reaches the card.
+    const f = await compose();
+    await f.setAccess("verification_required");
+    await screen.findByText("Still Pro needs to be verified again.");
+    expect(f.verifyLocalPurchase).not.toHaveBeenCalled();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(f.verifyLocalPurchase).toHaveBeenCalledOnce());
+    // Owned: the settings screen shows no Pro card at all, only the rows.
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Still Pro" })).toBeNull(),
+    );
+    expect(screen.queryByText("Still Pro needs to be verified again.")).toBeNull();
+    expect(
+      f.authority.entitlement.currentAccessSnapshot().states["instagram.explore"],
+    ).toBe("purchased");
+    expect(f.purchase).not.toHaveBeenCalled();
+    expect(f.restore).not.toHaveBeenCalled();
+  });
+  it("nothing to verify on this device keeps the card, with Restore purchase as the way back", async () => {
+    const f = await compose({ verificationFails: true });
+    await f.setAccess("verification_required");
+    await screen.findByText("Still Pro needs to be verified again.");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(f.verifyLocalPurchase).toHaveBeenCalledOnce());
+    for (let i = 0; i < 24; i++) await Promise.resolve();
+    expect(screen.getByText("Still Pro needs to be verified again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore purchase" })).toBeEnabled();
+    expect(f.purchase).not.toHaveBeenCalled();
+  });
+});
+
 describe("mounted Apple Buy the App Store never started (ISS-0070)", () => {
   const notStarted = "Still Pro couldn’t be bought right now.";
   const notStartedDetail =
@@ -632,7 +715,9 @@ describe("mounted Apple Buy the App Store never started (ISS-0070)", () => {
     expect(within(card).getByRole("button", { name: "Try again" })).toBeEnabled();
   });
   it("an ambiguous native failed Buy keeps the may-have-been-charged copy", async () => {
-    const f = await compose();
+    // A failed reply is checked against the device first (ISS-0136); with nothing there to verify
+    // the ambiguous copy stands and must never claim nothing was charged.
+    const f = await compose({ verificationFails: true });
     f.purchase.mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
     await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
     await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
@@ -975,9 +1060,8 @@ describe("Restore signed-verifier progress survives accepted cache publications"
       })),
     ),
   )(
-    "retains $surface checking and rating hold until verifier $result",
+    "retains $surface checking until verifier $result",
     async ({ surface, result }) => {
-      vi.mocked(reportRatingHold).mockClear();
       const f = await compose({
         verificationFails: result === "failed",
         verificationHeld: result === "held",
@@ -1015,9 +1099,6 @@ describe("Restore signed-verifier progress survives accepted cache publications"
         });
         // The shared purchase screen hides held Restore; the card may render it disabled.
         if (restore) expect(restore).toBeDisabled();
-        await waitFor(() =>
-          expect(reportRatingHold).toHaveBeenLastCalledWith("restore"),
-        );
         release();
         await waitFor(() =>
           expect(
@@ -1119,6 +1200,18 @@ describe("mounted Apple account-only native authority", () => {
 
 
 describe("mounted Apple known account removal", () => {
+  it("drops the account-only Restore notice after signing out", async () => {
+    const f = await compose({ accountOnly: true, accountState: "locked" });
+    f.setAccountState("purchased");
+    await fireEvent.click(await screen.findByRole("button", { name: "Restore purchase" }));
+    await screen.findByText("Still Pro is restored on this device.");
+    f.controller.userId = null;
+    f.controller.accountEmail = null;
+    f.setNativeAccess("locked");
+    window.dispatchEvent(new Event("still:accountAccess"));
+    await waitFor(() => expect(f.authority.entitlement.currentAccessSnapshot().states["youtube.related"]).toBe("locked"));
+    await waitFor(() => expect(screen.queryByText("Still Pro is restored on this device.")).toBeNull());
+  });
   it("native account-only removal after sign-out updates an already open purchase view", async () => {
     const f = await compose({accountOnly: true});
     f.setRoute(93);
@@ -1138,6 +1231,7 @@ describe("mounted Apple known account removal", () => {
 // ISS-0071 (owner decision, option B; ADR 0005): signed out, Get Still Pro opens the app's
 // email-code sign-in first, with one added line and "Buy without an account" under it.
 describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () => {
+  // #613 B2 (purchase review board, 8 Dec 2026): the purchase note is gone.
   const NOTE = "Sign in first to keep Still Pro with your account.";
   const SKIP = "Buy without an account";
   async function enterCode(address: string) {
@@ -1158,12 +1252,26 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     const f = await openBuy();
     const sheet = await screen.findByRole("dialog");
     // ISS-0085 (owner, 19 Oct): the purchase-opened sheet has its own heading and prompt.
-    expect(within(sheet).getByRole("heading", { name: "Sign in to get Still Pro" })).toBeVisible();
+    expect(within(sheet).getByRole("heading", { name: "Sign In to get Still Pro" })).toBeVisible();
     expect(within(sheet).getByText("Enter your email to get a 6\u2011digit sign-in code.")).toBeVisible();
     expect(within(sheet).queryByText(STRINGS.auth.prompt)).toBeNull();
-    expect(within(sheet).getByText(NOTE)).toBeVisible();
+    expect(within(sheet).queryByText(NOTE)).toBeNull();
     expect(within(sheet).getByRole("button", { name: SKIP })).toBeVisible();
     expect(within(sheet).getByRole("textbox", { name: STRINGS.auth.emailLabel })).toBeVisible();
+    // The Apple apps never show the browsers' notice (#613 C), and the email step's order is
+    // heading, prompt, label, field, Send code, Buy without an account, Cancel (#613 B6).
+    expect(within(sheet).queryByText(/^By sending the code, you agree/)).toBeNull();
+    expect(
+      [...sheet.querySelectorAll("h2, p, label, input, button")].map((el) => el.textContent?.trim() || el.tagName),
+    ).toEqual([
+      "Sign In to get Still Pro",
+      "Enter your email to get a 6\u2011digit sign-in code.",
+      STRINGS.auth.emailLabel,
+      "INPUT",
+      STRINGS.codeAuth.send,
+      SKIP,
+      STRINGS.auth.cancel,
+    ]);
     expect(f.purchase).not.toHaveBeenCalled();
   });
   it("the purchase sign-in keeps its heading when the app is relaunched at the code step (ISS-0123)", async () => {
@@ -1181,7 +1289,7 @@ describe("mounted Apple Still Pro purchase starts with sign-in (ISS-0071)", () =
     cleanup();
     const again = await compose({ codeAuth: true });
     again.controller.rehydrateCodeEntry(restoredCodeEntry(JSON.stringify(saved), false)!);
-    const restored = await screen.findByRole("dialog", { name: "Sign in to get Still Pro" });
+    const restored = await screen.findByRole("dialog", { name: "Sign In to get Still Pro" });
     expect(within(restored).getByRole("textbox", { name: STRINGS.codeAuth.codeLabel })).toBeVisible();
     expect(within(restored).queryByText(STRINGS.auth.title)).toBeNull();
     expect(within(restored).queryByText(/Sign-in is optional/)).toBeNull();
@@ -1336,7 +1444,7 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     const card = await screen.findByRole("region", { name: "Link Still Pro" });
     expect(within(card).getByRole("heading", { name: "Link Still Pro to this account?" })).toBeVisible();
     expect(within(card).getByText(ACCOUNT)).toBeVisible();
-    expect(within(card).getByText("You’ll use this account to restore Still Pro in other browsers.")).toBeVisible();
+    expect(within(card).getByText("Use this account to restore Still Pro in other browsers.")).toBeVisible();
     expect(within(card).getByRole("button", { name: "Link to this account" })).toBeVisible();
     expect(within(card).getByRole("button", { name: "Use a different account" })).toBeVisible();
     return card;
@@ -1443,10 +1551,8 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     // on the settings mirror: the confirmation can appear here, one revision early.
     await waitFor(() => expect(f.controller.accountConfirmed).toBe(true));
     await confirmation();
-    await waitFor(() => expect(reportRatingHold).toHaveBeenLastCalledWith("purchase"));
-    vi.mocked(reportRatingHold).mockClear();
     // Watch every node the screen adds between the two revisions: neither the offer line nor the
-    // invitation may render, even for one frame, and the rating prompt stays held throughout.
+    // invitation may render, even for one frame.
     const added: string[] = [];
     const watcher = new MutationObserver((records) => {
       for (const record of records)
@@ -1461,7 +1567,6 @@ describe("mounted Apple accountless holder signs in to link Still Pro (ISS-0076)
     const card = await confirmation();
     watcher.disconnect();
     expect(added.filter((text) => text.includes(OFFER) || text.includes(INVITE))).toEqual([]);
-    for (const [flow] of vi.mocked(reportRatingHold).mock.calls) expect(flow).toBe("purchase");
     expect(screen.queryByRole("region", { name: OFFER })).toBeNull();
     expect(f.linkPurchase).not.toHaveBeenCalled();
     await fireEvent.click(within(card).getByRole("button", { name: "Link to this account" }));
@@ -1633,5 +1738,99 @@ describe("mounted Apple Still Pro already linked to the signed-in account (ISS-0
     expect(screen.queryByRole("region", { name: OFFER })).toBeNull();
     expect(screen.queryByText(INVITE)).toBeNull();
     expect(f.linkPurchase).not.toHaveBeenCalled();
+  });
+});
+
+describe("mounted Apple purchases the store SDK reports late or wrong (ISS-0134, ISS-0136)", () => {
+  const ambiguous = "The purchase wasn’t confirmed.";
+  const verify = "Your purchase needs to be verified.";
+  it("a store failure with a verified device receipt completes through local verification", async () => {
+    // Native's reply after the SDK threw once Apple had completed the charge: failed, but with the
+    // sellable receipt in hand. The page verifies it as Restore would and shows the purchase.
+    const f = await compose();
+    f.purchase.mockResolvedValueOnce({ outcome: "failed", receipt: "entitled", productId: "still_pro_v3" });
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await screen.findByText("You have Still Pro.");
+    expect(screen.queryByText(ambiguous)).toBeNull();
+    expect(screen.queryByText(verify)).toBeNull();
+    expect(f.purchase).toHaveBeenCalledOnce();
+    expect(f.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(f.restore).not.toHaveBeenCalled();
+  });
+  it("a store failure with no device receipt says the purchase wasn't confirmed, and Try again is a new Buy", async () => {
+    const f = await compose({ verificationFails: true });
+    f.purchase.mockResolvedValueOnce({ outcome: "failed", receipt: "noSignal" });
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await screen.findByText(ambiguous);
+    expect(screen.queryByText(verify)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Verify purchase" })).toBeNull();
+    expect(f.verifyLocalPurchase).toHaveBeenCalledOnce();
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    const card = await screen.findByRole("region", { name: "Still Pro" });
+    await within(card).findByText(ambiguous);
+    expect(within(card).queryByText(verify)).toBeNull();
+    f.verificationAvailable();
+    await fireEvent.click(within(card).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(f.purchase).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(ambiguous)).toBeNull());
+    expect(f.verifyLocalPurchase).toHaveBeenCalledTimes(2);
+  });
+  it("an unsettled wait keeps waiting for Apple, and a sheet closed without buying is Get Still Pro again", async () => {
+    const f = await compose();
+    f.purchase
+      .mockResolvedValueOnce({ outcome: "unsettled", receipt: "noSignal" })
+      .mockResolvedValueOnce({ outcome: "cancelled", receipt: "noSignal" });
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await waitFor(() => expect(f.purchase).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("button", { name: "Get Still Pro" })).toBeEnabled();
+    expect(screen.queryByText(verify)).toBeNull();
+    expect(screen.queryByText(ambiguous)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Verify purchase" })).toBeNull();
+    expect(f.verifyLocalPurchase).not.toHaveBeenCalled();
+  });
+});
+
+describe("mounted Apple purchases whose native reply is refused (ISS-0136, review of PR #592)", () => {
+  const refusal = () => new Error("still: Apple revocation commit requires verification");
+  it("a refused purchase reply verifies the device at once: no wait, no cancel, no second join", async () => {
+    // The bridge rejects (the revocation fence refused the reply after the purchase settled). The
+    // page must not read that as a wait and join again; it verifies the device like Restore does.
+    const f = await compose();
+    f.purchase.mockRejectedValueOnce(refusal());
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await screen.findByText("You have Still Pro.");
+    expect(f.purchase).toHaveBeenCalledOnce();
+    expect(f.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(screen.queryByText("The purchase wasn’t confirmed.")).toBeNull();
+    expect(screen.queryByText("Your purchase needs to be verified.")).toBeNull();
+  });
+  it("a refused join after a wait verifies the device: exactly one join, no cancel", async () => {
+    const f = await compose();
+    f.purchase
+      .mockResolvedValueOnce({ outcome: "unsettled", receipt: "noSignal" })
+      .mockRejectedValueOnce(refusal());
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await screen.findByText("You have Still Pro.");
+    expect(f.purchase).toHaveBeenCalledTimes(2);
+    expect(f.verifyLocalPurchase).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "Get Still Pro" })).toBeNull();
+  });
+  it("a refused reply with nothing on the device keeps verification recovery, not a cancel", async () => {
+    const f = await compose({ verificationFails: true });
+    f.purchase.mockRejectedValueOnce(refusal());
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Get Still Pro" }));
+    await screen.findByText("Your purchase needs to be verified.");
+    expect(f.purchase).toHaveBeenCalledOnce();
+    expect(f.verifyLocalPurchase).toHaveBeenCalledOnce();
+    f.verificationAvailable();
+    await fireEvent.click(await screen.findByRole("button", { name: "Verify purchase" }));
+    await screen.findByText("You have Still Pro.");
+    expect(f.purchase).toHaveBeenCalledOnce();
   });
 });

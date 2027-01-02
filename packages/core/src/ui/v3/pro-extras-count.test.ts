@@ -13,7 +13,6 @@ import ProOfferCard from "./ProOfferCard.svelte";
 import NativeProOfferCard from "./NativeProOfferCard.svelte";
 import PurchaseView from "./PurchaseView.svelte";
 import ExtensionSettings from "./ExtensionSettings.svelte";
-import PurchaseSignInSheet from "./PurchaseSignInSheet.svelte";
 import { fixture } from "./ExtensionSettings.test-fixtures.js";
 
 afterEach(cleanup);
@@ -97,33 +96,19 @@ describe("Still Pro surfaces state no number of extras", () => {
     }
   });
 
-  it("the browser purchase screen behind the sign-in sheet", () => {
-    const op = { requestId: "r", ownerId: "o", purpose: "purchase" as const };
-    const ready = { operation: op, verified: true, onRequest: vi.fn() };
-    render(PurchaseSignInSheet, {
+  it("the browser purchase screen on a phone", () => {
+    render(PurchaseView, {
       props: {
-        open: true,
-        operation: op,
-        email: "",
-        code: "",
-        observation: { operation: op, verified: true, state: "email" },
-        emailInput: ready,
-        codeInput: ready,
-        send: ready,
-        verify: ready,
-        dismiss: ready,
-        background: {
-          host: "browser",
-          controls: [],
-          phone: true,
-          access: { state: "none", verified: true },
-          channel: "ready",
-          offer: { verified: true, price: "fixture only" },
-          purchase: { state: "idle" },
-          checkout: { verified: true, onRequest: vi.fn() },
-          restorePort: { verified: true, onRequest: vi.fn() },
-          onSignIn: vi.fn(),
-        },
+        host: "browser" as const,
+        controls: [],
+        phone: true,
+        access: { state: "none" as const, verified: true },
+        channel: "ready" as const,
+        offer: { verified: true, price: "fixture only" },
+        purchase: { state: "idle" as const },
+        checkout: { verified: true, onRequest: vi.fn() },
+        restorePort: { verified: true, onRequest: vi.fn() },
+        onSignIn: vi.fn(),
       },
     });
     expectNoCount(document.body);

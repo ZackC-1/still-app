@@ -33,6 +33,9 @@ ${source.slice(fenceStart, fenceEnd)}
 struct Session { let accountId: String; let sessionId: String }
 struct Snapshot {}
 struct Commit: Encodable { let status = "committed" }
+// Observe the ports that receive an accepted account snapshot and an ended session.
+struct AppleBackupTrialPermit { let commit: Commit; let lineage: Int }
+final class AppleLifetimeManagementHandoff {}
 struct BridgeFrame { let isTrusted: Bool }
 enum MonetizationConfig { static var paidTierEnabled = true }
 enum Failure: Error { case stale }
@@ -85,6 +88,8 @@ enum NativeAccessSessionCheck { case verified(Session), rejected(subject: String
   let accountSyncStatus = Status()
   let accessSessionVerifier: Verifier? = Verifier()
   var accessAccountLineage = 0
+  var trialPermit: AppleBackupTrialPermit?
+  var lifetimeManagement = AppleLifetimeManagementHandoff()
   var accessRevocations = AppleAccessRevocationFence()
   func retryVerifiedRevocations() { accessRevocations.retry { _ in } }
   func handle(_ body: Any, frame: BridgeFrame, reply: @escaping (Any?, String?) -> Void) {
@@ -125,10 +130,10 @@ ${source.slice(start, end)}
         await settle { NativeAccountAccessRuntime.port.releases.count == 2 }
         NativeAccountAccessRuntime.port.release(0)
         await settle { reply.calls == 1 }
-        guard router.entitlement.installs == 0, router.entitlement.bytes == "untouched", reply.value == nil, reply.error != nil else { fatalError("older request installed") }
+        guard router.trialPermit == nil, router.entitlement.installs == 0, router.entitlement.bytes == "untouched", reply.value == nil, reply.error != nil else { fatalError("older request installed") }
         NativeAccountAccessRuntime.port.release(1)
         await settle { newerReply.calls == 1 }
-        guard router.entitlement.installs == 1, newerReply.error == nil else { fatalError("current newer request refused") }
+        guard router.trialPermit?.lineage == 2, router.entitlement.installs == 1, newerReply.error == nil else { fatalError("current newer request refused") }
         continue
       case "revoked": router.accessRevocations.observe(NativeVerifiedAppleRevocation()); router.retryVerifiedRevocations()
       case "pending-revocation": router.accessRevocations.observe(NativeVerifiedAppleRevocation())
@@ -138,9 +143,9 @@ ${source.slice(start, end)}
       NativeAccountAccessRuntime.port.release(0)
       await settle { reply.calls == 1 }
       if scenario == "current" {
-        guard router.entitlement.installs == 1, router.entitlement.bytes == "installed", reply.value != nil, reply.error == nil, router.accessSessionVerifier!.calls == 2 else { fatalError("current authenticated control failed") }
+        guard router.trialPermit?.lineage == 1, router.entitlement.installs == 1, router.entitlement.bytes == "installed", reply.value != nil, reply.error == nil, router.accessSessionVerifier!.calls == 2 else { fatalError("current authenticated control failed") }
       } else {
-        guard router.entitlement.installs == 0, router.entitlement.bytes == "untouched", reply.value == nil, reply.error != nil else { fatalError("stale reconciliation installed: " + scenario) }
+        guard router.trialPermit == nil, router.entitlement.installs == 0, router.entitlement.bytes == "untouched", reply.value == nil, reply.error != nil else { fatalError("stale reconciliation installed: " + scenario) }
       }
     }
     // Definitive Auth refusal of the bound account's own token ends its stored rights; anything
@@ -148,6 +153,7 @@ ${source.slice(start, end)}
     for scenario in ["rejected-first", "rejected-after-fetch", "rejected-other-subject", "rejected-no-subject", "unavailable-first", "rejected-after-account-change"] {
       let router = Router(), reply = Reply()
       NativeAccountAccessRuntime.port = FetchPort()
+      let originalHandoff = router.lifetimeManagement
       let verifier = router.accessSessionVerifier!
       switch scenario {
       case "rejected-first": verifier.first = .rejected(subject: "account-a")
@@ -166,6 +172,7 @@ ${source.slice(start, end)}
       await settle { reply.calls == 1 }
       let cleared = scenario == "rejected-first" || scenario == "rejected-after-fetch"
       guard reply.value == nil, reply.error != nil, router.entitlement.installs == 0,
+        router.trialPermit == nil, (router.lifetimeManagement !== originalHandoff) == cleared,
         router.entitlement.clears == (cleared ? 1 : 0),
         router.entitlement.bytes == (cleared ? "cleared" : "untouched") else { fatalError("rejection handling: " + scenario) }
       if scenario.hasSuffix("-first") || scenario.hasSuffix("subject") {

@@ -63,6 +63,28 @@ final class AccountSyncStatusTests: XCTestCase {
     }
   }
 
+  func testOnlyAValidatedAccountChangeClearsAccessBeforePublication() throws {
+    let store = AccountSyncStatusStore(backing: InMemoryBacking())
+    XCTAssertTrue(store.save(rawStatus: status()))
+    let initial = store.displayedAccount()
+    var same = status()
+    same["cloudReachable"] = false
+    XCTAssertTrue(store.save(rawStatus: same) { XCTFail("same account must retain offline grants") })
+    var invalid = status()
+    invalid["accountId"] = "22222222-2222-4222-8222-222222222222"
+    invalid["updatedAt"] = -1
+    XCTAssertFalse(store.save(rawStatus: invalid) { XCTFail("invalid input must not clear access") })
+    XCTAssertThrowsError(try store.save(rawStatus: NSNull()) { throw AccessProofFailure.verificationRequired })
+    XCTAssertEqual(store.displayedAccount(), initial)
+    var cleared = false
+    XCTAssertTrue(store.save(rawStatus: NSNull()) {
+      XCTAssertEqual(store.displayedAccount(), initial)
+      cleared = true
+    })
+    XCTAssertTrue(cleared)
+    XCTAssertEqual(store.displayedAccount(), .signedOut)
+  }
+
   func testNullClearsAccountImmediatelyForSiblingReader() throws {
     let backing = InMemoryBacking()
     let app = AccountSyncStatusStore(backing: backing)

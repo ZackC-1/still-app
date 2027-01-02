@@ -3,6 +3,7 @@ name: Supabase security rehearsal
 on:
   pull_request:
     paths:
+      - "scripts/release/sales-list.mjs"
       - "supabase/**"
       - "scripts/backend/**"
       - ".github/workflows/supabase-security-rehearsal.yml"

@@ -15,10 +15,27 @@ on:
       - "supabase/functions/analytics-apple-purchase/**"
       - "supabase/tests/apple_purchase_analytics_test.ts"
       - "scripts/backend/deploy/verify/0029*"
+      - "scripts/backend/deploy/verify/0030*"
+      - "scripts/backend/deploy/verify/0031*"
+      - "scripts/backend/deploy/verify/0032*"
+      - "scripts/backend/deploy/verify/0033*"
+      - "scripts/backend/deploy/verify/0034*"
+      - "supabase/tests/cancellation_retry_rotation*"
+      - "supabase/tests/cancellation_retry_relay*"
+      - ".github/workflows/cancellation-relay.yml"
+      - "scripts/backend/*cancellation*"
+      - "scripts/backend/certs/**"
+      - "supabase/tests/lifecycle_daily_view*"
+      - "scripts/backend/deploy/verify/qa-sandbox-access.sql"
+      - "supabase/tests/access_right_terms*"
+      - "supabase/tests/production_checkout_prices_test.ts"
       - "supabase/functions/_shared/apple-review-access-store.ts"
       - "scripts/backend/deploy/verify/0026*"
       - "scripts/backend/deploy/verify/0027*"
       - ".github/workflows/supabase-production-checkout-rehearsal.yml"
+  # The purchase gate (purchase-gate.yml) starts this rehearsal on main after catalog, secret
+  # and portal changes, which touch none of the paths above.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -88,10 +105,90 @@ jobs:
             node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/$stem.after"
             cmp -s "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after" || { echo 'Analytics migration changed existing rows.' >&2; exit 1; }
           done
+          # 0030 (recorded checkout Prices) is additive: snapshot on its 0029 baseline, apply, compare.
+          supabase db reset --local --no-seed --version 0029 >/dev/null
+          prior="$(psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 --file=scripts/backend/deploy/verify/0030_production_checkout_prices.sql)"
+          test "$(printf '%s' "$prior" | jq 'index("routine_missing_or_changed") != null and index("migration_version") != null')" = true
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 \
+            --file=scripts/backend/deploy/verify/0030_production_checkout_prices.invariant.sql > "$RUNNER_TEMP/0030.before"
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/0030.before"
+          supabase migration up --local >/dev/null
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -At -v ON_ERROR_STOP=1 \
+            --file=scripts/backend/deploy/verify/0030_production_checkout_prices.invariant.sql > "$RUNNER_TEMP/0030.after"
+          cmp -s "$RUNNER_TEMP/0030.before" "$RUNNER_TEMP/0030.after" || { echo 'Checkout price migration changed existing rows.' >&2; exit 1; }
+          # Test the actual upgrade from a nonempty lifetime ledger. The parser also
+          # rejects an issue array or an empty result, even if both outputs match.
+          supabase db reset --local --no-seed --version 0030 >/dev/null
+          database='postgresql://postgres:postgres@127.0.0.1:54322/postgres'
+          psql "$database" -X -At -v ON_ERROR_STOP=1 --file=supabase/tests/access_right_terms_seed.sql
+          snapshot_rights() {
+            for stem in 0031_access_right_terms 0032_lifecycle_daily_view; do
+              psql "$database" -X -At -v ON_ERROR_STOP=1 \
+                --file=scripts/backend/deploy/verify/${stem}.invariant.sql > "$RUNNER_TEMP/$stem.$1"
+              node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/$stem.$1"
+            done
+          }
+          snapshot_rights before
+          supabase migration up --local >/dev/null
+          snapshot_rights after
+          for stem in 0031_access_right_terms 0032_lifecycle_daily_view; do
+            cmp -s "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after" || { echo 'Rights or reporting migration changed historical buyers.' >&2; exit 1; }
+          done
+          STILL_ACCESS_RIGHT_TERMS_TEST_DATABASE_URL="$database" \
+            deno test --frozen --config supabase/functions/deno.json --allow-env --allow-net=127.0.0.1:54322 \
+              --allow-read=scripts/backend/deploy/verify/,supabase/tests/access_right_terms_cases.sql,supabase/tests/access_right_terms_qa_cases.sql \
+              supabase/tests/access_right_terms_test.ts
+          STILL_LIFECYCLE_TEST_DATABASE_URL="$database" \
+            deno test --frozen --config supabase/functions/deno.json --allow-env --allow-net=127.0.0.1:54322 \
+              --allow-read=scripts/backend/deploy/verify/,supabase/tests/lifecycle_daily_view_cases.sql \
+              supabase/tests/lifecycle_daily_view_test.ts
+          # Rehearse the relay and cancellation rotation together from 0032.
+          supabase db reset --local --no-seed --version 0032 >/dev/null
+          stem=0033_cancellation_retry_relay
+          psql "$database" -X -q -v ON_ERROR_STOP=1 <<'SQL'
+          insert into auth.users(id,email,email_confirmed_at)
+           values('00330000-0000-4000-8000-000000000011','relay-terms@example.invalid',now());
+          insert into private.access_rights(environment,provider_key,provider_product,holder,active,verified_at,
+             term,expires_at,auto_renew,billing_retry)
+           values('sandbox',repeat('33',32),'still_pro_monthly','00330000-0000-4000-8000-000000000011',
+             true,10,'subscription',100,true,false);
+          insert into private.pending_subscription_cancellations(environment,subscription_id,immediate,created_at)
+           values ('sandbox','sub_rotationFixture',true,now()-interval '2 days');
+          SQL
+          # Change exactly one billing field in a transaction that always rolls back.
+          psql "$database" -X -qAt -v ON_ERROR_STOP=1 -c 'begin' \
+            -c "update private.access_rights set auto_renew=false where holder='00330000-0000-4000-8000-000000000011'" \
+            --file="scripts/backend/deploy/verify/$stem.invariant.sql" -c 'rollback' > "$RUNNER_TEMP/$stem.changed"
+          for phase in before after; do
+            if [ "$phase" = after ]; then supabase migration up --local >/dev/null; fi
+            for check in "$stem" 0034_cancellation_retry_rotation; do
+              psql "$database" -X -At -v ON_ERROR_STOP=1 \
+                --file="scripts/backend/deploy/verify/$check.invariant.sql" > "$RUNNER_TEMP/$check.$phase"
+              node --input-type=module -e 'import {readFileSync} from "node:fs"; import {parseRowCounts} from "./scripts/backend/deploy/deploy.mjs"; parseRowCounts(readFileSync(process.argv[1], "utf8").trim());' "$RUNNER_TEMP/$check.$phase"
+            done
+          done
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; const [before, changed] = process.argv.slice(1).map(file => JSON.parse(readFileSync(file, "utf8"))); if (before["private.access_rights"] !== changed["private.access_rights"] || before["private.access_rights.fingerprint"] === changed["private.access_rights.fingerprint"]) throw Error("Undetected renewal change");' "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.changed"
+          cmp "$RUNNER_TEMP/$stem.before" "$RUNNER_TEMP/$stem.after" >/dev/null || { echo 'Relay installation changed existing rows.' >&2; exit 1; }
+          cmp "$RUNNER_TEMP/0034_cancellation_retry_rotation.before" "$RUNNER_TEMP/0034_cancellation_retry_rotation.after" >/dev/null || { echo 'Rotation changed pending cancellations.' >&2; exit 1; }
+          psql "$database" -X -v ON_ERROR_STOP=1 -c 'create extension if not exists pg_cron' >/dev/null
+          test "$(psql "$database" -X -qAt -v ON_ERROR_STOP=1 --file=scripts/backend/deploy/verify/0034_cancellation_retry_rotation.sql)" = '[]'
+          psql "$database" -X -q -v ON_ERROR_STOP=1 --file=supabase/tests/cancellation_retry_rotation_cases.sql
+          # The independent relay suite must begin with an empty queue. Remove only the
+          # synthetic request whose preservation across migration we just verified.
+          test "$(psql "$database" -X -qAt -v ON_ERROR_STOP=1 -c "delete from private.pending_subscription_cancellations where environment='sandbox' and subscription_id='sub_rotationFixture' and immediate returning 1")" = 1
+          python3 -B -m unittest scripts/backend/test_cancellation_relay.py
+          STILL_RETRY_RELAY_TEST_DATABASE_URL="$database" \
+            deno test --frozen --config supabase/functions/deno.json --allow-env --allow-net=127.0.0.1:54322 \
+              --allow-read=scripts/backend/deploy/verify/,supabase/tests/cancellation_retry_relay_cases.sql \
+              supabase/tests/cancellation_retry_relay_test.ts
+          # The historical suites pin the exact pre-terms routine bodies and indexes.
+          # The upgraded suite above also exercises the shipped ten-field checkout receipt.
+          supabase db reset --local --no-seed --version 0030 >/dev/null
           STILL_PRODUCTION_CHECKOUT_TEST_DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres' \
             deno test --frozen --config supabase/functions/deno.json --allow-env --allow-net=127.0.0.1:54322 \
-              --allow-read=scripts/backend/deploy/verify/ \
-              supabase/tests/production_purchase_operations_test.ts supabase/tests/apple_sandbox_review_access_test.ts supabase/tests/purchase_analytics_test.ts supabase/tests/apple_purchase_analytics_test.ts
+              --allow-read=scripts/backend/deploy/verify/,scripts/backend/deploy/sql/purchase-unadopted-operations.sql \
+              supabase/tests/production_purchase_operations_test.ts supabase/tests/apple_sandbox_review_access_test.ts supabase/tests/purchase_analytics_test.ts supabase/tests/apple_purchase_analytics_test.ts \
+              supabase/tests/production_checkout_prices_test.ts
       - name: Failure or cancellation cleanup
         if: always()
         run: supabase stop --project-id still-app --no-backup

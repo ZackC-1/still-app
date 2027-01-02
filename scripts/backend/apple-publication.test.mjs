@@ -269,7 +269,9 @@ test("actual JSONB codec regression has a dedicated bounded CI gate while handle
   const options = { cwd: new URL("supabase/functions/", root), encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME }, timeout: 30000 };
   const logic = spawnSync("deno", ["test", "--frozen", "_shared/pg-access-store.test.ts"], options);
   assert.equal(logic.status, 0, logic.stderr);
-  assert.match(logic.stdout, /5 passed/);
+  const passed = logic.stdout.match(/\b(\d+) passed \| 0 failed\b/);
+  assert.ok(passed && Number(passed[1]) >= 6, logic.stdout);
+  assert.doesNotMatch(logic.stdout, /\b[1-9]\d* ignored\b/);
   const codec = spawnSync("deno", expected.split(" ").slice(1), options);
   assert.equal(codec.status, 0, codec.stderr);
   assert.match(codec.stdout, /1 passed/);
