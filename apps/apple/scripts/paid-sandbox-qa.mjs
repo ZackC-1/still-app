@@ -369,6 +369,8 @@ export async function buildAppleTarget({ clone, output, target, env, config }) {
     "-configuration", "Release", "-destination", spec.destination, "-derivedDataPath", derived];
   if (spec.sdk) args.push("-sdk", spec.sdk);
   if (spec.archive) args.push("-archivePath", archive);
+  // The simulator app needs its App Group and Keychain entitlements; ad hoc signing embeds them.
+  else if (target === "apple-ios-sim") args.push("CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-");
   else args.push("CODE_SIGNING_ALLOWED=NO");
   runChecked("xcodebuild", args, { cwd: clone, env });
   const artifact = join(output, "artifact"); await mkdir(artifact, { recursive: true });
