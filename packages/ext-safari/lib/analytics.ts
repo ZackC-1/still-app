@@ -395,8 +395,13 @@ export function createSafariBackgroundAnalytics(
       const observation = host.client.captureObservation();
       run(async () => {
         const confirmed = await syncAccount(observation);
-        if (confirmed && (await current(Promise.resolve(confirmed))))
+        if (confirmed && (await current(Promise.resolve(confirmed)))) {
           await host.flushWhenReady();
+        } else if (!stopped && (await granted()) && (await host.client.queuedCount()) > 0) {
+          // The one-shot alarm was consumed. Retry the account read at another random
+          // time, never send under the previous account or record another active day.
+          if (!stopped) deps.requestQuietFlush?.();
+        }
       });
     },
     listener(message, sender, sendResponse) {
