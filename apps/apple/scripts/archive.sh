@@ -159,6 +159,7 @@ xcodebuild archive \
   -authenticationKeyID "$ASC_KEY_ID" \
   -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
   DEVELOPMENT_TEAM="$TEAM" \
+  STILL_NON_STORE_BUILD=NO \
   ${REVENUECAT_PUBLIC_API_KEY:+"REVENUECAT_PUBLIC_API_KEY=$REVENUECAT_PUBLIC_API_KEY"}
 
 echo "==> Exporting a signed App Store package ($PACKAGE_GLOB)…"
