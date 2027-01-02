@@ -214,3 +214,35 @@ describe("actual browser writer/broker preservation", () => {
     expect(local.set).not.toHaveBeenCalled();
   });
 });
+
+describe("schema 2 offline access", () => {
+  it("expires a 12-day trial exactly at the signed deadline and latches on rollback", async () => {
+    const p = await proof("trial-account-12-days");
+    const clock = installPaidClock(p, vectors.verifiedAt, 1000);
+    const end = 1000 + 12 * 86_400_000;
+    const before = observePaidClock(p, clock, { wall: end - 1 });
+    expect(before.state).toBe("valid");
+    const at = observePaidClock(p, before.clock, { wall: end });
+    expect(at.state).toBe("verification_required");
+    expect(at.clock?.expired).toBe(true);
+    expect(observePaidClock(p, at.clock, { wall: 1000 }).state).toBe("verification_required");
+  });
+  it.each(["trial-account-12-days", "subscription-account", "lifetime-account-v2"])("removes %s at sign-out", async name => {
+    const p = await proof(name);
+    const scope = (await mutateAccessRecord(EMPTY_ACCESS_RECORD, { kind: "account", accountId: vectors.account }, trust)).record;
+    const active = (await mutateAccessRecord(scope, { kind: "install", proof: p, issuerNow: vectors.verifiedAt,
+      wall: 10, generation: scope.generation, localRights: new Set() }, trust)).record;
+    expect(active.rights[0]?.accountGeneration).toBe(scope.generation);
+    expect((await mutateAccessRecord(active, { kind: "account", accountId: null }, trust)).record.rights).toHaveLength(0);
+    const revoked = { ...active, accountRevocations: [{ holder: vectors.account, right: p.claims.right, revision: 1 }] };
+    expect((await mutateAccessRecord(revoked, { kind: "observe", observation: { wall: 11 } }, trust)).evidence[0]?.revoked).toBe(true);
+  });
+  it("preserves local subscription rights across account changes without extending their period", async () => {
+    const p = await proof("subscription-apple-local");
+    const active = (await mutateAccessRecord(EMPTY_ACCESS_RECORD, { kind: "install", proof: p, issuerNow: vectors.verifiedAt,
+      wall: 100, generation: 0, localRights: new Set([p.claims.right]) }, trust)).record;
+    const switched = (await mutateAccessRecord(active, { kind: "account", accountId: vectors.account }, trust)).record;
+    expect(switched.rights).toEqual(active.rights);
+    expect(switched.rights[0]?.clock?.expiresAt).toBe(vectors.verifiedAt + 12 * 86_400_000);
+  });
+});

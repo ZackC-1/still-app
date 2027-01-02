@@ -30,7 +30,7 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     XCTAssertTrue(purchase.contains("preflightConclusive: preflightRead.conclusive,"))
     XCTAssertTrue(purchase.contains("receiptAfterFailure: after.status, afterConclusive: after.conclusive)"),
       "a refusal needs a conclusive receipt read after the failure (ISS-0138)")
-    XCTAssertTrue(purchase.contains("let after = await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation)"),
+    XCTAssertTrue(purchase.contains("let after = await self.sellableReceiptRead(for: selected, exact: true, onVerifiedRevocation: onVerifiedRevocation)"),
       "the sellable receipt is read again after the SDK throws")
     XCTAssertTrue(purchase.contains("let sdkCancel = code == .purchaseCancelledError, sdkPending = code == .paymentPendingError"))
     XCTAssertTrue(purchase.contains("case .cancelled: return .cancelled"))
@@ -88,6 +88,26 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     XCTAssertTrue(handler.contains("if result.outcome != .unsettled { await self.refreshReceiptStamp() }"))
   }
 
+  func testOnlyTheOriginalStoreTaskMayAuthorizeSubscriptionManagement() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let purchase = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
+    let router = try source("WebBridgeRouter.swift")
+    let handler = try slice(router, from: "case \"purchasePro\":", to: "\n    case \"")
+    XCTAssertTrue(handler.contains("Task { [lifetimeManagement] in"), "Capture the original account scope before yielding.")
+    XCTAssertFalse(handler.contains("lifetimeManagement.finish("), "Replaying a settled join cannot renew the handoff.")
+    let begin = try XCTUnwrap(purchase.range(of: "lifetimeManagement.begin("))
+    XCTAssertLessThan(try XCTUnwrap(purchase.range(of: "return settled")).lowerBound, begin.lowerBound)
+    let task = try XCTUnwrap(purchase.range(of: "let task = Task"))
+    XCTAssertLessThan(begin.lowerBound, task.lowerBound)
+    let finish = try XCTUnwrap(purchase.range(of: "lifetimeManagement.finish("))
+    XCTAssertLessThan(task.lowerBound, finish.lowerBound)
+    XCTAssertLessThan(finish.lowerBound, try XCTUnwrap(purchase.range(of: "modernPurchaseInFlight = task")).lowerBound)
+    for action in ["signOut", "setAccountSyncStatus"] {
+      let handler = try slice(router, from: "case \"\(action)\":", to: "\n    case \"")
+      XCTAssertTrue(handler.contains("lifetimeManagement = AppleLifetimeManagementHandoff()"), action)
+    }
+  }
+
   /// #611: the tap makes its independent reads together and once, and hands them to the purchase
   /// step. Pins the new structure and every safeguard it must keep: the owner check first, the offer
   /// comparison, the identity check that may repair only on a deliberate purchase, the hand-over
@@ -96,9 +116,9 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     let manager = try source("Purchases/PurchaseManager.swift")
     let modern = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
     // Together: the three independent reads start as `async let` and all are awaited before any decision.
-    let reads = ["async let ownedRead = Self.timed { await self.sellableReceiptRead(onVerifiedRevocation: onVerifiedRevocation) }",
-                 "async let packageRead = Self.timed { await self.stillProPackage() }",
-                 "async let beforeRead = Self.timed { await Self.preChargeTransaction() }"]
+    let reads = ["async let ownedRead = Self.timed { await self.sellableReceiptRead(for: offer.productId, onVerifiedRevocation: onVerifiedRevocation) }",
+                 "async let packageRead = Self.timed { await self.stillProPackage(productID: offer.productId) }",
+                 "async let beforeRead = Self.timed { await Self.preChargeTransaction(productID: offer.productId) }"]
     for read in reads { XCTAssertTrue(modern.contains(read), read) }
     let decision = try XCTUnwrap(modern.range(of: "switch ApplePurchasePreparation.firstStop(receiptEntitled: owned.status == .entitled,"))
     for awaited in ["= await ownedRead", "= await packageRead", "= await beforeRead"] {
@@ -125,24 +145,26 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
     XCTAssertLessThan(reuse.lowerBound, firstRead.lowerBound, "the identity is checked before any handed-over read is used")
     // Without a hand-over (the 2.x lane) every read is still made here, as before.
     XCTAssertTrue(purchase.contains("verifiedAnonymous = startingUserID == nil ? await ensureAnonymousIdentity() : false"))
-    XCTAssertTrue(purchase.contains("package = await stillProPackage()"))
-    XCTAssertTrue(purchase.contains("before = await Self.preChargeTransaction()"))
+    XCTAssertTrue(purchase.contains("package = await stillProPackage(productID: selected)"))
+    XCTAssertTrue(purchase.contains("before = await Self.preChargeTransaction(productID: selected)"))
     // A warmed customer record counts only when fresh and read under exactly the current identity; an
     // owner it reports is answered without the sheet; anything else is read fresh.
-    XCTAssertTrue(purchase.contains("if let prepared, let answer = await warmup.answer(prepared.ticket, receiptConclusive: preflightRead.conclusive) {"),
+    XCTAssertTrue(purchase.contains("if !subscription, let prepared, let answer = await warmup.answer(prepared.ticket, receiptConclusive: preflightRead.conclusive) {"),
       "a warmed \"not owned\" counts only after a conclusive receipt read")
     XCTAssertEqual(purchase.components(separatedBy: "warmup.").count - 1, 1,
       "the purchase step reads the warm-up only through its one answer")
     XCTAssertTrue(purchase.contains("if answer { stop = .alreadyOwned; return .purchased }"))
     XCTAssertTrue(purchase.contains("let info = isConfigured ? try? await Purchases.shared.customerInfo() : nil"))
-    XCTAssertTrue(purchase.contains("if entitlementActive(info) { stop = .alreadyOwned; return .purchased }"))
+    XCTAssertTrue(purchase.contains("if entitlementActive(info) || (subscription && (Self.sellableEntitlementIsActive(in: info) ||"))
+    XCTAssertTrue(purchase.contains("info?.entitlements[ApplePurchaseCatalog.subscriptionEntitlementID]?.isActive == true"))
+    XCTAssertTrue(purchase.contains("active?.isActive == true && active?.productIdentifier == selected"))
     // Kept on every path: the readiness gate and the offer comparison against what the screen showed.
     XCTAssertTrue(purchase.contains("switch PurchaseDecision.readiness("))
     XCTAssertTrue(purchase.contains("if let expectedOffer, offering(for: package) != expectedOffer { stop = .offerChanged; return .unavailable }"))
     // The server sales check: fresh (a new runtime per charge), last, immediately before the call.
     let sales = try XCTUnwrap(purchase.range(of: "await NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy(), unavailable: Outcome.unavailable,"))
     for earlier in ["preflightRead = ", "switch PurchaseDecision.readiness(", "offering(for: package) != expectedOffer",
-                    "before = prepared.before", "before = await Self.preChargeTransaction()", "warmup.answer(prepared.ticket"] {
+                    "before = prepared.before", "before = await Self.preChargeTransaction(productID: selected)", "warmup.answer(prepared.ticket"] {
       XCTAssertLessThan(try XCTUnwrap(purchase.range(of: earlier), earlier).lowerBound, sales.lowerBound, "\(earlier) before the sales check")
     }
     let call = try XCTUnwrap(purchase.range(of: "try await Purchases.shared.purchase(package: package)"))
@@ -159,11 +181,76 @@ final class PurchaseConfirmationWiringTests: XCTestCase {
       XCTAssertFalse(body.contains(read), "nothing is read between the sales check and the purchase call: \(read)")
     }
     // The sales policy is built in exactly one place, for the charge, so no earlier read can answer it.
-    XCTAssertEqual(manager.components(separatedBy: "freshSalesPolicy()").count - 1, 2, "its definition and the one charge")
+    XCTAssertEqual(manager.components(separatedBy: "freshSalesPolicy()").count - 1, 3, "definition, paid purchase and zero-price backup")
+    XCTAssertEqual(purchase.components(separatedBy: "freshSalesPolicy()").count - 1, 1)
     // The join is untouched: a second tap waits for the purchase in flight.
     XCTAssertTrue(modern.contains("if let modernPurchaseInFlight {"))
     XCTAssertLessThan(try XCTUnwrap(modern.range(of: "if let modernPurchaseInFlight {")).lowerBound,
       try XCTUnwrap(modern.range(of: "let task = Task")).lowerBound)
+  }
+
+  func testStoreProductTypesAndSubscriptionPeriodsAreCheckedBeforeOffering() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let adapter = try slice(manager, from: "private func offering(for package:", to: "\n  }\n")
+    for check in ["case (.lifetime, .nonConsumable)", "(.annual, .autoRenewableSubscription)",
+      "(.monthly, .autoRenewableSubscription)", "period.value == 1", "period.unit ==",
+      "!product.isFamilyShareable", "product.subscription?.introductoryOffer == nil", "store.price > 0"] {
+      XCTAssertTrue(adapter.contains(check), check)
+    }
+    XCTAssertTrue(manager.contains("if groups.count > 1 { return packages.filter { $0.packageType == .lifetime } }"))
+  }
+
+  func testDeviceDisplayRequiresVerifiedTransactionAndMatchingRenewal() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let read = try slice(manager, from: "func deviceSubscription()", to: "\n  }\n")
+    for check in ["Transaction.currentEntitlements", "case .verified(let tx)", "!tx.isUpgraded",
+                  "tx.ownershipType == .purchased", "tx.revocationDate == nil",
+                  "case .verified(let latest) = status.transaction", "latest.id == tx.id",
+                  "case .verified(let renewal) = status.renewalInfo", "renewal.originalTransactionID == tx.originalID",
+                  "renewal.currentProductID == tx.productID", "renewal.willAutoRenew"] {
+      XCTAssertTrue(read.contains(check), check)
+    }
+    for forbidden in ["purchase(", "AppStore.sync", "installAppleAccess", "signedTransaction"] {
+      XCTAssertFalse(read.contains(forbidden))
+    }
+  }
+
+  func testOnlyAnEligibleZeroPriceTrialUsesTheBackupRoute() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let backup = try slice(manager, from: "func purchaseTrial(", to: "\n  }\n")
+    let price = try XCTUnwrap(backup.range(of: "product.price == 0"))
+    let gate = try XCTUnwrap(backup.range(of: "NativeSalesPurchaseBoundary.perform(policy: freshSalesPolicy()"))
+    let sheet = try XCTUnwrap(backup.range(of: "try await product.purchase()"))
+    XCTAssertLessThan(price.lowerBound, gate.lowerBound)
+    XCTAssertLessThan(gate.lowerBound, sheet.lowerBound)
+    XCTAssertTrue(backup.contains("ApplePurchaseCatalog.backupTrialID"))
+    XCTAssertTrue(backup.contains("case .verified(let transaction)"))
+    XCTAssertTrue(backup.contains("transaction.ownershipType == .purchased"))
+    XCTAssertTrue(backup.contains("transaction.revocationDate == nil"))
+    XCTAssertEqual(backup.components(separatedBy: "stillEligible()").count - 1, 3)
+    XCTAssertFalse(backup.contains("installAppleAccess"))
+    XCTAssertFalse(backup.contains("Purchases.shared"))
+    let router = try source("WebBridgeRouter.swift")
+    let route = try slice(router, from: "case \"purchaseTrial\":", to: "\n    case \"")
+    XCTAssertTrue(route.contains("frame.isTrusted"))
+    XCTAssertTrue(route.contains("MonetizationConfig.paidTierEnabled"))
+    XCTAssertTrue(route.contains("permit.matches(accountId: account, sessionId: session"))
+    XCTAssertTrue(route.contains("self.accountSyncStatus.peek()?.accountId == account"))
+    XCTAssertTrue(router.contains("AppleBackupTrialPermit(commit: committed, lineage: lineage)"))
+  }
+
+  func testPlanJoinsAndReceiptRescueStayOnTheSelectedProduct() throws {
+    let manager = try source("Purchases/PurchaseManager.swift")
+    let modern = try slice(manager, from: "func purchasePro(offer:", to: "\n  }\n")
+    XCTAssertEqual(modern.components(separatedBy: "guard activeOffer == offer").count - 1, 2)
+    XCTAssertTrue(modern.contains("sellableReceiptRead(for: offer.productId, exact: true"))
+    let verify = try slice(manager, from: "static func verifiedNativeRevocation(", to: "\n  }\n")
+    XCTAssertTrue(verify.contains("guard !transaction.isUpgraded"))
+    let router = try source("WebBridgeRouter.swift")
+    XCTAssertTrue(router.contains("for await result in StoreKit.Transaction.updates"))
+    XCTAssertTrue(router.contains("guard case .verified(let tx) = result"))
+    XCTAssertTrue(router.contains("self.commitVerifiedRevocation(removal)"))
+    XCTAssertTrue(router.contains("self.onTransactionsChanged?()"))
   }
 
   /// #611: the warm-up only reads. It starts from the existing offer message (no new message kind),

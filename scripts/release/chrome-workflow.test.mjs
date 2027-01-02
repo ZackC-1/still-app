@@ -1,6 +1,6 @@
 // Structural guards for .github/workflows/release-chrome.yml. They parse the real YAML; they do not
-// prove GitHub's or Google's runtime behaviour (the owner's approval rules and Google's trust rule do
-// that). Each guard is checked against a deliberately broken copy too, so a guard that can never fail
+// prove GitHub's or Google's runtime behaviour (the environment's branch rules and Google's trust rule
+// do that). Each guard is checked against a deliberately broken copy too, so a guard that can never fail
 // is caught.
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
@@ -76,7 +76,7 @@ const checks = {
     assert.match(w.jobs.store.if, /inputs\.mode != 'package-only'/);
     assert.equal(w.jobs.store.needs, "package");
   },
-  "both jobs wait for the owner in chrome-release": (_t, w) => {
+  "both jobs run in the chrome-release environment": (_t, w) => {
     assert.equal(w.jobs.package.environment, "chrome-release");
     assert.equal(w.jobs.store.environment, "chrome-release");
   },
@@ -169,6 +169,16 @@ const checks = {
     assert.equal(build[sales].env, undefined, "the check needs no variable beyond the job's inputs");
     assert.equal(w.jobs.package.env.RELEASE_VERSION, "${{ inputs.version }}");
   },
+  "a store-bound run passes the purchase gate after the sales check and before the build": (_t, w) => {
+    const build = steps(w.jobs.package);
+    const sales = build.findIndex((s) => /sales-admission\.mjs live/.test(s.run ?? ""));
+    const gate = build.findIndex((s) => (s.run ?? "").trim() === 'node scripts/release/purchase-gate.mjs check --surface "chrome_desktop=$RELEASE_VERSION"');
+    assert.ok(gate > sales && gate < build.findIndex((s) => s.id === "package"), "the gate must come after the sales check and before the build");
+    assert.equal(build[gate].if, "inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'");
+    assert.equal(build[gate].env, undefined, "the gate in this job holds no secret or variable");
+    // The gate reads every shipped sales-policy grammar from git.
+    assert.equal(steps(w.jobs.package).find((s) => String(s.uses).startsWith("actions/checkout@")).with["fetch-depth"], "0");
+  },
   "Chrome identifiers are checked in their own step before the first sign-in": (_t, w) => {
     const store = steps(w.jobs.store);
     const check = store.findIndex((s) => (s.run ?? "").trim() === "node scripts/release/chrome-release.mjs check-ids");
@@ -224,7 +234,7 @@ const BREAKS = [
   ["every job asserts main and manual start", (t) => t.replace("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'\n    runs-on", "if: github.event_name == 'workflow_dispatch'\n    runs-on")],
   ["only the store job may request an identity token", (t) => t.replace("    permissions:\n      contents: read\n    outputs:", "    permissions:\n      contents: read\n      id-token: write\n    outputs:")],
   ["only the store job may request an identity token", (t) => t.replace(" && inputs.mode != 'package-only'", "")],
-  ["both jobs wait for the owner in chrome-release", (t) => t.replace("    # The owner approves this job separately. Only after that does it see the Chrome identifiers.\n    environment: chrome-release\n", "")],
+  ["both jobs run in the chrome-release environment", (t) => t.replace("    # Only this job, inside chrome-release (main only, no admin bypass), sees the Chrome identifiers.\n    environment: chrome-release\n", "")],
   ["the build job never sees Chrome identifiers or Google sign-in", (t) => t.replace("          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}", "          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}\n          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}")],
   ["no secret, key file or OAuth refresh token anywhere (keyless only)", (t) => t.replace("          create_credentials_file: false\n          export_environment_variables: false\n      - name: Read", "          create_credentials_file: false\n          export_environment_variables: false\n          credentials_json: ${{ secrets.CWS_KEY }}\n      - name: Read")],
   ["no secret, key file or OAuth refresh token anywhere (keyless only)", (t) => t.replace("access_token_scopes: https://www.googleapis.com/auth/chromewebstore\n", "access_token_scopes: https://www.googleapis.com/auth/cloud-platform\n")],
@@ -245,6 +255,8 @@ const BREAKS = [
   ["the store job runs only the five allowlisted actions, and setup-node there caches nothing", (t) => t.replace("      - name: Verify it is byte-for-byte the approved package\n", "      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830\n        with:\n          path: ~/.npm\n          key: npm\n      - name: Verify it is byte-for-byte the approved package\n")],
   ["the store job runs only the five allowlisted actions, and setup-node there caches nothing", (t) => t.replace('          node-version: "22.23.3"\n      - name: Check the inputs and that this is the real workflow on main', '          node-version: "22.23.3"\n          cache: pnpm\n      - name: Check the inputs and that this is the real workflow on main')],
   ["exact Node version in both jobs", (t) => t.replace('node-version: "22.23.3"', 'node-version: "22"')],
+  ["a store-bound run passes the purchase gate after the sales check and before the build", (t) => t.replace("        if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'\n        run: node scripts/release/purchase-gate.mjs", "        if: inputs.mode == 'upload-and-submit'\n        run: node scripts/release/purchase-gate.mjs")],
+  ["a store-bound run passes the purchase gate after the sales check and before the build", (t) => t.replace('        run: node scripts/release/purchase-gate.mjs check --surface "chrome_desktop=$RELEASE_VERSION"\n', '        run: node scripts/release/purchase-gate.mjs check --surface "chrome_desktop=$RELEASE_VERSION"\n        env:\n          CWS_PUBLISHER_ID: x\n')],
   ["a store-bound run stops before the build when production cannot sell the version", (t) => t.replace("if: inputs.mode == 'upload' || inputs.mode == 'upload-and-submit'\n        run: node scripts/release/sales-admission.mjs", "if: inputs.mode == 'upload-and-submit'\n        run: node scripts/release/sales-admission.mjs")],
   ["a store-bound run stops before the build when production cannot sell the version", (t) => t.replace('live --only "chrome_desktop=$RELEASE_VERSION"', "check")],
 ];

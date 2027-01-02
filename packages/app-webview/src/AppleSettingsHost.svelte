@@ -6,7 +6,7 @@
   // keeps the dependency outside this package's rootDir: src. Keep this leaf out of @still/core/ui.
   import { tick, untrack } from "svelte";
   import PurchaseView from "@still/core/ui/v3/PurchaseView.svelte";
-  import { FEATURE_REGISTRY, PAID_TIER_ENABLED } from "@still/shared-types";
+  import { FEATURE_REGISTRY, PAID_TIER_ENABLED, type FeatureId } from "@still/shared-types";
   import {
     APPLE_PURCHASE_SIGN_IN_COPY,
     createAppleProHost,
@@ -36,11 +36,6 @@
     type UiController,
   } from "@still/core/ui";
   import type { NativeBridge } from "@still/core/native";
-  import {
-    appleRatingHold,
-    reportRatingHold,
-  } from "@still/core/invitations/rating-hold";
-
   interface Props {
     controller: UiController;
     /** Committed binding, access and recovery over the entry's one cache; stopped on unmount. */
@@ -52,8 +47,11 @@
     restoreBridge?: AppleRestoreBridge;
     /** Opens the setup card's fixed destination from a tap; absent, its button stays disabled. */
     openDestination?: AppleSetupOpener;
+    setupAction?: "trial" | "plans";
+    consumeRestoredTrial?: () => boolean;
     proServices?: Pick<
       AppleProHostDeps,
+      | "plans"
       | "analytics"
       | "bridge"
       | "refreshAccountAccess"
@@ -64,6 +62,7 @@
       | "linkPurchase"
       | "readHistoricalPurchase"
     >;
+    proInterest?: AppleSettingsProps["proInterest"];
     onCommittedToggle?: (toggle: CommittedPopupToggle) => void;
     /** The app's pending fixed routes (still://pro and still://sync), read by one router. */
     appRoutes?: Pick<NativeBridge, "pendingAppRoute" | "acknowledgeAppRoute">;
@@ -78,7 +77,10 @@
     restoreBridge,
     openDestination,
     onCommittedToggle,
+    proInterest,
     proServices,
+    setupAction,
+    consumeRestoredTrial,
     appRoutes,
     accountSettled,
   }: Props = $props();
@@ -97,8 +99,9 @@
           readAccess: () => authority.entitlement.refreshAccess(),
           ...(proServices.refreshAccountAccess ? {
             refreshAccountAccess: async () => {
-              await proServices.refreshAccountAccess!();
-              return readCommittedAccess();
+              const account = await proServices.refreshAccountAccess!();
+              const committed = await readCommittedAccess();
+              return account.offer ? { ...committed, offer: account.offer } : committed;
             },
           } : {}),
           verifyLocalPurchase: async () => {
@@ -131,6 +134,25 @@
         })
       : undefined,
   );
+  $effect(() => {
+    if (!proHost) return;
+    c.onTrialVerified = holder => proHost.trialVerified(holder, consumeRestoredTrial?.() === true);
+    return () => { c.onTrialVerified = undefined; };
+  });
+  let initialActionHandled = false;
+  $effect(() => {
+    if (!proHost || !proState?.pro?.plans || purchaseOpen || c.signInOpen) return;
+    const state = proState.pro.plans.offer.state;
+    if (state === "unknown") return;
+    if (!initialActionHandled && setupAction) {
+      initialActionHandled = true;
+      if (setupAction === "trial" && (state === "trial_available_signed_out" || state === "trial_available")) {
+        untrack(() => proHost.setupTrial());
+      } else untrack(() => proHost.show());
+      return;
+    }
+    untrack(() => proHost.settingsShown());
+  });
   $effect(() => {
     if (!proHost) return;
     const entitlement = authority.entitlement;
@@ -176,7 +198,10 @@
   });
   // Closed without signing in (Cancel, the scrim, Escape or any other close): nothing is bought.
   $effect(() => {
-    if (!c.signInOpen && c.userId === null) untrack(() => proHost?.signInDismissed());
+    if (!c.signInOpen && c.userId === null) untrack(() => {
+      consumeRestoredTrial?.();
+      proHost?.signInDismissed();
+    });
   });
   function buyWithoutAccount() {
     proHost?.buyWithoutAccount();
@@ -205,6 +230,8 @@
     const refresh = () => {
       if (document.visibilityState === "visible") void proHost.refresh();
     };
+    const transactionsChanged = () => void proHost.transactionsChanged().catch(() => {});
+    window.addEventListener("still:apple-transactions-changed", transactionsChanged);
     window.addEventListener("still:route", route);
     window.addEventListener("still:accountAccess", accountAccess);
     window.addEventListener("online", refresh);
@@ -212,6 +239,7 @@
     route();
     void untrack(() => proHost.refresh());
     return () => {
+      window.removeEventListener("still:apple-transactions-changed", transactionsChanged);
       window.removeEventListener("still:route", route);
       window.removeEventListener("still:accountAccess", accountAccess);
       window.removeEventListener("online", refresh);
@@ -340,44 +368,12 @@
       live = false;
     };
   });
-  // Tell the app what this screen is in the middle of, so Apple's rating sheet waits (U13-P3).
-  // One closed word per change; the app holds until the first report arrives.
-  let ratingHold = $derived(
-    appleRatingHold({
-      authFlow: c.authFlow,
-      signInOpen: c.signInOpen,
-      usageNoticeVisible: c.usageNoticeVisible,
-      deleteFlow: c.deleteFlow,
-      purchaseFlow:
-        proState?.pro?.state === "pending" ? "purchasing" : c.purchaseFlow,
-      checkoutFlow: c.checkoutFlow,
-      // ISS-0104: the "linked to another account" card states a fact and asks nothing, like
-      // the linked status; neither holds the rating prompt.
-      paywallOpen:
-        purchaseOpen ||
-        (proState?.link !== undefined &&
-          proState.link.state !== "linked" &&
-          proState.link.state !== "elsewhere") ||
-        c.paywallOpen,
-      successScreen:
-        purchaseOpen && proState?.pro?.state === "success"
-          ? "synced"
-          : c.successScreen,
-      signedIn: c.userId !== null,
-      cloudReachable: c.cloudReachable,
-      restoreShown: restore !== undefined,
-      settingsHeld:
-        !(view.settings && view.state && view.commands) ||
-        view.settingsUnavailable,
-    }),
-  );
-  $effect(() => reportRatingHold(ratingHold));
   let settingsScreen: HTMLDivElement | undefined = $state();
   let purchaseScreen: HTMLDivElement | undefined = $state();
   let purchaseReturnFocus: HTMLElement | undefined;
   let purchaseReturnScroll = 0;
   $effect(() => {
-    if (!purchaseOpen || platform !== "mac") return;
+    if (!purchaseOpen) return;
     let live = true;
     void tick().then(() => {
       if (!live) return;
@@ -387,22 +383,24 @@
     return () => { live = false; };
   });
   // Capture before hiding Settings: real browsers clear focus when its ancestor becomes hidden.
-  function openPurchase() {
+  function openPurchase(lockedFeature?: FeatureId) {
     const active = document.activeElement;
     purchaseReturnFocus = active instanceof HTMLElement && settingsScreen?.contains(active)
       ? active : undefined;
     purchaseReturnScroll = document.scrollingElement?.scrollTop ?? 0;
-    proState?.pro?.onBuy?.();
+    proState?.pro?.onBuy?.(lockedFeature);
   }
-  let settingsPro = $derived(platform === "mac" && proState?.pro ? {
+  let settingsPro = $derived(proState?.pro ? {
     ...proState.pro,
     onBuy: proState.pro.onBuy ? openPurchase : undefined,
-  } : proState?.pro);
+  } : undefined);
   async function closePurchase() {
     proHost?.close();
     await tick();
     if (purchaseReturnFocus?.isConnected) purchaseReturnFocus.focus({ preventScroll: true });
     if (document.scrollingElement) document.scrollingElement.scrollTop = purchaseReturnScroll;
+    purchaseReturnFocus = undefined;
+    purchaseReturnScroll = 0;
   }
   function retry(): void {
     if (recovering) return;
@@ -455,7 +453,8 @@
 
 {#if purchaseOpen && purchaseProps}
   <div bind:this={purchaseScreen}>
-    <PurchaseView {...purchaseProps} onBack={platform === "mac" ? closePurchase : purchaseProps.onBack} phone={platformKnown && platform === "ios"} />
+    <PurchaseView {...purchaseProps} onPlansVisibility={c.signInOpen ? undefined : purchaseProps.onPlansVisibility}
+      onBack={closePurchase} phone={platformKnown && platform === "ios"} />
   </div>
   {#if canLink && c.userId !== null}<div class="still-ui app" data-host="apple" data-platform={platform}>
       <button
@@ -470,9 +469,9 @@
 {/if}
 <!-- Retain section, focus and settings bindings while inspecting the offer. -->
 <div bind:this={settingsScreen} hidden={purchaseOpen}>
-{#if !purchaseOpen || platform === "mac"}
 {#if view.settings && view.state && view.commands}
   <AppleSettings
+    {proInterest}
     commandsDisabled={view.held}
     settings={view.settings}
     access={view.state.access}
@@ -522,8 +521,6 @@
     {/if}
     {@render usageActions()}
   </div>
-{/if}
-
 {/if}
 </div>
 

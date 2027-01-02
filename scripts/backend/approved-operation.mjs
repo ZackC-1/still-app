@@ -9,10 +9,10 @@ import {
 } from "./plan.mjs";
 
 export function requireProductionAuthority() {
-  // No production adapter, target, reconciled historical-content ledger, exact owner approval
-  // or independently verified no-bypass configuration is available in this source slice.
+  // No production adapter, target, reconciled historical-content ledger or independently
+  // verified no-bypass configuration is available in this source slice.
   throw new Error(
-    "Production operation unavailable: actual protected environment, no-bypass evidence, trusted target/baseline, rehearsal and exact owner approval required",
+    "Production operation unavailable: actual protected environment, no-bypass evidence, trusted target/baseline and rehearsal required",
   );
 }
 
@@ -115,6 +115,10 @@ export async function executeSyntheticOperation(
 }
 
 // Read-only supported REST fields. This is evidence collection, never an approval service.
+// Since 21 Dec 2026 (owner decision) production runs need no owner approval: a required-reviewer
+// rule is optional, and one that is present must name exactly the owner. The environment must allow
+// only main, and the run must be a manual dispatch of this exact revision on main. `digest` stays in
+// the request shape for callers but no approval comment is read or required.
 export async function readGitHubProtection(request, fetchImpl = fetch) {
   const {
     repository,
@@ -155,17 +159,20 @@ export async function readGitHubProtection(request, fetchImpl = fetch) {
     `/environments/${encodeURIComponent(environmentName)}/deployment-branch-policies?per_page=100`,
   );
   const run = await read(`/actions/runs/${runId}`);
-  const approvals = await read(`/actions/runs/${runId}/approvals`);
-  const rules = environment.protection_rules?.filter(
-    (rule) => rule.type === "required_reviewers",
-  );
+  const rules = Array.isArray(environment.protection_rules)
+    ? environment.protection_rules.filter(
+        (rule) => rule.type === "required_reviewers",
+      )
+    : null;
   if (
     environment.name !== environmentName ||
     !Number.isSafeInteger(environment.id) ||
-    rules?.length !== 1 ||
-    rules[0].reviewers?.length !== 1 ||
-    rules[0].reviewers[0].type !== "User" ||
-    rules[0].reviewers[0].reviewer?.id !== ownerReviewerId ||
+    rules === null ||
+    rules.length > 1 ||
+    (rules.length === 1 &&
+      (rules[0].reviewers?.length !== 1 ||
+        rules[0].reviewers[0].type !== "User" ||
+        rules[0].reviewers[0].reviewer?.id !== ownerReviewerId)) ||
     environment.deployment_branch_policy?.protected_branches !== false ||
     environment.deployment_branch_policy?.custom_branch_policies !== true ||
     branches.total_count !== 1 ||
@@ -177,28 +184,15 @@ export async function readGitHubProtection(request, fetchImpl = fetch) {
     run.head_branch !== "main" ||
     run.event !== "workflow_dispatch" ||
     run.repository?.full_name !== repository ||
-    !Number.isSafeInteger(run.actor?.id) ||
-    !Array.isArray(approvals)
+    !Number.isSafeInteger(run.actor?.id)
   ) {
     throw new Error(
-      "Required owner review, branch or exact run binding unavailable",
+      "Environment, owner-only reviewer, branch or exact run binding unavailable",
     );
   }
-  const relevant = approvals.filter((approval) =>
-    approval.environments?.some((env) => env.id === environment.id),
-  );
-  if (
-    relevant.length !== 1 ||
-    relevant[0].state !== "approved" ||
-    relevant[0].user?.id !== ownerReviewerId ||
-    relevant[0].comment !== `CP033 ${digest}`
-  ) {
-    throw new Error("Exact owner approval unavailable");
-  }
   return {
-    requiredReviewerObserved: true,
-    exactRunApprovalObserved: true,
-    preventSelfReviewObserved: rules[0].prevent_self_review === true,
+    requiredReviewerObserved: rules.length === 1,
+    preventSelfReviewObserved: rules[0]?.prevent_self_review === true,
     adminBypassVerified: false,
     productionReady: false,
     reason:

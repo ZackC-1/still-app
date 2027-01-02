@@ -1,6 +1,9 @@
 import { eraserFromUrl, handleDeleteUser } from "./handler.ts";
 import { authenticatedClaims } from "../_shared/jwt.ts";
 import { HttpPostHog, postHogConfigFromEnv } from "../_shared/posthog.ts";
+import { readProductionCheckoutRuntime } from "../_shared/production-checkout-runtime.ts";
+import { readQaSandboxCheckoutRuntime } from "../_shared/qa-sandbox-checkout-runtime.ts";
+import { retryPendingSubscriptionCancellations, type WebSubscriptions } from "../_shared/web-subscriptions.ts";
 import { SupabaseUserStore } from "../_shared/supabase-store.ts";
 
 // Entrypoint (config.toml: verify_jwt=true). delete-user needs admin to remove the auth user.
@@ -20,4 +23,25 @@ const posthog = new HttpPostHog(postHogConfigFromEnv((name) => Deno.env.get(name
 // never stops this function from starting (eraserFromUrl never throws).
 const erasure = eraserFromUrl(Deno.env.get("ANALYTICS_ERASER_DB_URL"));
 
-Deno.serve((req) => handleDeleteUser(req, { jwtSecret, jwksUrl, expected, store, posthog, erasure }));
+// Keep the two payment configurations independent, including on the shared Auth host.
+// Cache the runtime per worker so repeated requests do not open additional database pools.
+const read = (name: string) => Deno.env.get(name);
+type BillingRuntime = { readonly subscriptions?: WebSubscriptions } | null;
+let production: Promise<BillingRuntime> | undefined;
+let sandbox: Promise<BillingRuntime> | undefined;
+async function retry(runtime: Promise<BillingRuntime>): Promise<void> {
+  const subscriptions = (await runtime)?.subscriptions;
+  if (subscriptions) await retryPendingSubscriptionCancellations(subscriptions);
+}
+async function cancelSubscriptions(): Promise<void> {
+  await Promise.allSettled([
+    retry(production ??= readProductionCheckoutRuntime(read)),
+    retry(sandbox ??= readQaSandboxCheckoutRuntime(read)),
+  ]);
+}
+
+declare const EdgeRuntime: { waitUntil(task: Promise<void>): void };
+Deno.serve((req) => handleDeleteUser(req, {
+  jwtSecret, jwksUrl, expected, store, posthog, erasure, cancelSubscriptions,
+  waitUntil: task => EdgeRuntime.waitUntil(task),
+}));

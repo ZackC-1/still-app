@@ -16,6 +16,10 @@ Portal state changes; verify it directly before acting. Never put keys in this f
 | Supabase `analytics-identify` | the signed-in account's email onto its person, and `account_created` once per new account | Called only while sharing is on |
 | Supabase `delete-user` | deletes the account's person and events | Always, with the account |
 
+After a V3 update, a Safari device can keep using Still before the host app first opens and records
+the V3 sharing permission. That usage is absent from Safari analytics until the app opens. Allow
+for that undercount when comparing Safari activity before and after a release.
+
 In V3 the switch's subtext reads "Helps to improve Still. Never shares the websites, pages or videos
 you visit." (ADR 0004, 2026-10-12). It must stay true to the closed event schema.
 
@@ -155,7 +159,8 @@ App Store Connect → App Privacy → Purchases → Purchase History to include 
 **App Functionality**. Keep **Linked to you: Yes**, **Tracking: No**, and no browsing-history category.
 The two canonical events use the current permitted per-device analytics identity; anonymous history
 is not merged into a later signed-in subject. The Apple app manifest declares both purposes; the
-Safari extension does not emit these purchase events and retains its existing data types.
+Safari extension does not emit these purchase events. Its manifest declares Purchase History for
+Analytics because its usage events can carry the device's confirmed plan.
 
 Confirm the final archive's privacy report and publish the matching `docs/privacy.html` notice before
 activation. Check [the label table](store-listing-copy.md#4-apple--app-privacy-the-label) and
@@ -198,9 +203,41 @@ different surfaces, so label every insight with the definition it uses.
   their original timestamps. Use weekly active persons as the headline and daily as a trend.
 - **Opens.** `opened {where: popup|options}` is an extension screen; `opened {where: app}` is a launch
   of the iPhone/Mac app, which most people rarely reopen once set up.
+- **Still Pro interest.** `locked_switch_tapped {site, switch, where}` records an available lock
+  tap on a Still control. `paywall_viewed {trigger: locked_switch, site, switch, where}` also fires
+  when that tap opens a separate offer screen: the browser popup, Safari popup or Settings, and
+  the iPhone, iPad and Mac app. Browser Settings scrolls to the card on a lock tap. Get Still Pro
+  taps report `paywall_viewed {trigger: upgrade_button, where}` once, before any sign-in or handoff.
+  The browser Settings card's `settings_card` impression remains separate, and Mac dismissals
+  carry the trigger from the corresponding opening.
+- **Per-site options.** `site_section_opened {site, where}` records opening a YouTube, Instagram
+  or Facebook options row in Still. It excludes closes and rows restored when the screen opens.
+- **Browser checkout handoff from 3.1.2.** Under existing usage sharing, Still Settings sends
+  `checkout_handoff` with only a fixed `stage` in addition to the usual event envelope.
+  `url_ready` means Still accepted a checkout response. `tab_opened` means the browser
+  created the tab. Neither proves the page loaded. `tab_failed` means no usable tab,
+  `timeout` means the creation deadline elapsed, and `slow` means a non-timeout answer
+  took at least eight seconds. A slow attempt can still open. Count each stage separately.
+  Chrome User activity and Firefox optional technicalAndInteraction cover these Still UI
+  actions. No extra hosts, identifiers, payment data, addresses or page contents are collected.
+  Keep the separate purchase-result consent checks below.
+- **Browser checkout.** `checkout_returned` reports `success` when a Settings page returns from
+  a checkout it opened and Still confirms ownership and the paid result for that exact checkout.
+  Other returns are `unknown`. `purchase_completed {purchase_origin: web, product: still-pro-v3}`
+  completes the funnel once per operation in the browser session. A later verified observation
+  can complete the funnel after an unknown return. The browser may count the same operation if
+  another device paid it. Restores, existing access and unrelated purchases do not qualify.
+  Firefox needs its optional financial and payment information grant to send either success
+  signal. The server's `purchase_recorded` remains the verified sales record.
 - **Sign-in drop-off.** Measure it as a funnel, `sign_in_opened → code_requested → signed_in` within
-  24 hours, unique persons. `sign_in_abandoned` only fires when someone presses the sheet's close
+  24 hours. Group device funnels by `$device_id`. Signing in changes the analytics identity,
+  so a person-based funnel loses the device across that step. Use `sign_in_opened {purpose: sync|purchase|restore|link}`
+  to distinguish the routes. `sign_in_abandoned` only fires when someone presses the sheet's close
   button; a popup that closes because focus moved fires nothing, so it undercounts.
+- **Device plan.** `plan` reflects confirmed access when an event is queued: `pro` for purchased
+  access, `grandfathered` for legacy protection and `free` for confirmed missing access. It is
+  omitted while access is checking, unavailable or otherwise inconclusive. Firefox omits it
+  without the optional financial and payment information grant, regardless of the plan.
 - **New accounts.** `account_created` is sent by the server once per account created since the 2.1
   launch, when the account first shares usage. Break it down by the person's first store. It counts
   only people who share usage.
@@ -428,6 +465,8 @@ The [acquisition dashboard](https://us.posthog.com/project/624923/dashboard/2447
 
 Use the Still listing in each publisher dashboard. Export daily Apple **Total Downloads → By Device** from App Store Connect, **Installs** from Chrome Web Store, and **Downloaded by Date** from Firefox Add-ons. Keep original files and normalized archives outside Git. Use a new output filename each time. The previous normalized archive retains history outside the new export window.
 
+The import reads the `Installs` column of Chrome's total daily installs CSV. It counts new and returning installs. The imported date is timestamped at UTC midnight, while the app records first runs at the time they happen. Different day boundaries and returning installs, including installs that browser sync may trigger on other devices, could explain some of the gap. Confirm the contribution of each with the original exports before drawing a conclusion.
+
 ```sh
 python3 scripts/analytics/store-downloads.py \
   --apple "$apple_csv" --chrome "$chrome_csv" --firefox "$firefox_csv" \
@@ -438,3 +477,108 @@ python3 scripts/analytics/store-regions.py "$chrome_region_csv" > "$regions_sql"
 Omit `--previous` on the first run. Each publisher is independently optional. For the separate Chrome geography snapshot export **Installs by region**, choosing the full period you want available in that report. Google can attribute fewer installs to a region than appear in its total installs report.
 
 In the production project's SQL editor, compare the generated queries' store totals and date ranges with the source files. Update the existing `still_publisher_downloads` and `still_chrome_store_regions` views in place. Reopen the saved charts and change the dashboard date range to confirm the date filter binds to the report timestamp. The publisher reports are snapshots. New days appear after another import. The product activity and conversion reports update from incoming events.
+
+## Still Pro offers and trials
+
+The **PostHog configuration** workflow manages one private dashboard, **Still Pro · Offer and trial
+health**, and two experiment drafts in project 624923. Existing acquisition, adoption and upgrade
+dashboards stay in place. The workflow uses the main-only `posthog-config` environment and its
+`POSTHOG_CONFIG_KEY`. Scope that personal key to this project. It needs read and write access to
+dashboards, insights, feature flags and experiments, plus query read access for experiment results.
+
+### Review and apply a configuration change
+
+1. Dispatch `posthog-config.yml` on `main` in `plan` mode. Choose `dashboards`, `E1`, `E2` or `all`.
+   A plan reads the project and prints the proposed operations and a digest. It creates nothing.
+2. Check the operation list against the committed definitions in `scripts/analytics/posthog-config.mjs`.
+   Dispatch `apply` on the same main revision with the same target and digest. The job checks main,
+   recomputes the plan, applies matching changes and reads back the result. A stale digest fails.
+3. Open the private dashboard and check that each table loads. Confirm the draft flags are inactive.
+   A missing reference, duplicate name, foreign description, publicly shared destination or chart
+   attached to another dashboard stops configuration. Inspect the private project and replan after a
+   failure. Never paste an API response, key or business figures into a public log or issue.
+
+The job creates a linked flag when it creates a draft. It cannot launch, end or replace a running
+experiment. A separate weekly job controls launch and shipment. Configuration can update the owned
+dashboard and its charts. It never deletes existing charts. The weekly report edits only the text
+card headed **Still Pro weekly experiment summary** and checks that dashboard sharing is off before
+and after the edit. Keep dashboard access within the private project.
+
+### Reading the funnels and trends
+
+Every chart counts consenting devices by `$device_id`, because signing in changes the person. The
+trial funnels allow one day, the purchase funnels seven and the trial-end funnel fourteen. A funnel
+keeps the surface, placement, switch or plan from its first step. `purchase_started` carries the
+plan as `term` when the plans screen starts it. An older single-price purchase has no term.
+Apple reports `restore_started` and `restore_completed` from this version on, for a Restore tap.
+An unresolved check is `pending`. The trial charts stay empty until a build with trials is released.
+
+### Reading the tables
+
+- Offer views and taps use consenting devices by surface and placement. Each device's first view in
+  the last 31 days opens a 24-hour window. The denominator includes only completed windows. A tap on
+  **Not now** appears in the action table and does not count as proceeding.
+- The trial funnel follows the same device and surface from its first trial offer for 24 hours.
+  Sign-in is optional for an already signed-in person. Trial taps, sign-in opens for `trial`, fresh
+  starts and refusals are separate outcomes after the offer. One device can retry after a refusal.
+- The trial-to-paid table follows consenting people who started a trial in the last 90 days and had
+  30 full days to buy. It counts an observed `purchase_recorded` at or after the start and before
+  expiry, including purchases on another surface. It uses the trial's starting surface. The verified
+  purchase has no device ID. A missing consented purchase can reflect a permission change or identity
+  change. Use the production cohorts for business totals.
+- Checkout health counts devices by event, surface and channel over 31 days. Plan mix counts unique
+  event UUIDs for `plan_selected` and verified `purchase_recorded` separately. Only historical verified
+  purchases with a missing term count as lifetime. The purchase watch uses a recent selection on the
+  same device, build and surface as an estimate for attempts. Selections older than 30 minutes fall
+  into the unknown group.
+- The two production tables use only holder-free counts. They cover every recorded production
+  channel, including devices with usage sharing turned off. They never join to consenting people.
+  Daily totals use the UTC day of the event. Cohorts use the UTC day of the trial start. A trial
+  ends after 720 hours. The rate becomes visible only after the whole start day has matured and
+  there was at least one start. A late buyer is still counted among those who ended without
+  converting. Late purchases appear separately and never increase the in-trial conversion rate.
+
+### Lifecycle delivery
+
+Migration 0032 creates `still_lifecycle_reporter` with login disabled. The provisioning and
+revocation commands are in the header of `scripts/analytics/lifecycle-totals.py`. Put the dedicated
+production session-pooler URL in `STILL_LIFECYCLE_READONLY_DB_URL` in `posthog-config` and make
+`SUPABASE_PRODUCTION_PROJECT_REF` and `VITE_POSTHOG_KEY` available as variables. The existing
+`POSTHOG_AGENT_KEY` needs Query Read for project 624923. The importer opens a read-only transaction
+and assumes `still_lifecycle_reader`. Keep QA and migration credentials out of this environment.
+
+Run **Lifecycle totals** manually with `apply` off after the first covered UTC day closes. A missing
+day fails validation. After the preview passes and the totals match the ledger, set the repository
+variable `STILL_LIFECYCLE_REPORTING_ENABLED` to `true`. Leave it unset or set it to `false` to pause
+scheduled imports. Manual runs still require an explicit `apply` to publish.
+The 02:37 UTC schedule publishes yesterday's data and reconciles earlier
+covered days for gaps or corrections. It sends `still_lifecycle_daily` by day and channel and
+`still_trial_cohort` by start day, using one fixed aggregate identity with person processing off.
+A changed total replaces the full event with the same UUID, name, identity and UTC date.
+[PostHog merges duplicates asynchronously](https://posthog.com/docs/data/events#event-deduplication).
+Each chart takes the latest version of each UUID by `created_at` before it uses the totals.
+The six-hour purchase watch reads a separate production cancellation count. Only an alarm or clear
+decision reaches the issue writer. An unconfirmed cancellation older than 24 hours raises an alarm.
+
+### Experiment definitions
+
+Only devices that permit usage sharing request an assignment. Firefox also needs
+`technicalAndInteraction`. Verified purchase reporting keeps its separate payment permission.
+When assignment is unavailable, show the default and send no exposure. The transport adds
+`$feature/still-pro-setup-offer` or `$feature/still-pro-paywall-emphasis` to the matching validated
+`experiment_exposed` event so PostHog can read its variant. No other flag belongs on that event.
+
+| Experiment | Assignment | Primary outcome | Guardrail |
+| --- | --- | --- | --- |
+| E1, `still-pro-setup-offer` | 80% control shows the final setup card, 20% holdout omits it | New installs starting a trial within 7 days | Extension still active on day 7 |
+| E2, `still-pro-paywall-emphasis` | 50% control leads with the trial, 50% `lifetime_first` leads with lifetime | Trial or checkout started during the paywall visit | Lifetime share of verified purchases |
+
+E1's native PostHog metric starts at setup exposure. The decision report must also check the
+first-install window and day-7 extension activity. E2 treats a visit as ending after 30 minutes,
+an operating assumption for the analysis. The first trial or checkout start within that window
+counts once. The purchase mix guardrail uses verified purchases as its denominator. A missing
+denominator supplies no evidence of safety. Neither experiment changes price, plan order or
+lifetime preselection. Keep the default until the planned sample, significant result and
+guardrail checks pass. After eight weeks without a qualifying winner, keep control.
+
+See the [experiment report](still-pro-experiment-report.md) for the sample and decision rules and the [weekly manager](still-pro-experiment-manager.md) for activation and recovery.

@@ -69,6 +69,7 @@ export interface SharedDataProps {
 }
 
 export interface ProOfferCardProps {
+  plans?: import("./offer-presentation.js").CardPresentation;
   /** Descriptive, capability-filtered inventory; no switches, saved-choice changes or authority. */
   controls?: readonly { site: string; label: string }[];
   /**
@@ -111,7 +112,7 @@ export interface ProOfferCardProps {
   restoreHeld?: boolean;
   state?: "idle" | "pending" | "failed" | "success";
   onSignIn?: () => void;
-  onBuy?: () => void;
+  onBuy?: (lockedFeature?: FeatureId) => void;
   onRestore?: () => void;
   onRetry?: () => void;
 }
@@ -159,13 +160,14 @@ export type SettingsSiteListProps = Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"
   | "commandsDisabled"
 > & {
   /** A locked row's action while Still Pro is offered; the opener is that row's lock button. */
-  onProAction?: (opener: HTMLElement) => void;
+  onProAction?: (opener: HTMLElement, feature: FeatureId) => void;
   /** "safari": a lock chip names the Still app as its destination (see proHandoff). */
   host?: "browser" | "safari";
   /** The line under a Still Pro row this host cannot run. Omitted: the browser line. Safari says
@@ -194,6 +196,7 @@ export interface ExtensionSettingsProps extends Pick<
   | "onServiceChange"
   | "onFeatureChange"
   | "sectionMemory"
+  | "proInterest"
   | "services"
   | "features"
   | "labels"
@@ -212,6 +215,7 @@ export interface ExtensionSettingsProps extends Pick<
   phone?: boolean;
   /** Host-supplied instructions for returning from the offer to its popup controls. */
   proReturnGuidance?: string;
+  onOpenLockedPro?: (opener: HTMLElement, feature: FeatureId) => void;
   /**
    * False while the surface's own device answer is still pending (Firefox asks whether it runs on
    * Android). The Still Pro card's by-site value list waits for it, so the list never visibly

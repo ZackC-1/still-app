@@ -366,7 +366,7 @@ describe("V3 Apple app: signed-in devices report under their own identity (owner
     const first = issuerFor();
     const t = setup(undefined, true, first.issue);
     await launch(t);
-    t.app.ui.track("sign_in_opened", {});
+    t.app.ui.track("sign_in_opened", { purpose: "sync" });
     t.app.ui.track("code_requested", {});
     await vi.waitFor(() => expect(t.sent()).toEqual(expect.arrayContaining(["sign_in_opened", "code_requested"])), {
       timeout: 5_000,

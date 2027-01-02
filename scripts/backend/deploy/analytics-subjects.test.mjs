@@ -634,7 +634,7 @@ test("0029 eraser capabilities require history and the full structural gate; unk
   assert.equal(valid.status, "verified", valid.issues.join(" "));
 });
 
-test("every writing run first proves the migrations, the GoTrue rehearsal and owner approval", async (t) => {
+test("every writing run first proves the migrations, the GoTrue rehearsal and the planned digest", async (t) => {
   const h = await harness(t, { gate: ["subject_snapshot_trigger:disabled"], history: ["0017"] });
   h.api.setRehearsalGreen(false);
   const stopped = await h.run(h.planFor(SECRETS_OP));
@@ -651,7 +651,7 @@ test("every writing run first proves the migrations, the GoTrue rehearsal and ow
   h.db.state.history = ["0017", "0018", "0028", "0029"];
   h.db.state.gate = [...LATER_MIGRATION_CODES];
   assert.equal((await h.run(h.planFor(SECRETS_OP))).status, "verified");
-  // A plan the owner did not approve, or a different operation, mode or target, never runs.
+  // A plan other than the one shown, or a different operation, mode or target, never runs.
   const p = h.planFor(SWITCH_OP, "apply", "disable");
   for (const extra of [
     { EXPECTED_PLAN_DIGEST: "f".repeat(64) },

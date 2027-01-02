@@ -78,7 +78,14 @@ public final class AccountSyncStatusStore {
 
   @discardableResult
   public func save(rawStatus: Any) -> Bool {
+    save(rawStatus: rawStatus, beforeAccountChange: {})
+  }
+
+  /// Validate the entire status before clearing the previous session. If the clear fails,
+  /// leave the published identity unchanged so the next attempt still sees an account change.
+  public func save(rawStatus: Any, beforeAccountChange: () throws -> Void) rethrows -> Bool {
     if rawStatus is NSNull {
+      if peek() != nil { try beforeAccountChange() }
       clear()
       return true
     }
@@ -87,6 +94,7 @@ public final class AccountSyncStatusStore {
           let record = try? JSONDecoder().decode(AccountSyncStatus.self, from: data),
           let encoded = try? JSONEncoder().encode(record)
     else { return false }
+    if peek()?.accountId != record.accountId { try beforeAccountChange() }
     backing.write(encoded)
     return true
   }

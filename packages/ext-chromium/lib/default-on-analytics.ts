@@ -7,8 +7,10 @@ import {
   versionedNotice,
   type ExtensionAnalyticsHost,
 } from "@still/core/analytics";
+import type { CheckoutAnalyticsScope } from "@still/core/sync";
 import { isExtensionPageSender } from "./session-messages.js";
 import { isFirefoxAndroid, type RuntimePlatform } from "./runtime-platform.js";
+import { firefoxDataGranted, type FirefoxDataCollectionApi } from "./data-permission.js";
 import type { BackgroundAnalyticsDeps } from "./analytics.js";
 
 // Product analytics for V3 Chrome and Firefox builds: usage sharing on by default with a per-device
@@ -35,7 +37,26 @@ interface DataCollectionPermissions {
   remove(p: typeof FIREFOX_DATA): Promise<boolean>;
 }
 
-const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions;
+const firefoxData = () => chrome.permissions as unknown as DataCollectionPermissions & FirefoxDataCollectionApi;
+
+/** Prepare the privileged claim under the original permission after the worker's startup fence. */
+export async function prepareBrowserCheckoutMeasurement(
+  host: ExtensionAnalyticsHost,
+  scope: CheckoutAnalyticsScope,
+): Promise<(() => Promise<void>) | "retire" | undefined> {
+  const { client } = host;
+  const observed = client.observeCheckoutMeasurement();
+  await host.waitForStartupAccount();
+  const observation = await client.revive(await observed);
+  if (!observation || observation.permission.origin !== scope.permissionOrigin) return "retire";
+  if (!client.accountConfirmed || !await scope.current() ||
+      (await client.accountInForce())?.toLowerCase() !== scope.accountId.toLowerCase()) return;
+  const options = { observation, checkoutScope: scope };
+  return async () => {
+    if (scope.returned) await client.track("checkout_returned", { outcome: "success" }, options);
+    await client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, options);
+  };
+}
 
 export function createDefaultOnBackgroundAnalytics(
   deps: BackgroundAnalyticsDeps,
@@ -74,6 +95,10 @@ export function createDefaultOnBackgroundAnalytics(
     },
     config: deps.config,
     envelope: deps.envelope,
+    plan: deps.plan,
+    purchaseDataAllowed: deps.isFirefox
+      ? () => firefoxDataGranted(firefoxData, "purchase", { requireUsage: true })
+      : undefined,
     appVersion: deps.appVersion,
     // The notice flag follows the disclosure version (kept readable; no notice is asked for since
     // 2026-10-12); everything else is this extension's local storage.

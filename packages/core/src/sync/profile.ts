@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { FunctionsHttpError } from "@supabase/supabase-js";
-import { readSettingsOperationRequest, SETTINGS_FIELDS, type StillSettings, type UntrustedSettingsOperationRequest } from "@still/shared-types";
+import { PAID_TIER_ENABLED, readSettingsOperationRequest, SETTINGS_FIELDS, type StillSettings, type UntrustedSettingsOperationRequest } from "@still/shared-types";
 import { readSettingsReceipt, SettingsStorageRecovery, type CanonicalSettingsEnvelope } from "../storage/atomic-settings.js";
 import { migrateSettingsV2 } from "../storage/settings-v2.js";
 import type { SyncedSettingsEnvelope } from "../storage/adapter.js";
@@ -14,6 +14,7 @@ import type {
   EntitlementRead,
   ReconcileCallOutcome,
   WebCheckoutOutcome,
+  WebCheckoutSelection,
   WebCheckoutCompletion,
   WebCheckoutPort,
 } from "./ports.js";
@@ -28,6 +29,9 @@ import type {
 // timeout surfaces as a FunctionsFetchError (not FunctionsHttpError → status null), so it maps to the
 // same calm outcome the network-error path already produces per method.
 const EDGE_FN_TIMEOUT_MS = 8_000;
+// Creation includes several live checks plus Stripe. Leave headroom below the
+// extension worker fetch limit. Never automatically repeat a timed-out POST.
+const CHECKOUT_CREATE_TIMEOUT_MS = 25_000;
 type CheckoutAdmission = { readonly surface: "chrome_desktop" | "firefox_desktop"; readonly build: string };
 
 export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, CheckedReconcilePort {
@@ -68,7 +72,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
   async reconcileEntitlement(): Promise<void> {
     // The session JWT is attached automatically; the function derives the subject from it (KTD5).
     const { error } = await this.client.functions.invoke(this.routes.reconcile, {
-      body: this.sandbox ? { access_schema: 1 } : {},
+      body: PAID_TIER_ENABLED ? { access_schema: 2 } : this.sandbox ? { access_schema: 1 } : {},
       signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
     });
     if (error) throw error;
@@ -79,7 +83,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
    * teardown), everything else → unavailable. Mirrors `createWebCheckout`'s mapping below. */
   async reconcileEntitlementChecked(): Promise<ReconcileCallOutcome> {
     const { error } = await this.client.functions.invoke(this.routes.reconcile, {
-      body: this.sandbox ? { access_schema: 1 } : {},
+      body: PAID_TIER_ENABLED ? { access_schema: 2 } : this.sandbox ? { access_schema: 1 } : {},
       signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
     });
     if (!error) return "ok";
@@ -91,14 +95,24 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
    * (502, network, malformed body) → unavailable. `functions.invoke` buries the status inside
    * `FunctionsHttpError.context` (the raw Response), so the mapping reads it from there; the
    * response's error strings are never matched. */
+  createWebCheckout(operationId?: string, selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   async createWebCheckout(operationId?: string): Promise<WebCheckoutOutcome> {
+    // Keep the shipped paid-off method arity and body when the paid branch folds away.
+    // eslint-disable-next-line prefer-rest-params -- a rest parameter changes paid-off bundles.
+    const selection: WebCheckoutSelection | undefined = PAID_TIER_ENABLED ? arguments[1] : undefined;
+    let signal: AbortSignal | undefined;
     try {
       const admission = this.sandbox ? null : await this.checkoutAdmission;
       if ((!this.sandbox && !admission) || (operationId !== undefined && !isAccessUUID(operationId))) return { kind: "unavailable" };
+      signal = AbortSignal.timeout(CHECKOUT_CREATE_TIMEOUT_MS);
       const { data, error } = await this.client.functions.invoke(this.routes.createCheckout, {
-        body: { access_schema: 1, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
-        signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
+        body: PAID_TIER_ENABLED && selection
+          ? { access_schema: 2, ...admission, term: selection.term, displayed_amount_minor: selection.amountMinor,
+            ...(operationId ? { operation_id: operationId } : {}) }
+          : { access_schema: PAID_TIER_ENABLED ? 2 : 1, ...admission, ...(operationId ? { operation_id: operationId } : {}) },
+        signal,
       });
+      if (signal.aborted) return { kind: "unavailable", timedOut: true };
       if (!error) {
         const result = readManagedCheckoutResponse(data, this.sandbox, operationId);
         if (!result) return { kind: "unavailable" };
@@ -109,7 +123,7 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
       if (status === 409) return { kind: "already-entitled" }; // cross-device restore — a success (R5/AE4)
       if (status === 401) return { kind: "auth-required" }; // session death — re-sign-in, never teardown
       return { kind: "unavailable" }; // 502 / network / timeout / unexpected — one calm retry line (R3)
-    } catch { return { kind: "unavailable" }; }
+    } catch { return signal?.aborted ? { kind: "unavailable", timedOut: true } : { kind: "unavailable" }; }
   }
 
   async completeWebCheckout(operationId: string): Promise<WebCheckoutCompletion> {
@@ -117,12 +131,13 @@ export class SupabaseBackendPort implements BackendPort, WebCheckoutPort, Checke
     if ((!this.sandbox && !admission) || !this.routes.completeCheckout || !isAccessUUID(operationId)) return { kind: "unavailable" };
     try {
       const { data, error } = await this.client.functions.invoke(this.routes.completeCheckout, {
-        body: { access_schema: 1, ...admission, operation_id: operationId }, signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
+        body: { access_schema: PAID_TIER_ENABLED ? 2 : 1, ...admission, operation_id: operationId }, signal: AbortSignal.timeout(EDGE_FN_TIMEOUT_MS),
       });
       if (error) return { kind: statusOf(error) === 401 ? "auth-required" : "unavailable" };
       const result = readManagedCheckoutResponse(data, this.sandbox, operationId);
       return result ? { kind: "observed", operationId: result.operationId,
-        terminal: ["refunded", "closed_unpaid", "access_observed"].includes(result.status) } : { kind: "unavailable" };
+        terminal: ["refunded", "closed_unpaid", "access_observed"].includes(result.status),
+        ...(result.status === "access_observed" ? { accessObserved: true } : {}) } : { kind: "unavailable" };
     } catch { return { kind: "unavailable" }; }
   }
 
@@ -258,8 +273,8 @@ function readManagedCheckoutResponse(value: unknown, sandbox: boolean, requested
   if (Object.keys(row).some(key => !["operation_id", "status", "checkout_url", "access"].includes(key)) ||
     !isAccessUUID(row.operation_id) || requestedOperation !== undefined && row.operation_id !== requestedOperation ||
     typeof row.status !== "string" || !MANAGED_CHECKOUT_STATES.has(row.status)) return null;
-  const checkoutUrl = sandbox ? /^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_test_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/
-    : /^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_live_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/;
+  const checkoutUrl = sandbox ? /^https:\/\/checkout\.stripe\.com\/[cg]\/pay\/cs_test_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/
+    : /^https:\/\/checkout\.stripe\.com\/[cg]\/pay\/cs_live_[A-Za-z0-9]{1,200}(?:#[A-Za-z0-9_%=+.-]{1,2048})?$/;
   if (Object.hasOwn(row, "checkout_url") && (row.status !== "session_bound" || typeof row.checkout_url !== "string" ||
     row.checkout_url.length > 4096 || !checkoutUrl.test(row.checkout_url))) return null;
   return { operationId: row.operation_id, status: row.status, ...(typeof row.checkout_url === "string" ? { url: row.checkout_url } : {}) };

@@ -318,14 +318,6 @@ function githubFixture() {
     actor: { id: 8 },
     repository: { full_name: "owner/repo" },
   };
-  const approvals = [
-    {
-      state: "approved",
-      user: { id: 7 },
-      environments: [{ id: 42 }],
-      comment: `CP033 ${"c".repeat(64)}`,
-    },
-  ];
   const base = "https://api.github.com/repos/owner/repo";
   const responses = new Map(
     [
@@ -335,7 +327,6 @@ function githubFixture() {
         branches,
       ],
       [`${base}/actions/runs/123`, run],
-      [`${base}/actions/runs/123/approvals`, approvals],
     ].map(([url, body]) => [url, { ok: true, json: async () => body }]),
   );
   const requests = [];
@@ -364,7 +355,6 @@ function githubFixture() {
     environment,
     branches,
     run,
-    approvals,
     responses,
     requests,
     fetch,
@@ -372,11 +362,10 @@ function githubFixture() {
   };
 }
 
-test("read-only GitHub proof checks actual reviewer, main branch and exact run approval; bypass remains unproven", async () => {
+test("read-only GitHub proof checks the owner-only reviewer, main branch and exact run; no approval record; bypass remains unproven", async () => {
   const f = githubFixture();
   const proof = await readGitHubProtection(f.request, f.fetch);
   assert.equal(proof.requiredReviewerObserved, true);
-  assert.equal(proof.exactRunApprovalObserved, true);
   assert.equal(proof.productionReady, false);
   assert.equal(proof.adminBypassVerified, false);
   assert.deepEqual(
@@ -386,14 +375,26 @@ test("read-only GitHub proof checks actual reviewer, main branch and exact run a
   assert.throws(() => requireProductionAuthority(proof), /unavailable/);
 });
 
-test("single owner may initiate and give actual exact required-reviewer approval", async () => {
+test("single owner may initiate a run in an environment that still names them as reviewer", async () => {
   const f = githubFixture();
   f.run.actor.id = 7;
   f.environment.protection_rules[0].prevent_self_review = false;
   const proof = await readGitHubProtection(f.request, f.fetch);
-  assert.equal(proof.exactRunApprovalObserved, true);
+  assert.equal(proof.requiredReviewerObserved, true);
   assert.equal(proof.preventSelfReviewObserved, false);
   assert.equal(proof.productionReady, false);
+});
+
+test("an environment with no required reviewer is accepted (no owner approval gate since 21 Dec 2026)", async () => {
+  for (const rules of [[], [{ type: "branch_policy" }]]) {
+    const f = githubFixture();
+    f.environment.protection_rules = rules;
+    const proof = await readGitHubProtection(f.request, f.fetch);
+    assert.equal(proof.requiredReviewerObserved, false);
+    assert.equal(proof.preventSelfReviewObserved, false);
+    assert.equal(proof.productionReady, false);
+    assert.throws(() => requireProductionAuthority(proof), /unavailable/);
+  }
 });
 
 test("invented bypass fields cannot establish protection or production authority", async () => {
@@ -405,10 +406,22 @@ test("invented bypass fields cannot establish protection or production authority
   assert.throws(() => requireProductionAuthority(proof), /unavailable/);
 });
 
-test("missing environment/protection, branch widening and approval tampering fail closed", async () => {
+test("missing environment, a non-owner reviewer, branch widening and run tampering fail closed", async () => {
   for (const mutate of [
     (f) => {
-      f.environment.protection_rules = [];
+      delete f.environment.protection_rules;
+    },
+    (f) => {
+      f.environment.name = "other";
+    },
+    (f) => {
+      f.environment.protection_rules[0].reviewers[0].reviewer.id = 9;
+    },
+    (f) => {
+      f.environment.protection_rules.push({ ...f.environment.protection_rules[0] });
+    },
+    (f) => {
+      f.environment.deployment_branch_policy.protected_branches = true;
     },
     (f) => {
       f.environment.protection_rules[0].reviewers.push({
@@ -433,18 +446,6 @@ test("missing environment/protection, branch widening and approval tampering fai
     },
     (f) => {
       f.run.event = "pull_request";
-    },
-    (f) => {
-      f.approvals[0].comment = "Ship it!";
-    },
-    (f) => {
-      f.approvals[0].user.id = 9;
-    },
-    (f) => {
-      f.approvals[0].environments[0].id = 43;
-    },
-    (f) => {
-      f.approvals.push({ ...f.approvals[0], state: "rejected" });
     },
   ]) {
     const f = githubFixture();

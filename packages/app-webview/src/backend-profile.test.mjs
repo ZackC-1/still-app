@@ -1,3 +1,4 @@
+import { createAppleAccountRefresh } from "./apple-account-refresh.ts";
 import { sharedSyncSession } from "./shared-sync-session.ts";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -55,7 +56,15 @@ function launch(env = {}, responseError = null) {
     price = async () => null;
   }
   const context = {
-    ...profileBindings, sharedSyncSession,
+    ...profileBindings, sharedSyncSession, createAppleAccountRefresh,
+    createApplePlanActions(deps) {
+      assert.equal(deps.client, client);
+      assert.equal(deps.routeProfile, env.VITE_BACKEND_ROUTE_PROFILE ?? "production");
+      assert.equal(deps.trust.environment, env.VITE_ACCESS_ENVIRONMENT ?? "production");
+      assert.equal(typeof deps.refresh, "function");
+      return {};
+    },
+    createTrialDismissal: () => ({ dismiss() {}, dismissed: () => false }),
     compiledEnv: { VITE_SUPABASE_URL: "https://example.invalid", VITE_SUPABASE_ANON_KEY: "public-synthetic", VITE_MODERN_SETTINGS_SYNC_ENABLED: "true", ...env },
     mount() {}, App: {}, PAID_TIER_ENABLED: true,
     selectAppleSettingsMode: ({ modernSyncFlag }) => modernSyncFlag === "true" ? "atomic-cloud" : "legacy",

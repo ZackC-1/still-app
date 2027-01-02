@@ -58,10 +58,64 @@ checks:
   e2e:
     local: pnpm exec playwright test --project=fixtures
     timeout_minutes: 30
+  # The real-Firefox lane. It drives a stock Firefox with the extension that
+  # `build` just made, so it runs after `build`.
+  firefox:
+    local: pnpm test:firefox
+    timeout_minutes: 20
 required_ci_checks:
   - "lint · typecheck · unit · build"
   - "Playwright on fixtures"
   - "Supabase Edge Functions (Deno)"
+
+# How the factory merges a job's pull request: a merge commit keeps every commit.
+merge_method: merge
+
+# Labels a job may put on an issue when it reads it. Only these are used.
+issue_tracker:
+  labels:
+    - name: bug
+      means: Something isn't working
+    - name: enhancement
+      means: New feature or request
+    - name: documentation
+      means: Improvements or additions to documentation
+    - name: question
+      means: Further information is requested
+    - name: duplicate
+      means: This issue or pull request already exists
+    - name: wontfix
+      means: This will not be worked on
+
+# How the factory's reviewers see the app at the base commit and at the job's
+# commit. This is a browser extension, so there is no server: each review copy
+# is built, and reviewers drive a real Firefox with the copy's own test helpers.
+review:
+  build: pnpm --filter @still/ext-chromium build:firefox
+  how_to_open: >-
+    Each copy builds the Firefox extension into
+    packages/ext-chromium/dist/firefox-mv3. To see the toolbar popup, write a
+    Playwright spec in your attempt folder modeled on
+    tests/firefox/popup-expansion.spec.ts in the copy you are looking at: import
+    StillFirefox from that copy's tests/firefox/_session.ts and FirefoxChrome
+    from its tests/firefox/_qa-capture.ts by absolute path, start Firefox with
+    StillFirefox.start(), wait with waitForModernSettings(), open options.html
+    with openExtensionPage, then FirefoxChrome.attach(firefox.bidi) and
+    openPopup(). popupSize() gives the popup's size, and the popup document is
+    browser.extension.getViews({type:"popup"})[0].document, read with
+    page.evaluate. To sample a change over time (a scrollbar that blinks or
+    shifts), record values on every animation frame while the change runs.
+    Symlink the copy's node_modules into your attempt folder, write a small
+    playwright.config.ts there with testDir ".", and run
+    `pnpm exec playwright test -c <your config>` from the copy's root. The
+    Firefox lane needs a stock Firefox, which this computer has.
+  screen_paths:
+    - packages/core/src/ui/**
+    - packages/core/scripts/gen-content-css.mjs
+    - packages/ext-*/entrypoints/**
+    - packages/ext-*/public/**
+    - packages/app-webview/**
+    - apps/apple/**
 
 # Areas that always count as high risk. High risk does not stop a job. It makes
 # the job check more.

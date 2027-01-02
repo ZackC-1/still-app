@@ -45,6 +45,7 @@
       proOfferReady?: boolean;
       loadDesktop: () => Promise<{ default: Component<DesktopPopupProps> }>;
       sectionMemory?: DesktopPopupProps["sectionMemory"];
+      proInterest?: DesktopPopupProps["proInterest"];
     };
     /** Actual Chromium options host owns the loader and help operations. */
     settingsPresentation?: {
@@ -54,6 +55,7 @@
       }>;
       help: ExtensionSettingsProps["help"];
       sectionMemory?: ExtensionSettingsProps["sectionMemory"];
+      proInterest?: ExtensionSettingsProps["proInterest"];
       /** The rows to draw (a phone surface omits switches that cannot act there); omitted: all. */
       features?: ExtensionSettingsProps["features"];
       /** A confirmed phone platform only (see ExtensionSettingsProps["phone"]). */
@@ -483,6 +485,7 @@
       onServiceChange={desktopCommands.service}
       onFeatureChange={desktopCommands.feature}
       sectionMemory={settingsHost.sectionMemory}
+      proInterest={settingsHost.proInterest}
       features={settingsHost.features}
       phone={settingsHost.phone}
       platformKnown={settingsHost.platformKnown}
@@ -504,6 +507,7 @@
       onSeePro={desktopPresentation.onSeePro}
       proOfferReady={desktopPresentation.proOfferReady}
       sectionMemory={desktopPresentation.sectionMemory}
+      proInterest={desktopPresentation.proInterest}
       privacyUrl={PRIVACY_POLICY_URL}
       account={desktopAccount}
       accountActions={c.userId || settingsUnavailable

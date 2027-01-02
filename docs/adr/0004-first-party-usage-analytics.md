@@ -225,3 +225,85 @@ The approved `purchase_recorded` and `purchase_refunded` events remain authored 
 A preparation made under the original permitted scope, actual new native purchase provenance, and verified production transaction within the ten-minute preparation interval establish attribution. Restores, already-owned shortcuts, sandbox, family access, later opt-in and later account linking cannot establish it. Signed-out transport uses the existing anonymous distinct ID; neither that ID nor the private erasure key is sent to the new backend. No payment identifier, receipt, capability or private permission origin reaches PostHog.
 
 Retries require another ordinary foreground on the original device, fresh permission, and the exact original identity scope. Stable server UUIDs and original timestamps are reused; events older than 30 days are omitted. Off, identity changes and erasure cannot reattribute or revive delivery. Optional server attribution and local capability expire after 90 days, with bounded cleanup through existing protected erasure maintenance. Late refunds, users who do not return, failed initial binding and other unproven cases are deliberately undercounted. Financial and entitlement truth remain independent of this optional analytics subset. See [plan 005](../plans/2026-10-21-005-apple-canonical-purchase-analytics.md).
+
+### Opening per-site options (owner decision, 2026-12-10)
+
+The owner approved `site_section_opened` with a closed `site` list of YouTube, Instagram and
+Facebook, and the existing `where` values. It records a deliberate open of a row in Still.
+Closing or restoring a row is excluded. TikTok has no expandable row. This describes a Still
+control and contains no browsing data.
+
+## Device plan in usage events (owner decision, 2026-12-10)
+
+The owner approved reporting `plan` from the device's confirmed Still Pro access at event
+admission: `pro` for purchased access, `grandfathered` for legacy protection and `free` for
+confirmed missing access. Uncertain access omits the property. Only the trusted event host supplies
+it. Firefox requires the optional financial and payment information grant for any plan, including
+`free`. The Safari extension declares Purchase History for Analytics for this property.
+
+## Sign-in purpose (owner decision, 2026-12-10)
+
+The owner approved `purpose` on `sign_in_opened`, with the closed values `sync`, `purchase`,
+`restore` and `link`. It reports the Still flow that opened the sheet, without the email or
+other sign-in inputs.
+
+## Still Pro trials, plans and experiments (2026-12-22)
+
+The [Still Pro offer plan](../plans/2026-12-22-1432-feat-still-pro-offer-build-plan.md)
+extends the closed schema for optional usage reporting. The V3 sharing switch, identity,
+retention, erasure and purchase verification rules above still apply. Free blocking, settings
+sync, trial eligibility, purchase, restore and access checks work with sharing off.
+
+### Optional events
+
+| Event | What the host can report |
+|---|---|
+| `offer_shown` | Placement, offer and surface within Still when a card is shown |
+| `offer_tapped` | Placement, action (including dismissal) and surface within Still |
+| `plan_selected` | Selected `term` (lifetime, monthly or yearly) and surface within Still |
+| `trial_started` | Surface within Still for a new, verified production grant |
+| `trial_start_failed` | One fixed reason for refusal, unavailability, rate limiting or a network failure |
+| `manage_subscriptions_opened` | Reason for opening management and surface within Still |
+| `experiment_exposed` | Experiment and the variant actually applied, including a deliberate holdout |
+
+The event catalogue in `packages/core/src/analytics/events.ts` defines the allowed values.
+`sign_in_opened` adds the trial purpose. `paywall_viewed` records a plans screen, while a card
+uses `offer_shown`. Closing that screen without converting can send one `paywall_dismissed` with the
+same entry point and surface. Both events require the original account and sharing permission.
+Legacy `settings_card` impressions have no dismissal. The extension worker keeps the pairing only
+in memory and discards it on restart. A selected term describes a choice. A server-authored `purchase_recorded`
+can carry the verified term. Retain older receipts without a term. `purchase_started`
+carries the chosen term too, so a funnel can compare plans. It adds no new kind of data. The trusted host can include
+the confirmed device `plan` of free, grandfathered, pro, trial, monthly or yearly. Omit it when
+access is uncertain. The trial request, proof, transaction references, sign-in inputs, exact
+expiry dates and raw errors stay out of these event properties.
+
+Use the sharing observation from the original tap. Count a start only when the authenticated
+response confirms a new production trial and its signed proof verifies for the current account.
+A retry, restore, sandbox grant or review reset cannot count again. Loss of the response or a
+change of permission or identity can leave a grant out of this funnel. Access never depends on
+event delivery. Firefox also requires `technicalAndInteraction` for assignment and events,
+`personallyIdentifyingInfo` to attach email and `financialAndPaymentInfo` for the device plan
+and purchase data, including every subscription management reason. Check both grants before
+queueing and again at delivery. Drop queued management events on revocation, including on
+network retry. A signed-in free trial request sends no purchase information.
+
+### Assignment and reporting
+
+While sharing is allowed, the client asks PostHog for one flag using its current anonymous
+identifier or server-issued analytics subject. E1 tests the final setup card. E2 tests the
+emphasis on the plans screen. No email, raw account ID or browsing information goes into the
+flag request. If sharing is off or assignment fails, use the standard presentation and send no
+exposure. Only a validated exposure may add the matching `$feature/` property. The tests leave
+prices, plan order, lifetime preselection and rights unchanged. Weekly reports compare groups.
+See the [report definitions](../release/posthog-analytics.md#still-pro-offers-and-trials).
+
+Separately, the service keeps the trial start and end with the account until deletion and
+retains detached payment records for restoration and disputes. Production lifecycle records
+contain a deduplication key, time, channel, term and change type. They omit account and device
+IDs. A trial and its conversion share a key derived from the random trial right. Deletion
+removes the account trial and leaves these records in place. Treat them as restricted service
+data. Only counts by day and channel (`still_lifecycle_daily`) or trial start day
+(`still_trial_cohort`) go to PostHog through the reporting job, under a fixed aggregate identity
+with person processing off. These totals include people who turned sharing off. Never join
+them to a person or send per-person renewal, cancellation, expiry or billing failure events.

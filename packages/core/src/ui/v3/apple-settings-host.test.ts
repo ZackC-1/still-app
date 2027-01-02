@@ -63,8 +63,6 @@ import {
   appleSettingsPlatform,
   appleSettingsRestore,
   appleSettingsSetup,
-  IOS_EXTENSION_PAGE_ENABLE_STEPS,
-  MAC_ENABLE_STEPS,
   SAFARI_SETUP_CLOSED_EVENT,
   createAppleSettingsRestore,
   SUPPORT_MAILTO,
@@ -1269,19 +1267,15 @@ const IOS_DIRECT = {
   platform: "ios",
   enableLocation: "settingsAppSafariExtensionPage",
 } as const;
-/** The Mac onboarding's steps (StillKit OnboardingCopy.macOSEnableSteps; owner, ISS-0126 on
- * Safari 27, 23 Oct 2026). */
 const MAC_STEPS = [
-  "Click “Open Safari Settings” below.",
-  "In Extensions, make sure the box next to Still is checked.",
-  "In the Permissions section, allow Still on Instagram, Facebook, YouTube and TikTok.",
-  "Quit Safari (⌘Q) and reopen it.",
+  "Open Safari, then Settings, then Extensions.",
+  "Turn on Still.",
+  "Allow it on YouTube, Instagram, Facebook and TikTok.",
 ];
-/** The iPhone onboarding's steps for the direct page (StillKit OnboardingCopy.enableSteps). */
 const IOS_STEPS = [
-  "Tap “Open Settings” below.",
-  "Turn on Allow Extension, then allow Instagram, Facebook, YouTube and TikTok.",
-  "Close Safari, then reopen it.",
+  "Open the Settings app.",
+  "Go to Apps, then Safari, then Extensions.",
+  "Turn on Still and allow it on YouTube, Instagram, Facebook and TikTok.",
 ];
 const ONBOARDING_SWIFT = resolve(
   import.meta.dirname,
@@ -1351,38 +1345,15 @@ describe("Safari setup card", () => {
     ).toBeUndefined();
   });
 
-  it("the iPhone steps are the owner-approved onboarding copy in Onboarding.swift, with no em dash", () => {
-    expect(IOS_EXTENSION_PAGE_ENABLE_STEPS).toEqual(IOS_STEPS);
+  it("keeps the observed iOS and Mac setup steps in sync with the native Help sheet", () => {
     const swift = readFileSync(ONBOARDING_SWIFT, "utf8");
-    const direct = swift.slice(
-      swift.indexOf("case .settingsAppSafariExtensionPage:\n      return ["),
-    );
-    expect(direct).not.toBe(swift);
-    // Step 1 names the button through `openButtonTitle(for:)`, which reads "Open Settings" there.
-    expect(swift).toContain(
-      'case .settingsAppStillPage, .settingsAppSafariExtensionPage: return "Open Settings"',
-    );
-    expect(direct).toContain('"Tap “\\(open)” below.",');
-    for (const step of IOS_STEPS.slice(1))
-      expect(direct.slice(0, direct.indexOf("]"))).toContain(`"${step}",`);
-    for (const line of [...IOS_STEPS, ...MAC_STEPS])
-      expect(line).not.toMatch(/\u2014/);
-  });
-
-  it("the Mac steps are the Mac onboarding's copy in Onboarding.swift", () => {
-    expect(MAC_ENABLE_STEPS).toEqual(MAC_STEPS);
-    const swift = readFileSync(ONBOARDING_SWIFT, "utf8");
-    const start = swift.indexOf("public static let macOSEnableSteps: [String] = [");
-    expect(start).toBeGreaterThan(-1);
-    const mac = swift.slice(start + "public static let macOSEnableSteps: [String] = [".length);
-    const list = mac.slice(0, mac.indexOf("\n  ]"));
-    // Step 1 names the button through `openButtonTitle(for:)`, which reads "Open Safari Settings".
-    expect(swift).toContain('case .safariExtensionSettings: return "Open Safari Settings"');
-    expect(list).toContain(
-      '"Click “\\(openButtonTitle(for: .safariExtensionSettings))” below.",',
-    );
-    for (const step of MAC_STEPS.slice(1)) expect(list).toContain(`"${step}",`);
-    expect(MAC_STEPS[0]).toContain("“Open Safari Settings”");
+    const ios = swift.slice(swift.indexOf("public static func enableSteps("), swift.indexOf("public static let macOSEnableSteps:"));
+    const mac = swift.slice(swift.indexOf("public static let macOSEnableSteps:"));
+    expect(ios).toContain("if location == .safariExtensionSettings { return macOSEnableSteps }");
+    expect(ios).toContain(`iOS18OrLater ? "${IOS_STEPS[1]}"`);
+    for (const [source, steps] of [[ios, IOS_STEPS], [mac, MAC_STEPS]] as const) {
+      for (const step of steps) expect(source).toContain(`"${step}"`);
+    }
   });
 
   it.each([

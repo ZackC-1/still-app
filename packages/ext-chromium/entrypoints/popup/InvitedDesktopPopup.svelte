@@ -1,7 +1,6 @@
 <script lang="ts">
-  // The V3 desktop popup plus its one optional card: the sync invitation (U13-P2) or the rating
-  // card (U13-P3), whichever the background's ledger picked for this opening. It reserves and
-  // commits the card through the background before anything renders, and adds nothing else.
+  import TrialStatusCard from "@still/core/ui/v3/TrialStatusCard.svelte";
+  import type { FeatureId } from "@still/shared-types";
   import { onMount } from "svelte";
   import DesktopPopup from "@still/core/ui/v3/DesktopPopup.svelte";
   import type { DesktopPopupProps } from "@still/core/ui/v3/presentation";
@@ -9,8 +8,8 @@
     presentInvitation,
     syncInvitationPresentation,
   } from "@still/core/ui/v3/popup-invitation-flow";
+  import { openBrowserPro } from "../../lib/pro-navigation.js";
   import { popupInvitationHost } from "../../lib/invitation-popup-host.js";
-  import { openRatingReview, ratingCardPresentation } from "../../lib/rating-card.js";
   import { useSiteAccessCard } from "../../lib/site-access-card.svelte.js";
 
   let props: DesktopPopupProps = $props();
@@ -19,8 +18,7 @@
   const host = popupInvitationHost();
   let shown = $state.raw<{
     installation: string;
-    kind: "sync" | "rating";
-    generation: number;
+    kind: "sync";
   } | null>(null);
   let closed = $state(false);
 
@@ -31,7 +29,7 @@
     // account state. Say so up front, so nothing is reserved or consumed unseen.
     // The same conditions DesktopPopup uses to hide the card, read now and again right before
     // the commit (an account status can arrive while the background decides). The site access
-    // card (ISS-0037) also holds it: no rating or sync ask while Still cannot work, or just after
+    // card (ISS-0037) also holds it: no sync ask while Still cannot work, or just after
     // access came back. Nothing is asked until the browser has answered the access question, so
     // the one card is never committed and then left beside the warning.
     const holdNow = (): "setup" | "error" | undefined => {
@@ -47,11 +45,10 @@
       host.opening,
       (reserved) => {
         const kind = reserved.reservation.kind;
-        if (kind === "sync" || kind === "rating")
+        if (kind === "sync")
           shown = {
             installation: reserved.installation,
             kind,
-            generation: reserved.reservation.generation,
           };
       },
       holdNow(),
@@ -59,25 +56,17 @@
     ));
   });
 
-  // Someone signed in meanwhile (another window, a code entered here): the sync card has no
-  // purpose. The rating card is already spent and stays until either button closes it.
+  let offer = $derived(props.onSeePro && host?.trial?.present(props.access, () => void openBrowserPro("popup_card")));
+  // Verified access and trial eligibility are independent of the sales availability check.
+  let ready = $derived(offer && offer.plans.offer.state !== "plans_only" ? true : props.proOfferReady);
+  function locked(feature?: FeatureId) {
+    if (feature && host?.trial) {
+      host.trial.locked();
+      void openBrowserPro("locked_switch", feature);
+    } else props.onSeePro?.();
+  }
   const invitation = $derived(
-    host && shown?.kind === "rating"
-      ? ratingCardPresentation({
-          installation: shown.installation,
-          opening: host.opening,
-          surface: host.surface,
-          generation: shown.generation,
-          closed,
-          onRate: () => {
-            closed = true;
-            openRatingReview(host.surface);
-          },
-          onNotNow: () => {
-            closed = true;
-          },
-        })
-      : host && shown?.kind === "sync" && !host.controller.userId
+    host && shown?.kind === "sync" && !host.controller.userId
       ? syncInvitationPresentation({
           installation: shown.installation,
           opening: host.opening,
@@ -98,6 +87,10 @@
 <DesktopPopup
   {...props}
   {invitation}
+  proOfferReady={ready}
+  plans={offer ? { ...offer.plans, card: TrialStatusCard } : props.plans}
+  onOfferShown={offer?.onOfferShown ?? props.onOfferShown}
+  onSeePro={props.onSeePro ? locked : undefined}
   invitationVariant="d28"
   siteAccess={siteAccess.current}
 />

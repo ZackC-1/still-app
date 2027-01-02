@@ -1,3 +1,4 @@
+import { SECRET, signed, signedRequest } from "../../tests/fixtures/stripe-web.ts";
 import type postgres from "postgres";
 import { PgQaPurchaseOperationStore } from "./qa-purchase-operation-store.ts";
 import { QaSandboxAccessRightStore } from "./qa-sandbox-store.ts";
@@ -8,7 +9,7 @@ import { QaSandboxManagedCheckout } from "./qa-sandbox-managed-checkout.ts";
 import { HttpRevenueCatAccessClient } from "./revenuecat-access.ts";
 
 const HOLDER = "11111111-1111-1111-1111-111111111111", OP = "22222222-2222-2222-2222-222222222222";
-const HASH = "a".repeat(64), SESSION = "cs_test_Fixture", INTENT = "pi_Fixture", CHARGE = "ch_Fixture", SECRET = "whsec_SyntheticOnly";
+const HASH = "a".repeat(64), SESSION = "cs_test_Fixture", INTENT = "pi_Fixture", CHARGE = "ch_Fixture";
 const KEY = "b".repeat(64), LEGACY_KEY = "c".repeat(64), SECOND_KEY = "d".repeat(64), STRANGER_KEY = "e".repeat(64);
 const UNRELATED = "33333333-3333-3333-3333-333333333333", SECOND = "44444444-4444-4444-4444-444444444444", NOW = new Date().toISOString();
 const CREATED = Math.floor(Date.parse(NOW)/1000);
@@ -17,16 +18,8 @@ function event(type = "checkout.session.completed", patch: Record<string, unknow
     { object: "charge", id: CHARGE, livemode: false } : { object: "checkout.session", id: SESSION, livemode: false,
       metadata: { operation_id: OP }, client_reference_id: HOLDER, payment_status: "paid" } }, ...patch };
 }
-async function signed(value: unknown = event(), timestamp = Math.floor(Date.now()/1000), secret = SECRET, raw?: string) {
-  const text = raw ?? JSON.stringify(value), bytes = new TextEncoder().encode(`${timestamp}.${text}`);
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes));
-  return { text, signature: `t=${timestamp},v1=${Array.from(digest,b => b.toString(16).padStart(2,"0")).join("")}` };
-}
-async function request(value: unknown = event(), options: { timestamp?: number; secret?: string; header?: string | null; raw?: string } = {}) {
-  const s = await signed(value,options.timestamp,options.secret,options.raw);
-  return new Request("https://project.example.test/functions/v1/qa", { method: "POST", headers: options.header === null ? {} :
-    { "Stripe-Signature": options.header ?? s.signature }, body: s.text });
+function request(value: unknown = event(), options?: Parameters<typeof signedRequest>[1]) {
+  return signedRequest(value, options);
 }
 function setup() {
   const state = { row: { operation_id: OP, holder: HOLDER, environment: "sandbox", configuration_hash: HASH, stripe_session_id: SESSION,
@@ -56,7 +49,7 @@ function setup() {
       createCheckout: () => { state.creates++; throw Error("must not create"); },
       recoverCheckout: () => { state.recoveries++; return Promise.resolve(state.unknown ? { status: "unknown",sessionId: SESSION } :
         state.paid || state.pending || state.expired ? { status: "recovered",sessionId: SESSION,paymentState: state.expired ? "expired_unpaid" : state.pending ? "payment_pending" : "paid" } :
-        { status: "created",sessionId: SESSION,checkoutUrl: `https://checkout.stripe.com/c/pay/${SESSION}` }); },
+        { status: "created",sessionId: SESSION,subtotalMinor: 999, checkoutUrl: `https://checkout.stripe.com/c/pay/${SESSION}` }); },
       recoverUnknownCheckout: () => deps.checkout.billing.recoverCheckout({ operationId: OP,holderId: HOLDER },SESSION),
       trackCompletedPurchase: () => { state.imports++; return Promise.resolve({ status: state.importFails ? "unavailable" : "tracked" }); },
     }, access: {
@@ -81,7 +74,7 @@ function setup() {
         confirm: () => { throw Error("must not confirm positive"); },
       },
     } }, ownership: { readSessionOwnership: () => Promise.resolve("still" as const) }, refunds: { readChargeRefund: (id) => { assertEquals(id,CHARGE); state.refunds++; return Promise.resolve({
-      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000 }); } } };
+      status: state.full ? "full_refund" : state.partial ? "partial_refund" : "not_refunded",operationId: OP,holderId: HOLDER,sessionId: SESSION,paymentIntentId: INTENT,createdAtMs: CREATED*1000,priceId: "price_Fixture",amountMinor: 999 }); } } };
   return { state,deps };
 }
 Deno.test("real HMAC raw signature accepts exact bytes, no JWT and rotating multiple v1", async () => {
@@ -98,7 +91,7 @@ Deno.test("missing wrong tampered stale future zero duplicate timestamp malforme
     { header: `t=${Math.floor(Date.now()/1000)},v1=bad` }, { header: "a".repeat(2049) }]) {
     assertEquals((await handleQaSandboxStripeWebhook(await request(event(),options),s.deps)).status,400);
   }
-  const r = await signed();
+  const r = await signed(event());
   assertEquals((await handleQaSandboxStripeWebhook(new Request("https://example.test",{ method: "POST",headers: { "Stripe-Signature": r.signature },body: r.text+" " }),s.deps)).status,400);
   assertEquals([s.state.reads,s.state.refunds,s.state.begins,s.state.imports],[0,0,0,0]);
 });
@@ -245,7 +238,7 @@ Deno.test("signed refund composes actual managed Charge readback and RC negative
         environment: "sandbox",purchased_at: CREATED*1000,store: "stripe",ownership: "purchased",status: "refunded",revenue_in_usd: null }] } : session;
     return Promise.resolve(Response.json(payload));
   }) as typeof fetch;
-  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly",priceId: "price_Fixture",productId: "prod_Fixture",stripeAccountId: "acct_Fixture",
+  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly",priceId: "price_Fixture",priceAmountMinor: 999,retiredPriceIds: [],productId: "prod_Fixture",stripeAccountId: "acct_Fixture",
     revenueCatStripePublicKey: "syntheticPublic",successUrl: "https://stillapp.fit/qa/success",cancelUrl: "https://stillapp.fit/qa/cancel" },fetcher);
   // Actual provider parser, not a canned verified/negative result.
   const rpcCalls: string[] = [];
@@ -341,7 +334,7 @@ function stripe(o: StripeFixture = {}) {
           livemode: false, product: { object: "product", id: o.product ?? "prod_OtherProduct", livemode: false } } }] }));
     return Promise.resolve(o.sessionRead === "fail" ? new Response("{}", { status: 503 }) : Response.json(session));
   }) as typeof fetch;
-  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly", priceId: STILL_PRICE, productId: STILL_PRODUCT, stripeAccountId: "acct_Fixture",
+  const adapter = new QaSandboxManagedCheckout({ stripeTestKey: "sk_test_SyntheticOnly", priceId: STILL_PRICE, priceAmountMinor: 999, retiredPriceIds: [], productId: STILL_PRODUCT, stripeAccountId: "acct_Fixture",
     revenueCatStripePublicKey: "syntheticPublic", successUrl: "https://stillapp.fit/qa/success", cancelUrl: "https://stillapp.fit/qa/cancel" }, fetcher);
   return { adapter, calls };
 }

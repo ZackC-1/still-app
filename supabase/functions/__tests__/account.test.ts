@@ -12,7 +12,7 @@ import { createWriterSql } from "../_shared/pg-store.ts";
 import { signHs256 } from "../_shared/jwt.ts";
 import { SupabaseUserStore } from "../_shared/supabase-store.ts";
 import { mintHs256, TEST_EXPECTED_CLAIMS } from "../_shared/test-helpers.ts";
-import type { UserStore } from "../_shared/user-store.ts";
+import type { ExportStore, UserStore } from "../_shared/user-store.ts";
 
 const SECRET = "test-jwt-secret-at-least-32-characters-long!!";
 const EXPECTED = TEST_EXPECTED_CLAIMS;
@@ -23,13 +23,14 @@ function mockStore() {
   const deleted: string[] = [];
   const profiles: Record<string, unknown> = { [A]: { settings: { globalOn: true }, updated_at: "t" } };
   const entitlements: Record<string, unknown> = { [A]: { still_sync: true } };
-  const store: UserStore = {
+  const store: ExportStore = {
     deleteUser(userId) {
       deleted.push(userId);
       delete profiles[userId];
       delete entitlements[userId];
       return Promise.resolve();
     },
+    getRights: () => Promise.resolve([]),
     getProfile: (userId) => Promise.resolve(profiles[userId] ?? null),
     getEntitlement: (userId) => Promise.resolve(entitlements[userId] ?? null),
   };

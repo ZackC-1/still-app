@@ -1,11 +1,11 @@
 -- Read-only structural, source and privilege check. Returns fixed issue codes only.
 with expected(signature,body_md5,is_definer,allowed_role) as (values
  ('private.apple_analytics_session()','0f9f4dac6b16e0f7b2748cc0a3bf31f7',false,'none'),
- ('private.apple_analytics_scope(text,uuid,integer)','c5f5e7aed6a2b5df10c5e75126b29df4',true,'none'),
+ ('private.apple_analytics_scope(text,uuid,integer)',case when exists(select from supabase_migrations.schema_migrations where version='0031') then '87592c925637e557ee18a21b02caf4d5' else 'c5f5e7aed6a2b5df10c5e75126b29df4' end,true,'none'),
  ('private.apple_analytics_cleanup()','9b2c5cb3335066e14cd8bf6e95229a5c',true,'still_analytics_eraser'),
  ('private.apple_analytics_prepare(text,text,uuid,integer,text,text,text)','963283aea7ef9b74a5b67c4bc227bd6e',true,'still_analytics_eraser'),
  ('private.apple_analytics_read(text,text,uuid,integer,text)','15d0f725237e7cc6e004a5fec1a6b719',true,'still_analytics_eraser'),
- ('private.apple_analytics_commit(text,text,uuid,integer,text,jsonb)','57b4069767d91a6e66bec38f3108ef4c',true,'still_analytics_eraser'),
+ ('private.apple_analytics_commit(text,text,uuid,integer,text,jsonb)',case when exists(select from supabase_migrations.schema_migrations where version='0031') then '0aa54a13201718ba5a3148d3624417e9' else '57b4069767d91a6e66bec38f3108ef4c' end,true,'still_analytics_eraser'),
  ('private.apple_analytics_retire_device()','41942af420a7020d8297885b3d9547f0',true,'none')
 ), routines as (
  select e.*,p.* from expected e left join pg_catalog.pg_proc p on p.oid=pg_catalog.to_regprocedure(e.signature)

@@ -95,6 +95,33 @@ const rightsOf = (account) => ({
   params: [account],
   fields: RIGHTS_FIELDS,
 });
+// The restricted view omits term and expires_at. The access-right constraint
+// fixes a Still trial at 720 hours from its immutable verified_at. Subscription
+// expiry is provider-controlled and cannot be inferred from verification time.
+const sandboxTrial = {
+  name: "sandbox trial history and plans",
+  sql:
+    "select a.confirmed and not a.banned and not a.deleted and a.subject_enabled is true as sandbox_enabled, " +
+    "case when r.holder is not null " +
+    "or exists (select 1 from still_qa_checks.access_revocations v where v.holder = a.holder and v.environment = 'sandbox') " +
+    "or exists (select 1 from still_qa_checks.apple_link_operations l where l.environment = 'sandbox' and a.holder in (l.source_holder, l.target_holder)) " +
+    "then 'used' when (select i.sandbox_transfer_operations from still_qa_checks.isolation_summary i) = 0 then 'clear' " +
+    "else 'unknown' end as right_history, " +
+    "case when r.provider_source = 'still' and r.provider_product = 'still_pro_v3' then 'trial' " +
+    "when r.provider_product = 'still_pro_monthly' then 'monthly' when r.provider_product = 'still_pro_yearly' then 'yearly' " +
+    "when r.provider_source in ('apple', 'revenuecat') and r.provider_product in ('still_sync', 'still_pro_v3') then 'lifetime' end as plan, " +
+    "case when r.provider_source = 'still' then pg_catalog.to_timestamp(r.verified_at / 1000.0) + interval '720 hours' end as trial_ends, " +
+    "case when r.provider_source = 'still' then r.active and pg_catalog.to_timestamp(r.verified_at / 1000.0) + interval '720 hours' > pg_catalog.now() end as trial_running " +
+    "from still_qa_checks.account_status a left join still_qa_checks.access_rights r on r.holder = a.holder and r.environment = 'sandbox' " +
+    "where a.holder = $1::uuid and a.auth_present and a.in_scope order by r.verified_at, r.right_id",
+  fields: {
+    sandbox_enabled: "bool",
+    right_history: state("used", "clear", "unknown"),
+    plan: state("trial", "monthly", "yearly", "lifetime"),
+    trial_ends: "timestamp",
+    trial_running: "bool",
+  },
+};
 const operationsOf = {
   name: "checkout operations",
   sql:
@@ -168,7 +195,7 @@ const expectations = {
   checkoutStarted:
     "One operation for this account: environment sandbox, status session_bound, a Stripe test-mode session (cs_test_), paid_at empty. At most one open operation per account.",
   webPurchase:
-    "Operation reaches access_observed with paid_at set. Exactly one right: sandbox, revenuecat, still_pro_v3, held by this account, active. Legacy entitlements unchanged (zero for QA accounts).",
+    "For a paid web checkout, expect access_observed, paid_at and one matching active sandbox purchase. A prior trial may remain. Legacy entitlements stay unchanged. A clear history alone cannot confirm eligibility. Unknown means transfer history cannot be attributed. Only trial expiry can be calculated.",
   apple:
     "An Apple sandbox right for still_pro_v3 with no account holder, active, with a matching Apple observation. Nothing written for any Still account.",
   restore:
@@ -422,6 +449,7 @@ export const CHECKS = Object.freeze([
         sql: "select coalesce(sum(e.legacy_rows), 0) as legacy_entitlements from still_qa_checks.entitlements_summary e where e.user_id = $1::uuid",
         fields: { legacy_entitlements: "count" },
       },
+      sandboxTrial,
     ],
   },
   {

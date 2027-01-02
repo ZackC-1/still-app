@@ -30,6 +30,7 @@ interface Host {
     unmount: () => void;
   }>;
   popup?: true;
+  opensOffer?: true;
   buyLabel: string;
 }
 
@@ -108,6 +109,7 @@ const HOSTS: Host[] = [
   },
   {
     name: "Apple settings",
+    opensOffer: true,
     buyLabel: "Get Still Pro",
     async mount() {
       const { props: desktop } = await desktopFixture("locked");
@@ -139,7 +141,7 @@ const lock = () =>
   });
 
 describe.each(HOSTS)("latest reference Pro destination: $name", (host) => {
-  it("opens the host destination or existing Pro region without an intermediate sheet", async () => {
+  it("opens the host's Still Pro destination without an intermediate sheet", async () => {
     const { buy, navigate, unmount } = await host.mount();
     await fireEvent.click(lock());
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -150,6 +152,9 @@ describe.each(HOSTS)("latest reference Pro destination: $name", (host) => {
       );
       expect(navigate).toHaveBeenCalledTimes(2);
       expect(screen.queryByRole("dialog")).toBeNull();
+    } else if (host.opensOffer) {
+      // The host opens the full Still Pro screen; only Buy on that screen starts a purchase.
+      expect(buy).toHaveBeenCalledExactlyOnceWith("youtube.comments");
     } else {
       const card = screen.getByRole("region", { name: "Still Pro" });
       expect(card).toHaveFocus();

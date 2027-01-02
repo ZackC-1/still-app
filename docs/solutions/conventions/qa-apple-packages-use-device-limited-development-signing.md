@@ -42,6 +42,21 @@ outside the bundle, the bundle is re-verified with `codesign --verify --deep --s
 is packaged, and a refused export, archive and DerivedData are removed on every exit. Receipts carry
 device counts and expiry dates, never device identifiers.
 
+## Local simulator signing for Settings
+
+An unsigned iOS simulator build can complete all three onboarding steps yet show only
+“Settings are unavailable.” after the last tap and on relaunch. The failing build had no
+App Group container. The layout probe still found the status and a Try again button, so
+checking for a nonempty screen alone missed the failure.
+
+For the simulator Debug build, [qa-sim.sh](../../../apps/apple/scripts/qa-sim.sh) uses
+`CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` with the simulator SDK. This is local ad hoc
+signing. It gives the simulated app its App Group and needs no developer profile or upload.
+On a fresh iPhone SE simulator the same revision and QA web bundle then had one group from
+`xcrun simctl get_app_container "$udid" com.chartash.still groups`. Settings showed the service
+controls after setup and again after a launch without a state override. The capture check
+rejects the unavailable status even if the layout dump has visible controls.
+
 ## Owner-facing consequence
 
 The QA app shares the store app's bundle id, so installing it replaces the App Store app on that

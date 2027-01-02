@@ -5,7 +5,7 @@ import PopupInvitation from "./PopupInvitation.svelte";
 import type { PopupInvitationPresentation } from "./invitation-presentation.js";
 
 export function admitted(
-  kind: "rating" | "sync" | "link" = "rating",
+  kind: "sync" | "link" = "link",
 ): PopupInvitationPresentation {
   const identity = {
     installation: "specimen-install",
@@ -19,22 +19,6 @@ export function admitted(
     fresh: true,
     status: "ready",
     ordinaryOpening: true,
-    rating: {
-      allowance: { verified: true, fresh: true, global: true, surface: true },
-      eligibility: {
-        verified: true,
-        ageDays: 7,
-        distinctUseDays: 3,
-        laterOpening: true,
-      },
-      display: {
-        verified: true,
-        fresh: true,
-        status: "admitted",
-        receiptId: "specimen-display",
-        identity: { ...identity },
-      },
-    },
     accept: {
       verified: true,
       status: "ready",
@@ -52,12 +36,6 @@ export function admitted(
 
 describe("controlled popup invitation", () => {
   it.each([
-    [
-      "rating",
-      "Enjoying Still?",
-      "A rating helps other people find Still.",
-      "Rate Still",
-    ],
     [
       "sync",
       "Settings sync",
@@ -97,24 +75,9 @@ describe("controlled popup invitation", () => {
     "consumed",
     "unknown",
     "early",
-    "allowance-off",
-    "allowance-unknown",
-    "allowance-stale",
-    "young",
-    "few-days",
-    "eligibility-unknown",
-    "not-later",
-    "missing-display",
-    "pending-display",
-    "consumed-display",
-    "stale-display",
-    "unverified-display",
-    "wrong-display",
-    "empty-display",
     "empty-install",
     "empty-opening",
     "empty-surface",
-    "safari",
     "suppressed",
   ])("does not display or issue intents for %s authority", (reason) => {
     const p = admitted();
@@ -133,48 +96,6 @@ describe("controlled popup invitation", () => {
       case "early":
         p.ordinaryOpening = false;
         break;
-      case "allowance-off":
-        p.rating!.allowance.global = false;
-        break;
-      case "allowance-unknown":
-        p.rating!.allowance.verified = false;
-        break;
-      case "allowance-stale":
-        p.rating!.allowance.fresh = false;
-        break;
-      case "young":
-        p.rating!.eligibility.ageDays = 6;
-        break;
-      case "few-days":
-        p.rating!.eligibility.distinctUseDays = 2;
-        break;
-      case "eligibility-unknown":
-        p.rating!.eligibility.verified = false;
-        break;
-      case "not-later":
-        p.rating!.eligibility.laterOpening = false;
-        break;
-      case "missing-display":
-        p.rating = undefined;
-        break;
-      case "pending-display":
-        p.rating!.display.status = "pending";
-        break;
-      case "consumed-display":
-        p.rating!.display.status = "consumed";
-        break;
-      case "stale-display":
-        p.rating!.display.fresh = false;
-        break;
-      case "unverified-display":
-        p.rating!.display.verified = false;
-        break;
-      case "wrong-display":
-        p.rating!.display.identity.opening = "other";
-        break;
-      case "empty-display":
-        p.rating!.display.receiptId = " ";
-        break;
       case "empty-install":
         p.identity.installation = " ";
         break;
@@ -183,9 +104,6 @@ describe("controlled popup invitation", () => {
         break;
       case "empty-surface":
         p.identity.surface = " ";
-        break;
-      case "safari":
-        p.identity.surface = "safari";
         break;
       case "suppressed":
         p.suppressed = "consent";
@@ -203,7 +121,7 @@ describe("controlled popup invitation", () => {
       const p = admitted();
       const request = p[which]!.request;
       const view = render(PopupInvitation, { presentation: p });
-      const name = which === "accept" ? "Rate Still" : "Not now";
+      const name = which === "accept" ? "Link" : "Not now";
       for (const port of [
         undefined,
         { ...p[which]!, verified: false },
@@ -224,7 +142,7 @@ describe("controlled popup invitation", () => {
     async (field) => {
       const p = admitted();
       const view = render(PopupInvitation, { presentation: p });
-      const old = screen.getByRole("button", { name: "Rate Still" });
+      const old = screen.getByRole("button", { name: "Link" });
       const next = admitted();
       next.identity[field] = "replacement";
       await view.rerender({ presentation: next });
@@ -237,13 +155,13 @@ describe("controlled popup invitation", () => {
   it("uses only current replacement ports and cannot act on detached or unmounted controls", async () => {
     const p = admitted();
     const view = render(PopupInvitation, { presentation: p });
-    const old = screen.getByRole("button", { name: "Rate Still" });
+    const old = screen.getByRole("button", { name: "Link" });
     const next = admitted();
     await view.rerender({ presentation: next });
     await fireEvent.click(old);
     expect(p.accept!.request).not.toHaveBeenCalled();
     expect(next.accept!.request).not.toHaveBeenCalled();
-    const current = screen.getByRole("button", { name: "Rate Still" });
+    const current = screen.getByRole("button", { name: "Link" });
     await fireEvent.click(current);
     expect(next.accept!.request).toHaveBeenCalledOnce();
     view.unmount();
@@ -265,7 +183,7 @@ describe("issued invitation choice across caller publication", () => {
       const p = admitted();
       const opposite = first === "accept" ? "dismiss" : "accept";
       const name = (choice: "accept" | "dismiss") =>
-        choice === "accept" ? "Rate Still" : "Not now";
+        choice === "accept" ? "Link" : "Not now";
       const view = render(PopupInvitation, { presentation: p });
       await fireEvent.click(screen.getByRole("button", { name: name(first) }));
       expect(p[first]!.request).toHaveBeenCalledOnce();
@@ -290,19 +208,10 @@ describe("issued invitation choice across caller publication", () => {
         expect(
           screen.getByRole("button", { name: name(choice) }),
         ).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+      expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
     },
   );
 
-  it("does not display or dispatch when only the supplied surface allowance is Off", () => {
-    const p = admitted();
-    p.rating!.allowance.surface = false;
-    render(PopupInvitation, { presentation: p });
-    expect(p.rating!.allowance.global).toBe(true);
-    expect(screen.queryByRole("region")).toBeNull();
-    expect(p.accept!.request).not.toHaveBeenCalled();
-    expect(p.dismiss!.request).not.toHaveBeenCalled();
-  });
 });
 
 describe("current invitation request fence", () => {
@@ -312,25 +221,25 @@ describe("current invitation request fence", () => {
       const p = admitted();
       const view = render(PopupInvitation, { presentation: p });
       const chosen = screen.getByRole("button", {
-        name: first === "accept" ? "Rate Still" : "Not now",
+        name: first === "accept" ? "Link" : "Not now",
       });
       await fireEvent.click(chosen);
       await fireEvent.click(chosen);
       await fireEvent.click(
         screen.getByRole("button", {
-          name: first === "accept" ? "Not now" : "Rate Still",
+          name: first === "accept" ? "Not now" : "Link",
         }),
       );
       expect(p[first]!.request).toHaveBeenCalledOnce();
       expect(
         p[first === "accept" ? "dismiss" : "accept"]!.request,
       ).not.toHaveBeenCalled();
-      expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+      expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
       await view.rerender({ presentation: { ...p, status: "pending" } });
-      expect(screen.queryByRole("region", { name: "Enjoying Still?" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Link Still Pro to your account" })).toBeNull();
       const next = admitted();
       await view.rerender({ presentation: next });
-      await fireEvent.click(screen.getByRole("button", { name: "Rate Still" }));
+      await fireEvent.click(screen.getByRole("button", { name: "Link" }));
       expect(next.accept!.request).toHaveBeenCalledOnce();
     },
   );
@@ -340,18 +249,18 @@ describe("current invitation request fence", () => {
     p.accept!.request = vi.fn(() => {
       if (!entered) {
         entered = true;
-        screen.getByRole("button", { name: "Rate Still" }).click();
+        screen.getByRole("button", { name: "Link" }).click();
       }
     });
     render(PopupInvitation, { presentation: p });
-    await fireEvent.click(screen.getByRole("button", { name: "Rate Still" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Link" }));
     expect(p.accept!.request).toHaveBeenCalledOnce();
-    expect(screen.getByRole("region", { name: "Enjoying Still?" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Link Still Pro to your account" })).toBeTruthy();
   });
   it("allows a fresh verified replacement port without replaying an old queued intent", async () => {
     const p = admitted();
     const view = render(PopupInvitation, { presentation: p });
-    const old = screen.getByRole("button", { name: "Rate Still" });
+    const old = screen.getByRole("button", { name: "Link" });
     await fireEvent.click(old);
     expect(p.accept!.request).toHaveBeenCalledOnce();
     const replacement = { ...p.accept!, request: vi.fn() };
@@ -359,22 +268,22 @@ describe("current invitation request fence", () => {
     await view.rerender({ presentation: next });
     await fireEvent.click(old);
     expect(replacement.request).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: "Rate Still" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Link" }));
     expect(replacement.request).toHaveBeenCalledOnce();
   });
 });
 
 describe("retained per-issued invitation claims", () => {
   const actionName = (
-    kind: "rating" | "sync" | "link",
+    kind: "sync" | "link",
     choice: "accept" | "dismiss",
   ) =>
     choice === "dismiss"
       ? "Not now"
-      : { rating: "Rate Still", sync: "Sign in", link: "Link" }[kind];
+      : { sync: "Sign in", link: "Link" }[kind];
 
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).flatMap((first) =>
         (
           [
@@ -440,7 +349,7 @@ describe("retained per-issued invitation claims", () => {
   );
 
   it.each(
-    (["rating", "sync", "link"] as const).flatMap((kind) =>
+    (["sync", "link"] as const).flatMap((kind) =>
       (["accept", "dismiss"] as const).map((first) => [kind, first] as const),
     ),
   )(
@@ -477,7 +386,7 @@ describe("retained per-issued invitation claims", () => {
 
   it.each(
     (
-      ["kind", "installation", "opening", "surface", "admission"] as const
+      ["kind", "installation", "opening", "surface"] as const
     ).flatMap((field) =>
       (["accept", "dismiss"] as const).map((first) => [field, first] as const),
     ),
@@ -502,17 +411,6 @@ describe("retained per-issued invitation claims", () => {
         identity,
         accept: { ...p.accept!, identity: { ...identity } },
         dismiss: { ...p.dismiss!, identity: { ...identity } },
-        rating: {
-          ...p.rating!,
-          display: {
-            ...p.rating!.display,
-            identity: { ...identity },
-            receiptId:
-              field === "admission"
-                ? "renewed-display"
-                : p.rating!.display.receiptId,
-          },
-        },
       };
       expect(next[first]!.request).toBe(request);
       await view.rerender({ presentation: next });

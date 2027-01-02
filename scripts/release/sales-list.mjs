@@ -60,10 +60,14 @@ export const PRODUCTION_SALES_BUILDS = Object.freeze(
     ["firefox_desktop", "3.1.0"],
     ["apple_mobile_host", "3.1.0"],
     ["apple_macos_host", "3.1.0"],
+    ["chrome_desktop", "3.1.1"],
+    ["firefox_desktop", "3.1.1"],
+    ["chrome_desktop", "3.1.2"],
+    ["firefox_desktop", "3.1.2"],
   ].map(([surface, build]) => Object.freeze({ surface, build })),
 );
 export const PRODUCTION_SALES_SQL_SHA256 = Object.freeze({
-  off: "6c6ffd25ebe18982ed2c1cfd1996486959889ee1c68f9f5bb2f44c3b3e921d21",
-  on: "070fd21552de084dd6ee3b1a74393cce71f5725825b29719f0137b28ab560f22",
+  off: "efe0d95da2380f91a1319105183e1aac7f1a56d28cb5da41d469983ab6cb6e55",
+  on: "e939c89c49ea71f8131871f6420ca657a076b0d2f5e73e126cae1360675004c5",
 });
 // END GENERATED SALES LIST

@@ -1,3 +1,4 @@
+import { readWebSubscriptionRefresher } from "../_shared/web-subscriptions.ts";
 import { handleReconcile } from "./handler.ts";
 import { authenticatedClaims } from "../_shared/jwt.ts";
 import { HttpRevenueCatClient } from "../_shared/revenuecat.ts";
@@ -7,7 +8,7 @@ import { PgAppleAccessStore } from "../_shared/apple-access-store.ts";
 import { createAppleAccessVerifier } from "../_shared/apple-access.ts";
 import { VerifiedAppleAccountRefresher } from "../_shared/apple-account-access.ts";
 import { PgAccessRightStore } from "../_shared/pg-access-store.ts";
-import { HttpRevenueCatAccessClient, parseAccessProductMappings, stripeMappingsBoundTo } from "../_shared/revenuecat-access.ts";
+import { HttpRevenueCatAccessClient, readAccessProductMappings } from "../_shared/revenuecat-access.ts";
 
 // Entrypoint (config.toml: verify_jwt=true). The platform verifies the JWT; the handler verifies it
 // again and derives the subject only from it. Writes via the narrow entitlement-writer role.
@@ -29,8 +30,9 @@ const signer = await createAccessSigner({
   privateKeyPkcs8Base64: Deno.env.get("ACCESS_PROOF_PRIVATE_KEY_PKCS8_BASE64"),
   publicKeyHex: Deno.env.get("ACCESS_PROOF_PUBLIC_KEY_HEX"),
 });
-const products = stripeMappingsBoundTo(parseAccessProductMappings(Deno.env.get("ACCESS_PROVIDER_PRODUCTS_JSON") ?? ""),
-  Deno.env.get("STRIPE_PRICE_ID") ?? "");
+// Buyers of the active Stripe price and of every retired one stay recognised (STRIPE_RETIRED_PRICE_IDS).
+const products = readAccessProductMappings(Deno.env.get("ACCESS_PROVIDER_PRODUCTS_JSON") ?? "",
+  Deno.env.get("STRIPE_PRICE_ID") ?? "", Deno.env.get("STRIPE_RETIRED_PRICE_IDS") ?? "");
 const project = Deno.env.get("REVENUECAT_PROJECT_ID") ?? "";
 const accessSecret = Deno.env.get("REVENUECAT_ACCESS_SECRET_API_KEY") ?? "";
 const appleVerifier = createAppleAccessVerifier({ environment: signer?.environment,
@@ -41,7 +43,8 @@ const appleVerifier = createAppleAccessVerifier({ environment: signer?.environme
 const apple = signer ? new VerifiedAppleAccountRefresher(new PgAppleAccessStore(sql, signer.environment),
   appleVerifier ?? { authenticate: () => Promise.resolve(null), refresh: () => Promise.resolve(null) }) : undefined;
 const access = signer && products && project && accessSecret ? {
-  signer, apple, rights: new PgAccessRightStore(sql), provider: new HttpRevenueCatAccessClient(accessSecret, project, products,"production"),
+  web: readWebSubscriptionRefresher(sql, "production", name => Deno.env.get(name)),
+  signer, apple, trialEnabled: Deno.env.get("TRIAL_ENABLED") === "true", appleBackupTrialEnabled: Deno.env.get("APPLE_BACKUP_TRIAL_ENABLED") === "true", rights: new PgAccessRightStore(sql), provider: new HttpRevenueCatAccessClient(accessSecret, project, products,"production"),
 } : undefined;
 
 Deno.serve((req) => handleReconcile(req, { jwtSecret, jwksUrl, expected, store, rc, limiter, access }));

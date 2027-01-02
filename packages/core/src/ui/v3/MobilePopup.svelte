@@ -13,6 +13,7 @@
     proRowsDormant,
     rowsFor,
   } from "./presentation.js";
+  import { observePopupOffer, popupOfferAccess, popupOfferVisible } from "./popup-offer.js";
   import PopupProCard from "./PopupProCard.svelte";
   import { DESKTOP_LAYOUT_ONLY_PRO } from "../../entitlement/access-policy.js";
   import type { MobilePopupProps } from "./mobile-presentation.js";
@@ -31,6 +32,9 @@
     host,
     channelReady = false,
     onSeePro,
+    proInterest,
+    plans,
+    onOfferShown,
     appHandoff,
     proOfferReady = true,
     setup,
@@ -79,7 +83,7 @@
   } as const;
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(account)));
+  let shownAccess = $derived(popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans));
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   let dormant = $derived(proRowsDormant(access));
   // ISS-0073: the real snapshot, so only verified purchased ownership shows the tag.
@@ -89,7 +93,6 @@
     invitation?.identity.surface ===
       (host === "safari" ? "safari" : "firefox-android") &&
       (host !== "firefox" || channelReady) &&
-      !(host === "safari" && invitation?.kind === "rating") &&
       !setup &&
       !["pending", "failed", "caution"].includes(account?.status?.tone ?? ""),
   );
@@ -107,8 +110,12 @@
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
   let proCardShown = $derived(
-    proDestinationReady && proOfferReady && popupClear,
+    !setup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear),
   );
+  let popupRoot = $state<HTMLDivElement>();
+  $effect(() => {
+    if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+  });
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
     Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
@@ -118,11 +125,13 @@
   );
   function toggleSection(service: ServiceId) {
     open = open === service ? null : service;
+    if (open === service) proInterest?.sectionOpened(service);
     sectionMemory?.write(open);
   }
 </script>
 
 <div
+  bind:this={popupRoot}
   class="still-ui app"
   data-density="compact"
   class:app-handoff={handoff}
@@ -250,7 +259,12 @@
                         onFeatureChange(row.id, next);
                     }}
                     host={host === "safari" ? "safari" : "browser"}
-                    onLock={proDestinationReady ? openPro : undefined}
+                    onLock={proDestinationReady
+                  ? () => {
+                      proInterest?.lockTapped(row.id, !plans);
+                      openPro();
+                    }
+                  : undefined}
                   />
                 {/each}
               </div>
@@ -265,7 +279,11 @@
     <PopupSyncBox {account} {stillPro} {onSignIn} appHandoff={handoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
-      onOpen={openPro}
+      {plans}
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openPro();
+      }}
       appHandoff={handoff}
     />{:else if proCheckingShown}<PopupProCard checking />{/if}
   <footer class="popup-footer">

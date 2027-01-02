@@ -17,6 +17,7 @@ import {
   EVENT_SCHEMA,
   isAppClientEvent,
   validateEvent,
+  type AnalyticsPlan,
 } from "../events.js";
 import {
   createExtensionAnalyticsHost,
@@ -96,6 +97,257 @@ function harness(over: Partial<AnalyticsClientDeps> = {}) {
     bodies,
   };
 }
+
+describe("checkout measurement scope at admission", () => {
+  it("cannot admit the claimed outcome after the analytics account was replaced", async () => {
+    const h = harness();
+    await h.client.confirm(testSubjectFor(B), { accountId: B, quiet: true });
+    const checkoutScope = { accountId: A, current: async () => true };
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, { checkoutScope });
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event }) => event))).not.toContain("purchase_completed");
+  });
+
+  it("drops an outcome if the account changes while the claimed checkout checks its scope", async () => {
+    const h = harness();
+    await h.client.confirm(testSubjectFor(A), { accountId: A, quiet: true });
+    const hold = gate();
+    const checkoutScope = { accountId: A, current: async () => { await hold.wait(); return true; } };
+    const outcome = h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, { checkoutScope });
+    await hold.reached;
+    const replacing = h.client.confirm(testSubjectFor(B), { accountId: B, quiet: true });
+    hold.open();
+    await Promise.all([outcome, replacing]);
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event }) => event))).not.toContain("purchase_completed");
+  });
+
+  it("does not queue paid outcomes revoked before admission even if the purchase grant returns", async () => {
+    let granted = true;
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted });
+    await h.client.confirm(testSubjectFor(A), { accountId: A, quiet: true });
+    const checkoutScope = { accountId: A, current: async () => { granted = false; return true; } };
+    await h.client.track("checkout_returned", { outcome: "success" }, { checkoutScope });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" }, { checkoutScope });
+    granted = true;
+    await h.client.flush();
+    const events = h.bodies.flatMap(({ batch }) => batch.map(({ event }) => event));
+    expect(events).not.toContain("checkout_returned");
+    expect(events).not.toContain("purchase_completed");
+    expect(await h.store.get(QUEUE_KEY)).toEqual([]);
+  });
+});
+
+describe("Firefox subscription management analytics", () => {
+  const name = "manage_subscriptions_opened";
+  const props = { where: "options", reason: "multiple_subscriptions" } as const;
+
+  it("does not observe payment permission or report anything with sharing off", async () => {
+    const purchaseDataAllowed = vi.fn(async () => true);
+    const h = harness({ surface: "firefox", consent: async () => false, purchaseDataAllowed });
+    await h.client.track(name, props);
+    await h.client.flush();
+    expect(purchaseDataAllowed).not.toHaveBeenCalled();
+    expect(h.sink).not.toHaveBeenCalled();
+  });
+
+  it("keeps technical-only trial activity and drops all management reasons before queueing", async () => {
+    let granted = false;
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted });
+    for (const reason of EVENT_SCHEMA.manage_subscriptions_opened.reason) {
+      await h.client.track(name, { where: "options", reason });
+    }
+    await h.client.track("offer_tapped", { where: "options", placement: "settings", action: "start_trial" });
+    expect(await h.store.get(QUEUE_KEY)).toEqual([expect.objectContaining({ event: "offer_tapped" })]);
+    granted = true;
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(event => event.event))).toEqual(["offer_tapped"]);
+  });
+
+  it("fails closed on missing or unreadable financial permission, including a withdrawal during admission", async () => {
+    for (const purchaseDataAllowed of [undefined, async () => { throw new Error("unavailable"); },
+      vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)]) {
+      const h = harness({ surface: "firefox", purchaseDataAllowed });
+      await h.client.track(name, props);
+      expect(await h.store.get(QUEUE_KEY) ?? []).toEqual([]);
+      await h.client.flush();
+      expect(h.sink).not.toHaveBeenCalled();
+    }
+  });
+
+  it("removes management from a mixed batch and its durable retry even after a later regrant", async () => {
+    let granted = true;
+    const sent: string[][] = [];
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted, fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      sent.push(body.batch.map(({ event }: { event: string }) => event));
+      return new Response("{}", { status: sent.length === 1 ? 503 : 200 });
+    } });
+    await h.client.track(name, props);
+    await h.client.track("active", {});
+    granted = false;
+    await h.client.flush();
+    expect(await h.store.get(QUEUE_KEY)).toEqual([expect.objectContaining({ event: "active" })]);
+    granted = true;
+    await h.client.flush();
+    expect(sent).toEqual([["active"], ["active"]]);
+  });
+
+  it("sends management only while both permissions hold and leaves other hosts alone", async () => {
+    for (const h of [harness({ surface: "firefox", purchaseDataAllowed: async () => true }), harness({ surface: "app-ios" })]) {
+      await h.client.track(name, props);
+      await h.client.flush();
+      expect(h.bodies.flatMap(({ batch }) => batch)).toEqual([
+        expect.objectContaining({ event: name, properties: expect.objectContaining(props) }),
+      ]);
+    }
+  });
+});
+
+describe("Firefox checkout results at delivery", () => {
+  it("checks the grant once for a mixed batch and removes both kinds of purchase data after revocation", async () => {
+    const finalRead = gate();
+    let granted = true;
+    let flushReads = 0;
+    let flushing = false;
+    const purchaseDataAllowed = vi.fn(async () => granted);
+    const h = harness({
+      surface: "firefox",
+      plan: () => "pro",
+      purchaseDataAllowed,
+      permission: async () => {
+        if (flushing && ++flushReads === 4) await finalRead.wait();
+        return TEST_PERMISSION;
+      },
+    });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.track("active", {});
+    purchaseDataAllowed.mockClear();
+    flushing = true;
+    const sent = h.client.flush();
+    await finalRead.reached;
+    granted = false;
+    finalRead.open();
+    await sent;
+    expect(purchaseDataAllowed).toHaveBeenCalledOnce();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome, properties.plan])))
+      .toEqual([["checkout_returned", "unknown", undefined], ["active", undefined, undefined]]);
+  });
+
+  it("keeps the recorded downgrade on a network retry after the Firefox grant returns", async () => {
+    let granted = false;
+    const payloads: { batch: { event: string; properties: Record<string, unknown> }[] }[] = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      payloads.push(JSON.parse(String(init?.body)));
+      return new Response("{}", { status: payloads.length === 1 ? 503 : 200 });
+    });
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => granted, fetch });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.flush();
+    granted = true;
+    await h.client.flush();
+    expect(payloads.map(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
+      .toEqual([[["checkout_returned", "unknown"]], [["checkout_returned", "unknown"]]]);
+  });
+
+  it("sends both verified outcome events when the Firefox grant is current", async () => {
+    const h = harness({ surface: "firefox", purchaseDataAllowed: async () => true });
+    await h.client.track("checkout_returned", { outcome: "success" });
+    await h.client.track("purchase_completed", { purchase_origin: "web", product: "still-pro-v3" });
+    await h.client.flush();
+    expect(h.bodies.flatMap(({ batch }) => batch.map(({ event, properties }) => [event, properties.outcome])))
+      .toEqual([["checkout_returned", "success"], ["purchase_completed", undefined]]);
+  });
+});
+
+describe("confirmed plan at event admission", () => {
+  it("keeps the plan on each observation and leaves unknown or invalid answers out", async () => {
+    let plan: AnalyticsPlan | undefined;
+    const h = harness({ plan: () => plan });
+    await h.client.track("opened", { where: "options" });
+    plan = "free";
+    await h.client.track("sign_in_opened", { purpose: "purchase" });
+    plan = "pro";
+    await h.client.track("signed_in", {});
+    plan = "grandfathered";
+    await h.client.track("opened", { where: "options" });
+    // Like a caller compiled against a different client or a corrupted host value.
+    plan = "arbitrary" as AnalyticsPlan;
+    await h.client.track("opened", { where: "options" });
+    plan = undefined;
+    await h.client.flush();
+    expect(h.bodies.flatMap((body) => body.batch.map(({ properties }) => properties.plan)))
+      .toEqual([undefined, "free", "pro", "grandfathered", undefined]);
+  });
+
+  it("waits for a background's first bounded plan read before recording its only daily active event", async () => {
+    const opening = gate();
+    const h = harness({ plan: async () => {
+      await opening.wait();
+      return "pro" as const;
+    } });
+    const first = h.client.trackDaily("active-day", "active", {});
+    await opening.reached;
+    expect(await h.store.get(QUEUE_KEY)).toEqual([]);
+    opening.open();
+    await first;
+    await h.client.flush();
+    expect(h.bodies[0]?.batch).toEqual([
+      expect.objectContaining({ event: "active", properties: expect.objectContaining({ plan: "pro" }) }),
+    ]);
+  });
+
+  it("omits the Firefox plan when the purchase grant is withdrawn during the last usage read", async () => {
+    const finalUsageRead = gate();
+    let granted = true;
+    let reads = 0;
+    let flushing = false;
+    const h = harness({
+      surface: "firefox",
+      plan: () => "pro",
+      purchaseDataAllowed: async () => granted,
+      permission: async () => {
+        if (flushing && ++reads === 4) await finalUsageRead.wait();
+        return TEST_PERMISSION;
+      },
+    });
+    await h.client.track("opened", { where: "options" });
+    flushing = true;
+    const flush = h.client.flush();
+    await finalUsageRead.reached;
+    granted = false;
+    finalUsageRead.open();
+    await flush;
+    expect(h.bodies[0]?.batch).toHaveLength(1);
+    expect(h.bodies[0]?.batch[0]?.properties).not.toHaveProperty("plan");
+  });
+
+  it("does not collect a Firefox plan without the purchase grant or send a queued plan after revocation", async () => {
+    let granted = false;
+    const plan = vi.fn(() => "pro" as const);
+    const h = harness({
+      surface: "firefox",
+      plan,
+      purchaseDataAllowed: async () => granted,
+    });
+    await h.client.track("opened", { where: "options" });
+    expect(plan).not.toHaveBeenCalled();
+    granted = true;
+    await h.client.track("sign_in_opened", { purpose: "sync" });
+    expect(plan).toHaveBeenCalledOnce();
+    await h.client.flush();
+    expect(h.bodies.flatMap((body) => body.batch.map(({ properties }) => properties.plan)))
+      .toEqual([undefined, "pro"]);
+
+    await h.client.track("opened", { where: "options" });
+    granted = false;
+    await h.client.flush();
+    expect(h.bodies[1]?.batch).toHaveLength(1);
+    expect(h.bodies[1]?.batch[0]?.properties).not.toHaveProperty("plan");
+  });
+});
 
 describe("reviewed recovery", () => {
   it("cancels the primary and derived host actions under the original account", async () => {
@@ -921,8 +1173,8 @@ describe("observation and transport authority", () => {
 });
 
 describe("closed V3 catalogue", () => {
-  it("contains exactly 42 declared events and one canonical master producer", () => {
-    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(42);
+  it("contains exactly 51 declared events and one canonical master producer", () => {
+    expect(Object.keys(EVENT_SCHEMA)).toHaveLength(51);
     expect(
       validateEvent("service_toggled", {
         service: "youtube",
@@ -966,6 +1218,25 @@ describe("closed V3 catalogue", () => {
       ).toBeNull();
     },
   );
+  it("accepts only the closed sign-in purposes and no page-supplied plan", () => {
+    for (const purpose of ["sync", "purchase", "restore", "link", "trial"]) {
+      expect(validateEvent("sign_in_opened", { purpose })).toEqual({ purpose });
+    }
+    expect(validateEvent("sign_in_opened", {})).toBeNull();
+    expect(validateEvent("sign_in_opened", { purpose: "arbitrary" })).toBeNull();
+    expect(validateEvent("sign_in_opened", { purpose: "sync", plan: "pro" })).toBeNull();
+  });
+
+  it("accepts only the expandable Still settings rows and known screens", () => {
+    for (const site of ["youtube", "instagram", "facebook"]) {
+      for (const where of ["popup", "options", "app"]) {
+        expect(validateEvent("site_section_opened", { site, where })).toEqual({ site, where });
+      }
+    }
+    expect(validateEvent("site_section_opened", { site: "tiktok", where: "options" })).toBeNull();
+    expect(validateEvent("site_section_opened", { site: "youtube", where: "content" })).toBeNull();
+  });
+
   it("requires the locked switch to belong to its declared site", () => {
     const inline = { trigger: "settings_card", where: "options" };
     expect(validateEvent("paywall_viewed", inline)).toEqual(inline);

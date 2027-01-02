@@ -3,7 +3,7 @@ import Foundation
 /// One Apple in-app purchase product and the RevenueCat identifiers that unlock it.
 public struct ApplePurchaseProduct: Equatable, Sendable {
   public enum Role: String, Equatable, Sendable {
-    /// The product a future, separately approved paid activation offers for sale.
+    /// A plan the reviewed offering can present for purchase.
     case currentOffer
     /// A product that is no longer sold but whose past purchases must keep resolving.
     case historical
@@ -25,22 +25,8 @@ public struct ApplePurchaseProduct: Equatable, Sendable {
   public var isSellable: Bool { role == .currentOffer }
 }
 
-/// The single source of truth for the Apple app's purchase product identifiers.
-///
-/// Two products must always resolve:
-///
-/// - `stillProV3` is the new one-time Still Pro product. A verified purchase grants the frozen
-///   `still-pro-v3` package. It has its own entitlement, so the historical entitlement can never
-///   be mistaken for a new purchase (and the reverse). The paid tier stays dormant
-///   (`MonetizationConfig.paidTierEnabled`), so nothing offers it for sale yet.
-/// - `historicalStillSync` is the 2.x product, removed from sale. Its product and entitlement ids
-///   stay `still_sync` forever: past buyers' rights, the Supabase webhook and the database all key
-///   on them. It is never sold, renamed or repriced again. Its grant is deliberately nil because an
-///   active `still_sync` entitlement alone proves neither a genuine historical payment nor new Pro
-///   ownership; the purchase-rights resolver decides that after verification.
-///
-/// `Still.storekit` (local simulator testing only) lists exactly these products, and
-/// `ApplePurchaseCatalogTests` fails if the two drift or if a release build could pick it up.
+/// Account-only trial transactions never enter the paid or historical product lists.
+/// The two durations share one subscription entitlement, separate from lifetime.
 public enum ApplePurchaseCatalog {
   public static let stillProV3 = ApplePurchaseProduct(
     productID: "still_pro_v3",
@@ -51,6 +37,15 @@ public enum ApplePurchaseCatalog {
     grantedPackage: "still-pro-v3"
   )
 
+  public static let subscriptionEntitlementID = "still_pro_subscription"
+  public static let backupTrialID = "still_pro_trial_30d"
+  public static let yearly = ApplePurchaseProduct(productID: "still_pro_yearly",
+    entitlementID: subscriptionEntitlementID, role: .currentOffer,
+    offeringID: stillProV3.offeringID, packageID: "$rc_annual", grantedPackage: stillProV3.grantedPackage)
+  public static let monthly = ApplePurchaseProduct(productID: "still_pro_monthly",
+    entitlementID: subscriptionEntitlementID, role: .currentOffer,
+    offeringID: stillProV3.offeringID, packageID: "$rc_monthly", grantedPackage: stillProV3.grantedPackage)
+
   public static let historicalStillSync = ApplePurchaseProduct(
     productID: "still_sync",
     entitlementID: "still_sync",
@@ -60,47 +55,59 @@ public enum ApplePurchaseCatalog {
     grantedPackage: nil
   )
 
-  public static let all: [ApplePurchaseProduct] = [stillProV3, historicalStillSync]
+  /// Lifetime first so a subscription can never hide an independent lifetime purchase.
+  public static let deviceProofProducts = [stillProV3, yearly, monthly]
+  public static let all = deviceProofProducts + [historicalStillSync]
 
-  /// The products a purchase on this device can prove Still Pro from with no account: the
-  /// device-only ownership read, the local purchase evidence, the check before a purchase and the
-  /// Still Pro Restore. The historical product is never one of them (ISS-0132): the server accepts
-  /// only `still_pro_v3` as device evidence, so a `still_sync` purchase read here would leave Still
-  /// Pro stuck at "verify again" with no way to buy. Its rights come only through a signed-in
-  /// account, where the server keeps a paid legacy right. Account linking, the RevenueCat attach
-  /// and revocation reads still use `all`.
-  public static let deviceProofProducts: [ApplePurchaseProduct] = [stillProV3]
+  public static func isSubscription(_ id: String) -> Bool {
+    id == monthly.productID || id == yearly.productID
+  }
+
+  /// The App Store manages changes within the subscription group. An active subscriber
+  /// can still buy lifetime. Lifetime covers every plan.
+  public static func alreadyOwns(_ selected: String, current: String) -> Bool {
+    current == stillProV3.productID || (isSubscription(current) && isSubscription(selected))
+  }
 
   /// Exact, case-sensitive lookup; an unknown identifier resolves to nothing rather than a guess.
   public static func product(forProductID productID: String) -> ApplePurchaseProduct? {
     all.first { $0.productID == productID }
   }
 
-  /// Exact, case-sensitive lookup; an unknown identifier resolves to nothing rather than a guess.
+  /// An entitlement shared by two durations cannot identify a particular product.
   public static func product(forEntitlementID entitlementID: String) -> ApplePurchaseProduct? {
-    all.first { $0.entitlementID == entitlementID }
+    let matches = all.filter { $0.entitlementID == entitlementID }
+    return matches.count == 1 ? matches[0] : nil
   }
 
-  /// Select only the reviewed lifetime offering/package/product tuple. Dashboard ordering and
-  /// the current/default offering never substitute another product or subscription.
-  public static func lifetimeOffering(
-    offeringID: String, packageID: String, productID: String,
-    isLifetime: Bool, isNonConsumable: Bool, price: String, currencyCode: String
-  ) -> AppleLifetimeOffering? {
-    let product = stillProV3
+  public enum Plan: String, CaseIterable, Sendable {
+    case lifetime, yearly, monthly
+    public var product: ApplePurchaseProduct {
+      switch self {
+      case .lifetime: return ApplePurchaseCatalog.stillProV3
+      case .yearly: return ApplePurchaseCatalog.yearly
+      case .monthly: return ApplePurchaseCatalog.monthly
+      }
+    }
+  }
+
+  /// The adapter supplies a plan only after validating the package type and StoreKit period.
+  public static func planOffering(offeringID: String, packageID: String, productID: String,
+    plan: Plan, price: String, currencyCode: String) -> ApplePlanOffering? {
+    let product = plan.product
     guard offeringID == product.offeringID, packageID == product.packageID,
-          productID == product.productID, isLifetime, isNonConsumable,
+          productID == product.productID, let grant = product.grantedPackage,
           !price.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          currencyCode.count == 3,
+          currencyCode.utf8.count == 3,
           currencyCode.utf8.allSatisfy({ (65...90).contains($0) }) else { return nil }
-    return AppleLifetimeOffering(productId: productID, offeringId: offeringID,
-      packageId: packageID, package: product.grantedPackage!, kind: "lifetime",
+    return ApplePlanOffering(productId: productID, offeringId: offeringID,
+      packageId: packageID, package: grant, kind: plan.rawValue,
       price: price, currencyCode: currencyCode)
   }
 }
 
 /// Store-localized display metadata, never access proof or an account association.
-public struct AppleLifetimeOffering: Codable, Equatable, Sendable {
+public struct ApplePlanOffering: Codable, Equatable, Sendable {
   public let productId: String
   public let offeringId: String
   public let packageId: String
@@ -114,14 +121,14 @@ public struct AppleLifetimeOffering: Codable, Equatable, Sendable {
      "package": package, "kind": kind, "price": price, "currencyCode": currencyCode]
   }
 
-  public static func parse(_ raw: Any?) -> AppleLifetimeOffering? {
+  public static func parse(_ raw: Any?) -> ApplePlanOffering? {
     guard let value = raw as? [String: String],
           Set(value.keys) == ["productId", "offeringId", "packageId", "package", "kind", "price", "currencyCode"],
           value["package"] == ApplePurchaseCatalog.stillProV3.grantedPackage,
-          value["kind"] == "lifetime" else { return nil }
-    return ApplePurchaseCatalog.lifetimeOffering(offeringID: value["offeringId"]!,
-      packageID: value["packageId"]!, productID: value["productId"]!, isLifetime: true,
-      isNonConsumable: true, price: value["price"]!, currencyCode: value["currencyCode"]!)
+          let plan = ApplePurchaseCatalog.Plan(rawValue: value["kind"]!) else { return nil }
+    return ApplePurchaseCatalog.planOffering(offeringID: value["offeringId"]!,
+      packageID: value["packageId"]!, productID: value["productId"]!, plan: plan,
+      price: value["price"]!, currencyCode: value["currencyCode"]!)
   }
 }
 
@@ -142,9 +149,8 @@ public struct ApplePurchaseActionResult: Sendable {
   public init(_ outcome: ApplePurchaseActionOutcome, receipt: ReceiptStatus = .noSignal,
     productId: String? = nil, newPurchaseEvidence: [String: String]? = nil) {
     let known = productId.flatMap { ApplePurchaseCatalog.product(forProductID: $0) } != nil
-    let validSuccess = receipt == .entitled && known &&
-      (outcome != .purchased || productId == ApplePurchaseCatalog.stillProV3.productID)
-    let sellableEntitled = receipt == .entitled && productId == ApplePurchaseCatalog.stillProV3.productID
+    let sellableEntitled = receipt == .entitled && ApplePurchaseCatalog.deviceProofProducts.contains { $0.productID == productId }
+    let validSuccess = receipt == .entitled && known && (outcome != .purchased || sellableEntitled)
     switch outcome {
     case .purchased, .restored: self.outcome = validSuccess ? outcome : .pending
     case .nothing: self.outcome = receipt == .entitled ? .failed : .nothing
@@ -181,6 +187,38 @@ public struct ApplePurchaseActionResult: Sendable {
     if let productId { value["productId"] = productId }
     if let newPurchaseEvidence { value["newPurchaseEvidence"] = newPurchaseEvidence }
     return value
+  }
+}
+
+/// Only the original StoreKit task can allow a direct trip to subscription
+/// management. Waiting again for its result must not renew or transfer that permission.
+@MainActor
+public final class AppleLifetimeManagementHandoff {
+  private enum State {
+    case idle
+    case buying(String?)
+    case ready(String?, purchasedAtNs: UInt64)
+  }
+  private var state = State.idle
+
+  public init() {}
+
+  public func begin(account: String?) { state = .buying(account) }
+  public func invalidate() { state = .idle }
+
+  public func finish(_ result: ApplePurchaseActionResult, nowNs: UInt64 = PurchaseClock.nowNs()) {
+    guard case .buying(let account) = state else { return }
+    guard result.outcome == .purchased, result.productId == ApplePurchaseCatalog.stillProV3.productID else {
+      invalidate()
+      return
+    }
+    state = .ready(account, purchasedAtNs: nowNs)
+  }
+
+  public func consume(account: String?, nowNs: UInt64 = PurchaseClock.nowNs()) -> Bool {
+    guard case .ready(let original, let purchasedAtNs) = state else { return false }
+    invalidate()
+    return original == account && nowNs >= purchasedAtNs && nowNs - purchasedAtNs <= 120_000_000_000
   }
 }
 

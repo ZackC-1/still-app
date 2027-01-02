@@ -1,4 +1,5 @@
 import { test, expect } from "../shared/fixtures.js";
+import { expectFreshInstallStorage, paidTierEnabled } from "../shared/first-run.js";
 import { NEEDS_BACKEND, V3_ONLY, syncConfigured } from "../shared/lane.js";
 import { FIRST_RUN, serveFixture } from "../shared/serve.js";
 import { openExtensionPage, readStore, waitForCommittedSettings } from "../shared/launch.mjs";
@@ -37,9 +38,9 @@ test("J1.CH a new install opens the first-run page once and saves the defaults",
   expect(record.atomic.ownership).toBe("never-linked");
 
   const dump = await ev.storage(context, "after-install");
-  expect(Object.keys(dump).sort()).toEqual(["still:originalInstall", "still:settings"]);
-  for (const key of ["still:entitlement", "still:checkout-pending"])
-    expect(await readStore(context, key), `${key} is absent after install`).toBeNull();
+  expectFreshInstallStorage(dump);
+  if (!paidTierEnabled) expect(await readStore(context, "still:entitlement")).toBeNull();
+  expect(await readStore(context, "still:checkout-pending")).toBeNull();
   // Once: a quiet moment later there is still exactly one first-run page.
   await new Promise((done) => setTimeout(done, 1500));
   expect(context.pages().filter((p) => FIRST_RUN.test(p.url()))).toHaveLength(1);
@@ -51,9 +52,11 @@ test("J1.CH there is no account wall: sign-in is optional and the pin step is sh
   await page.evaluate(() => document.fonts.ready);
   await expect(page.getByText("Pin Still to your toolbar")).toBeVisible();
   await expect(page.getByText("Click the puzzle piece in the toolbar, then the pin next to Still.")).toBeVisible();
-  // The sync step says so in as many words, and nothing on the page is a modal or a required field.
-  const sync = page.locator("li, section, div").filter({ hasText: "Settings sync" }).filter({ hasText: "Optional" }).first();
-  await expect(sync).toBeVisible();
+  const sync = page.getByRole("listitem").filter({ hasText: "Settings sync" });
+  await expect(sync).toContainText("Sync settings across devices and browsers. Free.");
+  await expect(sync.getByRole("button", { name: "Sign in" })).toBeVisible();
+  if (paidTierEnabled) await expect(page.getByText("Optional", { exact: true })).toHaveCount(0);
+  else await expect(sync.getByText("Optional", { exact: true })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.locator("input:not([type=hidden])")).toHaveCount(0);
   // The combined email-and-usage consent question of a variant that was dropped is not part of this build.

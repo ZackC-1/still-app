@@ -166,3 +166,52 @@ Deno.test("storage failure or a body the shared grammar refuses is Off (503), ne
     }
   }
 });
+
+Deno.test("public web prices are complete, profile-bound and do not touch policy or customer data", async () => {
+  for (const environment of ["production", "sandbox"] as const) {
+    const prefix = environment === "sandbox" ? "STILL_QA_SANDBOX_" : "";
+    const values: Record<string, string> = {
+      STRIPE_MONTHLY_PRICE_ID: "price_Month",
+      STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "199",
+      STRIPE_YEARLY_PRICE_ID: "price_Year",
+      STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "1499",
+      STRIPE_PRICE_ID: "price_Lifetime",
+      STRIPE_PRICE_AMOUNT_MINOR: "2999",
+    };
+    const { port, calls } = reader(new Error("must not query policy"));
+    const settings: string[] = [];
+    const webPrices = {
+      environment,
+      read(name: string) {
+        settings.push(name);
+        return name.startsWith(prefix) ? values[name.slice(prefix.length)] : undefined;
+      },
+    };
+    const request = { namespace: "web-plan-prices", environment };
+    const read = (body: unknown = request) =>
+      handleProductPolicyRead(post(body), { reader: port, webPrices });
+    assertEquals((await read({ ...request, account: "x" })).status, 400);
+    assertEquals((await read({ ...request, environment: environment === "sandbox" ? "production" : "sandbox" })).status, 400);
+    assertEquals(settings, []);
+    const response = await read();
+    assertEquals(response.status, 200);
+    assertEquals(response.headers.get("cache-control"), "no-store");
+    assertEquals(await response.json(), {
+      schema: 1, environment, currency: "usd", prices: { monthly: 199, yearly: 1499, lifetime: 2999 },
+    });
+    assertEquals(settings.sort(), Object.keys(values).map((key) => prefix + key).sort());
+    for (const key of Object.keys(values)) {
+      const original = values[key];
+      for (const value of key.endsWith("_ID") ? ["", "prod_A", "price_malformed_"] : ["", "01", "1.5", "0", "100000001"]) {
+        values[key] = value;
+        const invalid = await read();
+        assertEquals(invalid.status, 503);
+        assertEquals(await invalid.text(), "");
+      }
+      values[key] = original;
+    }
+    values.STRIPE_YEARLY_PRICE_ID = values.STRIPE_PRICE_ID;
+    assertEquals((await read()).status, 503);
+    assertEquals(calls, []);
+  }
+});

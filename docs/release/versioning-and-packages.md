@@ -106,7 +106,7 @@ Supplied by the owner at build time:
 | `VITE_POSTHOG_KEY`, `VITE_POSTHOG_HOST` | repository variables | `--env` | exported or `packages/app-webview/.env` and `packages/ext-safari/.env` |
 | `VITE_MODERN_SETTINGS_SYNC_ENABLED` = `true` | repository variable (owner setting; today it may be unset) | `--env VITE_MODERN_SETTINGS_SYNC_ENABLED=true` | exported, or in both packages' `.env`; the guard refuses anything else |
 | Server digests (`ACCESS_PROOF_ENVIRONMENT`, `ACCESS_PROOF_KEY_ID`, `ACCESS_PROOF_PUBLIC_KEY_HEX` entries of `supabase secrets list -o json`) | `chrome-release` environment variable `ACCESS_PROOF_SERVER_DIGESTS_JSON` | `--server-secrets-json <file>` | `ACCESS_SERVER_DIGESTS_FILE=<file>` |
-| `REVENUECAT_PUBLIC_API_KEY` (production Apple app, not Test Store) | n/a | n/a | `apps/apple/Still/Config/Secrets.local.xcconfig` (gitignored); the committed `Secrets.xcconfig` keeps it empty |
+| `REVENUECAT_PUBLIC_API_KEY` (production Apple app, not Test Store) | n/a | n/a | exported, or `apps/apple/Still/Config/Secrets.local.xcconfig` (gitignored); the committed `Secrets.xcconfig` keeps it empty. `release-apple.yml` exports the `apple-release` environment variable of the same name. `archive.sh` refuses with neither |
 | `VITE_REVIEW_SIGNIN_EMAIL` | never | never | exported or `packages/app-webview/.env` only |
 
 A paid release line's Chrome and Firefox packages must be configured with

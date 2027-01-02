@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { unmount } from "svelte";
 import { FEATURE_REGISTRY, type AccessState, type BenefitAccessSnapshot } from "@still/shared-types";
 import { initialAccessSnapshot, ACCESS_BENEFITS } from "@still/core/entitlement";
+import { CONSENT_KEY, USAGE_PERMISSION_VERSION, type AnalyticsPermission } from "@still/core/analytics";
 import { browser, flush } from "../../../../core/src/ui/__tests__/committed-popup-host.fixtures.js";
 
 // The paid-tier browser Still Pro card over the actual options page, controller, App and
@@ -14,6 +15,26 @@ vi.mock("@still/shared-types", async original => ({
   PAID_TIER_ENABLED: true,
 }));
 vi.mock("wxt/browser", () => ({ get browser() { return globalThis.chrome; } }));
+// Keep the previous single-product host fixtures on the checkout port they exercise.
+// The current host tests use the full plan port and the same session, controls and app.
+const capability = vi.hoisted(() => ({ plans: false }));
+vi.mock("../../../lib/purchase-wiring.js", async original => {
+  const real = await original<typeof import("../../../lib/purchase-wiring.js")>();
+  return { ...real, extensionPurchaseDeps() {
+    const deps = real.extensionPurchaseDeps();
+    if (deps && !capability.plans) delete deps.checkout.createPlanCheckout;
+    return deps;
+  } };
+});
+vi.mock("../../../lib/still-pro-price.js", async original => {
+  const actual = await original<typeof import("../../../lib/still-pro-price.js")>();
+  const prices = { monthly: "$0.99", yearly: "$5.99", lifetime: "$9.99" };
+  return {
+    ...actual,
+    fetchWebPlanPrices: async () => prices,
+    fetchWebPlanQuote: async () => ({ prices, amounts: { monthly: 99, yearly: 599, lifetime: 999 } }),
+  };
+});
 const mounted = vi.hoisted(() => ({ instances: [] as Record<string, unknown>[] }));
 vi.mock("svelte", async original => {
   const real = await original<typeof import("svelte")>();
@@ -26,6 +47,7 @@ vi.mock("svelte", async original => {
 import OptionsApp from "../OptionsApp.svelte";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
 const CHECKOUT_URL = "https://checkout.fixture.invalid/session";
 
 beforeAll(async () => {
@@ -42,7 +64,7 @@ afterEach(async () => {
 
 function access(state: AccessState): BenefitAccessSnapshot {
   const value = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
-  return { ...value, states: Object.fromEntries(Object.entries(value.states).map(([id, prior]) => [id, FEATURE_REGISTRY.some(row => row.id === id && row.tier === "pro") ? state : prior])) as BenefitAccessSnapshot["states"] };
+  return { ...value, offer: { trial: "never", subscription: null, apple_backup_trial_enabled: false }, states: Object.fromEntries(Object.entries(value.states).map(([id, prior]) => [id, FEATURE_REGISTRY.some(row => row.id === id && row.tier === "pro") ? state : prior])) as BenefitAccessSnapshot["states"] };
 }
 
 /** The browser's network signal, as navigator.onLine and the window's online/offline events. */
@@ -57,6 +79,13 @@ function visibility(state: "visible" | "hidden") {
 }
 
 interface Fixture {
+  plans?: boolean;
+  trial?: "active" | "used" | "expired";
+  term?: "subscription" | "lifetime";
+  store?: "apple" | "web";
+  autoRenew?: boolean;
+  billingRetry?: boolean;
+  manage?: () => "unavailable" | "opened";
   signedIn?: boolean;
   /** What the page observes before any re-check (the lost "known none" after a worker restart). */
   before?: AccessState;
@@ -65,17 +94,51 @@ interface Fixture {
   outcome?: "entitled" | "not-entitled" | "unknown";
   available?: boolean;
   checkout?: Record<string, unknown>;
+  paidOperation?: string;
 }
 
 async function host(options: Fixture = {}) {
+  capability.plans = options.plans ?? false;
   const f = await browser();
-  let snapshot = access(options.before ?? "verification_required");
+  await chrome.storage.local.set({
+    [CONSENT_KEY]: {
+      schemaVersion: 1,
+      state: "granted",
+      origin: PERMISSION_ORIGIN,
+      version: USAGE_PERMISSION_VERSION,
+      generation: 1,
+      provider: { anonymousId: "44444444-4444-4444-8444-444444444444", deviceId: "55555555-5555-4555-8555-555555555555" },
+      purposes: { usage: true, email: true, ai: true },
+    } satisfies AnalyticsPermission,
+  });
+  const future = Date.now() + 3 * 86_400_000;
+  let started = false;
+  function observed(state: AccessState): BenefitAccessSnapshot {
+    if (options.term === "subscription" && state === "locked") return {
+      ...access(state), term: "subscription", endsAt: Date.now() - 1_000,
+      offer: { trial: "used", apple_backup_trial_enabled: false, subscription: null },
+    };
+    if (options.term && state === "purchased") return {
+      ...access(state), accountHoldsPro: true, accountHoldsProFor: ACCOUNT, term: options.term,
+      endsAt: options.term === "subscription" ? future : null,
+      offer: { trial: "used", apple_backup_trial_enabled: false,
+        subscription: { store: options.store ?? "web", term: "yearly", expires_at: future,
+          auto_renew: options.autoRenew ?? true, billing_retry: options.billingRetry ?? false } },
+    };
+    if (started || options.trial === "expired") return {
+      ...access(started ? "purchased" : "locked"), term: "trial", endsAt: started ? future : Date.now() - 1_000,
+      offer: { trial: started ? "running" : "used", apple_backup_trial_enabled: false, subscription: null },
+    };
+    return access(state);
+  }
+  let snapshot = observed(options.before ?? "verification_required");
   let after = options.after ?? "locked";
   let outcome = options.outcome ?? "not-entitled";
   let available = options.available ?? true;
   let checkout = options.checkout ?? { kind: "checkout-url", url: CHECKOUT_URL };
   let accountId: string | null = options.signedIn === false ? null : ACCOUNT;
   let pending: Record<string, unknown> | null = null;
+  let measured = false;
   // The persisted code entry, as the background keeps it across page loads (AE2).
   let pendingOtp: Record<string, unknown> | null = null;
   let lapses = 0;
@@ -86,16 +149,46 @@ async function host(options: Fixture = {}) {
   const original = chrome.runtime.sendMessage.bind(chrome.runtime);
   const sendMessage = vi.fn(async (message: Record<string, unknown>) => {
     messages.push(message);
+    if (message.kind === "still:pro-offer") {
+      if (message.action === "assign") return { ticket: ACCOUNT, variant: "lifetime_first" };
+      if (message.action === "manage") return options.manage?.() ?? "opened";
+      if (message.action === "startTrial") {
+        if (options.trial === "used") return { status: "failed", reason: "already_used" };
+        started = true;
+        outcome = "entitled";
+        return { status: "active" };
+      }
+      return true;
+    }
     if (message.kind === "observeBenefits") return { ok: true, snapshot };
-    if (message.kind === "still:analytics") return undefined;
+    if (message.kind === "still:analytics") return message.pairDismissal === true
+      ? "dddddddd-dddd-4ddd-8ddd-dddddddddddd" : undefined;
     if (message.kind === "still:session") {
       switch (message.action) {
         case "getState": return { userId: accountId, entitled: false, pendingOtp, checkoutPending: pending };
         case "setCheckoutPending": pending = (message.pending as Record<string, unknown> | null) ?? null; return "ok";
         case "getSyncStatus": return accountId ? { accountId, email: "fixture@still.test", lastSyncedAt: 1, pendingUpload: false, cloudReachable: true, updatedAt: 1 } : null;
         case "getVerifiedAccount": return accountId ? { id: accountId, email: "fixture@still.test", emailConfirmed: true } : null;
-        case "reconcile": if (reconcileHold) await reconcileHold; snapshot = access(after); return outcome;
+        case "reconcile":
+          if (reconcileHold) await reconcileHold;
+          snapshot = observed(after);
+          if (outcome === "entitled") pending = null;
+          return outcome;
+        case "claimCheckoutCompletion":
+          if (measured || !options.paidOperation || message.operationId !== options.paidOperation ||
+              message.permissionOrigin !== PERMISSION_ORIGIN || outcome !== "entitled")
+            return false;
+          measured = true;
+          if (message.returned === true) messages.push({
+            kind: "still:analytics", action: "track", name: "checkout_returned", props: { outcome: "success" },
+          });
+          messages.push({
+            kind: "still:analytics", action: "track", name: "purchase_completed",
+            props: { purchase_origin: "web", product: "still-pro-v3" },
+          });
+          return true;
         case "checkoutAvailable": if (availableHold) await availableHold; return available;
+        case "createPlanCheckout":
         case "createCheckout": return checkout;
         case "requestCode": return { kind: "sent" };
         // The background verifies the code and keeps the session; the page reads it from here on.
@@ -177,11 +270,11 @@ describe("paid-tier browser Still Pro card", () => {
       observe(target: Element) { this.record.target = target; }
       disconnect() {}
     });
-    const f = await host();
+    const f = await host({ plans: true });
     render(OptionsApp);
-    await within(await region()).findByRole("button", { name: "Get Still Pro" });
+    await within(await region()).findByRole("button", { name: "Try Still Pro free" });
     await waitFor(() => expect(observers.some(item => item.target)).toBe(true));
-    const impressions = () => f.messages.filter(message => message.name === "paywall_viewed");
+    const impressions = () => f.messages.filter(message => message.name === "offer_shown" || message.name === "paywall_viewed");
     expect(impressions()).toEqual([]);
     visibility("hidden");
     const observer = observers.find(item => item.target)!;
@@ -190,12 +283,183 @@ describe("paid-tier browser Still Pro card", () => {
     expect(impressions()).toEqual([]);
     visibility("visible"); await flush();
     expect(impressions()).toEqual([
-      { kind: "still:analytics", action: "track", name: "paywall_viewed",
-        props: { trigger: "settings_card", where: "options" } },
+      { kind: "still:analytics", action: "track", name: "offer_shown",
+        props: { placement: "settings", offer: "trial", where: "options" } },
     ]);
     observer.callback([{ target: observer.target, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
     visibility("hidden"); visibility("visible"); await flush();
     expect(impressions()).toHaveLength(1);
+  });
+
+  it("opens the plans screen, records a yearly choice once and asks for its verified amount", async () => {
+    const f = await host({ plans: true });
+    render(OptionsApp);
+    await fireEvent.click(await within(await region()).findByRole("button", { name: "See plans" }));
+    expect((await screen.findByRole("radio", { name: /Lifetime/ }) as HTMLInputElement).checked).toBe(true);
+    await fireEvent.click(screen.getByRole("radio", { name: /Yearly/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Subscribe.*5.99/ }));
+    await waitFor(() => expect(f.tabsCreate).toHaveBeenCalledWith({ url: CHECKOUT_URL }));
+    expect(f.messages.filter(message => message.action === "createPlanCheckout")).toEqual([
+      { kind: "still:session", action: "createPlanCheckout", term: "yearly", amountMinor: 599 },
+    ]);
+    expect(f.messages.filter(message => message.name === "plan_selected").map(message => message.props))
+      .toEqual([{ term: "yearly", where: "options" }]);
+    expect(f.messages.filter(message => message.name === "purchase_started").map(message => message.props))
+      .toEqual([{ purchase_origin: "web", product: "still-pro-v3", term: "yearly" }]);
+    expect(f.messages.filter(message => message.name === "paywall_viewed").map(message => message.props))
+      .toEqual([{ trigger: "upgrade_button", where: "options" }]);
+  });
+
+  it("carries the original Try free tap through verification and opens plans when the trial was used", async () => {
+    const f = await host({ plans: true, signedIn: false, before: "locked", trial: "used" });
+    render(OptionsApp);
+    await fireEvent.click(await within(await region()).findByRole("button", { name: "Try Still Pro free" }));
+    expect(f.actions().filter(action => action === "prepareTrial")).toHaveLength(1);
+    expect(f.actions()).not.toContain("startTrial");
+    const dialog = await screen.findByRole("dialog", { name: "Sign In to try Still Pro for free" });
+    await fireEvent.input(within(dialog).getByLabelText("Email address"), { target: { value: "fixture@still.test" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Send code" }));
+    await fireEvent.input(await within(dialog).findByLabelText("6‑digit code"), { target: { value: "123456" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Verify code" }));
+    await screen.findByText("You’ve used your free trial.");
+    expect((await screen.findByRole("radio", { name: /Lifetime/ }) as HTMLInputElement).checked).toBe(true);
+    expect(f.messages.filter(message => message.action === "startTrial")).toEqual([
+      { kind: "still:pro-offer", action: "startTrial", accountId: ACCOUNT },
+    ]);
+    expect(f.actions()).not.toContain("createPlanCheckout");
+    expect(f.actions()).not.toContain("assign");
+  });
+
+  it("requests E2 only for a visible trial and picker, after the paywall event, then exposes its result", async () => {
+    const f = await host({ plans: true });
+    render(OptionsApp);
+    const see = await within(await region()).findByRole("button", { name: "See plans" });
+    expect(f.actions()).not.toContain("assign");
+    visibility("hidden");
+    await fireEvent.click(see);
+    await screen.findByRole("radio", { name: /Monthly/ });
+    expect(f.actions()).not.toContain("assign");
+    visibility("visible");
+    await waitFor(() => expect(f.actions()).toContain("expose"));
+    expect(f.messages.findIndex(message => message.name === "paywall_viewed")).toBeGreaterThan(-1);
+    expect(f.messages.findIndex(message => message.name === "paywall_viewed")).toBeLessThan(f.actions().indexOf("assign"));
+    expect(f.actions().indexOf("assign")).toBeLessThan(f.actions().indexOf("expose"));
+    expect(screen.getByRole("button", { name: "Try Still Pro free" }).classList.contains("link")).toBe(true);
+    expect(screen.getByRole("button", { name: /Get lifetime/ }).classList.contains("primary")).toBe(true);
+    visibility("hidden");
+    await flush();
+    visibility("visible");
+    await flush();
+    expect(f.actions().filter(action => action === "assign")).toHaveLength(1);
+    await fireEvent.click(screen.getByRole("button", { name: "Back to Still settings" }));
+    await screen.findByRole("region", { name: "Still Pro" });
+    expect(f.actions().filter(action => action === "expose")).toHaveLength(1);
+    expect(f.messages.filter(message => message.action === "dismissPaywall")).toEqual([
+      { kind: "still:analytics", action: "dismissPaywall", ticket: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
+    ]);
+  });
+
+  it("starts a signed-in trial once, shows the device dismissal, and preserves the status line", async () => {
+    const f = await host({ plans: true, trial: "active" });
+    render(OptionsApp);
+    const card = await region();
+    await fireEvent.click(await within(card).findByRole("button", { name: "Try Still Pro free" }));
+    const dismiss = await screen.findByRole("button", { name: "Not now" });
+    await fireEvent.click(dismiss);
+    expect(screen.queryByText("Pro extras will turn off.")).toBeNull();
+    expect(screen.getByText(/3 days left, ends/)).toBeTruthy();
+    expect(f.actions().filter(action => action === "startTrial")).toHaveLength(1);
+    expect(f.messages.filter(message => message.name === "offer_tapped").map(message => message.props))
+      .toEqual([{ placement: "settings", action: "start_trial", where: "options" },
+        { placement: "trial_ending", action: "not_now", where: "options" }]);
+    expect(f.actions()).not.toContain("createPlanCheckout");
+  });
+
+  it("shows the expired trial actions and never offers another trial", async () => {
+    const f = await host({ plans: true, trial: "expired" });
+    render(OptionsApp);
+    await screen.findByText("Your free trial has ended.");
+    expect(await screen.findByRole("button", { name: "Get Still Pro" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "See plans" }));
+    await screen.findByRole("radio", { name: /Lifetime/ });
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    expect(f.actions()).not.toContain("assign");
+  });
+
+  it.each(["subscription", "lifetime"] as const)("shows renewal management for %s and never offers a second subscription", async term => {
+    const f = await host({ plans: true, term, after: "purchased", outcome: "entitled" });
+    render(OptionsApp);
+    await fireEvent.click(await screen.findByRole("button", { name: "Manage subscription" }));
+    await waitFor(() => expect(f.actions()).toContain("manage"));
+    if (term === "subscription") {
+      expect(screen.getByText(/Renews/)).toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "Switch to lifetime" }));
+      await screen.findByRole("button", { name: /Switch to lifetime.*9.99/ });
+    } else {
+      expect(screen.getByText("You have Still Pro for life.")).toBeTruthy();
+      expect(screen.getByText("Your web plan is still renewing.")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /lifetime|See plans/ })).toBeNull();
+    }
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    expect(f.actions()).not.toContain("assign");
+  });
+
+  it("keeps a canceled Apple plan active through its end and opens only Apple management", async () => {
+    const f = await host({ plans: true, term: "subscription", store: "apple", autoRenew: false,
+      after: "purchased", outcome: "entitled" });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    render(OptionsApp);
+    await screen.findByText(/^Ends /);
+    expect(screen.queryByText(/^Renews /)).toBeNull();
+    const button = await screen.findByRole("button", { name: "Manage subscription" });
+    expect(screen.getByRole("button", { name: "Switch to lifetime" })).toBeTruthy();
+    await fireEvent.click(button);
+    expect(open).toHaveBeenCalledExactlyOnceWith("https://apps.apple.com/account/subscriptions", "_blank", "noopener,noreferrer");
+    expect(f.actions()).not.toContain("manage");
+    expect(f.actions()).not.toContain("createPlanCheckout");
+  });
+
+  it("retries a failed web portal request for the same account without starting checkout", async () => {
+    const manage = vi.fn<() => "unavailable" | "opened">().mockReturnValueOnce("unavailable").mockReturnValue("opened");
+    const f = await host({ plans: true, term: "subscription", billingRetry: true, manage,
+      after: "purchased", outcome: "entitled" });
+    render(OptionsApp);
+    await screen.findByText("Check your payment method");
+    const button = await screen.findByRole("button", { name: "Manage subscription" });
+    await fireEvent.click(button);
+    const error = await screen.findByText("We couldn’t open your subscription settings. Try again.");
+    expect(error.getAttribute("role")).toBe("alert");
+    await fireEvent.click(button);
+    await waitFor(() => expect(manage).toHaveBeenCalledTimes(2));
+    await flush();
+    expect(screen.queryByText("We couldn’t open your subscription settings. Try again.")).toBeNull();
+    const request = { kind: "still:pro-offer", action: "manage", accountId: ACCOUNT, reason: "manage" };
+    expect(f.messages.filter(message => message.action === "manage")).toEqual([request, request]);
+    expect(f.actions()).not.toContain("createPlanCheckout");
+  });
+
+  it("drops the renewal reminder after cancellation without losing lifetime access", async () => {
+    await host({ plans: true, term: "lifetime", autoRenew: false, after: "purchased", outcome: "entitled" });
+    render(OptionsApp);
+    await screen.findByText("You have Still Pro for life.");
+    await flush();
+    expect(screen.queryByText("Your web plan is still renewing.")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Manage subscription|Switch to lifetime|See plans/ })).toBeNull();
+  });
+
+  it("offers plans again after confirmed expiry without stale management or another trial", async () => {
+    const f = await host({ plans: true, term: "subscription", autoRenew: false,
+      before: "purchased", after: "locked", outcome: "not-entitled" });
+    render(OptionsApp);
+    await screen.findByText("Your plan has ended.");
+    const see = await screen.findByRole("button", { name: "See plans" });
+    expect(screen.queryByRole("button", { name: /Manage subscription|Switch to lifetime/ })).toBeNull();
+    await fireEvent.click(see);
+    await screen.findByRole("radio", { name: /Yearly/ });
+    expect(screen.queryByRole("button", { name: "Try Still Pro free" })).toBeNull();
+    expect(f.actions()).not.toContain("manage");
+    expect(f.actions()).not.toContain("createPlanCheckout");
   });
 
   it("re-checks when the page opens, reads access after the reconcile, and offers Buy with no price", async () => {
@@ -236,6 +500,33 @@ describe("paid-tier browser Still Pro card", () => {
         props: { purchase_origin: "web", product: "still-pro-v3" } },
     ]);
     expect(f.messages.some(message => message.name === "purchase_completed" || message.name === "purchase_recorded")).toBe(false);
+  });
+
+  it("reports the originating checkout once through the real Settings host", async () => {
+    const operationId = "aabbccdd-1111-4111-8111-111111111111";
+    const f = await host({ checkout: { kind: "checkout-url", url: CHECKOUT_URL, operationId }, paidOperation: operationId });
+    render(OptionsApp);
+    const card = await region();
+    await fireEvent.click(await within(card).findByRole("button", { name: "Get Still Pro" }));
+    await waitFor(() => expect(f.pending).toMatchObject({ tabId: 7 }));
+    visibility("hidden");
+    f.set({ after: "purchased", outcome: "entitled" });
+    visibility("visible");
+    const results = () => f.messages.filter((message) =>
+      message.name === "checkout_returned" || message.name === "purchase_completed");
+    await waitFor(() => expect(results()).toEqual([
+      expect.objectContaining({ name: "checkout_returned", props: { outcome: "success" } }),
+      expect.objectContaining({ name: "purchase_completed", props: { purchase_origin: "web", product: "still-pro-v3" } }),
+    ]));
+    expect(f.pending).toBeNull();
+    expect(f.messages.find((message) => message.action === "claimCheckoutCompletion"))
+      .toMatchObject({ operationId, startedAt: expect.any(Number), returned: true, permissionOrigin: PERMISSION_ORIGIN });
+    expect(JSON.stringify(results())).not.toContain(operationId);
+    visibility("hidden");
+    visibility("visible");
+    await flush();
+    expect(results()).toHaveLength(2);
+    expect(f.messages.some((message) => message.name === "purchase_recorded")).toBe(false);
   });
 
   it("Buy again brings the open checkout tab forward instead of opening a second", async () => {
@@ -529,7 +820,7 @@ describe("paid-tier browser Still Pro card", () => {
     // sign-in is optional. #613 C: no separate notice step; the notice is on the email step.
     const sheet = await screen.findByRole("dialog", { name: "Sign In to get Still Pro" });
     expect(screen.queryByRole("dialog", { name: "Your email is only for sign-in" })).toBeNull();
-    expect(within(sheet).getByText(/keep Still Pro with your account and sync your settings/)).toBeTruthy();
+    expect(within(sheet).getByText(/Still uses your email for sign-in, Still Pro and sync/)).toBeTruthy();
     expect(within(sheet).queryByText("Sign in first to keep Still Pro with your account.")).toBeNull();
     expect(within(sheet).getByText("Enter your email to get a 6\u2011digit sign-in code.")).toBeTruthy();
     expect(within(sheet).queryByText(/Sign-in is optional/)).toBeNull();

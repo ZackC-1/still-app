@@ -227,3 +227,13 @@ Deno.test("Apple subject lane needs Auth and an unbound observe cannot invent a 
   assertEquals(r.error, "unauthorized");
   assertEquals(h.counts().prepared, 0);
 });
+
+Deno.test("the request limiter uses the shared analytics bucket the database accepts", async () => {
+  const h = harness();
+  const keys: string[] = [];
+  Object.assign(h.deps, {
+    limiter: { consume: (key: string) => (keys.push(key), Promise.resolve(0)) },
+  });
+  await h.send({ action: "prepare", surface: "app-ios", appVersion: "3.0.0" });
+  assertEquals(keys.map((key) => key.split(":ip:")[0]), ["analytics-identify"]);
+});

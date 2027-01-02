@@ -1,5 +1,5 @@
 import type { AccessEnvironment } from "@still/shared-types";
-import type { AppleAccessVerifier } from "./apple-access.ts";
+import { sameAppleRight, type AppleAccessVerifier } from "./apple-access.ts";
 import type { AppleAccountAccessStore } from "./apple-access-store.ts";
 import type { AccountRight } from "./access-issuer.ts";
 export interface CurrentAppleAccountAccess { readonly ready: boolean; readonly rights: readonly AccountRight[]; }
@@ -29,14 +29,16 @@ export class VerifiedAppleAccountRefresher implements AppleAccountAccessRefreshe
           const token = await within(() => this.store.begin(tx));
           if (!token) return { ready: false };
           const current = await within(() => this.verifier.refresh(tx));
-          if (!current || current.key !== tx.key || current.environment !== environment ||
-            current.bundleId !== tx.bundleId || current.productId !== tx.productId ||
-            current.originalTransactionId !== tx.originalTransactionId || current.localOnly) return { ready: false };
+          if (!current || current.environment !== environment || !sameAppleRight(tx, current) ||
+            current.productId === "still_pro_trial_30d" || current.localOnly) return { ready: false };
           const result = await within(() => this.store.commit(current, token));
           if (!result) return { ready: false };
           if (result.status === "revoked") return { ready: true };
           if (result.status !== "verified" || result.issuer_time !== result.right.verified_at ||
             !await within(() => this.store.confirm(current, token, result.right))) return { ready: false };
+          // The schema-2 union reads the committed period. Never feed a dated right
+          // into schema 1's lifetime-only observation list.
+          if (current.subscription) return { ready: true };
           return { ready: true, right: { ...result.right, holder } };
         } catch { return { ready: false }; }
       }));

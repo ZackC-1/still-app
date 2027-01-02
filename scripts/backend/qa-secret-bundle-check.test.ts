@@ -38,6 +38,7 @@ async function synthetic() {
     STILL_QA_SANDBOX_STRIPE_WEBHOOK_SECRET: ["whsec", random(32)].join("_"),
     STILL_QA_SANDBOX_STRIPE_API_VERSION: "2026-09-30.endive",
     STILL_QA_SANDBOX_STRIPE_PRICE_ID: price,
+    STILL_QA_SANDBOX_STRIPE_PRICE_AMOUNT_MINOR: "1500",
     STILL_QA_SANDBOX_STRIPE_PRODUCT_ID: `prod_${random(12)}`,
     STILL_QA_SANDBOX_REVENUECAT_STRIPE_PUBLIC_API_KEY: `strp_${random(20)}`,
     STILL_QA_SANDBOX_WEB_RETURN_ORIGIN: RETURN_ORIGIN,
@@ -163,3 +164,23 @@ const PG_ENV = [
   "PGIDLE_TIMEOUT", "PGCONNECT_TIMEOUT", "PGMAX_LIFETIME", "PGMAX_PIPELINE", "PGBACKOFF", "PGKEEP_ALIVE",
   "PGDEBUG", "PGFETCH_TYPES", "PGPUBLICATIONS", "PGTARGET_SESSION_ATTRS", "PGTARGETSESSIONATTRS", "PGAPPNAME",
 ].join(",");
+
+Deno.test("optional offer settings validate the actual QA checkout and webhook configs", async () => {
+  const { bundle, trust } = await synthetic();
+  const full = {
+    ...bundle,
+    STILL_QA_SANDBOX_TRIAL_ENABLED: "true", STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED: "false",
+    STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_ID: "price_QAMonthly", STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "99",
+    STILL_QA_SANDBOX_STRIPE_YEARLY_PRICE_ID: "price_QAYearly", STILL_QA_SANDBOX_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: "599",
+  };
+  assertEquals(failed(await checkQaSecretBundle(full, trust)), []);
+  for (const patch of [
+    { STILL_QA_SANDBOX_TRIAL_ENABLED: "yes" }, { STILL_QA_SANDBOX_APPLE_BACKUP_TRIAL_ENABLED: "yes" },
+    { STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_AMOUNT_MINOR: "100" },
+    { STILL_QA_SANDBOX_STRIPE_YEARLY_PRICE_AMOUNT_MINOR: undefined },
+    { STILL_QA_SANDBOX_STRIPE_YEARLY_PRICE_ID: full.STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_ID },
+    { STILL_QA_SANDBOX_STRIPE_YEARLY_PRICE_ID: bundle.STILL_QA_SANDBOX_STRIPE_PRICE_ID },
+  ]) assert(failed(await checkQaSecretBundle({ ...full, ...patch }, trust)).length > 0);
+  const partial = { ...bundle, STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_ID: full.STILL_QA_SANDBOX_STRIPE_MONTHLY_PRICE_ID };
+  assert(failed(await checkQaSecretBundle(partial, trust)).includes("checkout-config"));
+});

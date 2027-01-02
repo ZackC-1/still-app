@@ -46,7 +46,7 @@ test.describe("signed-out Still Pro rows (schema-2 lane)", () => {
           await expect(row, `${name} is shown once`).toHaveCount(1);
           // The background answers after first paint; a locked answer must arrive and stay.
           await expect(row, `${name} is locked`).toHaveAttribute("data-access", "locked");
-          await expect(row.getByText("Still Pro", { exact: true }), `${name} carries the Still Pro lock`).toBeVisible();
+          await expect(row.getByText(PAID_TIER_ENABLED ? "Pro" : "Still Pro", { exact: true }), `${name} carries the Still Pro lock`).toBeVisible();
           if (PAID_TIER_ENABLED) {
             await expect(row.getByRole("button", { name: new RegExp(`^${name}\\. Included in Still Pro`) })).toBeVisible();
           }

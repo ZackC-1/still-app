@@ -1,5 +1,7 @@
 # ADR-0003: Entitlement has two authorities — the StoreKit receipt and the server
 
+Amended for trials and subscriptions by [ADR 0008](0008-account-trial-and-subscriptions.md).
+
 Date: 2026-07-15 · Status: accepted; amended by
 [ADR-0005](0005-apple-still-pro-purchase-starts-with-sign-in.md) on 2026-10-16
 

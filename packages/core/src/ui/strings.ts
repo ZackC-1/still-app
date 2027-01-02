@@ -191,6 +191,12 @@ export const STRINGS = {
     prompt: `Enter your email to get a ${SIX_DIGIT} sign-in code.`,
   },
 
+  trialAuth: {
+    title: "Sign In to try Still Pro for free",
+    prompt: `Enter your email to get a ${SIX_DIGIT} code. No account yet? This creates one.`,
+    note: "Your free trial works on every device where you sign in.",
+  },
+
   // Chrome and Firefox: the step after a purchase sign-in completes in the same panel (#613 D).
   // The amount itself is never here: the browser build formats the configured web price and passes
   // it in (packages/ext-chromium/lib/still-pro-price.ts), so no price reaches an Apple bundle.
@@ -241,7 +247,7 @@ export const STRINGS = {
     // sits on the email step between the field and Send code, always visible, and the click on
     // Send code is the agreement. Nothing is sent before that click.
     purchaseNotice:
-      "By sending the code you agree that Still uses your email to sign you in, keep Still Pro with your account and sync your settings. Still does not collect your browsing history.",
+      "By sending the code, you agree that Still uses your email for sign-in, Still Pro and sync.",
   },
 
   // Email-OTP code entry (plan U2/R1) — the extension popup can't receive a magic-link redirect,

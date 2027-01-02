@@ -1,7 +1,9 @@
 // Disposable GitHub-hosted PostgreSQL proof; never a live account or provider request.
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { connection } from "./synthetic_settings_helpers.ts";
+import { handleApplePurchaseAnalytics } from "../functions/analytics-apple-purchase/handler.ts";
 import { PgAppleAnalyticsStore } from "../functions/analytics-apple-purchase/store.ts";
+import { PgRateLimiter } from "../functions/_shared/pg-store.ts";
 import type { VerifiedAppleTransaction } from "../functions/_shared/apple-access.ts";
 const url = Deno.env.get("STILL_PRODUCTION_CHECKOUT_TEST_DATABASE_URL");
 const hash = (n: number) => n.toString(16).padStart(64, "0");
@@ -66,6 +68,34 @@ Deno.test({
       await admin`alter role still_analytics_eraser login password 'apple-analytics-synthetic-only'`;
       eraser = connection(url!, "still_analytics_eraser", password);
       const store = new PgAppleAnalyticsStore(eraser);
+      // The real limiter refuses bucket names it does not list, which a fake limiter cannot show.
+      const limiter = new PgRateLimiter(eraser);
+      const prepared = await handleApplePurchaseAnalytics(
+        new Request("https://example.test/analytics-apple-purchase", {
+          method: "POST",
+          headers: { "x-forwarded-for": "192.0.2.44" },
+          body: JSON.stringify({
+            action: "prepare",
+            originProof: hash(201),
+            projectKeySha256: hash(202),
+            scope: { kind: "anonymous", anonIndex: 0 },
+            surface: "app-ios",
+            appVersion: "3.1.0",
+          }),
+        }),
+        {
+          jwtSecret: "",
+          enabled: true,
+          projectKeySha256: hash(202),
+          limiter,
+          store,
+          verifier: {
+            authenticate: () => Promise.resolve(null),
+            refresh: () => Promise.resolve(null),
+          },
+        },
+      );
+      assertEquals((await prepared.json()).status, "prepared");
       const scope = {
         originProof: hash(101),
         projectKeySha256: hash(102),

@@ -1,4 +1,4 @@
-import { PAID_ACCESS_WINDOW_MS, type BenefitAccessSnapshot } from "@still/shared-types";
+import { PAID_ACCESS_WINDOW_MS, PAID_TIER_ENABLED, type AccountOfferFacts, type BenefitAccessSnapshot } from "@still/shared-types";
 import { boundedAccessRead, parseBenefitAccessSnapshot } from "../entitlement/access-policy.js";
 import type { AccountSyncStatus } from "../sync/account-status.js";
 import type { StillBridgeWindow, StillMessagePort } from "../storage/wkwebview-adapter.js";
@@ -7,7 +7,7 @@ import { isDeviceClass, isVersion, type AnalyticsDevice } from "../analytics/eve
 import { isAnalyticsId } from "../analytics/identity.js";
 import { readAnalyticsPermission, type AnalyticsPermission } from "../analytics/consent.js";
 import { parseAccessCacheRecord, type AccessCacheRecord } from "../entitlement/access-record.js";
-import { isAccessUUID, isSafeAccessInteger } from "../entitlement/access-proof.js";
+import { readOffer, isAccessUUID, isSafeAccessInteger, validPaidWindow } from "../entitlement/access-proof.js";
 
 // The native action client (U19): the web→native calls beyond settings get/set, posted through the
 // same `window.webkit.messageHandlers.still` port the storage adapter uses (WebBridgeRouter.swift
@@ -66,6 +66,20 @@ export interface NativeLifetimeOffering {
   readonly currencyCode: string;
 }
 
+export type NativePlanOffering = NativeLifetimeOffering | (
+  Pick<NativeLifetimeOffering, "offeringId" | "package" | "price" | "currencyCode"> &
+    ({ readonly kind: "monthly"; readonly productId: "still_pro_monthly"; readonly packageId: "$rc_monthly" }
+    | { readonly kind: "yearly"; readonly productId: "still_pro_yearly"; readonly packageId: "$rc_annual" })
+);
+export type NativePlanCatalog = {
+  readonly [K in NativePlanOffering["kind"]]: Extract<NativePlanOffering, { kind: K }>;
+};
+export type BackupTrialEvidence = {
+  readonly productId: "still_pro_trial_30d";
+  readonly bundleId: string;
+  readonly signedTransaction: string;
+};
+
 /** `unsettled` (ISS-0134): one bounded native wait ended while StoreKit had not answered (Apple's
  * sheet still up). Not an outcome: nothing was bought and nothing is there to verify; the host waits
  * for the same purchase again (`purchasePro(offer, { join: true })`), which never starts a charge. */
@@ -77,14 +91,14 @@ export type NativeProOutcome =
 export interface NativeProResult {
   readonly outcome: NativeProOutcome;
   readonly receipt: ReceiptStatusValue;
-  readonly productId?: "still_pro_v3" | "still_sync";
+  readonly productId?: NativeApplePurchaseEvidence["productId"];
   /** Actual native SDK completion evidence; only the canonical backend may interpret it. */
   readonly newPurchaseEvidence?: NativeApplePurchaseEvidence;
 }
 
 /** Sensitive evidence for canonical Apple verification only; never a PostHog payload or log. */
 export interface NativeApplePurchaseEvidence {
-  readonly productId: "still_pro_v3" | "still_sync";
+  readonly productId: "still_pro_v3" | "still_sync" | "still_pro_monthly" | "still_pro_yearly";
   readonly bundleId: string;
   readonly signedTransaction: string;
 }
@@ -99,6 +113,7 @@ export interface NativeAppleAccessInstall {
   readonly accessToken?: string;
 }
 export interface NativeAccountAccessCommit {
+  readonly offer?: AccountOfferFacts;
   readonly schema: 1;
   readonly status: "committed";
   readonly accountStatus: "verified" | "none" | "conflict" | "unavailable";
@@ -109,7 +124,7 @@ export interface NativeAccountAccessCommit {
   readonly proofIdentities: readonly string[];
 }
 export interface NativeAppleAccessCommit {
-  readonly schema: 1;
+  readonly schema: 1 | 2;
   readonly status: "committed";
   readonly generation: number;
   readonly localRight: string;
@@ -132,7 +147,7 @@ export interface NativeAppleAccessRight {
   readonly linkedAccount: string | null;
 }
 export interface NativeAppleAccessObservation {
-  readonly schema: 1;
+  readonly schema: 1 | 2;
   readonly generation: number;
   readonly rights: readonly NativeAppleAccessRight[];
 }
@@ -140,9 +155,11 @@ const APPLE_ACCESS_IDENTITY = /^[a-z0-9][a-z0-9._-]{0,95}:[0-9a-f]{128}$/;
 export function parseNativeAppleAccessCommit(value: unknown): NativeAppleAccessCommit {
   const r = asObject(value);
   if (!r || Object.keys(r).sort().join(",") !== "accountProofIdentity,expiresAt,generation,localProofIdentity,localRight,ownershipRevision,schema,status,verifiedAt" ||
-    r.schema !== 1 || r.status !== "committed" || !isAccessUUID(r.localRight) ||
+    (r.schema !== 1 && (!PAID_TIER_ENABLED || r.schema !== 2)) || r.status !== "committed" || !isAccessUUID(r.localRight) ||
     ![r.generation, r.ownershipRevision, r.verifiedAt, r.expiresAt].every(isSafeAccessInteger) ||
-    (r.expiresAt as number) - (r.verifiedAt as number) !== PAID_ACCESS_WINDOW_MS ||
+    (PAID_TIER_ENABLED
+      ? !validPaidWindow(r.schema, r.verifiedAt as number, r.expiresAt as number)
+      : (r.expiresAt as number) - (r.verifiedAt as number) !== PAID_ACCESS_WINDOW_MS) ||
     typeof r.localProofIdentity !== "string" || !APPLE_ACCESS_IDENTITY.test(r.localProofIdentity) ||
     !(r.accountProofIdentity === null || (typeof r.accountProofIdentity === "string" && APPLE_ACCESS_IDENTITY.test(r.accountProofIdentity)))) {
     throw new Error("Native Apple access commit requires verification");
@@ -238,12 +255,14 @@ export type NativeOpenDestination =
   | "safariExtensionSettings"
   | "settingsAppStillPage"
   | "settingsAppSafariExtensionPage"
+  | "manageSubscriptions"
   | "safari";
 
 const NATIVE_OPEN_DESTINATIONS: readonly NativeOpenDestination[] = [
   "safariExtensionSettings",
   "settingsAppStillPage",
   "settingsAppSafariExtensionPage",
+  ...(PAID_TIER_ENABLED ? ["manageSubscriptions" as const] : []),
   "safari",
 ];
 
@@ -286,7 +305,7 @@ export function openNativeDestination(
       );
     },
     false,
-    options.deadlineMs ?? NATIVE_READ_DEADLINE_MS,
+    options.deadlineMs ?? (destination === "manageSubscriptions" ? NATIVE_PURCHASE_DEADLINE_MS : NATIVE_READ_DEADLINE_MS),
   );
 }
 
@@ -350,7 +369,12 @@ export type NativeMessage =
   | { readonly kind: "configurePurchases"; readonly appUserID: string }
   | { readonly kind: "purchase" }
   | { readonly kind: "proOffering" }
-  | { readonly kind: "purchasePro"; readonly offer: NativeLifetimeOffering; readonly join?: true }
+  | { readonly kind: "proBuild" }
+  | { readonly kind: "manageSubscriptionsAfterPurchase" }
+  | { readonly kind: "manageWebSubscription"; readonly url: string }
+  | { readonly kind: "appleDeviceSubscription" }
+  | { readonly kind: "purchaseTrial"; readonly accountId: string; readonly sessionId: string }
+  | { readonly kind: "purchasePro"; readonly offer: NativePlanOffering; readonly join?: true }
   | { readonly kind: "restorePro" }
   | { readonly kind: "appleHistoricalPurchase" }
   | { readonly kind: "applePurchaseEvidence" }
@@ -396,7 +420,7 @@ export interface AnalyticsContextReply {
   readonly device: AnalyticsDevice | null;
 }
 
-export class NativeBridge {
+export class NativeBridgeBase {
   private safariSetupReadGeneration = 0;
   private onboardingStateReadGeneration = 0;
   private onboardingCompletionGeneration = 0;
@@ -670,7 +694,9 @@ export class NativeBridge {
 
   async proOffering(): Promise<NativeLifetimeOffering | null> {
     const reply = asObject(await boundedNativeRead(() => this.post({ kind: "proOffering" }), null));
-    return parseLifetimeOffering(reply?.offer);
+    if (!PAID_TIER_ENABLED) return parseLifetimeOffering(reply?.offer);
+    const legacy = parsePlanOffering(reply?.offer);
+    return legacy?.kind === "lifetime" ? legacy : parsePlanCatalog(reply)?.lifetime ?? null;
   }
 
   /** Buy Still Pro, or with `join` wait again for the purchase native already started (ISS-0134).
@@ -678,19 +704,20 @@ export class NativeBridge {
    * is sent to verification; the host joins the same purchase instead. A refused reply is not a
    * wait: native answered, after the purchase may already have completed, so it is `pending` and
    * the host verifies the device rather than joining again (which would spin on the same refusal). */
-  async purchasePro(offer: NativeLifetimeOffering, options: { readonly join?: boolean } = {}): Promise<NativeProResult> {
-    const validated = parseLifetimeOffering(offer);
+  async purchasePro(offer: NativePlanOffering, options: { readonly join?: boolean } = {}): Promise<NativeProResult> {
+    const validated = PAID_TIER_ENABLED ? parsePlanOffering(offer) : parseLifetimeOffering(offer);
     if (!validated || !this.available) return { outcome: "unavailable", receipt: "noSignal" };
-    return parseProResult(await boundedNativeRead(
+    const reply = await boundedNativeRead(
       () => this.post({ kind: "purchasePro", offer: validated, ...(options.join ? { join: true } : {}) }),
       { outcome: "unsettled", receipt: "noSignal" }, NATIVE_PURCHASE_DEADLINE_MS,
       () => ({ outcome: "pending", receipt: "noSignal" }),
-    ));
+    );
+    return PAID_TIER_ENABLED ? selectedPlanResult(reply, validated.productId) : parseProResult(reply);
   }
 
   async restorePro(): Promise<NativeProResult> {
     if (!this.available) return { outcome: "unavailable", receipt: "noSignal" };
-    return parseProResult(await boundedNativeRead(
+    return (PAID_TIER_ENABLED ? selectedPlanResult : parseProResult)(await boundedNativeRead(
       () => this.post({ kind: "restorePro" }),
       { outcome: "failed", receipt: "noSignal" }, NATIVE_PURCHASE_DEADLINE_MS,
     ));
@@ -718,7 +745,7 @@ export class NativeBridge {
     const reply = asObject(await boundedNativeRead(() => this.post({ kind }), null, 10_000));
     const value = asObject(reply?.evidence);
     if (!value || Object.keys(value).sort().join(",") !== "bundleId,productId,signedTransaction" ||
-      (value.productId !== "still_pro_v3" && value.productId !== "still_sync") ||
+      (value.productId !== "still_pro_v3" && value.productId !== "still_sync" && (!PAID_TIER_ENABLED || (value.productId !== "still_pro_monthly" && value.productId !== "still_pro_yearly"))) ||
       typeof value.bundleId !== "string" || !value.bundleId || value.bundleId.length > 255 ||
       typeof value.signedTransaction !== "string" || value.signedTransaction.length > 65_536 ||
       !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value.signedTransaction)) return null;
@@ -806,8 +833,11 @@ export class NativeBridge {
     const result = asObject(await boundedNativeRead(
       () => this.post({ kind: "reconcileAccountAccess", accessToken }), null, 30_000,
     ));
-    if (!result || Array.isArray(result) || Object.keys(result).sort().join(",") !==
-      "accountId,accountStatus,generation,issuerTime,proofIdentities,schema,sessionId,status" || result.schema !== 1 ||
+    const offer = PAID_TIER_ENABLED ? readOffer(result?.offer) : null;
+    const keys = offer ? "accountId,accountStatus,generation,issuerTime,offer,proofIdentities,schema,sessionId,status"
+      : "accountId,accountStatus,generation,issuerTime,proofIdentities,schema,sessionId,status";
+    if (!result || Array.isArray(result) || Object.keys(result).sort().join(",") !== keys ||
+      (offer && result.accountStatus === "unavailable") || result.schema !== 1 ||
       result.status !== "committed" || !isSafeAccessInteger(result.generation) ||
       !["verified", "none", "conflict", "unavailable"].includes(result.accountStatus as string) ||
       !isSafeAccessInteger(result.issuerTime) || !isAccessUUID(result.accountId) || !isAccessUUID(result.sessionId) ||
@@ -818,7 +848,7 @@ export class NativeBridge {
       (["none", "unavailable"].includes(result.accountStatus as string) && result.proofIdentities.length !== 0)) {
       throw new Error("Native account access requires verification");
     }
-    return result as unknown as NativeAccountAccessCommit;
+    return (offer ? { ...result, offer } : result) as unknown as NativeAccountAccessCommit;
   }
 
   async installAppleAccess(value: NativeAppleAccessInstall): Promise<NativeAppleAccessCommit> {
@@ -850,7 +880,7 @@ export class NativeBridge {
 
   private async readAppleAccess(kind: "observeAppleAccess" | "observeAppleLinkAccess"): Promise<NativeAppleAccessObservation> {
     const r = asObject(await boundedAccessRead(() => this.post({ kind })));
-    if (!r || Object.keys(r).sort().join(",") !== "generation,rights,schema" || r.schema !== 1 ||
+    if (!r || Object.keys(r).sort().join(",") !== "generation,rights,schema" || (r.schema !== 1 && (!PAID_TIER_ENABLED || r.schema !== 2)) ||
       !isSafeAccessInteger(r.generation) || !Array.isArray(r.rights) || r.rights.length > 32) {
       throw new Error("Native Apple access observation requires verification");
     }
@@ -862,11 +892,11 @@ export class NativeBridge {
         throw new Error("Invalid native Apple right observation");
       }
       const { linkedAccount: _linkedAccount, ...signed } = right;
-      parseNativeAppleAccessCommit({ ...signed, schema: 1, status: "committed", generation: r.generation, accountProofIdentity: null });
+      parseNativeAppleAccessCommit({ ...signed, schema: PAID_TIER_ENABLED ? r.schema : 1, status: "committed", generation: r.generation, accountProofIdentity: null });
       return right as unknown as NativeAppleAccessRight;
     });
     if (new Set(rights.map(r => r.localRight)).size !== rights.length) throw new Error("Duplicate native Apple right");
-    return { schema: 1, generation: r.generation, rights };
+    return { schema: PAID_TIER_ENABLED ? r.schema : 1, generation: r.generation, rights };
   }
 
   /** Resolved native projection only. The native host owns account/mapping/trust/time context. */
@@ -928,11 +958,67 @@ export class NativeBridge {
     await this.post({ kind: "recordAnalyticsInstall", at, deviceId });
   }
 
-  private async post(message: NativeMessage): Promise<unknown> {
+  protected async post(message: NativeMessage): Promise<unknown> {
     // No native host (e.g. the bundle opened in a plain browser) → null, so callers degrade rather
     // than throw.
     const port = this.port;
     return port ? port.postMessage(message) : null;
+  }
+}
+
+// Keep plan-specific methods out of the host when offers are disabled.
+export class NativeBridge extends NativeBridgeBase {
+  async proOfferings(): Promise<NativePlanCatalog | null> {
+    if (!PAID_TIER_ENABLED) return null;
+    return parsePlanCatalog(await boundedNativeRead(() => this.post({ kind: "proOffering" }), null));
+  }
+
+  /** Functional build admission is independent of usage sharing and carries no analytics identity. */
+  async proBuild(): Promise<{ surface: "apple_mobile_host" | "apple_macos_host"; build: string } | null> {
+    if (!PAID_TIER_ENABLED) return null;
+    const result = asObject(await boundedNativeRead(() => this.post({ kind: "proBuild" }), null));
+    if (!result || Object.keys(result).sort().join() !== "build,surface" ||
+      (result.surface !== "apple_mobile_host" && result.surface !== "apple_macos_host") ||
+      typeof result.build !== "string" || !/^\d+\.\d+\.\d+$/.test(result.build)) return null;
+    return { surface: result.surface, build: result.build };
+  }
+
+  /** Native consumes a single, recent lifetime-purchase authorization. */
+  async manageSubscriptionsAfterPurchase(): Promise<boolean> {
+    if (!PAID_TIER_ENABLED) return false;
+    if (!this.available) return false;
+    const reply = asObject(await boundedNativeRead(
+      () => this.post({ kind: "manageSubscriptionsAfterPurchase" }), null, NATIVE_PURCHASE_DEADLINE_MS,
+    ));
+    return !!reply && Object.keys(reply).length === 1 && reply.ok === true;
+  }
+
+  async manageWebSubscription(url: string): Promise<boolean> {
+    if (!PAID_TIER_ENABLED) return false;
+    if (!/^https:\/\/billing\.stripe\.com\/p\/session\/[a-zA-Z0-9_-]{1,2048}$/.test(url)) return false;
+    const reply = asObject(await boundedNativeRead(() => this.post({ kind: "manageWebSubscription", url }), null));
+    return reply?.opened === true && Object.keys(reply).length === 1;
+  }
+
+  async appleDeviceSubscription(): Promise<AccountOfferFacts["subscription"]> {
+    if (!PAID_TIER_ENABLED) return null;
+    const reply = asObject(await boundedNativeRead(() => this.post({ kind: "appleDeviceSubscription" }), null));
+    if (!reply || Object.keys(reply).join() !== "subscription") return null;
+    const facts = readOffer({ trial: "unavailable", subscription: reply.subscription, apple_backup_trial_enabled: false });
+    return facts?.subscription?.store === "apple" ? facts.subscription : null;
+  }
+
+  async purchaseTrial(accountId: string, sessionId: string): Promise<BackupTrialEvidence | "cancelled" | null> {
+    if (!PAID_TIER_ENABLED) return null;
+    if (!this.available || !isAccessUUID(accountId) || !isAccessUUID(sessionId)) return null;
+    const reply = asObject(await boundedNativeRead(
+      () => this.post({ kind: "purchaseTrial", accountId, sessionId }), null, NATIVE_PURCHASE_DEADLINE_MS,
+    ));
+    if (reply?.outcome === "cancelled") return "cancelled";
+    if (!reply || reply.outcome !== "purchased" || Object.keys(reply).sort().join() !== "evidence,outcome") return null;
+    const raw = asObject(reply.evidence);
+    return raw?.productId === "still_pro_trial_30d" && validTransaction(raw)
+      ? { productId: raw.productId, signedTransaction: raw.signedTransaction, bundleId: raw.bundleId } : null;
   }
 }
 
@@ -965,6 +1051,51 @@ function parseLifetimeOffering(raw: unknown): NativeLifetimeOffering | null {
     package: "still-pro-v3", kind: "lifetime", price: value.price, currencyCode: value.currencyCode };
 }
 
+function parsePlanOffering(raw: unknown): NativePlanOffering | null {
+  const value = asObject(raw);
+  if (!value || Array.isArray(value) || Object.keys(value).sort().join(",") !==
+    "currencyCode,kind,offeringId,package,packageId,price,productId" ||
+    value.offeringId !== "still_pro_v3" || value.package !== "still-pro-v3" ||
+    typeof value.price !== "string" || !value.price.trim() ||
+    typeof value.currencyCode !== "string" || !/^[A-Z]{3}$/.test(value.currencyCode)) return null;
+  const base = { offeringId: "still_pro_v3", package: "still-pro-v3",
+    price: value.price, currencyCode: value.currencyCode } as const;
+  if (value.kind === "lifetime" && value.productId === "still_pro_v3" && value.packageId === "$rc_lifetime")
+    return { ...base, kind: value.kind, productId: value.productId, packageId: value.packageId };
+  if (!PAID_TIER_ENABLED) return null;
+  if (value.kind === "monthly" && value.productId === "still_pro_monthly" && value.packageId === "$rc_monthly")
+    return { ...base, kind: value.kind, productId: value.productId, packageId: value.packageId };
+  if (value.kind === "yearly" && value.productId === "still_pro_yearly" && value.packageId === "$rc_annual")
+    return { ...base, kind: value.kind, productId: value.productId, packageId: value.packageId };
+  return null;
+}
+
+function parsePlanCatalog(raw: unknown): NativePlanCatalog | null {
+  if (!PAID_TIER_ENABLED) return null;
+  const reply = asObject(raw);
+  if (!reply || Object.keys(reply).join() !== "offers" || !Array.isArray(reply.offers) || reply.offers.length !== 3) return null;
+  const offers = reply.offers.map(parsePlanOffering);
+  const monthly = offers.find(item => item?.kind === "monthly");
+  const yearly = offers.find(item => item?.kind === "yearly");
+  const lifetime = offers.find(item => item?.kind === "lifetime");
+  return monthly && yearly && lifetime && monthly.currencyCode === yearly.currencyCode && yearly.currencyCode === lifetime.currencyCode
+    ? { monthly, yearly, lifetime } : null;
+}
+
+function validTransaction(value: Record<string, unknown>): value is Record<string, unknown> & { bundleId: string; signedTransaction: string } {
+  return Object.keys(value).sort().join(",") === "bundleId,productId,signedTransaction" &&
+    typeof value.bundleId === "string" && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(value.bundleId) && value.bundleId.length <= 160 &&
+    typeof value.signedTransaction === "string" && value.signedTransaction.length <= 24_000 &&
+    /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value.signedTransaction);
+}
+
+// A restore has no selected product, so it must never count as a new purchase.
+function selectedPlanResult(raw: unknown, expected?: NativePlanOffering["productId"]): NativeProResult {
+  const result = parseProResult(raw);
+  if (result.outcome !== "purchased" || result.productId === expected) return result;
+  return { outcome: "pending", receipt: result.receipt, ...(result.productId ? { productId: result.productId } : {}) };
+}
+
 function parseProResult(raw: unknown): NativeProResult {
   const value = asObject(raw);
   const failed: NativeProResult = { outcome: "failed", receipt: "noSignal" };
@@ -975,23 +1106,28 @@ function parseProResult(raw: unknown): NativeProResult {
   if (!outcomes.includes(value.outcome as NativeProOutcome) ||
     !["entitled", "verifiedNotEntitled", "noSignal"].includes(value.receipt as string)) return failed;
   const receipt = value.receipt as ReceiptStatusValue;
-  const productId = value.productId === "still_pro_v3" || value.productId === "still_sync" ? value.productId : undefined;
+  const productId = value.productId === "still_pro_v3" || value.productId === "still_sync" ||
+    (PAID_TIER_ENABLED && (value.productId === "still_pro_monthly" || value.productId === "still_pro_yearly")) ? value.productId : undefined;
   if (value.productId !== undefined && !productId) return failed;
   let outcome = value.outcome as NativeProOutcome;
   if ((outcome === "purchased" || outcome === "restored") &&
-    (receipt !== "entitled" || !productId || (outcome === "purchased" && productId !== "still_pro_v3"))) outcome = "pending";
+    (receipt !== "entitled" || !productId || (outcome === "purchased" && !PAID_TIER_ENABLED && productId !== "still_pro_v3"))) outcome = "pending";
   // ISS-0136: a store action that did not conclude while the device holds a verified, unrevoked
   // receipt for the sellable product is a purchase awaiting verification, never "not confirmed".
   // The same rule as native's ApplePurchaseActionResult, kept here too so an older app build gets it.
-  if ((outcome === "failed" || outcome === "staleIdentity") && receipt === "entitled" && productId === "still_pro_v3") outcome = "pending";
+  if ((outcome === "failed" || outcome === "staleIdentity") && receipt === "entitled" &&
+    (PAID_TIER_ENABLED ? productId && productId !== "still_sync" : productId === "still_pro_v3")) outcome = "pending";
   if (outcome === "nothing" && receipt === "entitled") return failed;
   const evidence = asObject(value.newPurchaseEvidence);
-  const newPurchaseEvidence = outcome === "purchased" && evidence &&
+  const newPurchaseEvidence: NativeApplePurchaseEvidence | undefined = outcome === "purchased" && evidence &&
     Object.keys(evidence).sort().join(",") === "bundleId,productId,signedTransaction" &&
-    evidence.productId === "still_pro_v3" && typeof evidence.bundleId === "string" &&
+    (PAID_TIER_ENABLED ? !!productId && evidence.productId === productId : evidence.productId === "still_pro_v3") && typeof evidence.bundleId === "string" &&
     /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(evidence.bundleId) && evidence.bundleId.length <= 160 &&
     typeof evidence.signedTransaction === "string" && evidence.signedTransaction.length <= 24_000 &&
     /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(evidence.signedTransaction)
-      ? evidence as unknown as NativeApplePurchaseEvidence : undefined;
+      ? PAID_TIER_ENABLED
+        ? { productId: productId!, bundleId: evidence.bundleId, signedTransaction: evidence.signedTransaction }
+        : evidence as unknown as NativeApplePurchaseEvidence
+      : undefined;
   return { outcome, receipt, ...(productId ? { productId } : {}), ...(newPurchaseEvidence ? { newPurchaseEvidence } : {}) };
 }

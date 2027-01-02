@@ -68,17 +68,17 @@ Before a production candidate can be assigned or protected production apply enab
    Establish that the exact protected production execution role has the required authority for
    every selected creator/default ACL and operation. That authority remains unavailable evidence;
    the privileged synthetic administrator cannot satisfy this production gate.
-4. Verify the public GitHub production environment exists with the owner as required reviewer,
-   actual owner approval of the exact operation and main-only trusted deployment branches.
-   The single owner may initiate and approve; a distinct initiator or prevention of
-   self-review is not mandatory. Directly verify and attest that admin bypass
-   cannot skip the required approval before production credentials are obtained. Verify
-   those protections directly before execution. Merely naming an environment in YAML
-   would not establish protection. Planning/PR jobs must never receive writer/admin secrets.
-5. Build the protected apply job only around the exact approved operation, target, source hashes,
+4. Verify the public GitHub production environment exists with main-only trusted deployment
+   branches and administrator bypass off. Since 21 Dec 2026 (owner decision) no required reviewer
+   or owner approval is needed: agents start production runs, and the plan-only run, digest
+   re-derivation, freshness checks and read-backs are the safeguards. A required-reviewer rule may
+   stay; if present it must name only the owner. Verify those protections directly before
+   execution. Merely naming an environment in YAML would not establish protection.
+   Planning/PR jobs must never receive writer/admin secrets.
+5. Build the protected apply job only around the exact planned operation, target, source hashes,
    trustworthy baseline/ledger, intervening-state comparison and post-change meaningful checks.
-   Production credentials arrive only after actual reviewer approval. Runtime secret changes stay
-   owner-manual. Even unchanged function redeployment requires its own exact approval.
+   Production credentials exist only inside the protected environment, on `main`. Even unchanged
+   function redeployment runs as its own planned operation.
 
 Recovery preserves the security boundary: stop on any partial failure, leave payments disabled,
 record the actual applied subset privately and obtain review of a forward repair. Do not restore
@@ -118,8 +118,9 @@ lists Ubuntu 24.04. The rehearsal records the actual CLI binary SHA-256 before e
 It names no environment, references no production secret and never deploys; its former sealed
 `protected-apply` placeholder job was removed. The only production path is the manual-dispatch
 `supabase-production-deploy.yml` (`scripts/backend/deploy/`): a secret-free plan job binds one exact
-commit and migration list and rehearses it on a throwaway database, then the `supabase-production`
-environment's owner approval releases the database URL to an apply job that re-derives the plan,
+commit and migration list and rehearses it on a throwaway database, then an apply job in the
+`supabase-production` environment (main only, no admin bypass; no owner approval since 21 Dec 2026)
+receives the database URL, re-derives the plan,
 refuses stale main, unexpected history or a differing dry run, applies, and verifies read-only.
 Failures stop and need a reviewed fix-forward; there is no automatic rollback.
 
@@ -161,12 +162,13 @@ credential acquisition callback; neither plan nor public PR jobs can request wri
 
 Complete these gates within the existing protected authority before proposing a real apply:
 
-1. **Actual GitHub protection:** Reverify the real environment identity and sole owner required
-   reviewer, trusted `main` branch policy, environment-only credential scope and actual bypass
-   settings. Do not auto-create an environment from a YAML reference. The read-only
-   `readGitHubProtection` collector checks the documented environment, branch-policy, workflow-run
-   and review-history endpoints; missing permissions/fields, extra allowed reviewers or branches,
-   wrong source or a non-exact approval fail. It makes only unauthenticated public GET requests.
+1. **Actual GitHub protection:** Reverify the real environment identity, trusted `main` branch
+   policy, environment-only credential scope and actual bypass settings. A required reviewer is
+   optional since 21 Dec 2026; if present it must be the owner alone. Do not auto-create an
+   environment from a YAML reference. The read-only `readGitHubProtection` collector checks the
+   documented environment, branch-policy and workflow-run endpoints; missing permissions/fields,
+   a reviewer other than the owner, extra allowed branches or a wrong source fail. It no longer
+   reads or requires an approval record. It makes only unauthenticated public GET requests.
    It cannot certify disabled administrator bypass: the official environment response schema does
    not include that field. Obtain direct current GitHub configuration attestation; never invent a
    REST property or interpret absence as disabled. Collector success still returns
@@ -180,21 +182,20 @@ Complete these gates within the existing protected authority before proposing a 
    the exact migration/function artifacts and tool versions, rehearse compatibility and intended
    authorized/denied behavior, then bind approved expected state and post-change readbacks. Runtime
    secrets remain owner-manual; unchanged function redeployment still needs its own approval.
-4. **Actual owner approval and credentials boundary:** Display the exact tested plan privately and
-   obtain the owner review of that run/operation. The collector's bounded exact review comment is
-   `CP033 <operation-digest>`, tied to the environment ID, owner ID, run ID, revision and repository.
-   An approval-looking caller JSON, synthetic receipt or merge is never authority. Only after
-   actual required-reviewer protection and trusted target/ref/state checks may an integrated
-   protected job receive environment-only least-privilege production credentials. Public jobs must
-   retain no production/write secret references. Recheck the actual protections and baseline before
-   writing; drift requires a new preview and approval.
+4. **Credentials boundary:** Display the exact tested plan in a plan-only run first. No owner review
+   is required (owner decision, 21 Dec 2026). A caller-supplied JSON, synthetic receipt or merge is
+   never authority. Only after the main-only, no-bypass environment checks and trusted
+   target/ref/state checks may an integrated protected job receive environment-only least-privilege
+   production credentials. Public jobs must retain no production/write secret references. Recheck
+   the actual protections and baseline before writing; drift requires a new preview.
 
-GitHub documents that environment secrets remain unavailable until a required reviewer approves
-the environment job in its [environment reference](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments).
+GitHub documents that environment secrets are available only to jobs that pass the environment's
+protection rules (here, the main-only deployment branch policy) in its
+[environment reference](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments).
 The readback fields and endpoints are documented in the official
 [environment API](https://docs.github.com/en/rest/deployments/environments),
 [branch-policy API](https://docs.github.com/en/rest/deployments/branch-policies),
-[workflow-run/review-history API](https://docs.github.com/en/rest/actions/workflow-runs), and
+[workflow-run API](https://docs.github.com/en/rest/actions/workflow-runs), and
 [public OpenAPI schema](https://github.com/github/rest-api-description/blob/main/descriptions/api.github.com/api.github.com.json).
 No custom approval service or plan upgrade is needed. GitHub's supported `prevent_self_review`
 field is reported as an observation; enabling it is not required by this contract.
@@ -210,7 +211,7 @@ security as observed only after actual verification. Missing readback remains un
 Keep payment activation disabled and preserve the tightened privilege boundary, valid rights and
 settings data. Do not restore old grants or delete entitlement/settings rows. Inspect actual
 migration/function state, prepare a forward repair bound to that observed state, rerun relevant
-positive/negative rehearsal and compatibility tests, then obtain a new exact owner approval.
+positive/negative rehearsal and compatibility tests, then run it as a new planned operation.
 Resume only the reviewed remaining steps and verify final authorized/denied behavior. If the
 state or safe repair cannot be proven, leave apply unavailable and recover through the reviewed
 incident process. This contract makes no universally lossless rollback promise.
@@ -290,8 +291,8 @@ reports those changes; that is expected and not a regression.
   login of the paid `qa-sandbox-*` functions. A pause makes every paid QA function answer
   "unavailable" at once; free sync, live functions and real customers are untouched.
 
-Each runs alone (never with a migration or function), from `main`, with the same plan, owner
-approval and closing record as a migration. The SQL bytes must equal the hash pinned in
+Each runs alone (never with a migration or function), from `main`, with the same plan, protected
+environment and closing record as a migration. The SQL bytes must equal the hash pinned in
 `operations.mjs`, and every statement must name only the operation's own writer. The plan job
 rehearses it on a throwaway database: the writer's sign-in is refused (pause) or allowed (resume),
 its open connection is closed, every other function role (`still_entitlement_writer`,
@@ -583,8 +584,16 @@ and actual store/device QA remain distinct gates.
 
 ## QA sandbox sales switch and test accounts (owner-approved operations)
 
-Two more operations prepare the QA sandbox lane. Each runs its SQL as one transaction, so a refusal
-writes nothing, and each is chosen with the workflow input `policy_mode`:
+Each protected QA operation runs in one transaction. A refusal leaves the database unchanged.
+
+- `qa-sandbox-admit-builds` takes `policy_mode=none` and `policy_expected_revision=23`. Run
+  `plan-only` on the reviewed main commit, inspect the previous policy digest and the exact revision
+  24 body, then run `apply` with the same inputs through the protected workflow. Leave the migration,
+  function and subject inputs empty. It retains all 28 entries and adds only the three browser
+  entries for 3.1.2.1532 when the enabled sandbox policy and both paid cutoffs match the reviewed
+  state. Production policies, prior revisions, the cutoffs and all sales switches stay unchanged.
+  Repeating the exact admission verifies the result without publishing again. Any other starting
+  state requires a new review. To stop QA purchases use `pause-qa-sandbox`.
 
 - `qa-sandbox-sales-policy` (`off` / `on`, plus `policy_expected_revision`): publishes the pinned
   sandbox sales body as the next sandbox revision, compare-and-set on the approved expected revision
@@ -612,16 +621,20 @@ revisions are only appended, the policy reader serves exactly the approved body,
 every row; `supabase/tests/qa_sandbox_subjects_operation_test.ts` races disable against in-flight QA
 grants on the real wrappers.
 
-### QA sandbox secrets (owner-approved operation)
+### QA sandbox secrets (protected operation)
 
 `qa-sandbox-secrets` runs the secrets module (`deploy/qa-secrets.mjs`) through the same protected
 workflow (`deploy/qa-secrets-operation.mjs` binds the commit on main, the tooling, the plan digest
 and freshness). The workflow `mode` is the module's mode: `plan-only` (no secret is read), `apply`,
-`rotate` or `disable`; `rotate` and `disable` are refused for every other operation. Only the apply
-step of this operation receives `SUPABASE_QA_SECRETS_ACCESS_TOKEN` and the 19 `QA_STAGE_*` values.
+`rotate` or `disable`. Only the apply step receives the Secrets-only token and full staged bundle.
+The bundle contains 20 required `QA_STAGE_*` inputs. Two trial switches and a group of four
+recurring price settings are optional. Omission keeps installed values. Missing switches default
+off. Before apply or rotation the purchase gate checks the nine Stripe identifiers, amounts and API
+version fields separately, without credentials. Disable requires no staged values. See the
+[QA runbook](../../docs/release/shared-hosted-sandbox-qa.md#optional-offer-settings).
 The plan job rehearses the module unchanged on its throwaway database: its psql calls are pointed at
 that database with the exact role names, so the generated SCRAM passwords really sign in (and a
 wrong one is refused), and its Management API and GitHub reads are answered in memory. The
-rehearsal proves the negative controls write nothing, apply writes exactly the required names with
+rehearsal proves the negative controls write nothing, apply writes exactly the required and staged optional names with
 matching digests and repeats as a no-change, an emergency pause wins over apply, rotate replaces
 every password, and disable removes only the QA-prefixed names.

@@ -11,6 +11,8 @@ export interface BackendRoutes {
   readonly policy: string;
   readonly settings: string;
   readonly reconcile: string;
+  readonly startTrial: string;
+  readonly manageWebSubscription: string;
   readonly verifyApple: string;
   readonly linkApple: string;
   readonly createCheckout: string;
@@ -18,13 +20,16 @@ export interface BackendRoutes {
 }
 
 const PRODUCTION: BackendRoutes = Object.freeze({
-  policy: "product-policy", settings: "sync-settings", reconcile: "reconcile-entitlement",
+  policy: "product-policy", settings: "sync-settings", reconcile: "reconcile-entitlement", startTrial: "start-trial",
+  manageWebSubscription: "manage-web-subscription",
   verifyApple: "verify-apple-access", linkApple: "link-apple-access",
   createCheckout: "create-web-checkout", completeCheckout: "complete-web-checkout",
 });
 const SANDBOX: BackendRoutes = Object.freeze({
   policy: "qa-sandbox-product-policy", settings: "qa-sandbox-sync-settings",
-  reconcile: "qa-sandbox-reconcile-entitlement", verifyApple: "qa-sandbox-verify-apple-access",
+  reconcile: "qa-sandbox-reconcile-entitlement", startTrial: "qa-sandbox-start-trial",
+  manageWebSubscription: "qa-sandbox-manage-web-subscription",
+  verifyApple: "qa-sandbox-verify-apple-access",
   linkApple: "qa-sandbox-link-apple-access", createCheckout: "qa-sandbox-create-web-checkout",
   completeCheckout: "qa-sandbox-complete-web-checkout",
 });

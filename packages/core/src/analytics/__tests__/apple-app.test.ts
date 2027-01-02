@@ -1,5 +1,5 @@
 import { TEST_PERMISSION, TEST_PRIVACY, TEST_SUBJECTS, testSubjectFor } from "./privacy-fixture.js";
-import type { SubjectDeps } from "../extension-host.js";
+import { SERVER_ATTACH_LIMIT_MS, type SubjectDeps } from "../extension-host.js";
 import { createStoredConsent, type AnalyticsPermission } from "../consent.js";
 import { describe, it, expect, vi } from "vitest";
 import { LAUNCH_ACCOUNT_WAIT_MS, createAppAnalytics, type AppAnalyticsBridge } from "../apple-app.js";
@@ -41,6 +41,7 @@ function setup(
     /** A build without per-device subjects at all. */
     noSubjects?: boolean;
     holdAccount?: boolean;
+    production?: boolean;
     fetch?: typeof globalThis.fetch;
     /** The native context read waits for this (a first launch can wait up to 5 s for iCloud). */
     gate?: Promise<void>;
@@ -70,6 +71,7 @@ function setup(
   let n = 0;
   const app = createAppAnalytics({
     ...TEST_PRIVACY,
+    ...(over.production ? { envelope: undefined } : {}),
     ...(over.permission ? { permission: over.permission } : {}),
     bridge,
     config: { key: "phc_test", host: "https://us.i.posthog.com" },
@@ -810,4 +812,113 @@ describe("Apple app server identification recovery", () => {
       }
     },
   );
+});
+
+describe("Apple trial observation", () => {
+  const grant = { started: true, access: { schema: 2, environment: "production", status: "verified",
+    offer: { trial: "running", subscription: null } } };
+  it("attributes one verified start to the intended sign-in and ignores a replay", async () => {
+    const { app, events } = setup({}, { production: true });
+    await app.start();
+    const bind = await app.observeTrial!(true);
+    expect(bind).toBeTypeOf("function");
+    await app.identifyAccount(U1);
+    app.ui.identify?.(U1);
+    const measurement = await bind!(U1);
+    expect(measurement).not.toBeNull();
+    for (const started of [true, true, false]) {
+      await measurement!.client.trackTrialStarted({ ...grant, started }, "app", measurement!.observation);
+    }
+    const trials = events().filter(row => row.event === "trial_started");
+    expect(trials).toHaveLength(1);
+    expect(trials[0]?.properties.distinct_id).toBe(testSubjectFor(U1));
+    expect(JSON.stringify(trials)).not.toContain(U1);
+  });
+  it.each(["confirmed", "refused", "opt-out", "sign-out", "replacement", "changed permission", "timeout"])(
+    "a verified trial beats its pending subject and is reported only if still eligible, %s", async change => {
+      let release!: (value: unknown) => void;
+      const pending = new Promise<unknown>(resolve => { release = resolve; });
+      let permission = TEST_PERMISSION;
+      const issue = vi.fn(() => pending);
+      const { app, events } = setup({}, {
+        production: true, permission: async () => permission, subjects: { ...TEST_SUBJECTS, issue },
+      });
+      await app.start();
+      const bind = await app.observeTrial!(true);
+      const signingIn = app.identifyAccount(U1);
+      await vi.waitFor(() => expect(issue).toHaveBeenCalledOnce());
+      const measurement = await bind!(U1);
+      expect(measurement).not.toBeNull();
+      if (change === "timeout") vi.useFakeTimers();
+      const reporting = measurement!.client.trackTrialStarted(grant, "app", measurement!.observation);
+      if (change === "timeout") {
+        try {
+          await vi.advanceTimersByTimeAsync(SERVER_ATTACH_LIMIT_MS);
+          await reporting;
+        } finally { vi.useRealTimers(); }
+      }
+      if (change === "opt-out") app.adoptCommittedConsent(false);
+      if (change === "sign-out") await app.accountAbsent();
+      if (change === "replacement") app.ui.identify?.("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+      if (change === "changed permission") permission = { ...permission, generation: permission.generation + 1 };
+      release(change === "refused" ? null : { state: "active", subject: testSubjectFor(U1) });
+      await Promise.all([signingIn, reporting]);
+      const trials = events().filter(row => row.event === "trial_started");
+      if (change === "confirmed") {
+        expect(trials).toMatchObject([{ properties: { where: "app", distinct_id: testSubjectFor(U1) } }]);
+        expect(JSON.stringify(trials)).not.toContain(U1);
+      } else expect(trials).toEqual([]);
+    },
+  );
+  it.each(["sign-out", "another account", "opt-out", "permission replaced"])("rejects a tap across %s", async change => {
+    let permission = TEST_PERMISSION;
+    const { app } = setup({}, { production: true, permission: async () => permission });
+    await app.start();
+    const bind = await app.observeTrial!(true);
+    expect(bind).toBeTypeOf("function");
+    if (change === "another account") await app.identifyAccount("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    if (change === "sign-out") { await app.identifyAccount(U1); await app.accountAbsent(); }
+    if (change === "opt-out") { app.adoptCommittedConsent(false); app.adoptCommittedConsent(true); }
+    if (change === "permission replaced") permission = { ...TEST_PERMISSION, generation: TEST_PERMISSION.generation + 1 };
+    await app.identifyAccount(U1);
+    expect(await bind!(U1)).toBeNull();
+  });
+  it("keeps a signed-in tap with its original account and drops prior observations on logout", async () => {
+    const { app, events } = setup({}, { production: true });
+    await app.start();
+    await app.identifyAccount(U1);
+    const bind = await app.observeTrial!(false);
+    const measurement = await bind!(U1);
+    expect(measurement).not.toBeNull();
+    await app.accountAbsent();
+    await app.identifyAccount(U1);
+    expect(await bind!(U1)).toBeNull();
+    await measurement!.client.trackTrialStarted(grant, "app", measurement!.observation);
+    expect(events().some(row => row.event === "trial_started")).toBe(false);
+  });
+});
+
+describe("Apple paywall dismissal scope", () => {
+  const props = { trigger: "setup_card", where: "app" } as const;
+  it("preserves view before dismissal even when Back is immediate", async () => {
+    const { app, events } = setup();
+    await app.start();
+    app.ui.paywallViewed!(props)();
+    const pair = () => events().filter(row => row.event.startsWith("paywall_"));
+    await vi.waitFor(() => expect(pair().map(row => row.event)).toEqual(["paywall_viewed", "paywall_dismissed"]));
+    for (const event of pair()) expect(event.properties).toMatchObject(props);
+  });
+  it.each(["identity", "permission", "withdrawal"])("drops a dismissal across a change of %s", async change => {
+    let permission = TEST_PERMISSION;
+    const { app, events } = setup({}, { permission: async () => permission });
+    await app.start();
+    const dismiss = app.ui.paywallViewed!(props);
+    await vi.waitFor(() => expect(events().some(row => row.event === "paywall_viewed")).toBe(true));
+    if (change === "identity") await app.identifyAccount(U1);
+    if (change === "withdrawal") await app.ui.setSharing!(false);
+    if (change === "permission") permission = { ...permission, generation: permission.generation + 1 };
+    dismiss();
+    await app.recheckSetup();
+    expect(events().some(row => row.event === "paywall_dismissed")).toBe(false);
+  });
 });

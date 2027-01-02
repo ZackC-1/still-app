@@ -26,7 +26,7 @@ describe("SupabaseBackendPort.createWebCheckout (plan U4)", () => {
     // The invoke carries a body AND an AbortSignal deadline so a hung fetch can't strand the popup.
     expect(invoke).toHaveBeenCalledWith(
       "create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, surface: "chrome_desktop", build: "3.0.0.1" }, signal: expect.any(AbortSignal) }),
+      expect.objectContaining({ body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1" }, signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -113,10 +113,10 @@ describe("fixed QA checkout transport", () => {
     const { port, invoke } = qa({ data: success() });
     expect(await port.createWebCheckout()).toEqual({ kind: "checkout-url", url, operationId });
     expect(invoke).toHaveBeenCalledWith("qa-sandbox-create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1 }, signal: expect.any(AbortSignal) }));
+      expect.objectContaining({ body: { access_schema: 2 }, signal: expect.any(AbortSignal) }));
     await port.createWebCheckout(operationId);
     expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-create-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, operation_id: operationId } }));
+      expect.objectContaining({ body: { access_schema: 2, operation_id: operationId } }));
   });
   it("holds live/provider lookalike URLs, malformed identities and unknown response shapes", async () => {
     for (const data of [
@@ -151,10 +151,13 @@ describe("fixed QA checkout transport", () => {
     const { port, invoke } = qa({ data: { operation_id: operationId, status: "import_pending" } });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "observed", operationId, terminal: false });
     expect(invoke).toHaveBeenCalledWith("qa-sandbox-complete-web-checkout",
-      expect.objectContaining({ body: { access_schema: 1, operation_id: operationId }, signal: expect.any(AbortSignal) }));
+      expect.objectContaining({ body: { access_schema: 2, operation_id: operationId }, signal: expect.any(AbortSignal) }));
     for (const status of ["access_observed", "refunded", "closed_unpaid"]) {
       invoke.mockResolvedValue({ data: { operation_id: operationId, status }, error: null });
-      expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "observed", operationId, terminal: true });
+      expect(await port.completeWebCheckout(operationId)).toEqual({
+        kind: "observed", operationId, terminal: true,
+        ...(status === "access_observed" ? { accessObserved: true } : {}),
+      });
     }
     invoke.mockResolvedValue({ data: { ...success(), operation_id: "22222222-2222-4222-8222-222222222222" }, error: null });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "unavailable" });
@@ -167,12 +170,12 @@ describe("fixed QA checkout transport", () => {
     }
     const { port, invoke } = portWith({ data: success() });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind: "unavailable" });
-    expect(invoke).toHaveBeenCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema: 1, surface: "chrome_desktop", build: "3.0.0.1", operation_id: operationId } }));
+    expect(invoke).toHaveBeenCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1", operation_id: operationId } }));
   });
   it("routes QA reconcile and settings through the same namespace without reading live entitlements", async () => {
     const { port, invoke, client } = qa({ data: null });
     await port.reconcileEntitlement();
-    expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-reconcile-entitlement", expect.objectContaining({ body: { access_schema: 1 } }));
+    expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-reconcile-entitlement", expect.objectContaining({ body: { access_schema: 2 } }));
     await expect(port.readCanonicalSettings()).rejects.toThrow();
     expect(invoke).toHaveBeenLastCalledWith("qa-sandbox-sync-settings", expect.objectContaining({ body: { protocol: 2, action: "read" } }));
     expect(await port.readEntitlement()).toBe("unknown");
@@ -200,10 +203,29 @@ describe("production Managed Payments transport", () => {
     const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,{ checkoutAdmission: metadata });
     metadata.build = "other";
     expect(await port.createWebCheckout(operationId)).toEqual({ kind:"checkout-url",url,operationId });
-    expect(invoke).toHaveBeenLastCalledWith("create-web-checkout",expect.objectContaining({ body: { access_schema:1,...admission,operation_id:operationId } }));
+    expect(invoke).toHaveBeenLastCalledWith("create-web-checkout",expect.objectContaining({ body: { access_schema:2,...admission,operation_id:operationId } }));
     invoke.mockResolvedValue({ data: { operation_id:operationId,status:"import_pending" } });
     expect(await port.completeWebCheckout(operationId)).toEqual({ kind:"observed",operationId,terminal:false });
-    expect(invoke).toHaveBeenLastCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema:1,...admission,operation_id:operationId } }));
+    expect(invoke).toHaveBeenLastCalledWith("complete-web-checkout",expect.objectContaining({ body: { access_schema:2,...admission,operation_id:operationId } }));
+  });
+  it("accepts only the two Stripe paths for Chrome and Firefox with a bound live session", async () => {
+    for (const surface of ["chrome_desktop", "firefox_desktop"] as const) {
+      const invoke = vi.fn();
+      const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,
+        { checkoutAdmission: { surface, build: "3.1.1" } });
+      const g = url.replace("/c/pay/", "/g/pay/");
+      for (const link of [url, g + "#abc%2B"]) {
+        invoke.mockResolvedValue({ data: { operation_id: operationId, status: "session_bound", checkout_url: link } });
+        expect(await port.createWebCheckout()).toEqual({ kind: "checkout-url", url: link, operationId });
+      }
+      for (const link of [g.replace("/g/", "/x/"), g.replace("live_", "test_"),
+        g.replace(".com/", ".com.evil.test/"), g + "?redirect=other", g + "#bad/path"]) {
+        invoke.mockResolvedValue({ data: { operation_id: operationId, status: "session_bound", checkout_url: link } });
+        expect(await port.createWebCheckout()).toEqual({ kind: "unavailable" });
+      }
+      invoke.mockResolvedValue({ data: { operation_id: operationId, status: "recovery_required", checkout_url: g } });
+      expect(await port.createWebCheckout()).toEqual({ kind: "unavailable" });
+    }
   });
   it("rejects test, legacy and lookalike URLs even with a valid operation", async () => {
     for (const checkout_url of ["https://checkout.stripe.com/c/pay/cs_test_synthetic", "https://pay.rev.cat/legacy",
@@ -252,4 +274,37 @@ describe("production Managed Payments transport", () => {
     expect(channel).toHaveBeenCalledWith(`profile-settings:${operationId}`);
     expect(unsubscribe).toHaveBeenCalled();
   });
+});
+
+it("allows a 12s checkout and drops even a valid late response after the 25s deadline", async () => {
+  vi.useFakeTimers();
+  const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  try {
+    for (const delay of [12_000, 25_001]) {
+      const invoke = vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return { data: { checkout_url: "https://checkout.stripe.com/g/pay/cs_live_synthetic",
+          operation_id: "11111111-1111-4111-8111-111111111111", status: "session_bound" }, error: null };
+      });
+      const port = new SupabaseBackendPort({ functions: { invoke } } as unknown as SupabaseClient,
+        { checkoutAdmission: { surface: "firefox_desktop", build: "3.1.2" } });
+      const result = port.createWebCheckout();
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(await result).toMatchObject(delay === 12_000 ? { kind: "checkout-url" } : { kind: "unavailable", timedOut: true });
+      expect(deadline).toHaveBeenLastCalledWith(25_000);
+      expect(invoke).toHaveBeenCalledOnce();
+    }
+  } finally { deadline.mockRestore(); vi.useRealTimers(); }
+});
+
+it.each(["monthly", "yearly", "lifetime"] as const)("passes the %s term and price veto to production with admission", async term => {
+  const { port, invoke } = portWith({});
+  await port.createWebCheckout(undefined, { term, amountMinor: 1499 });
+  expect(invoke).toHaveBeenCalledWith("create-web-checkout", expect.objectContaining({
+    body: { access_schema: 2, surface: "chrome_desktop", build: "3.0.0.1", term, displayed_amount_minor: 1499 },
+  }));
 });

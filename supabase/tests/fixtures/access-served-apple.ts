@@ -3,12 +3,12 @@ export * from "../../functions/_shared/apple-access.ts";
 import type {
   AppleAccessVerifier,
   AppleEvidence,
+  createAppleAccessVerifier as actualAppleVerifier,
   VerifiedAppleTransaction,
 } from "../../functions/_shared/apple-access.ts";
-export function createAppleAccessVerifier(config: {
-  environment?: string;
-  [key: string]: unknown;
-}): AppleAccessVerifier | null {
+export function createAppleAccessVerifier(
+  config: Parameters<typeof actualAppleVerifier>[0],
+): AppleAccessVerifier | null {
   const instance = Deno.env.get("STILL_ACCESS_REHEARSAL_INSTANCE");
   if (!instance || config.environment !== "production") return null;
   return {

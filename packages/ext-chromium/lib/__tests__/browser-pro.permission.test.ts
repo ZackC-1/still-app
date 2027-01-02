@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FEATURE_REGISTRY, type AccessState, type BenefitAccessSnapshot } from "@still/shared-types";
 import { initialAccessSnapshot, ACCESS_BENEFITS } from "@still/core/entitlement";
 import type { AccessRecheck } from "@still/core/ui";
 import type { DataPermission, DataPermissionKind } from "@still/core/ui/data-permission";
 import type { WebCheckoutOutcome } from "@still/core/sync";
+import { fetchWebPlanPrices } from "../still-pro-price.js";
 import { createBrowserPro, type BrowserProDeps, type BrowserProState } from "../browser-pro.js";
 import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 
@@ -14,6 +15,7 @@ import type { BrowserProOwnership } from "@still/core/ui/v3/pro-access-verdict";
 // they never ask and never wait on the grant: Still Pro cannot lock for want of it.
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
+const PERMISSION_ORIGIN = "33333333-3333-4333-8333-333333333333";
 
 function access(state: AccessState): BenefitAccessSnapshot {
   const value = initialAccessSnapshot({ paidMode: true, supported: new Set(ACCESS_BENEFITS) });
@@ -28,7 +30,7 @@ function access(state: AccessState): BenefitAccessSnapshot {
   };
 }
 
-function harness(initiallyGranted: boolean) {
+function harness(initiallyGranted: boolean, createPlanCheckout?: BrowserProDeps["checkout"]["createPlanCheckout"]) {
   const log: string[] = [];
   let granted = initiallyGranted;
   const permission: DataPermission = {
@@ -59,9 +61,10 @@ function harness(initiallyGranted: boolean) {
     }),
   };
   const checkout = {
+    ...(createPlanCheckout ? { createPlanCheckout } : {}),
     createCheckout: vi.fn(async (): Promise<WebCheckoutOutcome> => {
       log.push("createCheckout");
-      return { kind: "checkout-url", url: "https://checkout.invalid/x" };
+      return { kind: "checkout-url", url: "https://checkout.invalid/x", operationId: "aabbccdd-1111-4111-8111-111111111111" };
     }),
     openCheckoutTab: vi.fn(async () => 7),
   };
@@ -78,14 +81,20 @@ function harness(initiallyGranted: boolean) {
   const tabs = { focus: vi.fn(async () => false), remember: vi.fn(async () => {}), close: vi.fn(async () => {}) };
   const states: BrowserProState[] = [];
   const analytics = { track: vi.fn() };
+  const claimCompletion = vi.fn(async () => granted);
   const deps: BrowserProDeps = {
     analytics,
+    observeCheckoutReturn: async () => ({
+      permissionOrigin: PERMISSION_ORIGIN,
+      reportUnknown: () => analytics.track("checkout_returned", { outcome: "unknown" }),
+    }),
     controller,
     checkout,
     available: async () => true,
     pending,
     tabs,
     permission,
+    claimCompletion,
     page: page as unknown as BrowserProDeps["page"],
     focus: quiet as unknown as BrowserProDeps["focus"],
     network: quiet as unknown as BrowserProDeps["network"],
@@ -100,6 +109,7 @@ function harness(initiallyGranted: boolean) {
     listeners,
     permission,
     analytics,
+    claimCompletion,
     controller,
     checkout,
     get state() {
@@ -195,6 +205,7 @@ describe("a purchase waiting in its checkout tab", () => {
     h.flow.buy();
     await settle();
     expect(h.state.purchase).toBe("waiting");
+    h.controller.recheckAccess.mockResolvedValue({ access: access("purchased"), outcome: "entitled" });
     h.grant(false); // withdrawn in about:addons while the checkout tab is open
     h.page.visibilityState = "hidden";
     for (const listener of [...h.listeners]) listener();
@@ -203,6 +214,12 @@ describe("a purchase waiting in its checkout tab", () => {
     await settle();
     expect(h.controller.recheckAccess).toHaveBeenCalled();
     expect(h.state.purchase).toBe("idle");
+    expect(h.claimCompletion).toHaveBeenCalledWith(
+      "aabbccdd-1111-4111-8111-111111111111", expect.any(Number), true, PERMISSION_ORIGIN,
+    );
+    expect(h.analytics.track.mock.calls.slice(3)).toEqual([
+      ["checkout_returned", { outcome: "unknown" }],
+    ]);
     h.flow.stop();
   });
 });
@@ -273,6 +290,89 @@ describe("the page's own re-checks on Firefox", () => {
     expect(h.controller.recheckAccess).toHaveBeenCalled();
     expect(h.permission.ask).not.toHaveBeenCalled();
     expect(h.permission.granted).not.toHaveBeenCalled();
+    h.flow.stop();
+  });
+});
+
+describe("plan selection at checkout", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  async function plans(granted = true) {
+    vi.stubEnv("VITE_ACCESS_ENVIRONMENT", "production");
+    vi.stubEnv("VITE_BACKEND_ROUTE_PROFILE", "production");
+    vi.stubEnv("VITE_SUPABASE_URL", "https://still.example");
+    const prices = { monthly: 199, yearly: 1499, lifetime: 2999 };
+    const send = vi.fn(async () => new Response(JSON.stringify({ schema: 1, currency: "usd", environment: "production", prices })));
+    vi.stubGlobal("fetch", send);
+    const displayed = await fetchWebPlanPrices();
+    expect(displayed).not.toBeNull();
+    const create = vi.fn(async (): Promise<WebCheckoutOutcome> => ({ kind: "unavailable" }));
+    const h = harness(granted, create);
+    return { h, create, displayed: displayed!, prices, send };
+  }
+  it("allows trial conversion, asks Firefox immediately and retries the same term after a failure", async () => {
+    const { h, displayed, create } = await plans();
+    h.flow.observe({ userId: ACCOUNT, ownership: "owned", signInOpen: false, term: "trial" });
+    await settle();
+    h.flow.buy("yearly", displayed);
+    expect(h.log.at(-1)).toBe("ask:purchase");
+    await settle();
+    expect(h.state.accountChecked).toBe(true);
+    expect(create).toHaveBeenCalledWith("yearly", 1499);
+    expect(h.state.purchase).toBe("failed");
+    h.flow.retry();
+    expect(h.log.at(-1)).toBe("ask:purchase");
+    await settle();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenLastCalledWith("yearly", 1499);
+    expect(h.checkout.createCheckout).not.toHaveBeenCalled();
+    h.flow.stop();
+  });
+  it("rejects stale prices before checkout and does not allow a missing selection to default to lifetime", async () => {
+    const { h, displayed, create, prices } = await plans();
+    h.observe("none");
+    await settle();
+    h.flow.buy();
+    h.flow.buy("monthly");
+    await settle();
+    expect(h.permission.ask).not.toHaveBeenCalled();
+    prices.monthly = 299;
+    h.flow.buy("monthly", displayed);
+    await settle();
+    expect(h.state.purchase).toBe("failed");
+    expect(create).not.toHaveBeenCalled();
+    expect(h.checkout.createCheckout).not.toHaveBeenCalled();
+    h.flow.stop();
+  });
+  it("allows only a lifetime upgrade from subscription and blocks a declined purchase grant", async () => {
+    const { h, displayed, create, send } = await plans(false);
+    h.flow.observe({ userId: ACCOUNT, ownership: "owned", signInOpen: false, term: "subscription" });
+    await settle();
+    h.flow.buy("monthly", displayed);
+    expect(h.permission.ask).not.toHaveBeenCalled();
+    h.flow.buy("lifetime", displayed);
+    await settle();
+    expect(send).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+    h.grant(true);
+    h.flow.buy("lifetime", displayed);
+    await settle();
+    expect(create).toHaveBeenCalledWith("lifetime", 2999);
+    h.flow.stop();
+  });
+  it.each(["account", "lifetime", "subscription"])("aborts if %s changes before a pending quote returns", async changed => {
+    const { h, displayed, create, send } = await plans();
+    h.observe("none");
+    await settle();
+    expect(h.state.accountChecked).toBe(true);
+    h.flow.buy("monthly", displayed);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledTimes(2);
+    if (changed === "account") h.controller.userId = null;
+    else h.flow.observe({ userId: ACCOUNT, ownership: "owned", signInOpen: false, term: changed as "lifetime" | "subscription" });
+    await settle();
+    expect(create).not.toHaveBeenCalled();
+    expect(h.state.purchase).toBe("idle");
     h.flow.stop();
   });
 });

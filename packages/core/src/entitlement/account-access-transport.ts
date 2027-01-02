@@ -1,13 +1,19 @@
-import { isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
+import type { AccountOfferFacts } from "@still/shared-types";
+import { readOffer, isVerifiedAccessProof, isPaidAccountAccess, isAccessUUID, isSafeAccessInteger, verifyAccessProof, type AccessTrust, type VerifiedAccessProof } from "./access-proof.js";
 import { backendRoutes, backendRouteEnvironmentMatches, type BackendRouteProfile } from "../sync/backend-route-profile.js";
 
 export type AccountAccessResult = {
   readonly status: "verified" | "none" | "conflict";
+  readonly offer?: AccountOfferFacts;
   readonly proofs: readonly VerifiedAccessProof[];
   readonly revocations: readonly { readonly right: string; readonly revision: number }[];
   readonly issuerTime: number;
 } | { readonly status: "unavailable" }
   | { readonly status: "unavailable"; readonly proofs: readonly []; readonly revocations: readonly { readonly right: string; readonly revision: number }[]; readonly issuerTime: number };
+
+export type VerifiedTrial = Extract<AccountAccessResult, { offer?: unknown }> & { status: "verified" };
+export type InstallTrial = (session: { readonly userId: string; readonly sessionId: string },
+  result: VerifiedTrial, current: () => boolean) => Promise<"committed" | "stale" | "unavailable">;
 
 /** Consume only the authenticated reconciliation transport, never checkout query parameters or
  * the retained broad Boolean. Persistence/session fences remain the existing writer's job. */
@@ -17,7 +23,9 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   const access = (value as { access?: unknown }).access;
   if (!access || typeof access !== "object" || Array.isArray(access)) return unavailable;
   const a = access as Record<string, unknown>;
-  if (Object.keys(a).length !== 5 || !["status", "environment", "proofs", "revocations", "issuer_time"].every(key => Object.hasOwn(a, key)) ||
+  const offer = a.schema === 2 ? readOffer(a.offer) : null;
+  if (a.schema === 2 && (!offer || a.status === "unavailable")) return unavailable;
+  if (Object.keys(a).length !== (offer ? 7 : 5) || !["status", "environment", "proofs", "revocations", "issuer_time"].every(key => Object.hasOwn(a, key)) ||
       !["verified", "none", "conflict", "unavailable"].includes(a.status as string) || a.environment !== trust.environment ||
       !isSafeAccessInteger(a.issuer_time) || !Array.isArray(a.proofs) || a.proofs.length > 16 ||
       !Array.isArray(a.revocations) || a.revocations.length > 64) return unavailable;
@@ -27,7 +35,7 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   for (const text of a.proofs) {
     if (typeof text !== "string") return unavailable;
     const result = await verifyAccessProof(text, trust);
-    if (result.status !== "verified" || result.proof.claims.kind !== "paid_account" ||
+    if (result.status !== "verified" || !isPaidAccountAccess(result.proof.claims) || result.proof.claims.schema !== (offer ? 2 : 1) ||
         result.proof.claims.holder !== accountId || result.proof.claims.verified_at > a.issuer_time ||
         !isSafeAccessInteger(result.proof.claims.expires_at) || result.proof.claims.expires_at <= a.issuer_time ||
         proofs.some(proof => proof.claims.right === result.proof.claims.right)) return unavailable;
@@ -45,19 +53,19 @@ export async function verifyAccountAccessResponse(value: unknown, accountId: str
   }
   if (removalsOnly) return { status: "unavailable", proofs: [] as const,
     revocations: Object.freeze(revocations), issuerTime: a.issuer_time };
-  return { status: a.status as "verified" | "none" | "conflict", proofs: Object.freeze(proofs),
+  return { ...(offer ? { offer } : {}), status: a.status as "verified" | "none" | "conflict", proofs: Object.freeze(proofs),
     revocations: Object.freeze(revocations), issuerTime: a.issuer_time };
 }
 
 /** Invoke adapter kept independent of Supabase SDK/UI. A caller must capture current account
  * generation before invoking and commit the result only through the existing fenced writer. */
 export async function reconcileAccountAccess(
-  invoke: (name: string, options: { body: { access_schema: 1 } }) => Promise<{ data: unknown; error: unknown }>,
+  invoke: (name: string, options: { body: { access_schema: 2 } }) => Promise<{ data: unknown; error: unknown }>,
   accountId: string, trust: AccessTrust, routeProfile: BackendRouteProfile = "production",
 ): Promise<AccountAccessResult> {
   try {
     if (!backendRouteEnvironmentMatches(routeProfile, trust.environment)) return { status: "unavailable" };
-    const result = await invoke(backendRoutes(routeProfile).reconcile, { body: { access_schema: 1 } });
+    const result = await invoke(backendRoutes(routeProfile).reconcile, { body: { access_schema: 2 } });
     return result.error ? { status: "unavailable" } : await verifyAccountAccessResponse(result.data, accountId, trust);
   } catch { return { status: "unavailable" }; }
 }
@@ -79,14 +87,41 @@ export interface AccountAccessReconcilerDeps {
  * callback epoch, including same-subject sign-out/sign-in and token refresh during verification. */
 export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps) {
   let requestGeneration = 0;
-  let last: { epoch: number; status: "verified" | "none" | "conflict"; hasProofs: boolean; session: { userId: string; sessionId: string }; observedWall: number } | null = null;
+  let last: { epoch: number; offer?: AccountOfferFacts; status: "verified" | "none" | "conflict"; hasProofs: boolean; session: { userId: string; sessionId: string }; observedWall: number } | null = null;
   // The latest conclusive "none" (the account evidence below). Unlike `last`, a re-check without a
   // verified reply (offline, timed out, a server error, a reply that fails verification) leaves it
   // for the rest of its own sixty seconds: a check that could not get an answer changes nothing
   // (ISS-0090). A verified reply or a refused session for any request made after it was recorded
   // replaces it, even when a newer request has since replaced that one; so does an auth boundary.
   let absence: { epoch: number; request: number; session: { userId: string; sessionId: string }; observedWall: number } | null = null;
+  // The start response is already signed. Serialize it through the same authority as ordinary
+  // reconciliation and retire any earlier no-right evidence before a storage write can race it.
+  const installTrial: InstallTrial = async (session, result, requestCurrent) => {
+    const proof = result.proofs[0];
+    if (!requestCurrent()) return "stale";
+    if (!proof || !isVerifiedAccessProof(proof) || proof.claims.kind !== "trial_account" ||
+        proof.claims.holder !== session.userId || proof.claims.environment !== deps.trust.environment ||
+        result.proofs.length !== 1 || result.status !== "verified") return "unavailable";
+    const epoch = deps.epoch();
+    const authEpoch = deps.authEpoch ?? deps.epoch;
+    const authBoundary = authEpoch();
+    const prior = requestGeneration;
+    const active = await deps.readSession();
+    if (!requestCurrent() || deps.epoch() !== epoch || authEpoch() !== authBoundary || requestGeneration !== prior ||
+        active?.userId !== session.userId || active.sessionId !== session.sessionId) return "stale";
+    const request = ++requestGeneration;
+    last = null;
+    absence = null;
+    const current = () => requestCurrent() && deps.epoch() === epoch && authEpoch() === authBoundary && requestGeneration === request;
+    const committed = await deps.commit(session, result, current, () => authEpoch() === authBoundary);
+    if (!current()) return "stale";
+    if (committed !== "committed") return committed;
+    last = { epoch, ...(result.offer ? { offer: result.offer } : {}), status: "verified", hasProofs: true, session, observedWall: deps.now?.() ?? Date.now() };
+    deps.invalidateEvidence?.();
+    return "committed";
+  };
   return {
+    installTrial,
     async reconcile(): Promise<"ok" | "auth-required" | "unavailable"> {
       const epoch = deps.epoch();
       const authEpoch = deps.authEpoch ?? deps.epoch;
@@ -110,7 +145,7 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
         if (committed !== "committed" || !current()) return "unavailable";
         if (result.status === "unavailable") return "unavailable";
         const observedWall = deps.now?.() ?? Date.now();
-        last = { epoch, status: result.status, hasProofs: result.proofs.length > 0, session, observedWall };
+        last = { epoch, ...(result.offer && result.status !== "conflict" ? { offer: result.offer } : {}), status: result.status, hasProofs: result.proofs.length > 0, session, observedWall };
         if (result.status === "none") absence = { epoch, request, session, observedWall };
         deps.invalidateEvidence?.();
         return "ok";
@@ -136,6 +171,12 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
       return !last || last.epoch !== deps.epoch() ? "unknown"
         : last.hasProofs ? "entitled" : "not-entitled";
     },
+    currentOffer(session: { userId: string; sessionId: string } | null | undefined) {
+      const wall = deps.now?.() ?? Date.now();
+      if (!last?.offer || !session || last.epoch !== deps.epoch() || last.session.userId !== session.userId ||
+          last.session.sessionId !== session.sessionId || wall < last.observedWall || wall >= last.observedWall + 60_000) return undefined;
+      return { offer: last.offer, deadline: last.observedWall + 60_000 };
+    },
     evidenceDeadline(): number | null {
       const wall = deps.now?.() ?? Date.now();
       return absence && absence.epoch === deps.epoch() && wall >= absence.observedWall &&
@@ -143,3 +184,7 @@ export function createAccountAccessReconciler(deps: AccountAccessReconcilerDeps)
     },
   };
 }
+
+// Trial requests share the reconcile transport's account and route checks. Importing
+// them through this module keeps the paid-only adapter out of earlier workers.
+export { isAccessUUID, backendRoutes, backendRouteEnvironmentMatches };

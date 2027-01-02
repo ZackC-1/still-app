@@ -144,3 +144,67 @@ Deno.test("Apple configuration and request input fail closed", () => {
   assertEquals(createAppleAccessVerifier({ environment: "Xcode", productsJson: JSON.stringify([product]) }), null);
   assertEquals(createAppleAccessVerifier({ environment: "sandbox", productsJson: JSON.stringify([product]) }), null);
 });
+
+Deno.test("subscription status binds the same signed group and original transaction across plan changes", async () => {
+  const now = 1_800_000_000_000;
+  const identity = { bundleId: product.bundleId, productId: "still_pro_monthly", environment: "Sandbox",
+    type: "Auto-Renewable Subscription", inAppOwnershipType: "PURCHASED", quantity: 1, price: 990, currency: "USD",
+    subscriptionGroupIdentifier: "789", transactionId: "110", originalTransactionId: "110",
+    purchaseDate: now - 5000, originalPurchaseDate: now - 5000, expiresDate: now + 500, signedDate: now };
+  const device = "eyJhbGciOiJFUzI1NiJ9.e30.device";
+  const latest = "eyJhbGciOiJFUzI1NiJ9.e30.current";
+  const current = { ...identity, productId: "still_pro_yearly", transactionId: "112", purchaseDate: now - 1000, expiresDate: now + 900_000 };
+  const renewal = { environment: "Sandbox", originalTransactionId: "110", productId: "still_pro_yearly",
+    autoRenewStatus: 1, signedDate: now, isInBillingRetryPeriod: false, gracePeriodExpiresDate: now + 100_000 };
+  const item = { originalTransactionId: "110", signedTransactionInfo: latest, signedRenewalInfo: "renewal", status: 1 };
+  const group = { subscriptionGroupIdentifier: "789", lastTransactions: [item] };
+  const client = new VerifiedAppleAccessClient("sandbox", [product], new Map([[product.bundleId, {
+    verifier: { verifyAndDecodeTransaction: async (jws: string) => jws === device ? identity : current,
+      verifyAndDecodeRenewalInfo: async () => renewal },
+    api: { getTransactionInfo: async () => { throw new Error("wrong endpoint"); },
+      getAllSubscriptionStatuses: async () => ({ bundleId: product.bundleId, environment: "Sandbox", data: [group] }) },
+  }]]), () => now);
+  const first = await client.authenticate({ ...identity, signedTransaction: device });
+  assertEquals(first, null); // Extra client-provided fields are not evidence.
+  const hint = await client.authenticate({ bundleId: product.bundleId, productId: identity.productId, signedTransaction: device });
+  assertEquals(hint?.productId, identity.productId);
+  const yearly = await client.refresh(hint!);
+  assertEquals(yearly?.key, hint?.key);
+  assertEquals([yearly?.productId, yearly?.subscription?.expiresAt, yearly?.active], ["still_pro_yearly", current.expiresDate, true]);
+  item.status = 4; renewal.isInBillingRetryPeriod = true; current.expiresDate = now - 100;
+  const grace = await client.refresh(hint!);
+  assertEquals([grace?.active, grace?.subscription?.expiresAt, grace?.subscription?.billingRetry], [true, renewal.gracePeriodExpiresDate, true]);
+  item.status = 3;
+  assertEquals((await client.refresh(hint!))?.active, false);
+  item.status = 5;
+  assertEquals((await client.refresh(hint!))?.active, false);
+  item.status = 1; current.expiresDate = now + 100; renewal.isInBillingRetryPeriod = false;
+  renewal.originalTransactionId = "111";
+  assertEquals(await client.refresh(hint!), null);
+  renewal.originalTransactionId = "110"; group.subscriptionGroupIdentifier = "999";
+  assertEquals(await client.refresh(hint!), null);
+  group.subscriptionGroupIdentifier = "789"; renewal.signedDate -= 300_001;
+  assertEquals(await client.refresh(hint!), null);
+});
+
+Deno.test("backup trial requires a fresh, purchased, zero-price non-consumable and never falls back to a different verifier", async () => {
+  const now = 1_800_000_000_000;
+  const payload = { bundleId: product.bundleId, productId: "still_pro_trial_30d", environment: "Sandbox",
+    type: "Non-Consumable", inAppOwnershipType: "PURCHASED", quantity: 1, price: 0,
+    transactionId: "110", originalTransactionId: "110", purchaseDate: now - 5000, originalPurchaseDate: now - 5000, signedDate: now };
+  const evidence = { bundleId: product.bundleId, productId: payload.productId,
+    signedTransaction: "eyJhbGciOiJFUzI1NiJ9.eyJlbnZpcm9ubWVudCI6IlNhbmRib3gifQ.signed" };
+  const verifier = new VerifiedAppleAccessClient("sandbox", [product], new Map([[product.bundleId, {
+    verifier: { verifyAndDecodeTransaction: async () => payload },
+    api: { getTransactionInfo: async () => ({ signedTransactionInfo: evidence.signedTransaction }) },
+  }]]), () => now);
+  const { verifyAppleBackupTrial } = await import("./apple-access.ts");
+  const denied = { authenticate: async () => null, refresh: async () => null };
+  assertEquals(await verifyAppleBackupTrial(evidence, denied), null);
+  assertEquals((await verifyAppleBackupTrial(evidence, denied, verifier))?.length, 64);
+  assertEquals(await verifyAppleBackupTrial(evidence, verifier, denied), null);
+  payload.price = 1;
+  assertEquals(await verifyAppleBackupTrial(evidence, verifier), null);
+  payload.price = 0; payload.inAppOwnershipType = "FAMILY_SHARED";
+  assertEquals(await verifyAppleBackupTrial(evidence, verifier), null);
+});

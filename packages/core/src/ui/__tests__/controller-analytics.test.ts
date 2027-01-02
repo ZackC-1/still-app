@@ -33,11 +33,19 @@ describe("UiController analytics", () => {
     await c.signIn("a@b.co");
     await c.verifyCode("123456");
     expect(calls).toEqual([
-      ["sign_in_opened", {}],
+      ["sign_in_opened", { purpose: "sync" }],
       ["code_requested", {}],
       ["$identify", "u1"],
       ["signed_in", {}],
     ]);
+  });
+
+  it.each(["purchase", "restore", "link"] as const)("reports the initial %s sign-in purpose", (purpose) => {
+    const { analytics, calls } = recordingAnalytics();
+    const { c } = makeController({ auth: codeAuth(), analytics });
+    c.openSignIn(purpose);
+    c.openSignIn("sync");
+    expect(calls).toEqual([["sign_in_opened", { purpose }]]);
   });
 
   it("reports why a code failed", async () => {
@@ -69,7 +77,7 @@ describe("UiController analytics", () => {
     a.c.openSignIn();
     a.c.dismissSignIn();
     a.c.dismissSignIn(); // already closed: nothing more
-    expect(early.calls).toEqual([["sign_in_opened", {}], ["sign_in_abandoned", { stage: "email" }]]);
+    expect(early.calls).toEqual([["sign_in_opened", { purpose: "sync" }], ["sign_in_abandoned", { stage: "email" }]]);
 
     const late = recordingAnalytics();
     const b = makeController({ auth: codeAuth(), analytics: late.analytics });

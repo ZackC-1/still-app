@@ -55,6 +55,7 @@
     controller: c,
     binding,
     report: onCommittedToggle,
+    proInterest,
   } = untrack(() => composition);
 
   const view = createPopupViewBinding(
@@ -155,6 +156,7 @@
       }}
       {help}
       unsupportedText="Not available in Safari. Your choice is saved."
+      {proInterest}
       proHandoff={openApp ? () => void openAppAt("pro") : undefined}
     />
   {:else if unavailable}

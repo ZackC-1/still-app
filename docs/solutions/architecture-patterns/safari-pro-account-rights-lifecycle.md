@@ -100,9 +100,13 @@ under the same Apple ID reaches this Safari only after this device's app checks 
 then signs in to the Mac or iPhone app was signed out until that moment. If the app had a fresh
 Apple "none", their Safari rows were Locked. Signing in goes in this order:
 
-1. The router's `setAccountSyncStatus` writes the account status.
-2. It clears the bound account.
+1. The router's `setAccountSyncStatus` validates the complete status.
+2. On an account change it clears the previous binding before publishing the new account status.
 3. The app's first account check binds the session and installs the web purchase.
+
+A failed clear leaves the previous status in place so the same request can retry. Publishing the new
+account first made a retry look like a same-account refresh and left the old session bound.
+A same-account status refresh, including a change in network availability, keeps the offline proof.
 
 A fresh Safari read between steps 1 and 3 says "verification required", because the displayed
 account does not match the record yet. But the Safari background can keep its signed-out

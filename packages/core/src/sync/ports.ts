@@ -94,17 +94,22 @@ export type WebCheckoutOutcome =
   /** 401: the session died. Remedy is re-sign-in — never teardown, never a cache downgrade. */
   | { readonly kind: "auth-required" }
   /** 502 / network / anything else: checkout can't start right now — one calm retry line. */
-  | { readonly kind: "unavailable"; readonly operationId?: string };
+  | { readonly kind: "unavailable"; readonly timedOut?: true; readonly operationId?: string };
 
 export type WebCheckoutCompletion =
-  | { readonly kind: "observed"; readonly operationId: string; readonly terminal: boolean }
+  | { readonly kind: "observed"; readonly operationId: string; readonly terminal: boolean; readonly accessObserved?: true }
   | { readonly kind: "auth-required" }
   | { readonly kind: "unavailable" };
+
+export interface WebCheckoutSelection {
+  readonly term: "monthly" | "yearly" | "lifetime";
+  readonly amountMinor: number;
+}
 
 export interface WebCheckoutPort {
   readonly managedCheckout?: boolean;
   /** Ask the create-web-checkout Edge Function for a checkout URL for the signed-in user. */
-  createWebCheckout(operationId?: string): Promise<WebCheckoutOutcome>;
+  createWebCheckout(operationId?: string, selection?: WebCheckoutSelection): Promise<WebCheckoutOutcome>;
   /** Import/recover an owned QA operation. An acknowledgement is never a paid grant. */
   completeWebCheckout?(operationId: string): Promise<WebCheckoutCompletion>;
 }

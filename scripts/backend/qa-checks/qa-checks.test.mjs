@@ -336,6 +336,25 @@ test("PROD-01 renders production sales facts and the cutoff, and withholds anyth
   assert.deepEqual(cutoff.fields.cutoff_benefits, "ids");
 });
 
+test("DB-09 reports only closed sandbox history and plan labels and a UTC trial deadline", () => {
+  const request = resolveRequest({ check: "DB-09", account: "fresh" });
+  const query = request.check.queries.find((q) => q.fields.right_history);
+  assert.deepEqual(Object.keys(query.fields), ["sandbox_enabled", "right_history", "plan", "trial_ends", "trial_running"]);
+  assert.equal(request.check.verdict, undefined);
+  const holder = "c0c0c0c0-0000-4000-8000-000000000002";
+  const rows = [
+    { sandbox_enabled: true, right_history: "used", plan: "trial", trial_ends: new Date("2030-03-01T02:00:00.000Z"), trial_running: true },
+    { sandbox_enabled: false, right_history: "unknown", plan: null, trial_ends: null, trial_running: null },
+    { sandbox_enabled: true, right_history: holder, plan: "bad@example.invalid", trial_ends: "invalid", trial_running: holder },
+  ];
+  const report = renderReport({ ...request, holders: [holder], results: [{ query, rows }], refKey: "7e".repeat(32), verdict: "needs-review" });
+  assert.match(report, /yes \| used \| trial \| 2030-03-01T02:00:00Z \| yes/);
+  assert.match(report, /no \| unknown \| none \| none \| none/);
+  assert.match(report, /4 value\(s\) withheld/);
+  assert.doesNotMatch(report, UUID);
+  assert.ok(!report.includes("@"));
+});
+
 test("a rendered report never contains a raw id or email, even from a hostile row", () => {
   const request = resolveRequest({ check: "DB-09", account: "web-chrome" });
   const holder = "c0c0c0c0-0000-4000-8000-000000000002";

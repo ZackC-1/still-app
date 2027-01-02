@@ -86,6 +86,23 @@ request; and the rating hold lifts. The "linked" and "elsewhere" lines are facts
 account, so the same account keeps them across revisions too. Related gap: a refused read kept the last answer (so the offer
 card stayed on) but never offered the kept request. It now does, from that same answer.
 
+## Trial verification can finish before the account effect runs
+
+On Apple, code verification can start the trial on the final account revision before Svelte
+observes that revision. Cancelling every attempt on the next account notification discarded
+the successful result. The server granted access once, but the setup card continued to offer
+the trial until the app reloaded.
+
+Capture the account identity, email and revision at dispatch. Preserve the in-flight request
+when the observer catches up with that same session. Compare the captured account with the
+current one again before consuming a reply. A refusal can arrive after the controller has
+switched accounts but before the observer has run. Without the second check it hides the
+next person's trial offer. A new sign-in by the same person also has a new revision.
+
+The Apple host tests exercise immediate and resumed verification and both orders of a
+late refusal and account notification. In the configured WebKit fixture, verify one grant
+and an updated card without reloading. An ordinary sync sign-in must send no trial request.
+
 ## How to reproduce it in a test
 
 Make the fixture behave like the device in the two ways that matter: advance the native record

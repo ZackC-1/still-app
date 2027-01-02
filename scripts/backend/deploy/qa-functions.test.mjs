@@ -6,7 +6,6 @@ import {
   defaultExec,
   lintVerificationSql,
   makeGit,
-  OWNER_REVIEWER_ID,
   sha256,
 } from "./deploy.mjs";
 import {
@@ -45,7 +44,7 @@ async function put(root, path, value) {
   await writeFile(join(root, path), value);
 }
 
-async function fixture(t, mode = "apply", { existingQa = false } = {}) {
+async function fixture(t, mode = "apply", { existingQa = false, beforeTerms = false } = {}) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "still-qa-operation-")),
   );
@@ -85,10 +84,11 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
     await put(cwd, `supabase/functions/${name}/index.ts`, "export {};");
     await put(cwd, `supabase/functions/${name}/deno.json`, "{}");
   }
-  const history = ["0015", "0016", "0019", "0020", "0021"].map((version) => ({
+  const history = ["0015", "0016", "0019", "0020", "0021", "0031"].map((version) => ({
     version,
     name: "fixture",
   }));
+  if (beforeTerms) history.pop();
   for (const { version } of history) {
     await put(cwd, `supabase/migrations/${version}_fixture.sql`, "select 1;");
   }
@@ -134,7 +134,8 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
     },
   };
   const controls = {
-    approval: true,
+    // The environment as it is after the owner gate was removed (21 Dec 2026): no required reviewer.
+    adminBypass: false,
     postCount: 0,
     bodies: new Map(),
     unknown: false,
@@ -216,25 +217,13 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
           branch_policies: [{ name: "main", type: "branch" }],
         });
       }
-      if (url.endsWith("/approvals")) {
-        return json(
-          controls.approval
-            ? [{
-              state: "approved",
-              user: { id: OWNER_REVIEWER_ID },
-              environments: [{ id: 7 }],
-            }]
-            : [],
-        );
-      }
+      // No approval record is read any more; a request for one fails the test.
+      assert.ok(!url.endsWith("/approvals"), "approval record requested");
       return json({
         id: 7,
         name: "supabase-production",
-        can_admins_bypass: false,
-        protection_rules: [{
-          type: "required_reviewers",
-          reviewers: [{ type: "User", reviewer: { id: OWNER_REVIEWER_ID } }],
-        }],
+        can_admins_bypass: controls.adminBypass,
+        protection_rules: [{ type: "branch_policy" }],
         deployment_branch_policy: {
           custom_branch_policies: true,
           protected_branches: false,
@@ -399,7 +388,7 @@ async function fixture(t, mode = "apply", { existingQa = false } = {}) {
   };
 }
 
-test("baseline-only is a QA-only operation and never becomes a migration apply", async () => {
+test("baseline-only never becomes a migration apply", async () => {
   await assert.rejects(
     main(["plan"], {
       DEPLOY_MODE: "baseline-only",
@@ -487,7 +476,12 @@ test("interrupted receipt after a verified subset still needs fix-forward", asyn
   assert.doesNotMatch(output, /none needed/);
 });
 
-test("fixed QA upload verifies all eight source bytes and preserves production, roles and secrets", async (t) => {
+test("the new QA routes cannot be planned against a pre-0031 checkout", async (t) => {
+  await assert.rejects(fixture(t, "apply", { beforeTerms: true }),
+    (error) => error.category === "qa-prerequisite-history-missing");
+});
+
+test("fixed QA upload verifies the bytes of all ten routes and preserves production, roles and secrets", async (t) => {
   const f = await fixture(t);
   const before = structuredClone(f.state);
   const receipt = await f.run();
@@ -496,7 +490,7 @@ test("fixed QA upload verifies all eight source bytes and preserves production, 
     receipt.completed.map((r) => r.name),
     QA_FUNCTIONS.map((f) => f.name),
   );
-  assert.equal(f.controls.postCount, 8);
+  assert.equal(f.controls.postCount, QA_FUNCTIONS.length);
   assert.deepEqual(
     f.state.functions.filter((f) => !f.slug.startsWith("qa-sandbox-")),
     before.functions,
@@ -517,7 +511,7 @@ test("fixed QA upload verifies all eight source bytes and preserves production, 
 
 for (
   const control of [
-    "approval",
+    "protection",
     "missingGate",
     "schemaMissing",
     "dependencyMissing",
@@ -533,7 +527,7 @@ for (
 ) {
   test(`QA ${control} failure stops before any upload`, async (t) => {
     const f = await fixture(t);
-    if (control === "approval") f.controls.approval = false;
+    if (control === "protection") f.controls.adminBypass = true;
     if (
       ["missingGate", "schemaMissing", "dependencyMissing"].includes(control)
     ) f.controls[control] = true;
@@ -579,7 +573,7 @@ test("existing fixed QA routes retain identity and advance exactly one version",
   const previous = structuredClone(f.state.functions);
   const receipt = await f.run();
   assert.equal(receipt.status, "verified", JSON.stringify(receipt));
-  assert.equal(f.controls.postCount, 8);
+  assert.equal(f.controls.postCount, QA_FUNCTIONS.length);
   for (const { name } of QA_FUNCTIONS) {
     const before = previous.find(({ slug }) => slug === name);
     const after = f.state.functions.find(({ slug }) => slug === name);
@@ -625,7 +619,7 @@ test("pending durable attempt blocks POST and a rejected attempt never uploads",
     assert.equal(f.controls.postCount, 0);
     release();
     const receipt = await operation;
-    assert.equal(f.controls.postCount, rejected ? 0 : 8);
+    assert.equal(f.controls.postCount, rejected ? 0 : QA_FUNCTIONS.length);
     assert.equal(
       receipt.status,
       rejected ? "function-outcome-unknown" : "verified",
@@ -906,7 +900,7 @@ test("readiness prefix allowlist equals the codes both gate SQL files can emit",
   for (
     const file of [
       "./verify/qa-function-prerequisites.sql",
-      "./verify/0021_qa_sandbox_access.sql",
+      "./verify/qa-sandbox-access.sql",
     ]
   ) {
     const sql = await readFile(new URL(file, import.meta.url), "utf8");
@@ -942,7 +936,7 @@ test("readiness codes are bounded and secret names come from the fixed list", ()
 
 test("QA main drift and new migration stop even when upload source is untouched", async (t) => {
   const f = await fixture(t);
-  await put(f.cwd, "supabase/migrations/0022_changed.sql", "select 2;");
+  await put(f.cwd, "supabase/migrations/0032_changed.sql", "select 2;");
   await f.gitCmd("add", ".");
   await f.gitCmd("commit", "-qm", "later migration");
   await f.gitCmd("update-ref", "refs/remotes/origin/main", "HEAD");
@@ -1075,7 +1069,7 @@ test(
 );
 
 test(
-  "all eight sealed uploads deny incomplete requests and the sealed driver queries disposable PostgreSQL in the actual Edge runtime",
+  "all ten sealed uploads deny incomplete requests and the sealed driver queries disposable PostgreSQL in the actual Edge runtime",
   {
     skip: process.env.STILL_QA_RUNTIME_INTEGRATION !== "1",
   },
@@ -1105,8 +1099,8 @@ test(
       sourceDir: cwd,
       artifactDir: uploads,
     });
-    assert.equal(manifest.functions.length, 8);
-    // This ninth route exists only in the disposable local serving tree, never
+    assert.equal(manifest.functions.length, 10);
+    // This additional probe route exists only in the disposable local serving tree, never
     // in the fixed upload manifest or production source. Exercise a successful
     // PostgreSQL exchange, which incomplete-request denials cannot establish.
     const probeName = "fixture-only-postgres-runtime-probe";

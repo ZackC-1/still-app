@@ -1,8 +1,10 @@
 <script lang="ts">
+  import TrialStatusCard from "./TrialStatusCard.svelte";
   import type { NativeProOfferCardProps } from "./apple-settings-presentation.js";
   import Glyph from "./Glyph.svelte";
   let {
     ownership,
+    plans,
     channel,
     offer,
     accessHeld = false,
@@ -62,7 +64,12 @@
     surface states a number of extras (owner rule, 12 Oct 2026). -->
   <!-- Mirrors ProOfferCard: verify and failed ownership or a failed purchase show their own
     state, never the spinner. A residual held access counts as checking unless verify is held. -->
-  {#if ownership === "owned"}
+  {#if plans && plans.offer.state !== "unknown" && !restoreHeld && state !== "pending" &&
+      !verificationRequired && !signInToRestore &&
+      (((ownership === "owned" || ownership === "none") && !held) ||
+        ((plans.offer.state === "trial_ended" || plans.offer.state === "plan_ended") && !accessChecking))}
+    <TrialStatusCard model={plans} placement="settings" host="apple" />
+  {:else if ownership === "owned" && (!plans || (plans.offer.state === "owned_lifetime" && !verificationRequired))}
     <div class="offer-head">
       <h2 class="card-title">Still Pro</h2>
       <span class="access-tag boxed success">Still Pro Purchased</span>

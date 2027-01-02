@@ -59,12 +59,14 @@ export function handlePurchaseAnalytics(
     );
     if (limited) return limited;
     let delivered = 0;
+    let deliveredId: string | undefined;
     for (let i = 0; i < 2 && now() < deadline && !req.signal.aborted; i++) {
       const claim = await deps.store.claim(account, body.originProof);
       if (!claim) break;
       let sent = false;
       try {
         if (
+          claim.id === deliveredId ||
           now() >= deadline ||
           req.signal.aborted ||
           !(await deps.store.current(account, body.originProof, claim)) ||
@@ -97,6 +99,7 @@ export function handlePurchaseAnalytics(
         await deps.store.finish(claim, sent);
       }
       if (!sent) break;
+      deliveredId = claim.id;
       delivered++;
     }
     return jsonResponse(200, { state: "checked", delivered });

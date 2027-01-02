@@ -1,7 +1,7 @@
 <script lang="ts">
   import SiteAccessCard from "./SiteAccessCard.svelte";
   import { untrack } from "svelte";
-  import type { ServiceId } from "@still/shared-types";
+  import { PAID_TIER_ENABLED, type FeatureId, type ServiceId } from "@still/shared-types";
   import {
     createProOfferLatch,
     proAccessChecking,
@@ -14,6 +14,7 @@
     rowsFor,
     type DesktopPopupProps,
   } from "./presentation.js";
+  import { observePopupOffer, popupOfferAccess, popupOfferVisible } from "./popup-offer.js";
   import PopupProCard from "./PopupProCard.svelte";
   import { serviceIconSrc } from "./service-icons.js";
   import PopupInvitation from "./PopupInvitation.svelte";
@@ -42,6 +43,9 @@
     commandsDisabled = false,
     accountActions,
     onSeePro,
+    proInterest,
+    plans,
+    onOfferShown,
     appHandoff = false,
     proOfferReady = true,
     account,
@@ -72,12 +76,19 @@
   };
   // A sync or setting change re-confirms access; it never takes the offer away (ISS-0032).
   const offerAccess = createProOfferLatch();
-  let shownAccess = $derived(offerAccess(access, proOfferLatchKey(account)));
+  let shownAccess = $derived(
+    PAID_TIER_ENABLED
+      ? popupOfferAccess(offerAccess(access, proOfferLatchKey(account)), plans)
+      : offerAccess(access, proOfferLatchKey(account)),
+  );
   let knownMissing = $derived(proAccessVerdict(shownAccess) === "known_missing");
   // Get Still Pro and the feature locks open the full offer (the host's Still Pro destination).
   let proDestinationReady = $derived(Boolean(onSeePro) && knownMissing);
-  function openPro() {
-    if (proDestinationReady) onSeePro?.();
+  function openPro(/* @still-paid:start */feature?: FeatureId/* @still-paid:end */) {
+    if (!proDestinationReady) return;
+    /* @still-paid:start */
+    if (PAID_TIER_ENABLED && feature && plans) onSeePro?.(feature);
+    else /* @still-paid:end */ onSeePro?.();
   }
   // A normal settings refresh does not change Pro access. Keep its offer mounted while syncing;
   // setup and sync failures still take priority, and the destination checks sales readiness.
@@ -85,7 +96,17 @@
     !desktopSetup &&
       !["failed", "caution"].includes(account?.status?.tone ?? ""),
   );
-  let proCardShown = $derived(proDestinationReady && proOfferReady && popupClear);
+  let proCardShown = $derived(
+    PAID_TIER_ENABLED
+      ? !desktopSetup && proOfferReady && popupOfferVisible(plans, proDestinationReady, popupClear)
+      : proDestinationReady && proOfferReady && popupClear,
+  );
+  let popupRoot = $state<HTMLDivElement>();
+  if (PAID_TIER_ENABLED) {
+    $effect(() => {
+      if (proCardShown && plans) return observePopupOffer(popupRoot, onOfferShown);
+    });
+  }
   // While Still is still finding out, the card's place says so (no button), where a card may follow.
   let proCheckingShown = $derived(
     Boolean(onSeePro) && proOfferReady && proAccessChecking(proAccessVerdict(shownAccess)) && popupClear,
@@ -155,11 +176,13 @@
   );
   function toggleSection(service: ServiceId) {
     open = open === service ? null : service;
+    if (open === service) proInterest?.sectionOpened(service);
     sectionMemory?.write(open);
   }
 </script>
 
 <div
+  bind:this={/* @still-paid */ popupRoot}
   class="still-ui app"
   data-density="compact"
   class:app-handoff={appHandoff}
@@ -286,7 +309,12 @@
                           onFeatureChange(row.id, next);
                       }}
                       host={appHandoff ? "safari" : "browser"}
-                      onLock={proDestinationReady ? openPro : undefined}
+                      onLock={proDestinationReady
+                  ? () => {
+                      proInterest?.lockTapped(row.id, !PAID_TIER_ENABLED || !plans);
+                      openPro(/* @still-paid:start */row.id/* @still-paid:end */);
+                    }
+                  : undefined}
                     />
                   {/each}
                 {/if}
@@ -302,7 +330,11 @@
     <PopupSyncBox {account} {stillPro} {onSignIn} {appHandoff} {accountActions} />
   {/if}
   {#if proCardShown}<PopupProCard
-      onOpen={openPro}
+      plans={/* @still-paid */ plans}
+      onOpen={() => {
+        proInterest?.upgradeTapped();
+        openPro();
+      }}
       {appHandoff}
     />{:else if proCheckingShown}<PopupProCard checking />{/if}
   <footer class="popup-footer">

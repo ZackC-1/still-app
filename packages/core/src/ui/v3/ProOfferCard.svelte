@@ -7,6 +7,7 @@
   import { serviceIconSrc } from "./service-icons.js";
   let {
     ownership,
+    plans,
     controls = [],
     features,
     platformKnown = true,
@@ -71,7 +72,20 @@
 </script>
 
 <section class="card card-stack" aria-label="Still Pro">
-  {#if ownership === "owned"}
+  <!-- @still-paid -->
+  {#if PAID_TIER_ENABLED && plans && plans.offer.state !== "unknown" && !restoreHeld && state === "idle" &&
+      (ownership === "owned" || ownership === "none") && !accessHeld && !accessChecking && !accessVerify && (ownership === "owned" || knownMissing) && channel !== "offline"}
+    <plans.card model={plans} placement="settings" host="browser" />
+    {#if ownership === "none" && onRestore}
+      <button type="button" class="link" disabled={plans.trial === "busy"} onclick={onRestore}>Restore purchase</button>
+    {/if}
+  {:else if PAID_TIER_ENABLED && ownership === "owned" && plans &&
+      (plans.offer.state === "trial_active" || plans.offer.state === "trial_ending" || plans.offer.state === "subscribed")}
+    <!-- A verified term can coexist with other rows awaiting verification. Keep the
+         status visible without forwarding any purchase or account actions. -->
+    <plans.card model={{ offer: plans.offer, endingDismissed: plans.endingDismissed }} placement="settings" host="browser" disabled />
+  {:else if ownership === "owned" && (!PAID_TIER_ENABLED || !plans || plans.offer.state === "owned_lifetime")}
+    <!-- @still-fallback {#if ownership === "owned"} -->
     <div class="offer-head">
       <h2 class="card-title">Still Pro</h2>
       <span class="access-tag boxed success">Still Pro Purchased</span>
@@ -79,7 +93,7 @@
     <p class="card-body">
       You have Still Pro. New controls start off, so turn on the ones you want.
     </p>
-  {:else if (ownership === "checking" || accessChecking) && ownership !== "verify" && ownership !== "failed" && state !== "failed"}
+  {:else if (PAID_TIER_ENABLED && ownership === "owned") || ((ownership === "checking" || accessChecking) && ownership !== "verify" && ownership !== "failed" && state !== "failed")}
     <h2 class="card-title">Still Pro</h2>
     <div class="status-line" data-tone="pending" role="status">
       <span class="glyph"><Glyph name="spinner" size={16} /></span>

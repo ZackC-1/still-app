@@ -8,7 +8,7 @@ import { mintEs256, mintHs256, TEST_EXPECTED_CLAIMS } from "../_shared/test-help
 import type { RateLimiter } from "../_shared/rate-limit.ts";
 import type { EntitlementStore } from "../_shared/store.ts";
 import type { RevenueCatClient, RcSubscriber } from "../_shared/revenuecat.ts";
-import type { AccessRightStore, AccessSigner, CommittedAccess } from "../_shared/access-issuer.ts";
+import { createAccessSigner, type AccessRightStore, type AccessSigner, type CommittedAccess } from "../_shared/access-issuer.ts";
 import { HttpRevenueCatAccessClient } from "../_shared/revenuecat-access.ts";
 
 const SECRET = "test-jwt-secret-at-least-32-characters-long!!";
@@ -226,6 +226,31 @@ Deno.test("scoped opt-in begins before canonical lookup and binds only verified 
   assertEquals(calls, [`begin:${A}:sandbox`, `provider:${A}`, `commit:${A}:sandbox`, "sign", "confirm"]);
 });
 
+Deno.test("schema 1 preserves the exact lifetime response bytes for shipped clients", async () => {
+  // Same public RFC 8032 test vector as access-issuer.test.ts. The ledger fixture fixes
+  // verified_at and issuer_time at 1000 so the real signer produces a deterministic proof.
+  const seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+  const pkcs8 = ("302e020100300506032b657004220420" + seed).match(/../g)!;
+  const signer = await createAccessSigner({
+    environment: "sandbox",
+    kid: "synthetic-access",
+    privateKeyPkcs8Base64: btoa(pkcs8.map(byte => String.fromCharCode(parseInt(byte, 16))).join("")),
+    publicKeyHex: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  });
+  if (!signer) throw new Error("Failed to import the public test vector");
+  const { access } = scopedAccess();
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const res = await handleReconcile(req(jwt, { access_schema: 1 }), {
+    jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store,
+    rc: mockRc({ [A]: activeV3Sub }), limiter: allowAll, access: { ...access, signer },
+  });
+  assertEquals(res.status, 200);
+
+  // Captured from c3420c1a before schema 2. Never build the expected bytes with the current issuer.
+  const expected = String.raw`{"still_sync":true,"access":{"status":"verified","environment":"sandbox","proofs":["{\"payload\":\"eyJzY2hlbWEiOjEsImlzc3VlciI6InN0aWxsLWFjY2VzcyIsImVudmlyb25tZW50Ijoic2FuZGJveCIsImF1ZGllbmNlIjoic3RpbGwtYXBwIiwia2luZCI6InBhaWRfYWNjb3VudCIsInByb3ZlbmFuY2UiOiJwcm92aWRlcl92ZXJpZmllZCIsInJpZ2h0IjoiNDQ0NDQ0NDQtNDQ0NC00NDQ0LTQ0NDQtNDQ0NDQ0NDQ0NDQ0IiwiaG9sZGVyIjoiMTExMTExMTEtMTExMS0xMTExLTExMTEtMTExMTExMTExMTExIiwicHJvZHVjdCI6InN0aWxsLXByby12MyIsImJlbmVmaXRzIjpbImZhY2Vib29rLnNwb25zb3JlZCIsImZhY2Vib29rLnN0b3JpZXMiLCJmYWNlYm9vay52aWRlb3MiLCJpbnN0YWdyYW0uZXhwbG9yZSIsImluc3RhZ3JhbS5zdG9yaWVzIiwiaW5zdGFncmFtLnN1Z2dlc3RlZCIsImluc3RhZ3JhbS50aHJlYWRzIiwieW91dHViZS5hdXRvcGxheSIsInlvdXR1YmUuY29tbWVudHMiLCJ5b3V0dWJlLmVuZHNjcmVlbiIsInlvdXR1YmUubGl2ZWNoYXQiLCJ5b3V0dWJlLnJlbGF0ZWQiXSwib3duZXJzaGlwX3JldmlzaW9uIjoxLCJ2ZXJpZmllZF9hdCI6MTAwMCwiZXhwaXJlc19hdCI6MjU5MjAwMTAwMH0\",\"kid\":\"synthetic-access\",\"alg\":\"ed25519\",\"signature\":\"56MeKcvslZEsfOSroSjn5mtMRIJqL61yXY5Ca0ZLxijOoNEdXl-elkMh7fepSTcwhxuKSC_-hFbjj6uP6nEoDg\"}"],"revocations":[],"issuer_time":1000}}`;
+  assertEquals(new Uint8Array(await res.arrayBuffer()), new TextEncoder().encode(expected));
+});
+
 Deno.test("ordinary callers retain exact legacy response and do not touch scoped ledger", async () => {
   const { store } = mockStore(); const { access, calls } = scopedAccess();
   const jwt = await mintHs256({ sub: A }, SECRET);
@@ -259,9 +284,15 @@ Deno.test("conclusive absence carries specific revision revocations; conflict st
   }
 });
 
-Deno.test("schema cannot carry client-selected holder, environment or product", async () => {
+Deno.test("unsupported schemas and client-selected access fields are rejected before reconciliation", async () => {
   const { store, writes } = mockStore(); const { access, calls } = scopedAccess(); const jwt = await mintHs256({ sub: A }, SECRET);
-  for (const body of [{ access_schema: 1, holder: B }, { access_schema: 1, environment: "production" }, { access_schema: 2 }]) {
+  for (const body of [
+    { access_schema: 1, holder: B },
+    { access_schema: 1, environment: "production" },
+    { access_schema: 1, product: "still_pro_v3" },
+    { access_schema: 2, holder: B },
+    { access_schema: 3 },
+  ]) {
     const res = await handleReconcile(req(jwt, body), { jwtSecret: SECRET, expected: EXPECTED, store, rc: mockRc({ [A]: activeSub }), limiter: allowAll, access });
     assertEquals(res.status, 400);
   }
@@ -478,4 +509,110 @@ Deno.test("production scoped route: RevenueCat customer-missing 404 is verified-
     // The final account fence still gates the absence answer.
     assertEquals((await run(missing, { none: true, finalFence: false })).data.access.status, "unavailable");
   } finally { globalThis.fetch = realFetch; }
+});
+
+const trialRight = {
+  right: "55555555-5555-4555-8555-555555555555", holder: A, verified_at: 1000, revision: 0,
+  term: "trial" as const, provider_source: "still" as const, provider_product: "still_pro_v3" as const,
+  expires_at: 11000, billing_retry: null, auto_renew: null,
+};
+
+Deno.test("schema 2 signs the current union when both providers are down without clearing legacy access", async () => {
+  const { access } = scopedAccess({ none: true, providerUnavailable: true });
+  const { store, writes } = mockStore();
+  const snapshot = { holder: A, environment: "sandbox" as const, issuer_time: 2000, trial: "running" as const, rights: [trialRight] };
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const res = await handleReconcile(req(jwt, { access_schema: 2 }), {
+    jwtSecret: SECRET, expected: EXPECTED, store, rc: { getSubscriber: () => Promise.reject(new Error("offline")) },
+    limiter: allowAll, access: { ...access, trialEnabled: true, apple: { refresh: () => Promise.reject(new Error("offline")) },
+      rights: { ...access.rights, readAccountRights: () => Promise.resolve(snapshot) },
+      signer: { ...access.signer, signV2: (r) => Promise.resolve(r.term + ":" + r.verified_at) } },
+  });
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.access.offer.apple_backup_trial_enabled, false);
+  assertEquals([body.access.status, body.access.proofs, body.access.offer.trial], ["verified", ["trial:1000"], "running"]);
+  assertEquals(writes, []);
+});
+
+Deno.test("schema 2 returns used or unavailable after a trial, and releases no proof across a changed final read", async () => {
+  const { access } = scopedAccess({ none: true });
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const [enabled, changes] of [[true,false], [false,false], [true,true]] as const) {
+    let reads = 0;
+    const res = await handleReconcile(req(jwt, { access_schema: 2 }), { jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store,
+      rc: mockRc({}), limiter: allowAll, access: { ...access, trialEnabled: enabled, appleBackupTrialEnabled: true, rights: { ...access.rights,
+        readAccountRights: () => {
+          const running = changes && ++reads === 1;
+          return Promise.resolve({ holder: A, environment: "sandbox", issuer_time: 2000, trial: running ? "running" : "used", rights: running ? [trialRight] : [] });
+        } }, signer: { ...access.signer, signV2: () => Promise.resolve("trial") } } });
+    const { access: result } = await res.json();
+    if (!changes) assertEquals(result.offer.apple_backup_trial_enabled, enabled);
+    if (changes) assertEquals(result, { status: "unavailable" });
+    else assertEquals([result.status, result.proofs, result.offer.trial], ["none", [], enabled ? "used" : "unavailable"]);
+  }
+});
+
+Deno.test("schema 1 never sees a trial, schema 2 omits expired subscriptions and preserves the lifetime clock", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  const lifetime = { ...trialRight, term: "lifetime" as const, provider_source: "apple" as const, expires_at: null };
+  const expired = { ...trialRight, right: B, term: "subscription" as const, expires_at: 1500,
+    provider_source: "revenuecat" as const, provider_product: "still_pro_yearly" as const, auto_renew: false, billing_retry: false };
+  for (const schema of [1,2]) {
+    const { access } = scopedAccess({ none: true });
+    const res = await handleReconcile(req(jwt, { access_schema: schema }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, trialEnabled: true, signer: { ...access.signer, signV2: r => Promise.resolve(r.term + ":" + r.verified_at) },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: 2000, trial: schema === 1 ? "running" : "used", rights: schema === 1 ? [trialRight] : [lifetime, expired] }) } },
+    });
+    const result = (await res.json()).access;
+    if (schema === 1) assertEquals([result.status, result.proofs, result.offer], ["none", [], undefined]);
+    else assertEquals([result.status, result.proofs, result.offer.subscription], ["verified", ["lifetime:1000"], null]);
+  }
+});
+
+Deno.test("an outage never extends a subscription verification window or establishes eligibility", async () => {
+  const { access } = scopedAccess({ none: true, providerUnavailable: true });
+  const expiredWindow = { ...trialRight, term: "subscription" as const, expires_at: 4_000_000_000,
+    provider_source: "revenuecat" as const, provider_product: "still_pro_yearly" as const, auto_renew: true, billing_retry: false };
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const rows of [[expiredWindow], []]) {
+    const res = await handleReconcile(req(jwt, { access_schema: 2 }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, trialEnabled: true, signer: { ...access.signer, signV2: () => Promise.resolve("must-not-issue") },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: 3_000_000_000, trial: rows.length ? "used" : "never", rights: rows }) } },
+    });
+    assertEquals((await res.json()).access, { status: "unavailable" });
+  }
+});
+
+Deno.test("periodic web refresh runs only for authenticated schema 2, preserves outage clocks and never blocks a server trial", async () => {
+  const jwt = await mintHs256({ sub: A }, SECRET);
+  for (const scenario of ["annual", "expired", "trial", "none", "legacy", "bad_token"]) {
+    const { access } = scopedAccess({ none: true });
+    let verified = 1000;
+    const reads: string[] = [];
+    const res = await handleReconcile(req(scenario === "bad_token" ? "invalid" : jwt, { access_schema: scenario === "legacy" ? 1 : 2 }), {
+      jwtSecret: SECRET, expected: EXPECTED, store: mockStore().store, rc: mockRc({}), limiter: allowAll,
+      access: { ...access, web: { environment: "sandbox", refreshForHolder: holder => {
+        reads.push(holder);
+        if (scenario !== "annual") return Promise.reject(new Error("offline"));
+        verified = 3_000_000_000;
+        return Promise.resolve();
+      } }, signer: { ...access.signer, signV2: r => Promise.resolve(r.term + ":" + r.verified_at) },
+        rights: { ...access.rights, readAccountRights: () => Promise.resolve({ holder: A, environment: "sandbox",
+          issuer_time: scenario === "trial" ? 2000 : 3_000_000_001, trial: scenario === "trial" ? "running" : "used",
+          rights: scenario === "trial" ? [trialRight] : scenario === "none" ? [] : [{ ...trialRight, term: "subscription",
+            provider_product: "still_pro_yearly", provider_source: "revenuecat", verified_at: verified, expires_at: 5_000_000_000,
+            billing_retry: false, auto_renew: true }] }) } },
+    });
+    assertEquals(reads, ["legacy","bad_token"].includes(scenario) ? [] : [A]);
+    if (scenario === "bad_token") { assertEquals(res.status,401); continue; }
+    const result = (await res.json()).access;
+    if (scenario === "annual") assertEquals(result.proofs, ["subscription:3000000000"]);
+    else if (scenario === "trial") assertEquals(result.proofs, ["trial:1000"]);
+    else assertEquals(result.status, scenario === "legacy" ? "none" : "unavailable");
+  }
 });

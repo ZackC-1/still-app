@@ -1,0 +1,64 @@
+name: PostHog configuration
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Review changes or apply a matching plan
+        type: choice
+        options: [plan, apply]
+        default: plan
+      target:
+        description: Configuration to check
+        type: choice
+        options: [dashboards, E1, E2, all]
+        default: dashboards
+      plan_digest:
+        description: Exact digest from a current plan for apply
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: posthog-configuration
+  cancel-in-progress: false
+
+jobs:
+  configure:
+    name: Configure Still Pro dashboards or experiment drafts
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: posthog-config
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Refuse anything but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+      - name: Confirm main-only environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/purchase-gate.mjs protection --environment posthog-config
+      - name: Test configuration against synthetic projects
+        run: node --test scripts/analytics/posthog-config.test.mjs
+      - name: Check main is still at this commit before writing
+        if: inputs.mode == 'apply'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - name: Recompute the selected plan and verify any change
+        env:
+          POSTHOG_CONFIG_KEY: ${{ secrets.POSTHOG_CONFIG_KEY }}
+          MODE: ${{ inputs.mode }}
+          TARGET: ${{ inputs.target }}
+          PLAN_DIGEST: ${{ inputs.plan_digest }}
+        run: node scripts/analytics/posthog-config.mjs "$MODE" "$TARGET" "$PLAN_DIGEST"
