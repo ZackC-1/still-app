@@ -122,7 +122,9 @@ function setup(
     }
     return null;
   });
+  const requestQuietFlush = vi.fn();
   const bg = createSafariBackgroundAnalytics({
+    requestQuietFlush,
     config,
     appVersion: "2.1.0",
     reportPlan: native.reportPlan,
@@ -169,6 +171,7 @@ function setup(
   };
   return {
     bg,
+    requestQuietFlush,
     local,
     send,
     settle,
@@ -612,6 +615,34 @@ describe("Safari on iPhone, iPad and Mac are told apart", () => {
 });
 
 describe("Safari's timed send follows the app's account", () => {
+  it("re-arms a quiet send when native account confirmation fails with queued work", async () => {
+    const native = { available: true, os: "macos" };
+    const h = setup(native);
+    h.bg.onStart();
+    h.bg.onActivity();
+    await vi.waitFor(() => expect(h.requestQuietFlush).toHaveBeenCalled());
+    const queued = structuredClone(h.events());
+    expect(queued.some((e) => e.event === "active")).toBe(true);
+    h.requestQuietFlush.mockClear();
+    native.available = false;
+    h.bg.flush();
+    await vi.waitFor(() => expect(h.requestQuietFlush).toHaveBeenCalledOnce());
+    expect(h.events()).toEqual(queued);
+
+    h.requestQuietFlush.mockClear();
+    h.setConsent(false);
+    h.bg.flush();
+    await h.settle();
+    expect(h.requestQuietFlush).not.toHaveBeenCalled();
+  });
+
+  it("does not schedule another alarm for an empty queue", async () => {
+    const h = setup({ available: false });
+    h.bg.flush();
+    await h.settle();
+    expect(h.requestQuietFlush).not.toHaveBeenCalled();
+  });
+
   it("an alarm flush after the app signed out drops the old account's waiting events first", async () => {
     const { bg, send, settle, events, setSignedIn } = setup({ signedIn: true });
     bg.onStart();
