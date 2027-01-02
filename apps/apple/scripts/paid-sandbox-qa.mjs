@@ -369,6 +369,8 @@ export async function buildAppleTarget({ clone, output, target, env, config }) {
     "-configuration", "Release", "-destination", spec.destination, "-derivedDataPath", derived];
   if (spec.sdk) args.push("-sdk", spec.sdk);
   if (spec.archive) args.push("-archivePath", archive);
+  // The simulator app needs its App Group and Keychain entitlements; ad hoc signing embeds them.
+  else if (target === "apple-ios-sim") args.push("CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-");
   else args.push("CODE_SIGNING_ALLOWED=NO");
   // QA packages are never store builds: they carry sandbox trust (or none), and the device exports
   // are development-signed. This setting exempts them from the Release-only store trust check
